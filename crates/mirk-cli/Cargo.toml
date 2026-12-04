@@ -1,0 +1,28 @@
+[package]
+name = "mirk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified cross-platform CLI (mirk) for session orchestration, Bayesian routing, ultra token compression, and local agent bridging."
+
+[[bin]]
+name = "mirk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+mirk-bridge = { path = "../mirk-bridge" }
+mirk-core = { path = "../mirk-core" }
+mirk-server = { path = "../mirk-server" }
+mirk-store = { path = "../mirk-store" }
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

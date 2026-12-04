@@ -1,0 +1,17 @@
+[package]
+name = "mirk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Deterministic session state machine, Bayesian smart router, Devsly MCP skill scorer, ultra token engine, circuit breaker, and 95+ arbiter for Mirk."
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

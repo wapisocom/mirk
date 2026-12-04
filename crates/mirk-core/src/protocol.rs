@@ -1,0 +1,135 @@
+use serde::{Deserialize, Serialize};
+
+use crate::arbiter::ArbiterReport;
+use crate::router::{EngineId, RoutingDecision, RoutingMode};
+use crate::skills::SkillSelectionReport;
+use crate::state_machine::{
+    ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionState, TransitionRecord,
+};
+
+/// Client -> `mirkd` WebSocket messages (shared by CLI, Desktop Studio, Mobile, Web).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClientWsRequest {
+    Subscribe {
+        session_id: String,
+        origin: ClientOrigin,
+    },
+    SubmitTask {
+        session_id: String,
+        task_id: String,
+        prompt: String,
+        origin: ClientOrigin,
+        mode: RoutingMode,
+        requires_approval_on_commit: bool,
+    },
+    ApplyEvent {
+        session_id: String,
+        event: SessionEvent,
+    },
+    DispatchToBridge {
+        session_id: String,
+        job_id: String,
+        engine: EngineId,
+        working_dir: String,
+        prompt_or_cmd: String,
+        verify_cmd: Option<String>,
+    },
+    Ping,
+}
+
+/// `mirkd` -> Client real-time WebSocket broadcasts and acknowledgements.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ServerWsEvent {
+    SessionSnapshot {
+        session_id: String,
+        state: SessionState,
+        transition_seq: u64,
+        pending_queue: Vec<PendingCommand>,
+        last_arbiter_score: Option<f64>,
+    },
+    DispatchResult {
+        session_id: String,
+        outcome: DispatchOutcome,
+        routing: Option<RoutingDecision>,
+        skills: Option<SkillSelectionReport>,
+    },
+    StateTransitioned {
+        session_id: String,
+        record: TransitionRecord,
+        state: SessionState,
+        pending_count: usize,
+    },
+    AgentStreamChunk {
+        session_id: String,
+        job_id: String,
+        stream: StreamChannel,
+        line: String,
+    },
+    ArbiterEvaluated {
+        session_id: String,
+        report: ArbiterReport,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    Pong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamChannel {
+    Stdout,
+    Stderr,
+    System,
+}
+
+/// Outbound Bridge Agent (`mirk agent`) -> `mirkd` Hub WebSocket frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AgentWsMessage {
+    Register {
+        agent_id: String,
+        os: String,
+        arch: String,
+        default_shell: String,
+        detected_clis: Vec<String>,
+    },
+    StreamChunk {
+        session_id: String,
+        job_id: String,
+        stream: StreamChannel,
+        line: String,
+    },
+    JobCompleted {
+        session_id: String,
+        job_id: String,
+        exec_exit_code: i32,
+        verify_exit_code: i32,
+        output_digest: String,
+        touched_files: Vec<String>,
+    },
+    Heartbeat {
+        agent_id: String,
+    },
+}
+
+/// `mirkd` Hub -> Outbound Bridge Agent commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ServerToAgentCommand {
+    Registered {
+        agent_id: String,
+    },
+    ExecuteJob {
+        session_id: String,
+        job_id: String,
+        engine: EngineId,
+        working_dir: String,
+        prompt_or_cmd: String,
+        verify_cmd: Option<String>,
+    },
+    Ping,
+}

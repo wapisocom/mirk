@@ -1,0 +1,300 @@
+use futures_util::{SinkExt, StreamExt};
+use mirk_bridge::{run_bridge_connection_once, BridgeConfig};
+use mirk_core::{
+    protocol::{ClientWsRequest, ServerWsEvent},
+    ClientOrigin, EngineId, RoutingMode, SessionEvent, SessionState,
+};
+use mirk_server::{spawn_server, AppState, DaemonMode};
+use mirk_store::MirkStore;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+/// Phase 1 Validation Test:
+/// Verifies that on a single `session_id` over live WebSocket connections (PC Studio + Mobile),
+/// 1) Direct `EXECUTING -> COMPLETED` transition is rejected,
+/// 2) Concurrent commands arriving while `EXECUTING` or `VERIFYING` is active are locked into FIFO `PENDING_QUEUE`,
+/// 3) Completing via `VERIFYING` (Arbiter >= 95) automatically drains `PENDING_QUEUE` in strict FIFO order.
+#[tokio::test]
+async fn phase1_websocket_hub_enforces_state_machine_and_fifo_lock() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let app_state = AppState::new(DaemonMode::Local, store.clone());
+    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
+        .await
+        .unwrap();
+
+    let ws_url = format!("ws://{addr}/ws/client");
+    let (mut pc_ws, _) = connect_async(&ws_url).await.unwrap();
+    let (mut mobile_ws, _) = connect_async(&ws_url).await.unwrap();
+
+    // Subscribe both PC and Mobile to `sess-phase1`
+    for (ws, origin) in [
+        (&mut pc_ws, ClientOrigin::DesktopStudio),
+        (&mut mobile_ws, ClientOrigin::Mobile),
+    ] {
+        let sub = ClientWsRequest::Subscribe {
+            session_id: "sess-phase1".to_string(),
+            origin,
+        };
+        ws.send(Message::Text(serde_json::to_string(&sub).unwrap()))
+            .await
+            .unwrap();
+        let _snapshot = ws.next().await.unwrap().unwrap();
+    }
+
+    // 1. PC submits first task -> enters PLANNING
+    let submit_1 = ClientWsRequest::SubmitTask {
+        session_id: "sess-phase1".to_string(),
+        task_id: "task-1".to_string(),
+        prompt: "Edit src/lib.rs and run cargo test".to_string(),
+        origin: ClientOrigin::DesktopStudio,
+        mode: RoutingMode::CriticalCode,
+        requires_approval_on_commit: false,
+    };
+    pc_ws
+        .send(Message::Text(serde_json::to_string(&submit_1).unwrap()))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        store.get_or_create_session("sess-phase1").unwrap().state,
+        SessionState::Planning
+    );
+
+    // Advance PLANNING -> EXECUTING
+    let plan_ready = ClientWsRequest::ApplyEvent {
+        session_id: "sess-phase1".to_string(),
+        event: SessionEvent::PlanReady {
+            selected_engine: EngineId::ClaudeCode,
+            recommended_skills: vec![],
+            skills_need_confirm: false,
+        },
+    };
+    pc_ws
+        .send(Message::Text(serde_json::to_string(&plan_ready).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        store.get_or_create_session("sess-phase1").unwrap().state,
+        SessionState::Executing
+    );
+
+    // 2. Attempt illegal EXECUTING -> COMPLETED direct transition: must be rejected!
+    let illegal = ClientWsRequest::ApplyEvent {
+        session_id: "sess-phase1".to_string(),
+        event: SessionEvent::AttemptDirectComplete,
+    };
+    pc_ws
+        .send(Message::Text(serde_json::to_string(&illegal).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        store.get_or_create_session("sess-phase1").unwrap().state,
+        SessionState::Executing
+    );
+
+    // 3. While EXECUTING is locked, Mobile and PC send task-2 and task-3 -> must enter FIFO PENDING_QUEUE!
+    for (ws, tid, orig) in [
+        (&mut mobile_ws, "task-2-mobile", ClientOrigin::Mobile),
+        (&mut pc_ws, "task-3-cli", ClientOrigin::Cli),
+    ] {
+        let req = ClientWsRequest::SubmitTask {
+            session_id: "sess-phase1".to_string(),
+            task_id: tid.to_string(),
+            prompt: format!("Follow-up {tid}"),
+            origin: orig,
+            mode: RoutingMode::Balanced,
+            requires_approval_on_commit: false,
+        };
+        ws.send(Message::Text(serde_json::to_string(&req).unwrap()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let mid_snapshot = store.get_or_create_session("sess-phase1").unwrap();
+    assert_eq!(mid_snapshot.state, SessionState::Executing);
+    assert_eq!(mid_snapshot.pending_queue.len(), 2);
+    assert_eq!(mid_snapshot.pending_queue[0].task_id, "task-2-mobile");
+    assert_eq!(mid_snapshot.pending_queue[1].task_id, "task-3-cli");
+
+    // 4. Complete properly via VERIFYING (Arbiter 98.0 >= 95.0) -> auto-pops `task-2-mobile` first!
+    for evt in [
+        SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: "sha256:ok".to_string(),
+            touched_files: vec!["src/lib.rs".to_string()],
+        },
+        SessionEvent::VerificationPassed {
+            arbiter_score: 98.0,
+            needs_human_approval: false,
+            summary: "Verified".to_string(),
+        },
+    ] {
+        pc_ws
+            .send(Message::Text(
+                serde_json::to_string(&ClientWsRequest::ApplyEvent {
+                    session_id: "sess-phase1".to_string(),
+                    event: evt,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let after_drain = store.get_or_create_session("sess-phase1").unwrap();
+    assert_eq!(after_drain.state, SessionState::Planning);
+    assert_eq!(
+        after_drain.active_task.as_ref().unwrap().task_id,
+        "task-2-mobile"
+    );
+    assert_eq!(after_drain.pending_queue.len(), 1);
+    assert_eq!(after_drain.pending_queue[0].task_id, "task-3-cli");
+
+    server_handle.abort();
+}
+
+/// Phase 2 Validation Test:
+/// Verifies that `mirk-bridge` connects outbound over WebSocket to `mirkd`, receives a server job,
+/// triggers a local `claude` CLI executable, streams live output chunks over WebSocket to subscribed
+/// clients, runs verification, passes the >=95.0 Arbiter gate, and transitions `EXECUTING -> VERIFYING -> COMPLETED`.
+#[tokio::test]
+async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
+    let temp_dir = std::env::temp_dir().join(format!("mirk-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // Create deterministic mock `claude` CLI binary emitting stream-json lines
+    let mock_claude = temp_dir.join("mock-claude.sh");
+    std::fs::write(
+        &mock_claude,
+        "#!/bin/sh\necho '{\"type\":\"assistant\",\"chunk\":\"Analyzing workspace...\"}'\necho '{\"type\":\"result\",\"status\":\"ok\"}'\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&mock_claude).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_claude, perms).unwrap();
+
+    std::env::set_var("MIRK_CLAUDE_BIN", &mock_claude);
+
+    let store = MirkStore::open_in_memory().unwrap();
+    let app_state = AppState::new(DaemonMode::Hub, store.clone());
+    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state.clone())
+        .await
+        .unwrap();
+
+    // Start outbound `mirk-bridge` agent connecting to Hub
+    let bridge_cfg = BridgeConfig {
+        agent_id: "win-mac-linux-node-1".to_string(),
+        hub_ws_url: format!("ws://{addr}/ws/agent"),
+    };
+    let bridge_handle = tokio::spawn(async move {
+        let _ = run_bridge_connection_once(&bridge_cfg).await;
+    });
+
+    // Wait briefly for agent registration
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(app_state.connected_agents().len(), 1);
+
+    // Connect watcher client on `/ws/client`
+    let (mut client_ws, _) = connect_async(format!("ws://{addr}/ws/client"))
+        .await
+        .unwrap();
+    client_ws
+        .send(Message::Text(
+            serde_json::to_string(&ClientWsRequest::Subscribe {
+                session_id: "sess-bridge".to_string(),
+                origin: ClientOrigin::Mobile,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+
+    // Submit task and dispatch to local `claude` CLI bridge with shell verification gate
+    app_state
+        .handle_submit_task(
+            "sess-bridge",
+            "t-bridge-1",
+            "Refactor state handler via local Claude CLI",
+            ClientOrigin::Mobile,
+            RoutingMode::CriticalCode,
+            false,
+        )
+        .unwrap();
+
+    app_state
+        .dispatch_job_to_bridge(
+            "sess-bridge",
+            "job-1",
+            EngineId::ClaudeCode,
+            temp_dir.to_str().unwrap(),
+            "Refactor state handler",
+            Some("test -f mock-claude.sh".to_string()),
+        )
+        .unwrap();
+
+    // Collect streamed WebSocket events until session reaches COMPLETED
+    let mut streamed_lines = Vec::new();
+    let mut arbiter_score = None;
+    let mut reached_completed = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !reached_completed {
+        if let Ok(Some(Ok(Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(500), client_ws.next()).await
+        {
+            if let Ok(evt) = serde_json::from_str::<ServerWsEvent>(&txt) {
+                match evt {
+                    ServerWsEvent::AgentStreamChunk { line, .. } => {
+                        streamed_lines.push(line);
+                    }
+                    ServerWsEvent::ArbiterEvaluated { report, .. } => {
+                        arbiter_score = Some(report.total_score);
+                    }
+                    ServerWsEvent::StateTransitioned {
+                        state: SessionState::Completed,
+                        ..
+                    } => {
+                        reached_completed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert!(reached_completed, "Session should reach COMPLETED after VERIFYING");
+    assert!(
+        streamed_lines
+            .iter()
+            .any(|l| l.contains("Analyzing workspace...")),
+        "Expected live Claude CLI stream chunk, got: {streamed_lines:?}"
+    );
+    assert!(
+        arbiter_score.unwrap_or(0.0) >= 95.0,
+        "Arbiter score must be >= 95.0, got: {arbiter_score:?}"
+    );
+
+    let final_session = store.get_or_create_session("sess-bridge").unwrap();
+    assert_eq!(final_session.state, SessionState::Completed);
+    // Verify history passed explicitly through VERIFYING before COMPLETED
+    let states: Vec<SessionState> = final_session.history.iter().map(|h| h.to).collect();
+    assert_eq!(
+        states,
+        vec![
+            SessionState::Planning,
+            SessionState::Executing,
+            SessionState::Verifying,
+            SessionState::Completed,
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    bridge_handle.abort();
+    server_handle.abort();
+}

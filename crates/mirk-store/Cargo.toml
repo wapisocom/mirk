@@ -1,0 +1,17 @@
+[package]
+name = "mirk-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ACID SQLite WAL and PostgreSQL-compatible persistence layer for Mirk sessions, FIFO queues, telemetry, and Arbiter audits."
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+mirk-core = { path = "../mirk-core" }
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
