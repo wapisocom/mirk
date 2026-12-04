@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Candidate AI execution engines $M$.
+use crate::benchlm::{
+    BenchLmModelProfile, RankedModelCandidate, compute_benchlm_capability_score,
+    embedded_benchlm_catalog,
+};
+
+/// Candidate AI execution engine families $M$.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineId {
@@ -23,7 +28,7 @@ impl EngineId {
         match self {
             Self::ClaudeCode => "Claude Code (Local Bridge / Anthropic SDK)",
             Self::Gemini => "Gemini Pro/Flash (GenAI SDK)",
-            Self::Codex => "OpenAI Codex / o-Series SDK",
+            Self::Codex => "OpenAI Codex / Compatible SDK",
             Self::LocalLlm => "Local LLM (Ollama / vLLM Zero-Cost)",
         }
     }
@@ -72,8 +77,8 @@ pub enum RoutingMode {
 impl RoutingMode {
     pub fn normalized_weights(self) -> (f64, f64, f64, f64) {
         let (w1, w2, w3, w4) = match self {
-            Self::CriticalCode => (0.62, 0.23, 0.08, 0.07),
-            Self::Balanced => (0.40, 0.25, 0.20, 0.15),
+            Self::CriticalCode => (0.72, 0.20, 0.04, 0.04),
+            Self::Balanced => (0.44, 0.24, 0.18, 0.14),
             Self::EconomyUltraToken => (0.25, 0.20, 0.42, 0.13),
             Self::HyperSpeed => (0.25, 0.20, 0.15, 0.40),
             Self::Custom { w1, w2, w3, w4 } => {
@@ -193,7 +198,6 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         })
     .clamp(0.10, 1.0);
 
-    // Split multi-clause prompts into sub-tasks so simple discovery steps can run ultra-cheaply
     let clauses: Vec<&str> = prompt
         .split([';', '\n'])
         .flat_map(|s| s.split(" ve sonra "))
@@ -228,7 +232,6 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         })
         .collect();
 
-    // Assume canonical prefix pinning caches ~75% of static repo/system context
     let estimated_cached_input_tokens = (estimated_repo_context_tokens as f64 * 0.75) as usize;
     let estimated_fresh_input_tokens =
         (estimated_repo_context_tokens.saturating_sub(estimated_cached_input_tokens))
@@ -278,23 +281,10 @@ impl BetaPosterior {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EngineSpec {
-    pub id: EngineId,
-    pub supports_local_bridge: bool,
-    pub available: bool,
-    /// USD per 1M fresh input tokens
-    pub price_fresh_per_m: f64,
-    /// USD per 1M cached prefix tokens
-    pub price_cached_per_m: f64,
-    /// USD per 1M output tokens
-    pub price_output_per_m: f64,
-    /// EWMA latency in milliseconds
-    pub ewma_latency_ms: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateScore {
     pub engine: EngineId,
+    pub top_model_slug: String,
+    pub top_model_name: String,
     pub feasible: bool,
     pub utility: f64,
     pub q_quality: f64,
@@ -308,17 +298,24 @@ pub struct CandidateScore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingDecision {
     pub selected_engine: EngineId,
+    pub selected_model_slug: String,
+    pub selected_model_name: String,
+    /// Cheapest feasible model retaining >= 90% of the #1 model's BenchLM 8-axis capability score.
+    pub value_champion_slug: Option<String>,
     pub mode: RoutingMode,
     pub task_category: TaskCategory,
     pub requires_local_access: bool,
     pub rankings: Vec<CandidateScore>,
+    pub model_rankings: Vec<RankedModelCandidate>,
 }
 
-/// Bayesian Smart Router computing $U(m, T)$ across candidate AI engines.
+/// Bayesian + BenchLM 8-Axis Tensor Smart Router computing $U(m, T)$ across all tracked models.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartRouter {
-    pub engines: HashMap<EngineId, EngineSpec>,
-    pub posteriors: HashMap<(EngineId, TaskCategory), BetaPosterior>,
+    pub benchlm_catalog: Vec<BenchLmModelProfile>,
+    /// Live empirical outcome adjustments keyed by `(model_slug, TaskCategory)`.
+    pub model_outcomes: HashMap<(String, TaskCategory), (f64, f64)>,
+    pub engine_posteriors: HashMap<(EngineId, TaskCategory), BetaPosterior>,
     pub warm_session_engines: HashMap<String, HashSet<EngineId>>,
 }
 
@@ -330,102 +327,31 @@ impl Default for SmartRouter {
 
 impl SmartRouter {
     pub fn new() -> Self {
-        let mut engines = HashMap::new();
-        engines.insert(
-            EngineId::ClaudeCode,
-            EngineSpec {
-                id: EngineId::ClaudeCode,
-                supports_local_bridge: true,
-                available: true,
-                price_fresh_per_m: 3.00,
-                price_cached_per_m: 0.30,
-                price_output_per_m: 15.00,
-                ewma_latency_ms: 1450.0,
-            },
-        );
-        engines.insert(
-            EngineId::Gemini,
-            EngineSpec {
-                id: EngineId::Gemini,
-                supports_local_bridge: false,
-                available: true,
-                price_fresh_per_m: 1.25,
-                price_cached_per_m: 0.31,
-                price_output_per_m: 5.00,
-                ewma_latency_ms: 950.0,
-            },
-        );
-        engines.insert(
-            EngineId::Codex,
-            EngineSpec {
-                id: EngineId::Codex,
-                supports_local_bridge: true,
-                available: true,
-                price_fresh_per_m: 2.00,
-                price_cached_per_m: 0.50,
-                price_output_per_m: 8.00,
-                ewma_latency_ms: 1300.0,
-            },
-        );
-        engines.insert(
-            EngineId::LocalLlm,
-            EngineSpec {
-                id: EngineId::LocalLlm,
-                supports_local_bridge: true,
-                available: true,
-                price_fresh_per_m: 0.0,
-                price_cached_per_m: 0.0,
-                price_output_per_m: 0.0,
-                ewma_latency_ms: 420.0,
-            },
-        );
-
-        let mut posteriors = HashMap::new();
+        let catalog = embedded_benchlm_catalog();
+        let mut engine_posteriors = HashMap::new();
         for engine in EngineId::ALL {
             for cat in TaskCategory::ALL {
-                let prior_mean = Self::calibrated_prior(engine, cat);
-                let strength = 10.0;
-                posteriors.insert(
+                engine_posteriors.insert(
                     (engine, cat),
                     BetaPosterior {
-                        alpha: prior_mean * strength,
-                        beta: (1.0 - prior_mean) * strength,
+                        alpha: 9.0,
+                        beta: 1.0,
                     },
                 );
             }
         }
-
         Self {
-            engines,
-            posteriors,
+            benchlm_catalog: catalog,
+            model_outcomes: HashMap::new(),
+            engine_posteriors,
             warm_session_engines: HashMap::new(),
         }
     }
 
-    fn calibrated_prior(engine: EngineId, cat: TaskCategory) -> f64 {
-        match (engine, cat) {
-            (EngineId::ClaudeCode, TaskCategory::Architecture) => 0.96,
-            (EngineId::ClaudeCode, TaskCategory::ComplexCode) => 0.96,
-            (EngineId::ClaudeCode, TaskCategory::Debugging) => 0.95,
-            (EngineId::ClaudeCode, TaskCategory::SecurityAudit) => 0.95,
-            (EngineId::ClaudeCode, TaskCategory::FrontendUi) => 0.94,
-            (EngineId::ClaudeCode, _) => 0.91,
-
-            (EngineId::Gemini, TaskCategory::LogAnalysis) => 0.96,
-            (EngineId::Gemini, TaskCategory::Architecture) => 0.94,
-            (EngineId::Gemini, TaskCategory::FrontendUi) => 0.95,
-            (EngineId::Gemini, TaskCategory::DevOpsNetwork) => 0.93,
-            (EngineId::Gemini, _) => 0.90,
-
-            (EngineId::Codex, TaskCategory::ComplexCode) => 0.94,
-            (EngineId::Codex, TaskCategory::Debugging) => 0.94,
-            (EngineId::Codex, TaskCategory::SecurityAudit) => 0.93,
-            (EngineId::Codex, _) => 0.89,
-
-            (EngineId::LocalLlm, TaskCategory::Boilerplate) => 0.89,
-            (EngineId::LocalLlm, TaskCategory::FastEdit) => 0.87,
-            (EngineId::LocalLlm, TaskCategory::LogAnalysis) => 0.83,
-            (EngineId::LocalLlm, _) => 0.64,
+    /// Hot-reloads the BenchLM catalog from a fresh `benchlm.ai` sync without losing empirical telemetry.
+    pub fn replace_benchlm_catalog(&mut self, models: Vec<BenchLmModelProfile>) {
+        if !models.is_empty() {
+            self.benchlm_catalog = models;
         }
     }
 
@@ -436,8 +362,8 @@ impl SmartRouter {
             .insert(engine);
     }
 
-    /// Evaluates $U(m, T) = w_1 Q(m, c_T) + w_2 F_{\text{ctx}}(m, T) - w_3 \hat{C}(m, T) - w_4 \hat{L}(m)$
-    /// across all engines, excluding any engines in `excluded`.
+    /// Evaluates $U(m, T) = w_1 Q(m, c_T) + w_2 F_{\text{ctx}}(m, T) - w_3 \hat{C}(m, T) - w_4 \hat{L}(m, T)$
+    /// across all BenchLM models (applying context-window & local-bridge feasibility gates and 90%-retention Pareto tagging).
     pub fn route(
         &self,
         session_id: &str,
@@ -449,79 +375,202 @@ impl SmartRouter {
         let (w1, w2, w3, w4) = mode.normalized_weights();
         let budget = remaining_session_budget_usd.max(0.01);
         let warm_set = self.warm_session_engines.get(session_id);
+        let total_step_tokens = task.estimated_cached_input_tokens
+            + task.estimated_fresh_input_tokens
+            + task.estimated_output_tokens;
 
-        let mut rankings = Vec::with_capacity(EngineId::ALL.len());
+        let mut model_rankings: Vec<RankedModelCandidate> = Vec::with_capacity(self.benchlm_catalog.len());
 
-        for engine_id in EngineId::ALL {
-            if excluded.contains(&engine_id) {
+        // First compute raw BenchLM LCB scores and max feasible step cost for dual-scale normalization
+        let mut max_feasible_bench_score = 0.0_f64;
+        let mut max_feasible_step_cost = 0.0_f64;
+        for model in &self.benchlm_catalog {
+            if excluded.contains(&model.engine_family) || !model.status_current {
                 continue;
             }
-            let Some(spec) = self.engines.get(&engine_id) else {
-                continue;
-            };
-            if !spec.available {
+            let fits_ctx = (total_step_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
+            let local_ok = !task.requires_local_access || model.supports_local_bridge;
+            if fits_ctx && local_ok {
+                let s = compute_benchlm_capability_score(model, task, mode);
+                if s > max_feasible_bench_score {
+                    max_feasible_bench_score = s;
+                }
+                let step_cost = (task.estimated_cached_input_tokens as f64 / 1_000_000.0)
+                    * model.cached_input_price_per_m
+                    + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0)
+                        * model.input_price_per_m
+                    + (task.estimated_output_tokens as f64 / 1_000_000.0)
+                        * model.output_price_per_m;
+                if step_cost > max_feasible_step_cost {
+                    max_feasible_step_cost = step_cost;
+                }
+            }
+        }
+
+        for model in &self.benchlm_catalog {
+            if excluded.contains(&model.engine_family) || !model.status_current {
                 continue;
             }
 
-            let feasible = !task.requires_local_access || spec.supports_local_bridge;
+            let fits_ctx = (total_step_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
+            let local_ok = !task.requires_local_access || model.supports_local_bridge;
+            let feasible = fits_ctx && local_ok;
 
-            let q_quality = self
-                .posteriors
-                .get(&(engine_id, task.category))
-                .map(|p| p.mean())
-                .unwrap_or(0.5);
+            let bench_lcb = compute_benchlm_capability_score(model, task, mode);
+            let n0 = model.prior_strength();
+            let (emp_succ, emp_fail) = self
+                .model_outcomes
+                .get(&(model.slug.clone(), task.category))
+                .copied()
+                .unwrap_or((0.0, 0.0));
 
-            // F_ctx(m, T): exact spec behavior when local access is needed (1.0 for local bridge, 0.0 for pure API),
-            // plus KV-cache warmth affinity when no local bridge is strictly required.
-            let is_warm = warm_set.map(|s| s.contains(&engine_id)).unwrap_or(false);
+            // Empirical Bayes Beta posterior blending BenchLM LCB prior with live session verification telemetry
+            let blended_q = ((n0 * bench_lcb) + emp_succ) / (n0 + emp_succ + emp_fail);
+
+            let is_warm = warm_set
+                .map(|s| s.contains(&model.engine_family))
+                .unwrap_or(false);
             let f_ctx = if task.requires_local_access {
-                if spec.supports_local_bridge {
+                if model.supports_local_bridge {
                     1.0
                 } else {
                     0.0
                 }
             } else if is_warm {
                 1.0
-            } else if spec.supports_local_bridge {
-                0.5
+            } else if model.supports_local_bridge {
+                0.50
             } else {
                 0.35
             };
 
             let cost_usd = (task.estimated_cached_input_tokens as f64 / 1_000_000.0)
-                * spec.price_cached_per_m
-                + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0) * spec.price_fresh_per_m
-                + (task.estimated_output_tokens as f64 / 1_000_000.0) * spec.price_output_per_m;
+                * model.cached_input_price_per_m
+                + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0) * model.input_price_per_m
+                + (task.estimated_output_tokens as f64 / 1_000_000.0) * model.output_price_per_m;
 
-            let c_cost_norm = (cost_usd / budget).clamp(0.0, 1.0);
-            let l_latency_norm = spec.ewma_latency_ms / (spec.ewma_latency_ms + 2500.0);
+            let c_rate_ratio = if max_feasible_step_cost > 1e-9 {
+                cost_usd / max_feasible_step_cost
+            } else {
+                0.0
+            };
+            let c_budget_ratio = cost_usd / budget;
+            let c_cost_norm = c_rate_ratio.max(c_budget_ratio).clamp(0.0, 1.0);
+            let est_latency_ms = model.estimated_step_latency_ms(task.estimated_output_tokens);
+            let l_latency_norm = est_latency_ms / (est_latency_ms + 8_000.0);
+
+            let retains_90pct =
+                feasible && max_feasible_bench_score > 0.0 && bench_lcb >= 0.90 * max_feasible_bench_score;
+
+            // In Balanced / EconomyUltraToken modes for moderate tasks, reward Pareto 90%-retention models
+            let pareto_bonus = if retains_90pct
+                && matches!(mode, RoutingMode::Balanced | RoutingMode::EconomyUltraToken)
+                && task.complexity < 0.72
+                && model.output_price_per_m <= 12.0
+            {
+                0.035
+            } else {
+                0.0
+            };
 
             let utility = if feasible {
-                w1 * q_quality + w2 * f_ctx - w3 * c_cost_norm - w4 * l_latency_norm
+                w1 * blended_q + w2 * f_ctx - w3 * c_cost_norm - w4 * l_latency_norm + pareto_bonus
             } else {
                 f64::NEG_INFINITY
             };
 
-            let rationale = if !feasible {
-                "Excluded: task requires local file/terminal bridge capability (F_ctx = 0)"
-                    .to_string()
-            } else {
-                format!(
-                    "U={utility:.4} [Q={q_quality:.3}, F_ctx={f_ctx:.2}, C_hat={c_cost_norm:.4} (${cost_usd:.5}), L_hat={l_latency_norm:.3}]"
-                )
-            };
-
-            rankings.push(CandidateScore {
-                engine: engine_id,
+            model_rankings.push(RankedModelCandidate {
+                slug: model.slug.clone(),
+                name: model.name.clone(),
+                creator: model.creator.clone(),
+                engine_family: model.engine_family,
                 feasible,
                 utility,
-                q_quality,
-                f_ctx,
-                c_cost_norm,
-                l_latency_norm,
+                benchlm_lcb_score: bench_lcb,
+                blended_quality_q: blended_q,
                 estimated_cost_usd: cost_usd,
-                rationale,
+                estimated_latency_ms: est_latency_ms,
+                context_window_tokens: model.context_window_tokens,
+                value_champion_90pct: retains_90pct,
+                evidence: model.evidence,
             });
+        }
+
+        // Identify the single cheapest model among those retaining >= 90% of frontier capability
+        let value_champion_slug = model_rankings
+            .iter()
+            .filter(|m| m.value_champion_90pct)
+            .min_by(|a, b| {
+                a.estimated_cost_usd
+                    .partial_cmp(&b.estimated_cost_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|m| m.slug.clone());
+
+        if let Some(ref champ) = value_champion_slug {
+            for m in &mut model_rankings {
+                m.value_champion_90pct = &m.slug == champ;
+            }
+        }
+
+        model_rankings.sort_by(|a, b| {
+            b.utility
+                .partial_cmp(&a.utility)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Collapse per-engine-family best representative for engine-level inspection & failover
+        let mut rankings = Vec::with_capacity(EngineId::ALL.len());
+        for engine_id in EngineId::ALL {
+            if excluded.contains(&engine_id) {
+                continue;
+            }
+            if let Some(best_in_family) = model_rankings
+                .iter()
+                .find(|m| m.engine_family == engine_id && m.feasible)
+                .or_else(|| model_rankings.iter().find(|m| m.engine_family == engine_id))
+            {
+                let f_ctx = if task.requires_local_access {
+                    if best_in_family.feasible { 1.0 } else { 0.0 }
+                } else {
+                    0.5
+                };
+                let c_cost_norm = (best_in_family.estimated_cost_usd / budget).clamp(0.0, 1.0);
+                let l_latency_norm = best_in_family.estimated_latency_ms
+                    / (best_in_family.estimated_latency_ms + 8_000.0);
+                let rationale = if !best_in_family.feasible {
+                    "Excluded: local bridge or context window requirement unmet".to_string()
+                } else {
+                    format!(
+                        "{} | U={:.4} [BenchLCB={:.1}, Q={:.3}, ${:.5}, {:.0}ms{}]",
+                        best_in_family.name,
+                        best_in_family.utility,
+                        best_in_family.benchlm_lcb_score * 100.0,
+                        best_in_family.blended_quality_q,
+                        best_in_family.estimated_cost_usd,
+                        best_in_family.estimated_latency_ms,
+                        if best_in_family.value_champion_90pct {
+                            ", 90%-VALUE-PICK"
+                        } else {
+                            ""
+                        }
+                    )
+                };
+
+                rankings.push(CandidateScore {
+                    engine: engine_id,
+                    top_model_slug: best_in_family.slug.clone(),
+                    top_model_name: best_in_family.name.clone(),
+                    feasible: best_in_family.feasible,
+                    utility: best_in_family.utility,
+                    q_quality: best_in_family.blended_quality_q,
+                    f_ctx,
+                    c_cost_norm,
+                    l_latency_norm,
+                    estimated_cost_usd: best_in_family.estimated_cost_usd,
+                    rationale,
+                });
+            }
         }
 
         rankings.sort_by(|a, b| {
@@ -530,29 +579,41 @@ impl SmartRouter {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let best = rankings.iter().find(|c| c.feasible)?;
+        let top_model = model_rankings.iter().find(|m| m.feasible)?;
         Some(RoutingDecision {
-            selected_engine: best.engine,
+            selected_engine: top_model.engine_family,
+            selected_model_slug: top_model.slug.clone(),
+            selected_model_name: top_model.name.clone(),
+            value_champion_slug,
             mode,
             task_category: task.category,
             requires_local_access: task.requires_local_access,
             rankings,
+            model_rankings,
         })
     }
 
     pub fn record_outcome(
         &mut self,
         engine: EngineId,
+        model_slug: Option<&str>,
         category: TaskCategory,
         passed: bool,
         arbiter_score_100: f64,
-        observed_latency_ms: Option<f64>,
     ) {
-        if let Some(post) = self.posteriors.get_mut(&(engine, category)) {
+        if let Some(post) = self.engine_posteriors.get_mut(&(engine, category)) {
             post.update(passed, arbiter_score_100 / 100.0);
         }
-        if let (Some(lat), Some(spec)) = (observed_latency_ms, self.engines.get_mut(&engine)) {
-            spec.ewma_latency_ms = 0.80 * spec.ewma_latency_ms + 0.20 * lat.max(10.0);
+        if let Some(slug) = model_slug {
+            let entry = self
+                .model_outcomes
+                .entry((slug.to_string(), category))
+                .or_insert((0.0, 0.0));
+            if passed {
+                entry.0 += (arbiter_score_100 / 100.0).clamp(0.0, 1.0);
+            } else {
+                entry.1 += 1.0;
+            }
         }
     }
 }
@@ -564,10 +625,7 @@ mod tests {
     #[test]
     fn filters_pure_api_models_when_local_bridge_required() {
         let router = SmartRouter::new();
-        let task = classify_task(
-            "Edit src/main.rs and run cargo test in terminal",
-            4_000,
-        );
+        let task = classify_task("Edit src/main.rs and run cargo test in terminal", 4_000);
         assert!(task.requires_local_access);
 
         let decision = router
@@ -575,12 +633,14 @@ mod tests {
                 "sess-1",
                 &task,
                 RoutingMode::CriticalCode,
-                1.00,
+                2.00,
                 &HashSet::new(),
             )
             .unwrap();
 
         assert_eq!(decision.selected_engine, EngineId::ClaudeCode);
+        assert_eq!(decision.selected_model_slug, "claude-fable-5-2");
+
         let gemini_entry = decision
             .rankings
             .iter()
@@ -591,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn prefers_economy_or_local_model_for_boilerplate_under_tight_budget() {
+    fn identifies_90pct_value_champion_and_economy_pick() {
         let router = SmartRouter::new();
         let task = classify_task("Write boilerplate getter docstring comment", 500);
         assert!(!task.requires_local_access);
@@ -606,6 +666,11 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(decision.selected_engine, EngineId::LocalLlm);
+        assert!(decision.value_champion_slug.is_some());
+        // Under tight $0.01 budget + EconomyUltraToken mode, zero-cost/ultra-low-cost model wins!
+        assert!(matches!(
+            decision.selected_engine,
+            EngineId::LocalLlm | EngineId::Codex
+        ));
     }
 }

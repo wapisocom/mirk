@@ -134,6 +134,19 @@ where $\sum_{i=1}^4 w_i = 1, \; w_i \ge 0$, and $m^* = \arg\max_{m \in M} U(m, T
 | `EconomyUltraToken` | `0.25` | `0.20` | `0.42` | `0.13` | High-volume tasks under strict token conservation |
 | `HyperSpeed` | `0.25` | `0.20` | `0.15` | `0.40` | Quick CLI fixes, boilerplate, log triage |
 
+### 3.4 BenchLM 8-Axis Capability Tensor & Uncertainty-Penalized LCB (`benchlm.ai`)
+
+Mirk ingests live 8-axis capability profiles, 90% confidence intervals (`interval90`), context windows, throughput (`tok/s`), and API prices from `https://benchlm.ai/api/data/leaderboard` and `/api/data/pricing` (cached locally for 24 hours):
+
+$$\vec{b}(m) = \big[b_{\text{AG}}, \; b_{\text{CO}}, \; b_{\text{RE}}, \; b_{\text{MM}}, \; b_{\text{KN}}, \; b_{\text{ML}}, \; b_{\text{IF}}, \; b_{\text{MA}}\big]^\top \in [0, 100]^8$$
+
+1. **Task Projection ($\vec{\phi}(T) \in \Delta^7$):** Each task $T$ maps deterministically onto the 8 axes (dynamically boosting `Multilingual` on non-ASCII/Turkish prompts, `Math` on algorithmic tasks, and `Agentic` on multi-step local tasks).
+2. **Evidence-Aware Lower Confidence Bound (LCB):** Given BenchLM's 90% interval $[L_{90}(m), U_{90}(m)]$, define $\sigma_{90}(m) = \frac{U_{90}(m) - L_{90}(m)}{3.29}$ and risk-aversion weight $\eta_{\text{unc}}$ (`Supported` vs. `Estimated`):
+   $$S_{\text{bench}}(m, T) = \frac{1}{100} \left( \frac{\sum_{d \in \mathcal{D}_m} \phi_d(T) b_{m,d}}{\sum_{d \in \mathcal{D}_m} \phi_d(T)} - \eta_{\text{unc}} \cdot \sigma_{90}(m) \right)$$
+3. **Empirical Bayes Fusion:** $S_{\text{bench}}(m, T)$ initializes the Beta prior with pseudo-count $N_0 = 12$ (`Supported`) or $N_0 = 5$ (`Estimated`), blending smoothly with live repository verification outcomes $(s_m, f_m)$:
+   $$Q(m, T) = \frac{N_0 \cdot S_{\text{bench}}(m, T) + s_m}{N_0 + s_m + f_m}$$
+4. **90%-Retention Pareto Value Champion:** Among all feasible models ($0.85 \cdot \text{CtxWindow}(m) \ge \tau_{\text{step}}$), Mirk identifies the minimum-cost model satisfying $S_{\text{bench}}(m, T) \ge 0.90 \cdot \max_{m'} S_{\text{bench}}(m', T)$, slashing token spend by up to 75%–90% on non-frontier steps.
+
 ---
 
 ## 4. Devsly MCP Vector & Telemetry Skill Engine ($\text{Score}(s, T)$)

@@ -10,22 +10,25 @@ use axum::{
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
+use mirk_adapters::{
+    BENCHLM_ATTRIBUTION, BenchLmSyncClient, build_dynamic_schemas_for_selection,
+    generate_devsly_pkce_challenge,
+};
 use mirk_bridge::is_path_hygienic;
 use mirk_core::{
-    arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
+    arbiter::{ArbiterInput, MIN_ARBITER_SCORE, MirkArbiter},
     circuit_breaker::{BreakerDecision, CircuitBreaker},
     classify_task,
-    protocol::{
-        AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent,
-    },
+    protocol::{AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent},
     ClientOrigin, DispatchOutcome, EngineId, RoutingMode, SessionEvent, SessionState, SkillEngine,
-    SmartRouter,
+    SmartRouter, WorkflowBlueprint,
 };
 use mirk_store::MirkStore;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -133,8 +136,8 @@ impl AppState {
         let resp = ServerWsEvent::DispatchResult {
             session_id: session_id.to_string(),
             outcome,
-            routing,
-            skills: skill_report,
+            routing: routing.map(Box::new),
+            skills: skill_report.map(Box::new),
         };
         let _ = self.events_tx.send(resp.clone());
         Ok(resp)
@@ -234,6 +237,12 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/api/v1/models", get(list_models_handler))
+        .route("/api/v1/models/sync", post(sync_models_handler))
+        .route("/api/v1/route/preview", post(route_preview_handler))
+        .route("/api/v1/workflows/default", get(default_workflow_handler))
+        .route("/api/v1/workflows/compile", post(compile_workflow_handler))
+        .route("/api/v1/devsly/oauth-pkce", get(devsly_pkce_handler))
         .route("/api/v1/sessions", get(list_sessions_handler))
         .route("/api/v1/sessions/:session_id", get(get_session_handler))
         .route(
@@ -247,6 +256,129 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/client", get(ws_client_upgrade))
         .route("/ws/agent", get(ws_agent_upgrade))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct RoutePreviewBody {
+    prompt: String,
+    mode: Option<RoutingMode>,
+    budget_usd: Option<f64>,
+}
+
+async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let models = state
+        .router
+        .lock()
+        .map(|r| r.benchlm_catalog.clone())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "attribution": BENCHLM_ATTRIBUTION,
+            "count": models.len(),
+            "models": models,
+        })),
+    )
+}
+
+async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let syncer = BenchLmSyncClient::default();
+    let snap = syncer
+        .load_or_sync(Path::new(".mirk/benchlm_snapshot.json"), true)
+        .await;
+    let count = snap.models.len();
+    if let Ok(mut r) = state.router.lock() {
+        r.replace_benchlm_catalog(snap.models);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "synced",
+            "attribution": snap.attribution,
+            "source_last_updated": snap.source_last_updated,
+            "count": count,
+        })),
+    )
+}
+
+async fn route_preview_handler(
+    State(state): State<AppState>,
+    Json(body): Json<RoutePreviewBody>,
+) -> impl IntoResponse {
+    let profile = classify_task(&body.prompt, 4_800);
+    let mode = body.mode.unwrap_or(RoutingMode::Balanced);
+    let budget = body.budget_usd.unwrap_or(3.0);
+
+    let routing = state
+        .router
+        .lock()
+        .ok()
+        .and_then(|r| r.route("preview", &profile, mode, budget, &HashSet::new()));
+
+    let skills = state
+        .skills
+        .lock()
+        .ok()
+        .map(|s| s.recommend(&body.prompt, profile.category));
+
+    let dynamic_schemas = skills
+        .as_ref()
+        .map(build_dynamic_schemas_for_selection)
+        .unwrap_or_default();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "task_profile": profile,
+            "routing": routing,
+            "skills": skills,
+            "dynamic_mcp_schemas": dynamic_schemas,
+        })),
+    )
+}
+
+async fn default_workflow_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let wf = WorkflowBlueprint::default_fullstack_ship_workflow();
+    let compiled = match (state.router.lock(), state.skills.lock()) {
+        (Ok(r), Ok(s)) => wf.compile_plan("wf-default", &r, &s, 5.0).ok(),
+        _ => None,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "blueprint": wf,
+            "compiled": compiled,
+        })),
+    )
+}
+
+async fn compile_workflow_handler(
+    State(state): State<AppState>,
+    Json(wf): Json<WorkflowBlueprint>,
+) -> impl IntoResponse {
+    let res = match (state.router.lock(), state.skills.lock()) {
+        (Ok(r), Ok(s)) => wf.compile_plan("wf-custom", &r, &s, 5.0),
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Router lock unavailable"})),
+            )
+                .into_response();
+        }
+    };
+    match res {
+        Ok(compiled) => (StatusCode::OK, Json(compiled)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn devsly_pkce_handler() -> impl IntoResponse {
+    let pkce = generate_devsly_pkce_challenge("mirk-studio", "http://127.0.0.1:7420/oauth/callback");
+    (StatusCode::OK, Json(pkce))
 }
 
 /// Spawns `mirkd` on `bind_addr` (pass `127.0.0.1:0` for ephemeral test ports)

@@ -1,17 +1,22 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
+use mirk_adapters::{
+    BENCHLM_ATTRIBUTION, BenchLmSyncClient, build_dynamic_schemas_for_selection,
+    generate_devsly_pkce_challenge,
+};
 use mirk_bridge::{
-    discover_installed_clis, is_path_hygienic, normalize_path_for_dialect, quote_shell_arg,
-    run_persistent_tunnel, BridgeConfig, ShellDialect,
+    BridgeConfig, ShellDialect, discover_installed_clis, is_path_hygienic,
+    normalize_path_for_dialect, quote_shell_arg, run_persistent_tunnel,
 };
 use mirk_core::{
-    arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
+    ClientOrigin, ContextFileInput, RoutingMode, SessionEvent, SkillEngine, SmartRouter,
+    WorkflowBlueprint,
+    arbiter::{ArbiterInput, MIN_ARBITER_SCORE, MirkArbiter},
     classify_task, pack_context_within_budget,
     protocol::{ClientWsRequest, ServerWsEvent},
-    ClientOrigin, ContextFileInput, RoutingMode, SessionEvent, SkillEngine, SmartRouter,
 };
-use mirk_server::{spawn_server, AppState, DaemonMode};
+use mirk_server::{AppState, DaemonMode, spawn_server};
 use mirk_store::MirkStore;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -22,7 +27,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[command(
     name = "mirk",
     version,
-    about = "Mirk — Cross-Platform Smart AI Router, Deterministic Session Engine & Devsly MCP Orchestrator"
+    about = "Mirk — Cross-Platform BenchLM Tensor Router, Deterministic Session Engine & Devsly MCP Orchestrator"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -93,7 +98,16 @@ enum Commands {
         #[arg(long, default_value = "workstation-local")]
         id: String,
     },
-    /// Evaluate Smart Router U(m, T) + Devsly MCP Top-k Skill Score(s, T) for a task prompt
+    /// Inspect 8-axis BenchLM model capabilities, 90% intervals, context windows, and pricing
+    Models,
+    /// Synchronize live model rankings and pricing from `https://benchlm.ai` (24h cached)
+    BenchSync {
+        #[arg(long, default_value = ".mirk/benchlm_snapshot.json")]
+        cache: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Evaluate BenchLM 8-Axis Smart Router U(m, T) + Devsly MCP Top-k Skill Score(s, T)
     Route {
         prompt: String,
         #[arg(long, value_enum, default_value = "balanced")]
@@ -101,6 +115,10 @@ enum Commands {
         #[arg(long, default_value_t = 2.0)]
         budget_usd: f64,
     },
+    /// Compile and preview multi-node Workflow DAG with per-step BenchLM model routing
+    Workflow,
+    /// Generate OAuth 2.1 + PKCE (`S256`) authorization challenge for linking `devsly.io/mcp`
+    DevslyAuth,
     /// Run the 5-stage Ultra Token Compressor on a file or directory under a strict B_step token budget
     Compress {
         target: PathBuf,
@@ -126,9 +144,7 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum SessionAction {
-    /// Inspect authoritative state & FIFO pending_queue of a session
     Status { session_id: String },
-    /// Submit a task to a session (executes immediately if IDLE, or queues FIFO if locked)
     Send {
         session_id: String,
         prompt: String,
@@ -137,13 +153,11 @@ enum SessionAction {
         #[arg(long)]
         require_approval: bool,
     },
-    /// Approve a session waiting in `WAITING_APPROVAL` (e.g., git push / skill publish gate)
     Approve {
         session_id: String,
         #[arg(long, default_value = "operator")]
         approver: String,
     },
-    /// Watch live state transitions and streamed `claude`/agent output over WebSocket
     Watch { session_id: String },
 }
 
@@ -189,13 +203,60 @@ async fn main() -> Result<()> {
             .await?;
         }
 
+        Commands::Models => {
+            let router = SmartRouter::new();
+            println!("=== MIRK BENCHLM 8-AXIS MODEL CATALOG ({BENCHLM_ATTRIBUTION}) ===");
+            println!(
+                "{:<26} {:>6} {:>6} {:>6} {:>6} {:>14} {:>8} {:>9}",
+                "Model", "Score", "AG", "CO", "RE", "In/Out ($/1M)", "Ctx", "Bridge"
+            );
+            for m in &router.benchlm_catalog {
+                println!(
+                    "{:<26} {:>6.1} {:>6} {:>6} {:>6} {:>14} {:>8} {:>9}",
+                    m.name,
+                    m.overall_score,
+                    m.categories
+                        .agentic
+                        .map(|v| format!("{v:.0}"))
+                        .unwrap_or_else(|| "-".into()),
+                    m.categories
+                        .coding
+                        .map(|v| format!("{v:.0}"))
+                        .unwrap_or_else(|| "-".into()),
+                    m.categories
+                        .reasoning
+                        .map(|v| format!("{v:.0}"))
+                        .unwrap_or_else(|| "-".into()),
+                    format!("${:.2}/${:.2}", m.input_price_per_m, m.output_price_per_m),
+                    format!("{}K", m.context_window_tokens / 1000),
+                    m.supports_local_bridge
+                );
+            }
+        }
+
+        Commands::BenchSync { cache, force } => {
+            let syncer = BenchLmSyncClient::default();
+            let snap = syncer.load_or_sync(&cache, force).await;
+            println!(
+                "Synced {} BenchLM model profiles (source updated: {}, {})",
+                snap.models.len(),
+                snap.source_last_updated,
+                snap.attribution
+            );
+        }
+
         Commands::Route {
             prompt,
             mode,
             budget_usd,
         } => {
             let profile = classify_task(&prompt, 4_800);
-            let router = SmartRouter::new();
+            let mut router = SmartRouter::new();
+            let cached_snap = BenchLmSyncClient::default()
+                .load_or_sync(Path::new(".mirk/benchlm_snapshot.json"), false)
+                .await;
+            router.replace_benchlm_catalog(cached_snap.models);
+
             let skills = SkillEngine::with_devsly_catalog();
 
             let decision = router
@@ -208,8 +269,9 @@ async fn main() -> Result<()> {
                 )
                 .context("No feasible AI engine found for task")?;
             let skill_rep = skills.recommend(&prompt, profile.category);
+            let dyn_schemas = build_dynamic_schemas_for_selection(&skill_rep);
 
-            println!("=== MIRK SMART ROUTER & DEVSLY MCP ANALYSIS ===");
+            println!("=== MIRK BENCHLM TENSOR ROUTER & DEVSLY MCP ANALYSIS ===");
             println!(
                 "Category       : {:?} (complexity={:.2}, local_bridge_req={}, approval_gate={})",
                 profile.category,
@@ -218,39 +280,89 @@ async fn main() -> Result<()> {
                 profile.requires_human_approval
             );
             println!(
-                "Selected Engine: {}",
+                "Selected Model : {} [{}] ({})",
+                decision.selected_model_name,
+                decision.selected_model_slug,
                 decision.selected_engine.display_name()
             );
-            println!("\n--- Candidate Engine Rankings U(m, T) ---");
-            for (idx, c) in decision.rankings.iter().enumerate() {
+            if let Some(ref val_slug) = decision.value_champion_slug {
+                println!("90% Value Pick : {val_slug} (Cheapest model retaining >=90% frontier capability)");
+            }
+
+            println!("\n--- Top 5 BenchLM Model Candidates U(m, T) ---");
+            for (idx, m) in decision.model_rankings.iter().take(5).enumerate() {
                 println!(
-                    "  {}. {:<14} | feasible={:<5} | {}",
+                    "  {}. {:<26} | feasible={:<5} | U={:>7.4} | BenchLCB={:>5.1} | ${:.5} | {:.0}ms{}",
                     idx + 1,
-                    format!("{:?}", c.engine),
-                    c.feasible,
-                    c.rationale
+                    m.name,
+                    m.feasible,
+                    m.utility,
+                    m.benchlm_lcb_score * 100.0,
+                    m.estimated_cost_usd,
+                    m.estimated_latency_ms,
+                    if m.value_champion_90pct {
+                        " [90% VALUE]"
+                    } else {
+                        ""
+                    }
                 );
             }
 
             println!(
-                "\n--- Top-k Devsly MCP Skills (Saved {} / {} schema tokens) ---",
-                skill_rep.saved_schema_tokens, skill_rep.total_pool_schema_tokens
+                "\n--- Top-k Devsly MCP Skills ({} dynamic schemas injected; saved {} / {} tokens) ---",
+                dyn_schemas.len(),
+                skill_rep.saved_schema_tokens,
+                skill_rep.total_pool_schema_tokens
             );
-            if skill_rep.recommended.is_empty() {
-                println!("  (0 external MCP schemas needed — 100% schema token savings)");
-            } else {
-                for s in &skill_rep.recommended {
-                    println!(
-                        "  * {:<24} Score={:.3} (cos={:.3}, R_hist={:.3}, tokens={}, confirm={})",
-                        s.mcp_tool_name,
-                        s.score,
-                        s.cosine_sim,
-                        s.r_hist,
-                        s.schema_tokens,
-                        s.requires_confirmation
-                    );
-                }
+            for s in &skill_rep.recommended {
+                println!(
+                    "  * {:<24} Score={:.3} (cos={:.3}, R_hist={:.3}, tokens={}, confirm={})",
+                    s.mcp_tool_name,
+                    s.score,
+                    s.cosine_sim,
+                    s.r_hist,
+                    s.schema_tokens,
+                    s.requires_confirmation
+                );
             }
+        }
+
+        Commands::Workflow => {
+            let router = SmartRouter::new();
+            let skills = SkillEngine::with_devsly_catalog();
+            let wf = WorkflowBlueprint::default_fullstack_ship_workflow();
+            let compiled = wf.compile_plan("wf-cli", &router, &skills, 4.0)?;
+            println!(
+                "=== WORKFLOW DAG: {} (`{}`) ===",
+                wf.title, compiled.slug
+            );
+            println!(
+                "Total Est. Cost: ${:.5} | Total Saved MCP Schema Tokens: {}",
+                compiled.total_estimated_cost_usd, compiled.total_saved_skill_tokens
+            );
+            for step in &compiled.topological_steps {
+                println!(
+                    "  Step {} [{}] {:<34} -> {:<22} (mode={:?}, budget={} tok, skills={})",
+                    step.order_index,
+                    step.node.id,
+                    step.node.title,
+                    step.routing.selected_model_name,
+                    step.node.mode,
+                    step.node.step_token_budget,
+                    step.skills.recommended.len()
+                );
+            }
+        }
+
+        Commands::DevslyAuth => {
+            let pkce = generate_devsly_pkce_challenge(
+                "mirk-cli",
+                "http://127.0.0.1:7420/oauth/callback",
+            );
+            println!("=== DEVSLY MCP OAUTH 2.1 + PKCE (S256) ===");
+            println!("Open URL : {}", pkce.authorization_url);
+            println!("State    : {}", pkce.state);
+            println!("Challenge: {}", pkce.code_challenge_s256);
         }
 
         Commands::Compress {
@@ -300,7 +412,10 @@ async fn main() -> Result<()> {
             let http = reqwest::Client::new();
             match action {
                 SessionAction::Status { session_id } => {
-                    let url = format!("{}/api/v1/sessions/{session_id}", server.trim_end_matches('/'));
+                    let url = format!(
+                        "{}/api/v1/sessions/{session_id}",
+                        server.trim_end_matches('/')
+                    );
                     let val: serde_json::Value = http.get(url).send().await?.json().await?;
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 }
@@ -376,7 +491,7 @@ async fn main() -> Result<()> {
                 state_invariants_intact: true,
                 step_budget_satisfied: true,
                 loaded_skill_schemas: 3,
-                token_compression_ratio: 0.82,
+                token_compression_ratio: 0.85,
                 verification_exit_code: 0,
                 linter_warnings: 0,
                 router_feasible_and_optimal: true,
@@ -384,7 +499,10 @@ async fn main() -> Result<()> {
             });
             println!("=== MIRK 100-POINT ARBITER (HAKEM) REPORT ===");
             for d in &report.dimensions {
-                println!("  - {:<36}: {:>5.1} / {:>5.1}", d.name, d.earned, d.max_points);
+                println!(
+                    "  - {:<36}: {:>5.1} / {:>5.1}",
+                    d.name, d.earned, d.max_points
+                );
             }
             println!(
                 "TOTAL SCORE: {:.2} / 100.00 (Minimum Required: {:.1}) -> {}",

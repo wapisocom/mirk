@@ -896,6 +896,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mirk-adapters"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "mirk-core",
+ "mirk-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "mirk-bridge"
 version = "0.1.0"
 dependencies = [
@@ -919,6 +937,7 @@ dependencies = [
  "anyhow",
  "clap",
  "futures-util",
+ "mirk-adapters",
  "mirk-bridge",
  "mirk-core",
  "mirk-server",
@@ -949,6 +968,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "mirk-adapters",
  "mirk-bridge",
  "mirk-core",
  "mirk-store",

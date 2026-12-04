@@ -15,6 +15,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+mirk-adapters = { path = "../mirk-adapters" }
 mirk-bridge = { path = "../mirk-bridge" }
 mirk-core = { path = "../mirk-core" }
 mirk-store = { path = "../mirk-store" }

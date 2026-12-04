@@ -52,8 +52,8 @@ pub enum ServerWsEvent {
     DispatchResult {
         session_id: String,
         outcome: DispatchOutcome,
-        routing: Option<RoutingDecision>,
-        skills: Option<SkillSelectionReport>,
+        routing: Option<Box<RoutingDecision>>,
+        skills: Option<Box<SkillSelectionReport>>,
     },
     StateTransitioned {
         session_id: String,

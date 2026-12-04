@@ -1,0 +1,26 @@
+[package]
+name = "mirk-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified AI SDK adapters (Anthropic, Gemini, OpenAI/OpenRouter/DeepSeek, Ollama), Devsly MCP OAuth 2.1 + JSON-RPC client, BenchLM live sync, and Phase 4 Verification Orchestrator."
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+mirk-core = { path = "../mirk-core" }
+mirk-store = { path = "../mirk-store" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
