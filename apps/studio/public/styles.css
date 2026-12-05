@@ -2199,3 +2199,108 @@ body.is-desktop-app .app-titlebar {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- Claude app integration ---------- */
+.open-claude-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.open-claude-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.open-claude-btn.is-busy {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.claude-import-zone {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 10px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.claude-import-zone.is-drag {
+  border-color: var(--border-strong);
+  background-color: var(--bg-elevated);
+}
+
+.claude-import-zone.is-busy {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.claude-import-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.claude-import-text strong {
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.claude-import-zone .selector-pill {
+  flex-shrink: 0;
+}
+
+.mirk-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translate(-50%, 8px);
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  z-index: 9999;
+}
+
+.mirk-toast.is-visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.mirk-toast.is-error {
+  border-color: rgba(220, 70, 70, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mirk-toast,
+  .open-claude-btn,
+  .claude-import-zone {
+    transition: none;
+  }
+}

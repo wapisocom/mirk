@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 pub enum ExternalAgentSource {
     Mirk,
     ClaudeCode,
+    /// Regular chats of the Claude app (claude.ai / Claude Desktop), imported from the
+    /// official data export.
+    ClaudeApp,
     Antigravity,
     CodexCli,
     GeminiCli,
@@ -22,6 +25,7 @@ impl ExternalAgentSource {
         match self {
             Self::Mirk => "mirk",
             Self::ClaudeCode => "claude_code",
+            Self::ClaudeApp => "claude_app",
             Self::Antigravity => "antigravity",
             Self::CodexCli => "codex_cli",
             Self::GeminiCli => "gemini_cli",
@@ -33,6 +37,7 @@ impl ExternalAgentSource {
         match self {
             Self::Mirk => "Mirk",
             Self::ClaudeCode => "Claude Code",
+            Self::ClaudeApp => "Claude app",
             Self::Antigravity => "Antigravity",
             Self::CodexCli => "Codex CLI",
             Self::GeminiCli => "Gemini CLI",

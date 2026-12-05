@@ -158,6 +158,15 @@ impl MirkStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SQLITE_SCHEMA)?;
+        // Provider-side sessions (e.g. Claude Code session ids) created from Mirk threads,
+        // so local-history discovery doesn't import them a second time.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS linked_external_sessions (
+                external_session_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+             );",
+        )?;
 
         // Seamless in-place column upgrade for pre-existing user SQLite DBs
         let _ = conn.execute(
@@ -536,6 +545,43 @@ impl MirkStore {
             params![thread_id, title, Utc::now().to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    /// Remembers the provider-side session behind a thread (and its resume command).
+    pub fn link_thread_external_session(
+        &self,
+        thread_id: &str,
+        external_session_id: &str,
+        resume_cmd: &str,
+    ) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "UPDATE chat_threads SET external_session_id = ?2, resume_cmd = ?3 WHERE thread_id = ?1",
+            params![thread_id, external_session_id, resume_cmd],
+        )?;
+        guard.execute(
+            "INSERT OR IGNORE INTO linked_external_sessions (external_session_id, thread_id, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![external_session_id, thread_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// True when a provider session already belongs to a Mirk thread.
+    pub fn is_external_session_linked(&self, external_session_id: &str) -> Result<bool> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let n: i64 = guard.query_row(
+            "SELECT (SELECT COUNT(*) FROM linked_external_sessions WHERE external_session_id = ?1)",
+            params![external_session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     pub fn delete_thread(&self, thread_id: &str) -> Result<()> {

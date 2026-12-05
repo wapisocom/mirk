@@ -30,7 +30,18 @@ third-party fonts, scripts or images. The only outbound connections are:
 - **Usage-limit checks** sent to the same provider's servers (e.g. Anthropic, Google) with
   the token that provider's CLI already holds.
 - **BenchLM.ai** public model-benchmark data (no user data is sent).
+- **The official Claude Code installer** (`https://claude.ai/install.ps1` / `install.sh`),
+  only when you click *Install Claude Code*.
 - **Ollama** on `127.0.0.1:11434`, if installed.
+
+## Claude app chats
+
+Mirk never reads the Claude desktop app's cookies or session storage and never talks to
+claude.ai on your behalf. Regular Claude app chats are imported only from the official
+export file you download yourself (Settings → Privacy → Export data); the file is parsed
+locally and secrets in it are redacted before storage. Messages sent from Mirk go through
+Claude Code, signed in with your own Claude account, and can be continued in the Claude
+desktop app with *Open in Claude* (`claude --desktop --resume <session>`).
 
 ## Local server hardening
 

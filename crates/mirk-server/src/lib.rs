@@ -18,8 +18,9 @@ use mirk_adapters::{
 use mirk_bridge::{
     compile_handoff_capsule, discover_default_local_agent_sessions, execute_provider_chat_turn,
     install_provider_sdk, is_path_hygienic, launch_provider_sdk_login,
-    parse_raw_transcript_payload, probe_all_providers, scan_external_transcript_directory,
-    ExternalAgentSource, ImportedAgentSession, ProviderId, ProviderModelSpec, ProviderProbeReport,
+    open_claude_session_in_desktop, parse_claude_export_bytes, parse_raw_transcript_payload,
+    probe_all_providers, scan_external_transcript_directory, ExternalAgentSource,
+    ImportedAgentSession, ProviderId, ProviderModelSpec, ProviderProbeReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
@@ -478,6 +479,16 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/external-sessions/import-raw",
             post(import_raw_external_session_handler),
+        )
+        .route(
+            "/api/v1/import/claude-export",
+            post(import_claude_export_handler).layer(axum::extract::DefaultBodyLimit::max(
+                CLAUDE_EXPORT_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/open-in-claude",
+            post(open_thread_in_claude_handler),
         )
         .route(
             "/api/v1/threads",
@@ -1221,7 +1232,7 @@ async fn create_thread_handler(
     let folder = body
         .folder
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "genel".to_string());
+        .unwrap_or_else(|| "general".to_string());
     let title = body
         .title
         .filter(|s| !s.trim().is_empty())
@@ -1654,6 +1665,28 @@ async fn post_thread_message_handler(
         .map(|m| (m.role.clone(), m.content.clone()))
         .collect();
 
+    // Continue the thread's Claude Code session (imported from Claude Code / the Claude
+    // desktop app's Code tab, or created by an earlier Mirk turn) instead of starting over.
+    let claude_session = if chosen_provider.provider_id == ProviderId::ClaudeCode {
+        thread_claude_session_id(thread.resume_cmd.as_deref())
+    } else {
+        None
+    };
+    let claude_catch_up = match &claude_session {
+        Some(_) => {
+            let slugs: HashSet<String> = chosen_provider
+                .models
+                .iter()
+                .map(|m| m.slug.clone())
+                .collect();
+            turns_since_last_claude_reply(&prior_messages, &slugs)
+        }
+        None => Vec::new(),
+    };
+    let claude_resume = claude_session
+        .as_deref()
+        .map(|sid| (sid, claude_catch_up.as_slice()));
+
     // Execute REAL SDK / CLI turn!
     let exec_result = execute_provider_chat_turn(
         &chosen_provider,
@@ -1662,6 +1695,7 @@ async fn post_thread_message_handler(
         &working_dir,
         &history_pairs,
         &body.prompt,
+        claude_resume,
     )
     .await;
 
@@ -1687,6 +1721,17 @@ async fn post_thread_message_handler(
                     summary: format!("{} SDK response completed", chosen_spec.name),
                 },
             );
+            if chosen_provider.provider_id == ProviderId::ClaudeCode {
+                if let Some(sid) = out.provider_session_id.as_deref() {
+                    if claude_session.as_deref() != Some(sid) {
+                        let _ = state.store.link_thread_external_session(
+                            &thread_id,
+                            sid,
+                            &format!("claude --resume {sid}"),
+                        );
+                    }
+                }
+            }
             // Short replies like "Claude AI usage limit reached|<epoch>" are limit notices, not answers
             if out.content.chars().count() < 300 {
                 if let Some(until) = detect_limit_error(&out.content, Utc::now().timestamp()) {
@@ -1818,7 +1863,53 @@ async fn post_thread_message_handler(
         .into_response()
 }
 
+/// Claude Code session id behind a thread (`claude --resume <id>`), if any.
+fn thread_claude_session_id(resume_cmd: Option<&str>) -> Option<String> {
+    resume_cmd
+        .and_then(|c| c.trim().strip_prefix("claude --resume "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Messages written after Claude's last answer in the thread (e.g. by other agents).
+/// When a Claude session is resumed these are the only turns Claude hasn't seen yet.
+fn turns_since_last_claude_reply(
+    messages: &[ChatMessageRecord],
+    claude_model_slugs: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut tail = Vec::new();
+    for m in messages.iter().rev() {
+        let from_claude = m.role == "assistant"
+            && match m.model_slug.as_deref() {
+                Some(slug) => claude_model_slugs.contains(slug),
+                // Imported Claude Code / Claude app turns carry no Mirk model slug
+                None => m
+                    .model_name
+                    .as_deref()
+                    .map(|n| n.to_ascii_lowercase().contains("claude"))
+                    .unwrap_or(false),
+            };
+        if from_claude {
+            break;
+        }
+        tail.push((m.role.clone(), m.content.clone()));
+    }
+    tail.reverse();
+    tail
+}
+
+/// Largest accepted Claude export upload (the ZIP from Claude's 'Export data' e-mail).
+const CLAUDE_EXPORT_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
 fn persist_imported_session(store: &MirkStore, sess: ImportedAgentSession) -> Option<String> {
+    // Sessions Mirk itself created (Claude turns of Mirk threads) are not separate chats
+    if store
+        .is_external_session_linked(&sess.external_session_id)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let tid = format!(
         "th-ext-{}",
         sess.external_session_id
@@ -1955,6 +2046,92 @@ async fn import_raw_external_session_handler(
             "thread_id": created_tid,
             "threads": threads,
         })),
+    )
+        .into_response()
+}
+
+/// Imports the official Claude app export (ZIP or `conversations.json`) uploaded as the
+/// raw request body. Parsing and storage run off the async runtime.
+async fn import_claude_export_handler(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Empty upload" })),
+        )
+            .into_response();
+    }
+    let store = state.store.clone();
+    let job = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize)> {
+        let sessions = parse_claude_export_bytes(&body)?;
+        let total = sessions.len();
+        let imported = sessions
+            .into_iter()
+            .filter(|s| persist_imported_session(&store, s.clone()).is_some())
+            .count();
+        Ok((total, imported))
+    })
+    .await;
+    match job {
+        Ok(Ok((total, imported))) => {
+            let threads = state.store.list_threads().unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "total": total,
+                    "imported_count": imported,
+                    "threads": threads,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Import task failed" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Hands a thread's Claude Code session over to the Claude desktop app.
+async fn open_thread_in_claude_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Thread not found" })),
+        )
+            .into_response();
+    };
+    let Some(sid) = thread_claude_session_id(thread.resume_cmd.as_deref()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "This chat has no Claude session yet. Send a message with a Claude model first."
+            })),
+        )
+            .into_response();
+    };
+    let working_dir = thread.working_dir.clone().or_else(|| {
+        state
+            .store
+            .get_folder_working_dir(&thread.folder)
+            .ok()
+            .flatten()
+    });
+    let outcome = open_claude_session_in_desktop(&sid, working_dir.as_deref().map(Path::new)).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "outcome": outcome })),
     )
         .into_response()
 }
@@ -2857,5 +3034,78 @@ mod security_tests {
             None,
             Some("cross-site")
         ));
+    }
+}
+
+#[cfg(test)]
+mod claude_link_tests {
+    use super::{thread_claude_session_id, turns_since_last_claude_reply};
+    use mirk_store::ChatMessageRecord;
+    use std::collections::HashSet;
+
+    fn msg(role: &str, content: &str, slug: Option<&str>, name: Option<&str>) -> ChatMessageRecord {
+        ChatMessageRecord {
+            message_id: content.to_string(),
+            thread_id: "t".to_string(),
+            seq: 0,
+            role: role.to_string(),
+            content: content.to_string(),
+            model_slug: slug.map(ToString::to_string),
+            model_name: name.map(ToString::to_string),
+            effort: None,
+            selection_reason: None,
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            needs_approval: false,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_claude_resume_commands_only() {
+        assert_eq!(
+            thread_claude_session_id(Some("claude --resume abc-123")).as_deref(),
+            Some("abc-123")
+        );
+        assert_eq!(thread_claude_session_id(Some("codex resume abc")), None);
+        assert_eq!(thread_claude_session_id(Some("claude --resume ")), None);
+        assert_eq!(thread_claude_session_id(None), None);
+    }
+
+    #[test]
+    fn catch_up_contains_only_turns_after_claude() {
+        let slugs: HashSet<String> = ["claude-sonnet".to_string()].into_iter().collect();
+        let messages = vec![
+            msg("user", "q1", None, None),
+            msg(
+                "assistant",
+                "claude answer",
+                Some("claude-sonnet"),
+                Some("Claude Sonnet"),
+            ),
+            msg("user", "q2", None, None),
+            msg(
+                "assistant",
+                "codex answer",
+                Some("gpt-codex"),
+                Some("GPT Codex"),
+            ),
+        ];
+        let tail = turns_since_last_claude_reply(&messages, &slugs);
+        assert_eq!(
+            tail,
+            vec![
+                ("user".to_string(), "q2".to_string()),
+                ("assistant".to_string(), "codex answer".to_string())
+            ]
+        );
+
+        // Imported Claude turns have no Mirk slug but a Claude model name
+        let imported = vec![
+            msg("user", "q1", None, None),
+            msg("assistant", "imported", None, Some("claude-opus-4")),
+        ];
+        assert!(turns_since_last_claude_reply(&imported, &slugs).is_empty());
     }
 }

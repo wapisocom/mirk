@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::session_importer::redact_sensitive_text;
@@ -75,7 +77,7 @@ impl ProviderId {
     pub fn history_sources(self) -> &'static [&'static str] {
         match self {
             Self::Antigravity => &["antigravity"],
-            Self::ClaudeCode => &["claude_code"],
+            Self::ClaudeCode => &["claude_code", "claude_app"],
             Self::OpenAiCodex => &["codex_cli"],
             Self::GoogleGemini => &["gemini_cli"],
             Self::OllamaLocal => &[],
@@ -193,6 +195,9 @@ pub struct ProviderTurnOutput {
     pub model_slug: String,
     pub model_name: String,
     pub git_diff: Option<RealGitDiff>,
+    /// Provider-side conversation id (Claude Code `session_id`) so later turns can resume
+    /// the same session and the session can be opened in the Claude desktop app.
+    pub provider_session_id: Option<String>,
 }
 
 fn user_home_dir() -> PathBuf {
@@ -797,7 +802,80 @@ async fn probe_ollama_models_live() -> (bool, Vec<ProviderModelSpec>) {
     (true, models)
 }
 
-fn check_claude_auth(home: &Path) -> (bool, String) {
+/// Positive `claude auth status` results are cached briefly so the frequent provider probes
+/// don't spawn the CLI every time (negative results are never cached, so 'Verify' right
+/// after signing in sees the new state).
+static CLAUDE_AUTH_CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, String)>>> = OnceLock::new();
+
+/// Runs `claude auth status` (JSON, exit code 0 = signed in) with a hard timeout.
+/// Returns `None` when the CLI is too old to know the command or does not answer.
+fn claude_auth_status_cli(bin: &Path) -> Option<(bool, String)> {
+    let cache = CLAUDE_AUTH_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, cached_bin, detail)) = guard.as_ref() {
+            if cached_bin == bin && at.elapsed() < Duration::from_secs(60) {
+                return Some((true, detail.clone()));
+            }
+        }
+    }
+
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window_std(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(80)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json: Option<Value> = serde_json::from_str(stdout.trim()).ok();
+    let Some(val) = json else {
+        // Not JSON: an old CLI that doesn't have `auth status`
+        return None;
+    };
+    let method = val
+        .get("authMethod")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let logged_in = out.status.success()
+        && val.get("loggedIn").and_then(Value::as_bool).unwrap_or(true)
+        && method != "none";
+    if !logged_in {
+        return Some((
+            false,
+            "Claude Code is installed but not signed in · click 'Sign in with SDK' and approve your Claude account in the browser".to_string(),
+        ));
+    }
+    let who = ["email", "emailAddress", "account"]
+        .iter()
+        .find_map(|k| val.get(*k).and_then(Value::as_str))
+        .map(ToString::to_string);
+    let detail = match (who, method.as_str()) {
+        (Some(w), _) => format!("Claude account connected ({w})"),
+        (None, "claude.ai") => "Claude subscription account connected".to_string(),
+        (None, "") => "Claude account connected".to_string(),
+        (None, m) => format!("Claude Code signed in ({m})"),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), bin.to_path_buf(), detail.clone()));
+    }
+    Some((true, detail))
+}
+
+fn check_claude_auth(home: &Path, bin: Option<&Path>) -> (bool, String) {
     let creds = home.join(".claude").join(".credentials.json");
     if let Ok(raw) = std::fs::read_to_string(&creds) {
         if raw.contains("claudeAiOauth") || raw.contains("accessToken") {
@@ -819,9 +897,16 @@ fn check_claude_auth(home: &Path) -> (bool, String) {
             }
         }
     }
-    // If the user already has Claude Code session transcripts in `~/.claude/projects`, they have logged in
+    // macOS keeps the login in the keychain: ask the CLI itself
+    if let Some(b) = bin {
+        if let Some(res) = claude_auth_status_cli(b) {
+            return res;
+        }
+    }
+    // Old CLI without `auth status`: existing local transcripts imply an earlier sign-in
     let projects = home.join(".claude").join("projects");
-    if projects.is_dir()
+    if bin.is_some()
+        && projects.is_dir()
         && std::fs::read_dir(&projects)
             .map(|mut d| d.next().is_some())
             .unwrap_or(false)
@@ -1066,17 +1151,17 @@ pub async fn probe_all_providers(
         let desktop_app = detect_desktop_app(&["Claude"], &app_extra);
         let installed = bin.is_some();
         let (mut authenticated, mut detail) = if installed {
-            check_claude_auth(&home)
+            check_claude_auth(&home, bin.as_deref())
         } else if desktop_app.is_some() {
             (
                 false,
-                "Claude desktop app detected · Mirk needs Claude Code to run it (open the Code tab in the app once, or install the SDK)"
+                "Claude desktop app detected · click 'Install Claude Code' so Mirk can chat with your Claude account (official installer, no Node.js needed)"
                     .to_string(),
             )
         } else {
             (
                 false,
-                "Claude Code SDK is not installed yet (`npm i -g @anthropic-ai/claude-code`)"
+                "Claude Code is not installed yet · click 'Install Claude Code' (official installer, no Node.js needed)"
                     .to_string(),
             )
         };
@@ -1104,7 +1189,7 @@ pub async fn probe_all_providers(
                 .as_deref()
                 .and_then(|b| read_quick_version(b, "--version")),
             auth_detail: detail,
-            install_hint: "npm install -g @anthropic-ai/claude-code".to_string(),
+            install_hint: "Official installer: claude.ai/install (no Node.js needed)".to_string(),
             login_hint: "claude auth login (browser OAuth · no API key needed)".to_string(),
             models: build_claude_models(&home),
             desktop_app: desktop_app.as_deref().map(display_path),
@@ -1292,6 +1377,13 @@ fn open_system_url(url: &str) {
 pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutcome> {
     match provider {
         ProviderId::ClaudeCode | ProviderId::OpenAiCodex | ProviderId::GoogleGemini => {
+            if provider == ProviderId::ClaudeCode {
+                let native = install_claude_code_native().await;
+                // Fall back to npm only when the native installer failed and Node.js exists
+                if native.ok || locate_sdk_binary(&["npm"], &[]).is_none() {
+                    return Ok(native);
+                }
+            }
             let pkg = match provider {
                 ProviderId::ClaudeCode => "@anthropic-ai/claude-code",
                 ProviderId::OpenAiCodex => "@openai/codex",
@@ -1362,6 +1454,204 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
     }
 }
 
+/// Runs Anthropic's official native Claude Code installer (`claude.ai/install`), which
+/// does not need Node.js. Installs to `~/.local/bin/claude(.exe)`.
+async fn install_claude_code_native() -> SdkActionOutcome {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex",
+        ]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("bash");
+        c.args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"]);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window_tokio(&mut cmd);
+
+    let result = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await;
+    let outcome = |ok: bool, message: String| SdkActionOutcome {
+        provider_id: ProviderId::ClaudeCode,
+        action: "install".to_string(),
+        ok,
+        message,
+    };
+    if let Some(bin) = locate_sdk_binary(&["claude"], &[]) {
+        return outcome(
+            true,
+            format!(
+                "Claude Code installed ({}). Now click 'Sign in with SDK' and approve your Claude account in the browser.",
+                display_path(&bin)
+            ),
+        );
+    }
+    match result {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let tail: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let tail = tail[tail.len().saturating_sub(3)..].join(" ");
+            outcome(
+                false,
+                format!("The Claude Code installer did not finish: {}", tail.chars().take(300).collect::<String>()),
+            )
+        }
+        Ok(Err(e)) => outcome(false, format!("Could not start the Claude Code installer: {e}")),
+        Err(_) => outcome(
+            false,
+            "The Claude Code installer timed out (10 min). Check your internet connection and try again.".to_string(),
+        ),
+    }
+}
+
+/// Opens a Claude Code session in the Claude desktop app (`claude --desktop --resume <id>`,
+/// Claude Code v2.1.285+). Falls back to just launching the desktop app.
+pub async fn open_claude_session_in_desktop(
+    session_id: &str,
+    working_dir: Option<&Path>,
+) -> SdkActionOutcome {
+    let outcome = |ok: bool, message: String| SdkActionOutcome {
+        provider_id: ProviderId::ClaudeCode,
+        action: "open_desktop".to_string(),
+        ok,
+        message,
+    };
+    if !is_safe_session_id(session_id) {
+        return outcome(
+            false,
+            "This chat has no valid Claude session id.".to_string(),
+        );
+    }
+    let dir = working_dir
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(user_home_dir);
+
+    if let Some(bin) = locate_sdk_binary(&["claude"], &[]) {
+        let mut cmd = Command::new(&bin);
+        cmd.args(["--desktop", "--resume", session_id])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        apply_no_window_tokio(&mut cmd);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+            if out.status.success() {
+                return outcome(
+                    true,
+                    "Opened in the Claude desktop app (Code). You can continue there or here; both use the same session.".to_string(),
+                );
+            }
+        }
+    }
+
+    let mut app_extra = Vec::new();
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        app_extra.push(PathBuf::from(la).join("AnthropicClaude").join("claude.exe"));
+    }
+    match detect_desktop_app(&["Claude"], &app_extra) {
+        Some(app) if launch_desktop_path(&app) => outcome(
+            true,
+            format!(
+                "Claude app opened. Your Claude Code version can't hand over sessions yet; update it (`claude update`) or continue in a terminal with `claude --resume {session_id}`."
+            ),
+        ),
+        _ => outcome(
+            false,
+            "Claude desktop app not found. Install it from claude.ai/download.".to_string(),
+        ),
+    }
+}
+
+/// Session ids are passed as process arguments: allow only id-like characters.
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// One non-interactive Claude Code turn (`claude -p`). The prompt goes through stdin, so
+/// long histories never hit command-line length limits or `.cmd` argument parsing and
+/// the text doesn't show up in process listings.
+/// Returns `(reply_text, session_id, exit_success, stderr)`.
+async fn run_claude_print(
+    bin: &Path,
+    dir: &Path,
+    model_id: &str,
+    prompt: &str,
+    resume_id: Option<&str>,
+) -> Result<(String, Option<String>, bool, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["-p", "--model", model_id, "--output-format", "json"]);
+    if let Some(id) = resume_id.filter(|id| is_safe_session_id(id)) {
+        cmd.args(["--resume", id]);
+    }
+    cmd.current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window_tokio(&mut cmd);
+    let mut child = cmd.spawn().context("Could not run the Claude Code SDK")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(prompt.as_bytes())
+            .await
+            .context("Could not send the prompt to Claude Code")?;
+        drop(stdin);
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .context("Claude Code SDK did not finish")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let session_id = claude_session_id_from_output(&stdout);
+    let parsed = parse_claude_cli_output(&stdout);
+    Ok((parsed, session_id, out.status.success(), stderr))
+}
+
+fn claude_session_id_from_output(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    let from_val = |v: &Value| {
+        v.get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_session_id(s))
+            .map(ToString::to_string)
+    };
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return from_val(&val);
+    }
+    trimmed
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|v| from_val(&v))
+}
+
 /// Launches the official interactive OAuth / SDK login flow for a provider (zero API keys!).
 pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkActionOutcome> {
     match provider {
@@ -1371,10 +1661,10 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Install the Claude Code SDK first with 'Install SDK'.".to_string(),
+                    message: "Install Claude Code first with 'Install Claude Code'.".to_string(),
                 });
             };
-            spawn_interactive_login_terminal(&bin, &["auth", "login"], "Claude Code SDK Giris");
+            spawn_interactive_login_terminal(&bin, &["auth", "login"], "Claude Code sign-in");
             Ok(SdkActionOutcome {
                 provider_id: provider,
                 action: "login".to_string(),
@@ -1391,7 +1681,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     message: "Install the OpenAI Codex SDK first with 'Install SDK'.".to_string(),
                 });
             };
-            spawn_interactive_login_terminal(&bin, &["login"], "OpenAI Codex OAuth Giris");
+            spawn_interactive_login_terminal(&bin, &["login"], "OpenAI Codex sign-in");
             Ok(SdkActionOutcome {
                 provider_id: provider,
                 action: "login".to_string(),
@@ -1410,7 +1700,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     message: "Install the Gemini CLI first with 'Install SDK'.".to_string(),
                 });
             };
-            spawn_interactive_login_terminal(&bin, &[], "Google Gemini OAuth Giris");
+            spawn_interactive_login_terminal(&bin, &[], "Google Gemini sign-in");
             Ok(SdkActionOutcome {
                 provider_id: provider,
                 action: "login".to_string(),
@@ -1633,6 +1923,7 @@ pub async fn execute_provider_chat_turn(
     working_dir: &Path,
     history: &[(String, String)],
     user_prompt: &str,
+    claude_resume: Option<(&str, &[(String, String)])>,
 ) -> Result<ProviderTurnOutput> {
     let safe_dir = if working_dir.is_dir() {
         working_dir.to_path_buf()
@@ -1641,6 +1932,7 @@ pub async fn execute_provider_chat_turn(
     };
 
     let contextual_prompt = build_contextual_prompt(history, user_prompt);
+    let mut provider_session_id: Option<String> = None;
 
     let reply_text = match report.provider_id {
         ProviderId::OllamaLocal => {
@@ -1691,35 +1983,50 @@ pub async fn execute_provider_chat_turn(
                 .or_else(|| locate_sdk_binary(&["claude"], &extra))
                 .context("Claude Code SDK binary not found")?;
 
-            let mut cmd = Command::new(&bin);
-            cmd.args([
-                "-p",
-                &contextual_prompt,
-                "--model",
-                &model.api_model_id,
-                "--output-format",
-                "json",
-            ])
-            .current_dir(&safe_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-            apply_no_window_tokio(&mut cmd);
-
-            let out = cmd
-                .output()
-                .await
-                .context("Could not run the Claude Code SDK")?;
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed = parse_claude_cli_output(&stdout);
-            if !out.status.success() && parsed.is_empty() {
+            // Continue the thread's existing Claude session when there is one: Claude keeps
+            // the full context, Mirk only sends the new request (plus turns other agents
+            // produced since Claude last answered).
+            let mut result = None;
+            if let Some((sid, catch_up)) = claude_resume.filter(|(sid, _)| is_safe_session_id(sid))
+            {
+                let resume_prompt = build_contextual_prompt(catch_up, user_prompt);
+                let (text, new_sid, ok, stderr) = run_claude_print(
+                    &bin,
+                    &safe_dir,
+                    &model.api_model_id,
+                    &resume_prompt,
+                    Some(sid),
+                )
+                .await?;
+                let lost_session = !ok && text.is_empty() && {
+                    let e = stderr.to_ascii_lowercase();
+                    e.contains("conversation") || e.contains("session")
+                };
+                if !lost_session {
+                    result = Some((text, new_sid.or_else(|| Some(sid.to_string())), ok, stderr));
+                }
+            }
+            let (text, sid, ok, stderr) = match result {
+                Some(r) => r,
+                None => {
+                    run_claude_print(
+                        &bin,
+                        &safe_dir,
+                        &model.api_model_id,
+                        &contextual_prompt,
+                        None,
+                    )
+                    .await?
+                }
+            };
+            if !ok && text.is_empty() {
                 anyhow::bail!(
                     "Claude Code SDK error: {}",
-                    stderr.trim().chars().take(400).collect::<String>()
+                    stderr.chars().take(400).collect::<String>()
                 );
             }
-            parsed
+            provider_session_id = sid;
+            text
         }
         ProviderId::OpenAiCodex => {
             let mut extra = Vec::new();
@@ -1795,22 +2102,14 @@ pub async fn execute_provider_chat_turn(
             let wants_claude = model.api_model_id.contains("claude");
             if wants_claude {
                 if let Some(claude_bin) = locate_sdk_binary(&["claude"], &[]) {
-                    let mut cmd = Command::new(&claude_bin);
-                    cmd.args([
-                        "-p",
-                        &contextual_prompt,
-                        "--model",
+                    let (parsed, _, _, _) = run_claude_print(
+                        &claude_bin,
+                        &safe_dir,
                         &model.api_model_id,
-                        "--output-format",
-                        "json",
-                    ])
-                    .current_dir(&safe_dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                    apply_no_window_tokio(&mut cmd);
-                    let out = cmd.output().await?;
-                    let parsed = parse_claude_cli_output(&String::from_utf8_lossy(&out.stdout));
+                        &contextual_prompt,
+                        None,
+                    )
+                    .await?;
                     if !parsed.is_empty() {
                         let git_diff = extract_real_git_diff(&safe_dir).await;
                         return Ok(ProviderTurnOutput {
@@ -1819,6 +2118,7 @@ pub async fn execute_provider_chat_turn(
                             model_slug: model.slug.clone(),
                             model_name: model.name.clone(),
                             git_diff,
+                            provider_session_id: None,
                         });
                     }
                 }
@@ -1841,6 +2141,7 @@ pub async fn execute_provider_chat_turn(
                         model_slug: model.slug.clone(),
                         model_name: model.name.clone(),
                         git_diff,
+                        provider_session_id: None,
                     });
                 }
             }
@@ -1858,5 +2159,144 @@ pub async fn execute_provider_chat_turn(
         model_slug: model.slug.clone(),
         model_name: model.name.clone(),
         git_diff,
+        provider_session_id,
     })
+}
+
+#[cfg(all(test, unix))]
+mod claude_turn_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Mock `claude` CLI: reads the prompt from stdin, fails on `--resume dead-session`,
+    /// otherwise answers with the prompt and a session id derived from the arguments.
+    fn mock_claude(dir: &Path) -> PathBuf {
+        let path = dir.join("claude");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+prompt=$(cat)
+resume=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--resume" ]; then resume="$2"; fi
+  shift
+done
+if [ "$resume" = "dead-session" ]; then
+  echo "No conversation found with session ID: dead-session" >&2
+  exit 1
+fi
+sid="fresh-session"
+if [ -n "$resume" ]; then sid="$resume"; fi
+printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}' "$(printf '%s' "$prompt" | tr '\n"' '  ')" "$sid"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn report(bin: &Path) -> (ProviderProbeReport, ProviderModelSpec) {
+        let model = ProviderModelSpec {
+            slug: "claude-test".to_string(),
+            api_model_id: "sonnet".to_string(),
+            name: "Claude Test".to_string(),
+            provider_id: ProviderId::ClaudeCode,
+            company: "Anthropic".to_string(),
+            overall_score: 90.0,
+            coding_score: 90.0,
+            reasoning_score: 90.0,
+            context_window_tokens: 200_000,
+            supports_effort: false,
+        };
+        let rep = ProviderProbeReport {
+            provider_id: ProviderId::ClaudeCode,
+            company_name: "Anthropic".to_string(),
+            sdk_label: "Claude Code".to_string(),
+            installed: true,
+            authenticated: true,
+            enabled: true,
+            ready: true,
+            binary_path: Some(bin.to_string_lossy().to_string()),
+            version: None,
+            auth_detail: String::new(),
+            install_hint: String::new(),
+            login_hint: String::new(),
+            models: vec![model.clone()],
+            desktop_app: None,
+        };
+        (rep, model)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mirk-claude-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn new_turn_sends_prompt_via_stdin_and_returns_session() {
+        let dir = temp_dir("new");
+        let (rep, model) = report(&mock_claude(&dir));
+        let out =
+            execute_provider_chat_turn(&rep, &model, "medium", &dir, &[], "hello there", None)
+                .await
+                .unwrap();
+        assert_eq!(out.content, "echo: hello there");
+        assert_eq!(out.provider_session_id.as_deref(), Some("fresh-session"));
+    }
+
+    #[tokio::test]
+    async fn resumed_turn_only_sends_new_request_and_catch_up() {
+        let dir = temp_dir("resume");
+        let (rep, model) = report(&mock_claude(&dir));
+        let history = vec![
+            ("user".to_string(), "old question".to_string()),
+            ("assistant".to_string(), "old answer".to_string()),
+        ];
+        let catch_up = vec![("assistant".to_string(), "codex wrote tests".to_string())];
+        let out = execute_provider_chat_turn(
+            &rep,
+            &model,
+            "medium",
+            &dir,
+            &history,
+            "next step",
+            Some(("live-session", &catch_up)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.provider_session_id.as_deref(), Some("live-session"));
+        assert!(out.content.contains("codex wrote tests"));
+        assert!(out.content.contains("next step"));
+        assert!(!out.content.contains("old question"));
+    }
+
+    #[tokio::test]
+    async fn lost_session_falls_back_to_full_history() {
+        let dir = temp_dir("lost");
+        let (rep, model) = report(&mock_claude(&dir));
+        let history = vec![("user".to_string(), "old question".to_string())];
+        let out = execute_provider_chat_turn(
+            &rep,
+            &model,
+            "medium",
+            &dir,
+            &history,
+            "next step",
+            Some(("dead-session", &[])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.provider_session_id.as_deref(), Some("fresh-session"));
+        assert!(out.content.contains("old question"));
+    }
+
+    #[test]
+    fn rejects_unsafe_session_ids() {
+        assert!(is_safe_session_id("4f1c-aa_09"));
+        assert!(!is_safe_session_id(""));
+        assert!(!is_safe_session_id("a b"));
+        assert!(!is_safe_session_id("--dangerously-skip-permissions x"));
+        assert!(!is_safe_session_id("id;rm"));
+    }
 }

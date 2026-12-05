@@ -618,3 +618,72 @@ async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
     let _ = std::fs::remove_dir_all(&temp_dir);
     server_handle.abort();
 }
+
+/// Claude app export upload: chats are imported once into the "Claude app" folder,
+/// re-uploading the same export adds nothing, and junk uploads are rejected.
+#[tokio::test]
+async fn claude_app_export_upload_imports_chats_once() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let app_state = AppState::new(DaemonMode::Local, store.clone());
+    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
+        .await
+        .unwrap();
+
+    let export = r#"[{"uuid":"0b7e3c1a-1111-4222-8333-944455556666","name":"Trip plan",
+        "chat_messages":[
+          {"sender":"human","text":"Plan a trip","content":[{"type":"text","text":"Plan a trip"}]},
+          {"sender":"assistant","text":"","content":[{"type":"text","text":"Day 1: museums"}]}
+        ]}]"#;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/api/v1/import/claude-export");
+
+    let first: serde_json::Value = client
+        .post(&url)
+        .header("Content-Type", "application/octet-stream")
+        .body(export)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["total"], 1);
+    assert_eq!(first["imported_count"], 1);
+    let threads = first["threads"].as_array().unwrap();
+    let t = threads
+        .iter()
+        .find(|t| t["source_agent"] == "claude_app")
+        .expect("imported thread");
+    assert_eq!(t["folder"], "Claude app");
+    assert_eq!(t["title"], "Trip plan");
+
+    let again: serde_json::Value = client
+        .post(&url)
+        .body(export)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["imported_count"], 0);
+
+    let bad = client
+        .post(&url)
+        .body("not an export")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // No Claude session yet → cannot hand over to the desktop app
+    let tid = t["thread_id"].as_str().unwrap();
+    let open = client
+        .post(format!("http://{addr}/api/v1/threads/{tid}/open-in-claude"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server_handle.abort();
+}

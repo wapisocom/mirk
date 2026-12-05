@@ -21,6 +21,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

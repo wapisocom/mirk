@@ -88,6 +88,8 @@ function sourceAgentMeta(source = "mirk") {
   switch (source) {
     case "claude_code":
       return { label: "Claude Code", badge: "Claude", brand: providerBrand("claude") };
+    case "claude_app":
+      return { label: "Claude app", badge: "Claude", brand: providerBrand("claude") };
     case "antigravity":
       return { label: "Antigravity", badge: "AGY", brand: providerBrand("antigravity") };
     case "codex_cli":
@@ -562,6 +564,71 @@ function showSdkBanner(text) {
   el.textContent = text;
 }
 
+/* Small, unobtrusive status toast for actions outside the Companies panel */
+let toastTimer = null;
+function showToast(text, isError = false) {
+  let el = document.getElementById("mirk-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "mirk-toast";
+    el.className = "mirk-toast";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.classList.toggle("is-error", !!isError);
+  el.classList.add("is-visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("is-visible"), 5200);
+}
+
+function claudeSessionOf(thread) {
+  const cmd = (thread && thread.resume_cmd) || "";
+  return cmd.startsWith("claude --resume ") ? cmd.slice(16).trim() : "";
+}
+
+/* Official Claude app export (Settings → Privacy → Export data) → Mirk threads */
+async function importClaudeExport(file) {
+  if (!file) return;
+  const okType = /\.(zip|json)$/i.test(file.name || "");
+  if (!okType) {
+    showSdkBanner("Choose the .zip from Claude's export e-mail (or its conversations.json).");
+    return;
+  }
+  const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+  showSdkBanner(`Importing Claude app chats from ${file.name} (${sizeMb} MB)…`);
+  document.querySelectorAll("[data-claude-import-zone]").forEach((z) => z.classList.add("is-busy"));
+  try {
+    const res = await fetch("/api/v1/import/claude-export", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showSdkBanner(data.error || "The Claude export could not be imported.");
+      return;
+    }
+    await loadFoldersAndThreads(false);
+    const total = Number(data.total) || 0;
+    const added = Number(data.imported_count) || 0;
+    showSdkBanner(
+      added > 0
+        ? `${added} Claude app chats imported into the “Claude app” folder (${total} in the export).`
+        : total > 0
+          ? `All ${total} chats in this export are already in Mirk.`
+          : "This export contains no chats."
+    );
+  } catch (_) {
+    showSdkBanner("Could not reach the Mirk service.");
+  } finally {
+    document
+      .querySelectorAll("[data-claude-import-zone]")
+      .forEach((z) => z.classList.remove("is-busy"));
+  }
+}
+
 function renderConnectedDock() {
   const readyCompanies = state.providers.filter((p) => p.ready);
   const sub = document.getElementById("connected-count-sub");
@@ -772,7 +839,7 @@ function renderConnectionsModal() {
         if (!p.installed) {
           controlsHtml = `
             <button type="button" class="selector-pill" data-sdk-install="${escapeHtml(p.provider_id)}">
-              1. Install SDK
+              ${p.provider_id === "claude_code" ? "Install Claude Code" : "1. Install SDK"}
             </button>`;
         } else if (!p.authenticated) {
           controlsHtml = `
@@ -830,9 +897,42 @@ function renderConnectionsModal() {
               ${controlsHtml}
             </div>
             ${modelsPreview}
+            ${
+              p.provider_id === "claude_code"
+                ? `<div class="claude-import-zone" data-claude-import-zone>
+                    <div class="claude-import-text">
+                      <strong>Claude app chats</strong>
+                      <span>Code-tab chats sync automatically. For regular chats: Claude app → Settings → Privacy → <b>Export data</b>, then drop the ZIP from the e-mail here.</span>
+                    </div>
+                    <button type="button" class="selector-pill" data-claude-import-pick>Import export…</button>
+                    <input type="file" accept=".zip,.json,application/zip,application/json" hidden data-claude-import-input />
+                  </div>`
+                : ""
+            }
           </div>`;
       })
       .join("");
+
+    list.querySelectorAll("[data-claude-import-zone]").forEach((zone) => {
+      const input = zone.querySelector("[data-claude-import-input]");
+      zone.querySelector("[data-claude-import-pick]")?.addEventListener("click", () => input?.click());
+      input?.addEventListener("change", () => {
+        const f = input.files && input.files[0];
+        input.value = "";
+        importClaudeExport(f);
+      });
+      zone.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        zone.classList.add("is-drag");
+      });
+      zone.addEventListener("dragleave", () => zone.classList.remove("is-drag"));
+      zone.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        zone.classList.remove("is-drag");
+        const f = ev.dataTransfer?.files?.[0];
+        importClaudeExport(f);
+      });
+    });
 
     list.querySelectorAll("[data-toggle-provider]").forEach((sw) => {
       sw.addEventListener("click", async () => {
@@ -897,14 +997,28 @@ function renderConnectionsModal() {
     list.querySelectorAll("[data-sdk-install]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pid = btn.getAttribute("data-sdk-install");
-        btn.textContent = "Kuruluyor...";
-        const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/install`, {
-          method: "POST",
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.outcome?.message) showSdkBanner(data.outcome.message);
-          applyProvidersPayload(data);
+        const label = btn.textContent;
+        btn.disabled = true;
+        btn.classList.add("is-busy");
+        btn.textContent = "Installing…";
+        showSdkBanner("Installing with the official installer… this can take a minute.");
+        try {
+          const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/install`, {
+            method: "POST",
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.outcome?.message) showSdkBanner(data.outcome.message);
+            applyProvidersPayload(data);
+          } else {
+            showSdkBanner("Installation failed. Please try again.");
+          }
+        } catch (_) {
+          showSdkBanner("Could not reach the Mirk service.");
+        } finally {
+          btn.disabled = false;
+          btn.classList.remove("is-busy");
+          btn.textContent = label;
         }
       });
     });
@@ -1178,6 +1292,11 @@ function applyThreadPayload(data) {
   }
   if (drawerLabel) drawerLabel.textContent = `${data.thread.folder} tasks`;
 
+  const openClaudeBtn = document.getElementById("open-in-claude-btn");
+  if (openClaudeBtn) {
+    openClaudeBtn.style.display = claudeSessionOf(data.thread) ? "inline-flex" : "none";
+  }
+
   if (cliPill) {
     if (data.thread.resume_cmd) {
       cliPill.style.display = "inline-block";
@@ -1197,7 +1316,7 @@ function applyThreadPayload(data) {
 }
 
 async function createNewThread(folder) {
-  const targetFolder = folder || state.activeFolder || "calisma-alani";
+  const targetFolder = folder || state.activeFolder || "workspace";
   const folderRec = state.folders.find((f) => f.folder_name === targetFolder);
   const res = await fetch("/api/v1/threads", {
     method: "POST",
@@ -1531,7 +1650,7 @@ async function sendPrompt() {
 
   try {
     if (!state.activeThreadId) {
-      await createNewThread(state.activeFolder || "calisma-alani");
+      await createNewThread(state.activeFolder || "workspace");
     }
 
     const pickedSkills =
@@ -2197,6 +2316,30 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("open-in-claude-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const tid = state.activeThreadId;
+    if (!tid || btn.disabled) return;
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    try {
+      const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/open-in-claude`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast(data.outcome?.message || "Opened in Claude.", data.outcome && !data.outcome.ok);
+      } else {
+        showToast(data.error || "Could not open this chat in Claude.", true);
+      }
+    } catch (_) {
+      showToast("Could not reach the Mirk service.", true);
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+    }
+  });
+
   document.getElementById("cli-resume-pill")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
     const cmd = btn.getAttribute("data-copy-cmd");
@@ -2317,7 +2460,7 @@ function bindEvents() {
     const title = inp?.value.trim();
     if (!title) return;
     if (!state.activeThreadId) {
-      await createNewThread(state.activeFolder || "calisma-alani");
+      await createNewThread(state.activeFolder || "workspace");
     }
     inp.value = "";
     const res = await fetch(`/api/v1/threads/${state.activeThreadId}/tasks`, {
