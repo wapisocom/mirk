@@ -71,6 +71,24 @@ impl ProviderId {
         }
     }
 
+    /// `source_agent` ids of the local chat histories that belong to this company.
+    pub fn history_sources(self) -> &'static [&'static str] {
+        match self {
+            Self::Antigravity => &["antigravity"],
+            Self::ClaudeCode => &["claude_code"],
+            Self::OpenAiCodex => &["codex_cli"],
+            Self::GoogleGemini => &["gemini_cli"],
+            Self::OllamaLocal => &[],
+        }
+    }
+
+    /// Reverse of [`Self::history_sources`].
+    pub fn for_history_source(source_agent: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.history_sources().contains(&source_agent))
+    }
+
     pub fn engine_family(self) -> EngineId {
         match self {
             Self::Antigravity => EngineId::Gemini,
@@ -147,6 +165,9 @@ pub struct ProviderProbeReport {
     pub install_hint: String,
     pub login_hint: String,
     pub models: Vec<ProviderModelSpec>,
+    /// Installed desktop (GUI) app of this company, if detected (e.g. Claude for Windows).
+    #[serde(default)]
+    pub desktop_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,12 +246,24 @@ pub fn locate_sdk_binary(names: &[&str], extra_paths: &[PathBuf]) -> Option<Path
         search_dirs.push(base.join("Programs").join("Antigravity"));
         search_dirs.push(base.join("Programs").join("Ollama"));
         search_dirs.push(base.join("Programs").join("claude-code"));
+        search_dirs.push(
+            base.join("Programs")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin"),
+        );
     }
     search_dirs.push(home.join(".local").join("bin"));
     search_dirs.push(home.join(".claude").join("local"));
     search_dirs.push(home.join(".npm-global").join("bin"));
     search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
     search_dirs.push(PathBuf::from("/usr/local/bin"));
+    // Claude desktop app ships its own Claude Code build (used by its "Code" tab)
+    if names.contains(&"claude") {
+        if let Some(dir) = claude_desktop_bundled_cli_dir() {
+            search_dirs.push(dir);
+        }
+    }
 
     for dir in search_dirs {
         for name in names {
@@ -248,6 +281,182 @@ pub fn locate_sdk_binary(names: &[&str], extra_paths: &[PathBuf]) -> Option<Path
         }
     }
     None
+}
+
+fn version_key(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+/// Directory of the newest Claude Code build bundled inside the Claude desktop app
+/// (`%APPDATA%\Claude\claude-code\<version>\claude.exe`,
+/// macOS `~/Library/Application Support/Claude/claude-code/<version>/claude`).
+fn claude_desktop_bundled_cli_dir() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(appdata).join("Claude").join("claude-code"));
+    }
+    roots.push(user_home_dir().join("Library/Application Support/Claude/claude-code"));
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let best = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("claude.exe").is_file() || p.join("claude").is_file())
+            .max_by_key(|p| {
+                version_key(
+                    &p.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                )
+            });
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+fn scan_start_menu_shortcuts(dir: &Path, names_lower: &[String], depth: usize) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if depth > 0 {
+                subdirs.push(p);
+            }
+            continue;
+        }
+        let is_lnk = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false);
+        if !is_lnk {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().trim().to_lowercase())
+            .unwrap_or_default();
+        if names_lower.contains(&stem) {
+            return Some(p);
+        }
+    }
+    for sd in subdirs {
+        if let Some(found) = scan_start_menu_shortcuts(&sd, names_lower, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Detects an installed desktop (GUI) application by its display name(s), e.g. `["Claude"]`.
+/// Windows: Start Menu shortcuts (user + all users), `%LOCALAPPDATA%\Programs\<Name>\<Name>.exe`,
+/// `%ProgramFiles%\<Name>\<Name>.exe`, MSIX packages under `%LOCALAPPDATA%\Packages`.
+/// macOS: `/Applications/<Name>.app` and `~/Applications/<Name>.app`.
+pub fn detect_desktop_app(display_names: &[&str], extra_candidates: &[PathBuf]) -> Option<PathBuf> {
+    for c in extra_candidates {
+        if c.exists() {
+            return Some(c.clone());
+        }
+    }
+    let names_lower: Vec<String> = display_names.iter().map(|n| n.to_lowercase()).collect();
+
+    let mut start_menus = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        start_menus.push(PathBuf::from(appdata).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        start_menus.push(PathBuf::from(pd).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    for sm in &start_menus {
+        if let Some(found) = scan_start_menu_shortcuts(sm, &names_lower, 3) {
+            return Some(found);
+        }
+    }
+
+    let mut program_roots = Vec::new();
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        program_roots.push(PathBuf::from(la).join("Programs"));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(var) {
+            program_roots.push(PathBuf::from(pf));
+        }
+    }
+    for root in &program_roots {
+        for name in display_names {
+            let exe = root.join(name).join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        if let Ok(rd) = std::fs::read_dir(PathBuf::from(la).join("Packages")) {
+            for entry in rd.flatten() {
+                let pkg = entry.file_name().to_string_lossy().to_lowercase();
+                let family = pkg.split('_').next().unwrap_or("");
+                let last = family.rsplit('.').next().unwrap_or("");
+                if names_lower.iter().any(|n| *n == family || *n == last) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+
+    let home = user_home_dir();
+    for name in display_names {
+        for base in [PathBuf::from("/Applications"), home.join("Applications")] {
+            let app = base.join(format!("{name}.app"));
+            if app.is_dir() {
+                return Some(app);
+            }
+        }
+    }
+    None
+}
+
+fn path_is_launchable_app(p: &Path) -> bool {
+    let ext = p
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(|x| x.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "exe" | "lnk" | "app" | "cmd" | "bat") || p.is_file()
+}
+
+/// Opens a desktop app / shortcut detached from Mirk (no console window).
+fn launch_desktop_path(p: &Path) -> bool {
+    if !path_is_launchable_app(p) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").arg("start").arg("").arg(p);
+        apply_no_window_std(&mut cmd);
+        cmd.spawn().is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(p).spawn().is_ok()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new(p).spawn().is_ok()
+    }
+}
+
+fn display_path(p: &Path) -> String {
+    p.to_string_lossy().to_string()
 }
 
 fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
@@ -628,7 +837,81 @@ fn check_claude_auth(home: &Path) -> (bool, String) {
     )
 }
 
-fn check_antigravity_install_and_auth(home: &Path) -> (bool, Option<PathBuf>, bool, String) {
+/// Antigravity desktop app (exe / Start Menu shortcut / .app bundle), if installed.
+fn antigravity_desktop_app() -> Option<PathBuf> {
+    let mut extra = Vec::new();
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        extra.push(
+            PathBuf::from(local_appdata)
+                .join("Programs")
+                .join("Antigravity")
+                .join("Antigravity.exe"),
+        );
+    }
+    detect_desktop_app(&["Antigravity", "Google Antigravity"], &extra)
+}
+
+fn extract_first_email(text: &str) -> Option<String> {
+    let bytes: Vec<char> = text.chars().collect();
+    for (i, c) in bytes.iter().enumerate() {
+        if *c != '@' {
+            continue;
+        }
+        let is_part = |ch: char| ch.is_ascii_alphanumeric() || "._%+-".contains(ch);
+        let mut s = i;
+        while s > 0 && is_part(bytes[s - 1]) {
+            s -= 1;
+        }
+        let mut e = i + 1;
+        while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || ".-".contains(bytes[e])) {
+            e += 1;
+        }
+        let local: String = bytes[s..i].iter().collect();
+        let domain: String = bytes[i + 1..e].iter().collect();
+        let domain = domain.trim_end_matches('.').to_string();
+        if !local.is_empty() && domain.contains('.') {
+            return Some(format!("{local}@{domain}"));
+        }
+    }
+    None
+}
+
+/// Best-effort, read-only lookup of the signed-in Antigravity account e-mail from the app state DB.
+fn antigravity_signed_in_email(home: &Path) -> Option<String> {
+    let mut dbs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dbs.push(PathBuf::from(appdata).join("Antigravity/User/globalStorage/state.vscdb"));
+    }
+    dbs.push(home.join("Library/Application Support/Antigravity/User/globalStorage/state.vscdb"));
+    dbs.push(home.join(".config/Antigravity/User/globalStorage/state.vscdb"));
+    for db in dbs.into_iter().filter(|p| p.is_file()) {
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key LIKE '%authStatus%' OR key LIKE '%antigravityAuth%' LIMIT 8",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, Option<String>>(0)) else {
+            continue;
+        };
+        for v in rows.flatten().flatten() {
+            if let Some(email) = extract_first_email(&v) {
+                return Some(email);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `(installed, cli_bin, desktop_app, authenticated, detail)`.
+fn check_antigravity_install_and_auth(
+    home: &Path,
+) -> (bool, Option<PathBuf>, Option<PathBuf>, bool, String) {
     let mut extra = Vec::new();
     if let Ok(custom) = std::env::var("MIRK_AGY_BIN") {
         extra.push(PathBuf::from(custom));
@@ -637,7 +920,6 @@ fn check_antigravity_install_and_auth(home: &Path) -> (bool, Option<PathBuf>, bo
         let base = PathBuf::from(local_appdata)
             .join("Programs")
             .join("Antigravity");
-        extra.push(base.join("Antigravity.exe"));
         extra.push(base.join("bin").join("agy.cmd"));
         extra.push(base.join("bin").join("antigravity.cmd"));
     }
@@ -645,7 +927,13 @@ fn check_antigravity_install_and_auth(home: &Path) -> (bool, Option<PathBuf>, bo
         "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
     ));
 
-    let bin = locate_sdk_binary(&["agy", "antigravity"], &extra);
+    let bin = locate_sdk_binary(&["agy", "antigravity"], &extra).filter(|b| {
+        // `Antigravity.exe` is the GUI app, not the CLI
+        b.file_name()
+            .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("antigravity.exe"))
+            .unwrap_or(true)
+    });
+    let app = antigravity_desktop_app();
 
     // Check real local Antigravity user data directories (skipping cloud VM token mount)
     let is_cloud_devbox = Path::new("/opt/antigravity/tokens").exists();
@@ -663,10 +951,11 @@ fn check_antigravity_install_and_auth(home: &Path) -> (bool, Option<PathBuf>, bo
         || dot_gemini_ag.is_dir()
         || (!is_cloud_devbox && dot_jetski.is_dir());
 
-    let installed = bin.is_some() || has_user_state;
+    let installed = bin.is_some() || app.is_some() || has_user_state;
     if !installed {
         return (
             false,
+            None,
             None,
             false,
             "Antigravity masaüstü uygulaması veya AGY CLI bulunamadı".to_string(),
@@ -675,12 +964,16 @@ fn check_antigravity_install_and_auth(home: &Path) -> (bool, Option<PathBuf>, bo
 
     // Antigravity executes via its local authenticated CLI (`agy` / `gemini` / `claude`) or desktop session
     let authenticated = has_user_state || bin.is_some();
-    let detail = if has_user_state {
-        "Antigravity yerel çalışma alanı ve oturumu algılandı".to_string()
-    } else {
-        "AGY CLI algılandı".to_string()
+    let email = antigravity_signed_in_email(home);
+    let detail = match (&email, has_user_state, app.is_some()) {
+        (Some(e), _, _) => format!("Antigravity hesabı bağlı ({e})"),
+        (None, true, _) => "Antigravity yerel çalışma alanı ve oturumu algılandı".to_string(),
+        (None, false, true) => {
+            "Antigravity uygulaması algılandı · bir kez açıp giriş yapın".to_string()
+        }
+        _ => "AGY CLI algılandı".to_string(),
     };
-    (installed, bin, authenticated, detail)
+    (installed, bin, app, authenticated, detail)
 }
 
 fn check_codex_auth(home: &Path) -> (bool, String) {
@@ -733,7 +1026,8 @@ pub async fn probe_all_providers(
 
     // 1. Antigravity
     {
-        let (installed, bin, authenticated, detail) = check_antigravity_install_and_auth(&home);
+        let (installed, bin, app, authenticated, detail) =
+            check_antigravity_install_and_auth(&home);
         let default_on = installed && authenticated;
         let enabled = saved_prefs
             .get(ProviderId::Antigravity.as_str())
@@ -756,6 +1050,7 @@ pub async fn probe_all_providers(
             install_hint: "Antigravity Masaüstü / AGY CLI kurulumu".to_string(),
             login_hint: "Antigravity uygulamasını açıp Google hesabınızla giriş yapın".to_string(),
             models: build_antigravity_models(),
+            desktop_app: app.as_deref().map(display_path),
         });
     }
 
@@ -766,9 +1061,20 @@ pub async fn probe_all_providers(
             extra.push(PathBuf::from(c));
         }
         let bin = locate_sdk_binary(&["claude"], &extra);
+        let mut app_extra = Vec::new();
+        if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+            app_extra.push(PathBuf::from(la).join("AnthropicClaude").join("claude.exe"));
+        }
+        let desktop_app = detect_desktop_app(&["Claude"], &app_extra);
         let installed = bin.is_some();
         let (mut authenticated, mut detail) = if installed {
             check_claude_auth(&home)
+        } else if desktop_app.is_some() {
+            (
+                false,
+                "Claude masaüstü uygulaması algılandı · Mirk'te çalıştırmak için Claude Code gerekli (uygulamada Code sekmesini bir kez açın veya SDK'yı kurun)"
+                    .to_string(),
+            )
         } else {
             (
                 false,
@@ -803,6 +1109,7 @@ pub async fn probe_all_providers(
             install_hint: "npm install -g @anthropic-ai/claude-code".to_string(),
             login_hint: "claude auth login (Tarayıcı OAuth · API Key gerekmez)".to_string(),
             models: build_claude_models(&home),
+            desktop_app: desktop_app.as_deref().map(display_path),
         });
     }
 
@@ -813,9 +1120,16 @@ pub async fn probe_all_providers(
             extra.push(PathBuf::from(c));
         }
         let bin = locate_sdk_binary(&["codex"], &extra);
+        let desktop_app = detect_desktop_app(&["Codex", "OpenAI Codex"], &[]);
         let installed = bin.is_some();
         let (mut authenticated, mut detail) = if installed {
             check_codex_auth(&home)
+        } else if desktop_app.is_some() {
+            (
+                false,
+                "Codex masaüstü uygulaması algılandı · Mirk'te çalıştırmak için Codex CLI gerekli (`npm i -g @openai/codex`)"
+                    .to_string(),
+            )
         } else {
             (
                 false,
@@ -848,6 +1162,7 @@ pub async fn probe_all_providers(
             install_hint: "npm install -g @openai/codex".to_string(),
             login_hint: "codex login (ChatGPT Hesabı OAuth · API Key gerekmez)".to_string(),
             models: build_codex_models(&home),
+            desktop_app: desktop_app.as_deref().map(display_path),
         });
     }
 
@@ -858,9 +1173,16 @@ pub async fn probe_all_providers(
             extra.push(PathBuf::from(c));
         }
         let bin = locate_sdk_binary(&["gemini"], &extra);
+        let desktop_app = detect_desktop_app(&["Gemini", "Google Gemini"], &[]);
         let installed = bin.is_some();
         let (mut authenticated, mut detail) = if installed {
             check_gemini_auth(&home)
+        } else if desktop_app.is_some() {
+            (
+                false,
+                "Gemini Windows uygulaması algılandı · Mirk'te çalıştırmak için Gemini CLI gerekli (`npm i -g @google/gemini-cli`)"
+                    .to_string(),
+            )
         } else {
             (
                 false,
@@ -893,6 +1215,7 @@ pub async fn probe_all_providers(
             install_hint: "npm install -g @google/gemini-cli".to_string(),
             login_hint: "Google OAuth ile tarayıcıdan giriş yapın".to_string(),
             models: build_gemini_models(),
+            desktop_app: desktop_app.as_deref().map(display_path),
         });
     }
 
@@ -938,6 +1261,7 @@ pub async fn probe_all_providers(
             install_hint: "winget install Ollama.Ollama".to_string(),
             login_hint: "ollama pull qwen2.5-coder:7b".to_string(),
             models: live_models,
+            desktop_app: None,
         });
     }
 
@@ -1094,14 +1418,36 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
             })
         }
         ProviderId::Antigravity => {
-            let (_, bin, _, _) = check_antigravity_install_and_auth(&user_home_dir());
-            if let Some(b) = bin {
-                let _ = std::process::Command::new(b).spawn();
+            let (_, bin, app, authenticated, detail) =
+                check_antigravity_install_and_auth(&user_home_dir());
+            let launched_from = match (app.as_deref(), bin.as_deref()) {
+                (Some(a), _) if launch_desktop_path(a) => Some(a.to_path_buf()),
+                (_, Some(b)) if launch_desktop_path(b) => Some(b.to_path_buf()),
+                _ => None,
+            };
+            if launched_from.is_some() {
+                let status = if authenticated {
+                    format!("Bağlantı yenilendi · {detail}.")
+                } else {
+                    "Uygulamada Google hesabınızla giriş yapın, ardından 'Doğrula'ya basın."
+                        .to_string()
+                };
                 Ok(SdkActionOutcome {
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: true,
-                    message: "Antigravity başlatıldı. Hesabınızla oturum açtıktan sonra 'Doğrula' butonuna tıklayın.".to_string(),
+                    message: format!(
+                        "Antigravity uygulaması açıldı (zaten açıksa öne getirildi). {status}"
+                    ),
+                })
+            } else if authenticated {
+                Ok(SdkActionOutcome {
+                    provider_id: provider,
+                    action: "login".to_string(),
+                    ok: true,
+                    message: format!(
+                        "Antigravity uygulaması başlatılamadı ama yerel oturum geçerli · {detail}. Bağlantı ve sohbet geçmişleri yenilendi."
+                    ),
                 })
             } else {
                 open_system_url("https://antigravity.google/download");
@@ -1109,7 +1455,8 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Antigravity kurulu değil; resmi indirme sayfası açıldı.".to_string(),
+                    message: "Antigravity uygulaması bulunamadı; resmi indirme sayfası açıldı."
+                        .to_string(),
                 })
             }
         }

@@ -28,6 +28,9 @@ const state = {
   ws: null,
   searchQuery: "",
   isSending: false,
+  usage: [],
+  modelStatus: {},
+  usageFetchedAt: 0,
 };
 
 /* ---------- Clean Vector Marks for Companies ---------- */
@@ -653,30 +656,99 @@ function renderModelPopover() {
   readyProviders.forEach((prov) => {
     const b = providerBrand(prov.provider_id);
     html += `<div class="popover-group-label">${escapeHtml(prov.company_name)}</div>`;
+    const limitLine = providerLimitLine(prov.provider_id);
+    if (limitLine) html += `<div class="popover-limit-line">${limitLine}</div>`;
     (prov.models || []).forEach((m) => {
+      const st = state.modelStatus[m.slug] || null;
+      const exhausted = !!st?.exhausted;
+      let badge = "";
+      if (exhausted) {
+        badge = `<span class="limit-badge is-out">${
+          st.resets_at ? `${formatResetTime(st.resets_at)}'de yenilenir` : "Limit doldu"
+        }</span>`;
+      } else if (st && typeof st.remaining_pct === "number") {
+        const pct = Math.round(st.remaining_pct);
+        badge = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">%${pct} kaldı</span>`;
+      }
+      const tip = exhausted
+        ? `${st.reason || "Limit doldu"}${st.resets_at ? ` · ${formatResetTime(st.resets_at)}'de yenilenir` : ""}`
+        : m.api_model_id;
       html += `
         <button type="button" class="popover-item ${
           state.modelOverride === m.slug ? "is-selected" : ""
-        }" data-model-pick="${escapeHtml(m.slug)}">
-          <span style="display:inline-flex;align-items:center;gap:7px;">
+        } ${exhausted ? "is-exhausted" : ""}" data-model-pick="${escapeHtml(m.slug)}" ${
+          exhausted ? 'aria-disabled="true"' : ""
+        } title="${escapeHtml(tip)}">
+          <span style="display:inline-flex;align-items:center;gap:7px;min-width:0;">
             ${b.svg}
-            <span>${escapeHtml(m.name)}</span>
+            <span class="model-name-col">
+              <span class="model-label">${escapeHtml(m.name)}</span>
+              <span class="model-sub">${escapeHtml(m.api_model_id)}</span>
+            </span>
           </span>
-          <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--font-mono);">${escapeHtml(
-            m.api_model_id
-          )}</span>
+          ${badge}
         </button>`;
     });
   });
 
   pop.innerHTML = html;
   pop.querySelectorAll("[data-model-pick]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (ev) => {
+      if (btn.classList.contains("is-exhausted")) {
+        ev.stopPropagation();
+        return;
+      }
       state.modelOverride = btn.getAttribute("data-model-pick");
       pop.classList.remove("is-open");
       updateLivePreview();
     });
   });
+}
+
+/* ---------- Real usage limits (per company / per model) ---------- */
+async function loadUsage(force = false) {
+  if (!force && Date.now() - state.usageFetchedAt < 60000) return;
+  state.usageFetchedAt = Date.now();
+  try {
+    const res = await fetch(`/api/v1/providers/usage${force ? "?force=1" : ""}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    state.usage = Array.isArray(data.usage) ? data.usage : [];
+    state.modelStatus = data.model_status || {};
+    // drop a pinned model that just hit its limit
+    if (state.modelOverride !== "auto" && state.modelStatus[state.modelOverride]?.exhausted) {
+      state.modelOverride = "auto";
+      renderComposerPills();
+    }
+    renderModelPopover();
+  } catch (_) {
+    /* keep last known limits */
+  }
+}
+
+function formatResetTime(unixSecs) {
+  const d = new Date(unixSecs * 1000);
+  const now = new Date();
+  const hm = d.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return hm;
+  const day = d.toLocaleDateString("tr-TR", { day: "numeric", month: "short" });
+  return `${day} ${hm}`;
+}
+
+function providerLimitLine(providerId) {
+  const u = state.usage.find((x) => x.provider_id === providerId);
+  if (!u) return "";
+  if (u.unlimited) return "Yerel · limit yok";
+  const parts = (u.windows || [])
+    .filter((w) => !w.scope)
+    .map((w) => {
+      const left = Math.max(0, Math.round(100 - w.used_percent));
+      const cls = left <= 0 ? "is-out" : left <= 15 ? "is-low" : "";
+      const reset = w.resets_at ? ` · ${formatResetTime(w.resets_at)}` : "";
+      return `<span class="${cls}">${escapeHtml(w.label)}: %${left} kaldı${reset}</span>`;
+    });
+  if (parts.length > 0) return parts.join(" &nbsp;·&nbsp; ");
+  return u.note ? escapeHtml(u.note) : "";
 }
 
 function renderConnectionsModal() {
@@ -744,6 +816,11 @@ function renderConnectionsModal() {
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <strong style="font-size:13.5px;">${escapeHtml(p.company_name)}</strong>
                     ${badgeHtml}
+                    ${
+                      p.desktop_app
+                        ? `<span class="sdk-app-chip" title="${escapeHtml(p.desktop_app)}">Masaüstü uygulaması algılandı</span>`
+                        : ""
+                    }
                   </div>
                   <div style="font-size:11.5px;color:var(--text-muted);">
                     ${escapeHtml(p.sdk_label)} · ${escapeHtml(p.auth_detail)}
@@ -762,15 +839,57 @@ function renderConnectionsModal() {
         const pid = sw.getAttribute("data-toggle-provider");
         const cur = state.providers.find((x) => x.provider_id === pid);
         if (!cur) return;
+        const turningOff = cur.enabled;
+        if (
+          turningOff &&
+          pid !== "ollama_local" &&
+          !window.confirm(
+            `${cur.company_name} bağlantısı kesilecek ve bu şirketin sohbet geçmişleri Mirk'ten kaldırılacak.\n(Orijinal dosyalara dokunulmaz; yeniden bağlayınca tekrar aktarılır.)\n\nDevam edilsin mi?`
+          )
+        ) {
+          return;
+        }
+        sw.classList.toggle("is-on", !turningOff);
         const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/toggle`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: !cur.enabled }),
+          body: JSON.stringify({ enabled: !turningOff }),
         });
         if (res.ok) {
-          applyProvidersPayload(await res.json());
+          const data = await res.json();
+          applyProvidersPayload(data);
+          await loadFoldersAndThreads(false);
+          if (
+            state.activeThreadId &&
+            !state.threads.some((t) => t.thread_id === state.activeThreadId)
+          ) {
+            state.activeThreadId = null;
+            state.activeThread = null;
+            state.messages = [];
+            renderEmptyOrHeader();
+            renderMessages();
+            renderTasksDrawer();
+            renderFolderTree();
+          }
+          if (turningOff) {
+            const n = data.removed_threads || 0;
+            showSdkBanner(
+              n > 0
+                ? `${cur.company_name} bağlantısı kesildi · ${n} sohbet geçmişi kaldırıldı.`
+                : `${cur.company_name} bağlantısı kesildi.`
+            );
+          } else {
+            const n = data.imported_sessions || 0;
+            showSdkBanner(
+              n > 0
+                ? `${cur.company_name} yeniden bağlandı · ${n} sohbet geçmişi aktarıldı.`
+                : `${cur.company_name} yeniden bağlandı.`
+            );
+          }
           await loadWorkflowDrawer();
           await updateLivePreview();
+        } else {
+          sw.classList.toggle("is-on", turningOff);
         }
       });
     });
@@ -793,13 +912,42 @@ function renderConnectionsModal() {
     list.querySelectorAll("[data-sdk-login]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pid = btn.getAttribute("data-sdk-login");
-        const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/login`, {
-          method: "POST",
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.outcome?.message) showSdkBanner(data.outcome.message);
-          applyProvidersPayload(data);
+        const prov = state.providers.find((x) => x.provider_id === pid);
+        const label = btn.textContent;
+        btn.disabled = true;
+        btn.classList.add("is-busy");
+        btn.textContent = "Bağlanıyor…";
+        showSdkBanner(`${prov?.company_name || "Şirket"} bağlantısı yenileniyor…`);
+        try {
+          const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/login`, {
+            method: "POST",
+          });
+          if (res.ok) {
+            const data = await res.json();
+            applyProvidersPayload(data);
+            await loadFoldersAndThreads(false);
+            let msg = data.outcome?.message || "Bağlantı yenilendi.";
+            if (data.imported_sessions > 0) {
+              msg += ` · ${data.imported_sessions} sohbet geçmişi aktarıldı.`;
+            }
+            showSdkBanner(msg);
+            // Login flows finish in another window: re-verify quietly a bit later
+            setTimeout(async () => {
+              const r = await fetch("/api/v1/providers/probe", { method: "POST" });
+              if (r.ok) {
+                applyProvidersPayload(await r.json());
+                await loadFoldersAndThreads(false);
+              }
+            }, 4000);
+          } else {
+            showSdkBanner("Bağlantı yenilenemedi. Lütfen tekrar deneyin.");
+          }
+        } catch (_) {
+          showSdkBanner("Mirk servisine ulaşılamadı.");
+        } finally {
+          btn.disabled = false;
+          btn.classList.remove("is-busy");
+          btn.textContent = label;
         }
       });
     });
@@ -1412,6 +1560,9 @@ async function sendPrompt() {
     } else {
       await openThread(state.activeThreadId);
     }
+    // limits may have changed after a real SDK turn
+    state.usageFetchedAt = 0;
+    loadUsage(false);
   } catch (_) {
     updateSessionPill("IDLE");
   } finally {
@@ -1930,6 +2081,7 @@ function bindEvents() {
     ev.stopPropagation();
     effortPop?.classList.remove("is-open");
     modelPop?.classList.toggle("is-open");
+    if (modelPop?.classList.contains("is-open")) loadUsage(false);
   });
 
   document.getElementById("effort-pill-btn")?.addEventListener("click", (ev) => {
@@ -2052,6 +2204,7 @@ runBootCurtain();
 bindEvents();
 connectWebSocket();
 await loadProviders();
+loadUsage(true);
 await loadFoldersAndThreads(true);
 await loadWorkflowDrawer();
 await updateLivePreview();

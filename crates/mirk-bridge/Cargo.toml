@@ -8,6 +8,7 @@ description = "Cross-platform Windows/macOS/Linux local bridge agent, path norma
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 mirk-core = { path = "../mirk-core" }

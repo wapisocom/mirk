@@ -2,7 +2,7 @@ use anyhow::Result;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as AxumPath, State,
+        Path as AxumPath, Query, State,
     },
     http::{header, StatusCode},
     response::IntoResponse,
@@ -20,6 +20,10 @@ use mirk_bridge::{
     install_provider_sdk, is_path_hygienic, launch_provider_sdk_login,
     parse_raw_transcript_payload, probe_all_providers, scan_external_transcript_directory,
     ExternalAgentSource, ImportedAgentSession, ProviderId, ProviderModelSpec, ProviderProbeReport,
+};
+use mirk_bridge::{
+    compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
+    ProviderUsage,
 };
 use mirk_core::{
     arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
@@ -65,6 +69,9 @@ struct RegisteredAgentHandle {
     tx: mpsc::UnboundedSender<ServerToAgentCommand>,
 }
 
+/// `(fetched at, usage per company)`
+type UsageCache = Option<(std::time::Instant, Vec<ProviderUsage>)>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub mode: DaemonMode,
@@ -75,6 +82,10 @@ pub struct AppState {
     pub breakers: Arc<Mutex<HashMap<String, CircuitBreaker>>>,
     pub events_tx: broadcast::Sender<ServerWsEvent>,
     agents: Arc<Mutex<HashMap<String, RegisteredAgentHandle>>>,
+    /// Last fetched real usage per company (cached; the Claude endpoint rate-limits hard).
+    usage_cache: Arc<Mutex<UsageCache>>,
+    /// Models whose limit was hit at runtime: `slug -> (exhausted until unix secs, reason)`.
+    exhausted_models: Arc<Mutex<HashMap<String, (i64, String)>>>,
 }
 
 impl AppState {
@@ -90,6 +101,106 @@ impl AppState {
             breakers: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             agents: Arc::new(Mutex::new(HashMap::new())),
+            usage_cache: Arc::new(Mutex::new(None)),
+            exhausted_models: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn cached_usage(&self) -> Vec<ProviderUsage> {
+        self.usage_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.as_ref().map(|(_, u)| u.clone()))
+            .unwrap_or_default()
+    }
+
+    fn runtime_exhausted(&self) -> HashMap<String, (i64, String)> {
+        let now = Utc::now().timestamp();
+        self.exhausted_models
+            .lock()
+            .map(|mut m| {
+                m.retain(|_, (until, _)| *until > now);
+                m.clone()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Per-model limit status from cached usage + runtime-detected limits (no network).
+    fn model_limit_status(
+        &self,
+        reports: &[ProviderProbeReport],
+    ) -> HashMap<String, ModelLimitStatus> {
+        compute_model_limit_status(
+            reports,
+            &self.cached_usage(),
+            &self.runtime_exhausted(),
+            Utc::now().timestamp(),
+        )
+    }
+
+    /// Fetches real usage (5 min cache unless `force`), keeping the last good value on errors.
+    async fn refresh_usage(
+        &self,
+        reports: &[ProviderProbeReport],
+        force: bool,
+    ) -> Vec<ProviderUsage> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(300);
+        if !force {
+            if let Ok(c) = self.usage_cache.lock() {
+                if let Some((at, u)) = c.as_ref() {
+                    if at.elapsed() < TTL {
+                        return u.clone();
+                    }
+                }
+            }
+        }
+        let previous = self.cached_usage();
+        let mut fresh = fetch_provider_usage(reports).await;
+        for u in &mut fresh {
+            if u.windows.is_empty() && u.model_remaining.is_empty() && !u.unlimited {
+                if let Some(prev) = previous.iter().find(|p| p.provider_id == u.provider_id) {
+                    u.windows = prev.windows.clone();
+                    u.model_remaining = prev.model_remaining.clone();
+                    u.model_resets = prev.model_resets.clone();
+                }
+            }
+        }
+        if let Ok(mut c) = self.usage_cache.lock() {
+            *c = Some((std::time::Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    /// Records a runtime limit hit for a model (and its siblings when the limit is account-wide).
+    fn mark_limit_hit(
+        &self,
+        report: &ProviderProbeReport,
+        model: &ProviderModelSpec,
+        until: i64,
+        text: &str,
+    ) {
+        let lower = text.to_lowercase();
+        let account_wide = matches!(
+            report.provider_id,
+            ProviderId::ClaudeCode | ProviderId::OpenAiCodex
+        );
+        let reason = "Kullanım limiti doldu".to_string();
+        if let Ok(mut m) = self.exhausted_models.lock() {
+            if account_wide {
+                let opus_only = lower.contains("opus");
+                for sib in &report.models {
+                    if !opus_only || sib.api_model_id.to_lowercase().contains("opus") {
+                        m.insert(sib.slug.clone(), (until, reason.clone()));
+                    }
+                }
+            }
+            m.insert(model.slug.clone(), (until, reason));
+        }
+        if let Ok(mut c) = self.usage_cache.lock() {
+            if let Some((at, _)) = c.as_mut() {
+                // force a fresh usage fetch on next request
+                *at = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+            }
         }
     }
 
@@ -244,10 +355,36 @@ impl AppState {
     }
 }
 
-fn import_real_local_sessions_on_boot(store: &MirkStore) -> Result<()> {
+/// A local chat history may be imported only while its company connection is enabled.
+fn history_source_allowed(source_agent: &str, prefs: &HashMap<String, bool>) -> bool {
+    ProviderId::for_history_source(source_agent)
+        .map(|p| prefs.get(p.as_str()).copied().unwrap_or(true))
+        .unwrap_or(true)
+}
+
+/// Imports real local sessions whose company is connected. Returns newly imported count.
+fn import_allowed_local_sessions(store: &MirkStore, only: Option<ProviderId>) -> usize {
+    let prefs = store.provider_preferences().unwrap_or_default();
+    let mut imported = 0usize;
     for sess in discover_default_local_agent_sessions() {
-        let _ = persist_imported_session(store, sess);
+        let src = sess.source.as_str();
+        if let Some(pid) = only {
+            if !pid.history_sources().contains(&src) {
+                continue;
+            }
+        }
+        if !history_source_allowed(src, &prefs) {
+            continue;
+        }
+        if persist_imported_session(store, sess).is_some() {
+            imported += 1;
+        }
     }
+    imported
+}
+
+fn import_real_local_sessions_on_boot(store: &MirkStore) -> Result<()> {
+    let _ = import_allowed_local_sessions(store, None);
     // If launched inside a real git repository on disk, register that real folder without fake threads
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join(".git").exists() {
@@ -304,6 +441,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/models/sync", post(sync_models_handler))
         .route("/api/v1/providers", get(get_providers_handler))
         .route("/api/v1/providers/probe", post(probe_providers_handler))
+        .route("/api/v1/providers/usage", get(providers_usage_handler))
         .route(
             "/api/v1/providers/:provider_id/toggle",
             axum::routing::put(toggle_provider_handler),
@@ -510,12 +648,7 @@ async fn get_providers_handler(State(state): State<AppState>) -> impl IntoRespon
 
 async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
     // Also re-scan real local agent transcripts whenever the user verifies SDK connections
-    let mut imported_sessions = 0usize;
-    for sess in discover_default_local_agent_sessions() {
-        if persist_imported_session(&state.store, sess).is_some() {
-            imported_sessions += 1;
-        }
-    }
+    let imported_sessions = import_allowed_local_sessions(&state.store, None);
     let (providers, active_models) = refresh_live_providers_and_router(&state).await;
     let benchlm_catalog = state
         .benchlm_reference
@@ -529,6 +662,31 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
             "active_models": active_models,
             "benchlm_catalog": benchlm_catalog,
             "imported_sessions": imported_sessions,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    force: Option<u8>,
+}
+
+async fn providers_usage_handler(
+    State(state): State<AppState>,
+    Query(q): Query<UsageQuery>,
+) -> impl IntoResponse {
+    let prefs = state.store.provider_preferences().unwrap_or_default();
+    let reports = probe_all_providers(&prefs).await;
+    let usage = state
+        .refresh_usage(&reports, q.force.unwrap_or(0) == 1)
+        .await;
+    let model_status = state.model_limit_status(&reports);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "usage": usage,
+            "model_status": model_status,
+            "now": Utc::now().timestamp(),
         })),
     )
 }
@@ -551,12 +709,24 @@ async fn toggle_provider_handler(
             .into_response();
     };
     let _ = state.store.set_provider_enabled(pid.as_str(), body.enabled);
+    let mut removed_threads = 0usize;
+    let mut imported_sessions = 0usize;
+    if body.enabled {
+        imported_sessions = import_allowed_local_sessions(&state.store, Some(pid));
+    } else {
+        removed_threads = state
+            .store
+            .delete_threads_by_sources(pid.history_sources())
+            .unwrap_or(0);
+    }
     let (providers, active_models) = refresh_live_providers_and_router(&state).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "providers": providers,
             "active_models": active_models,
+            "removed_threads": removed_threads,
+            "imported_sessions": imported_sessions,
         })),
     )
         .into_response()
@@ -614,6 +784,12 @@ async fn login_provider_handler(
             message: err.to_string(),
         },
     };
+    // "Yeniden Bağla" re-enables the company and re-imports its local chat histories
+    let mut imported_sessions = 0usize;
+    if outcome.ok {
+        let _ = state.store.set_provider_enabled(pid.as_str(), true);
+        imported_sessions = import_allowed_local_sessions(&state.store, Some(pid));
+    }
     let (providers, active_models) = refresh_live_providers_and_router(&state).await;
     (
         StatusCode::OK,
@@ -621,6 +797,7 @@ async fn login_provider_handler(
             "outcome": outcome,
             "providers": providers,
             "active_models": active_models,
+            "imported_sessions": imported_sessions,
         })),
     )
         .into_response()
@@ -1141,12 +1318,28 @@ async fn post_thread_message_handler(
             .into_response();
     }
 
-    let mut allowed_slugs: HashSet<String> = active_models.iter().map(|m| m.slug.clone()).collect();
+    let limit_status = state.model_limit_status(&providers);
+    let is_exhausted = |slug: &str| limit_status.get(slug).map(|s| s.exhausted).unwrap_or(false);
+    let mut allowed_slugs: HashSet<String> = active_models
+        .iter()
+        .filter(|m| !is_exhausted(&m.slug))
+        .map(|m| m.slug.clone())
+        .collect();
+    if allowed_slugs.is_empty() {
+        // Every model is at its limit: still try (limits may have reset meanwhile)
+        allowed_slugs = active_models.iter().map(|m| m.slug.clone()).collect();
+    }
+    let mut pinned_fallback_note: Option<String> = None;
     if let Some(ref pinned) = body.model_override {
-        if !pinned.is_empty() && pinned != "auto" && allowed_slugs.contains(pinned) {
-            let mut single = HashSet::new();
-            single.insert(pinned.clone());
-            allowed_slugs = single;
+        if !pinned.is_empty() && pinned != "auto" {
+            if allowed_slugs.contains(pinned) {
+                let mut single = HashSet::new();
+                single.insert(pinned.clone());
+                allowed_slugs = single;
+            } else if is_exhausted(pinned) {
+                pinned_fallback_note =
+                    Some("Seçilen modelin limiti dolu; otomatik seçime geçildi".to_string());
+            }
         }
     }
 
@@ -1172,7 +1365,13 @@ async fn post_thread_message_handler(
         .or_else(|| {
             body.model_override
                 .as_ref()
+                .filter(|_| pinned_fallback_note.is_none())
                 .and_then(|ov| active_models.iter().find(|m| &m.slug == ov))
+        })
+        .or_else(|| {
+            active_models
+                .iter()
+                .find(|m| allowed_slugs.contains(&m.slug))
         })
         .unwrap_or(&active_models[0])
         .clone();
@@ -1187,10 +1386,13 @@ async fn post_thread_message_handler(
         .as_ref()
         .map(|r| r.selected_effort.label().to_string())
         .unwrap_or_else(|| "Medium".to_string());
-    let reason = routing
+    let mut reason = routing
         .as_ref()
         .map(|r| r.selection_reason.clone())
         .unwrap_or_else(|| format!("{} SDK üzerinden seçildi", chosen_provider.company_name));
+    if let Some(note) = &pinned_fallback_note {
+        reason = format!("{note} · {reason}");
+    }
 
     let skill_rep = state
         .skills
@@ -1359,6 +1561,12 @@ async fn post_thread_message_handler(
                     summary: format!("{} gerçek SDK yanıtı tamamlandı", chosen_spec.name),
                 },
             );
+            // Short replies like "Claude AI usage limit reached|<epoch>" are limit notices, not answers
+            if out.content.chars().count() < 300 {
+                if let Some(until) = detect_limit_error(&out.content, Utc::now().timestamp()) {
+                    state.mark_limit_hit(&chosen_provider, &chosen_spec, until, &out.content);
+                }
+            }
             let mapped_diff = out.git_diff.map(|d| CodeDiffSnippet {
                 file_path: d.file_path,
                 additions: d.additions,
@@ -1368,6 +1576,11 @@ async fn post_thread_message_handler(
             (out.content, mapped_diff, "completed")
         }
         Err(err) => {
+            let err_text = err.to_string();
+            let limit_until = detect_limit_error(&err_text, Utc::now().timestamp());
+            if let Some(until) = limit_until {
+                state.mark_limit_hit(&chosen_provider, &chosen_spec, until, &err_text);
+            }
             let _ = state.handle_apply_event(
                 &thread.session_id,
                 SessionEvent::ExecutionFinished {
@@ -1384,14 +1597,24 @@ async fn post_thread_message_handler(
                     summary: "SDK hata raporu iletildi".to_string(),
                 },
             );
-            (
-                format!(
+            let text = match limit_until {
+                Some(until) => {
+                    let when = chrono::DateTime::from_timestamp(until, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
+                        .unwrap_or_else(|| "kısa süre sonra".to_string());
+                    format!(
+                        "**{} · {} kullanım limiti doldu.** Tahmini yenilenme: {when}.\n\nMirk bu modeli limit yenilenene kadar otomatik seçimde atlayacak; model listesinde üstü çizili görünür. Başka bir model veya şirket seçerek devam edebilirsiniz.\n\n`{}`",
+                        chosen_provider.company_name,
+                        chosen_spec.name,
+                        err_text.chars().take(220).collect::<String>()
+                    )
+                }
+                None => format!(
                     "**{} SDK Yürütme Hatası:** {}\n\nLütfen **Bağlı Şirketler** penceresinden oturum durumunu (`Doğrula` / `SDK ile Giriş Yap`) kontrol edin.",
-                    chosen_provider.company_name, err
+                    chosen_provider.company_name, err_text
                 ),
-                None,
-                "pending",
-            )
+            };
+            (text, None, "pending")
         }
     };
 

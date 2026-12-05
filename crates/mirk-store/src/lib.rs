@@ -514,6 +514,23 @@ impl MirkStore {
         Ok(())
     }
 
+    /// Deletes every thread imported from the given source agents (e.g. `claude_code`).
+    /// Messages and tasks are removed via `ON DELETE CASCADE`. Returns the number of threads removed.
+    pub fn delete_threads_by_sources(&self, sources: &[&str]) -> Result<usize> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut removed = 0usize;
+        for src in sources {
+            removed += guard.execute(
+                "DELETE FROM chat_threads WHERE source_agent = ?1",
+                params![src],
+            )?;
+        }
+        Ok(removed)
+    }
+
     pub fn append_message(&self, msg: &ChatMessageRecord) -> Result<()> {
         let guard = self
             .conn
@@ -953,6 +970,61 @@ impl MirkStore {
 mod tests {
     use super::*;
     use mirk_core::{EngineId, SessionState};
+
+    #[test]
+    fn deletes_only_threads_of_disconnected_sources() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .create_thread_full(
+                "th-ext-a",
+                "proj",
+                None,
+                "A",
+                "claude_code",
+                Some("a"),
+                None,
+                0,
+            )
+            .unwrap();
+        store
+            .create_thread_full(
+                "th-ext-b",
+                "proj",
+                None,
+                "B",
+                "codex_cli",
+                Some("b"),
+                None,
+                0,
+            )
+            .unwrap();
+        store.create_thread("th-native", "proj", "Native").unwrap();
+        store
+            .append_message(&ChatMessageRecord {
+                message_id: "m-a".to_string(),
+                thread_id: "th-ext-a".to_string(),
+                seq: 0,
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                model_slug: None,
+                model_name: None,
+                effort: None,
+                selection_reason: None,
+                saved_tokens_pct: None,
+                code_diff: None,
+                handoff: None,
+                needs_approval: false,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        let removed = store.delete_threads_by_sources(&["claude_code"]).unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.get_thread("th-ext-a").unwrap().is_none());
+        assert!(store.list_messages("th-ext-a").unwrap().is_empty());
+        assert!(store.get_thread("th-ext-b").unwrap().is_some());
+        assert!(store.get_thread("th-native").unwrap().is_some());
+    }
 
     #[test]
     fn persists_session_transitions_threads_and_connected_models() {

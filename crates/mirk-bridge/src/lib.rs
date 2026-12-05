@@ -3,6 +3,7 @@ pub mod path_norm;
 pub mod providers;
 pub mod session_importer;
 pub mod tunnel;
+pub mod usage;
 
 pub use executor::{
     discover_installed_clis, execute_bridge_job, resolve_engine_invocation, JobExecutionSummary,
@@ -23,3 +24,7 @@ pub use session_importer::{
     ImportedAgentSession, ImportedTurn,
 };
 pub use tunnel::{run_bridge_connection_once, run_persistent_tunnel, BridgeConfig};
+pub use usage::{
+    compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
+    ProviderUsage, UsageWindow,
+};
