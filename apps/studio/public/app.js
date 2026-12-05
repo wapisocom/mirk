@@ -1,10 +1,16 @@
 const state = {
   theme: localStorage.getItem("mirk-ide-theme") || "dark",
+  leftCollapsed: localStorage.getItem("mirk-rail-collapsed") === "1",
+  stageExpanded: localStorage.getItem("mirk-stage-expanded") !== "0",
   threads: [],
+  activeThread: null,
   activeThreadId: null,
   activeFolder: "mirk-core",
   collapsedFolders: new Set(),
-  customFolders: JSON.parse(localStorage.getItem("mirk-folders") || '["mirk-core","devsly-platform","mobile-bridge"]'),
+  customFolders: JSON.parse(
+    localStorage.getItem("mirk-folders") ||
+      '["mirk-core","devsly-platform","mobile-bridge"]'
+  ),
   messages: [],
   tasks: [],
   pendingQueue: [],
@@ -21,45 +27,117 @@ const state = {
   ws: null,
   searchQuery: "",
   isSending: false,
+  stageTimers: [],
 };
 
-/* ---------- Authentic Clean Company Vector Marks ---------- */
+/* ---------- Clean Vector Marks for Companies & External Coding Agents ---------- */
 function providerBrand(creatorOrName = "") {
   const s = creatorOrName.toLowerCase();
+  if (s.includes("antigravity")) {
+    return {
+      company: "Antigravity",
+      shortTag: "AG",
+      svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 12 12 22 3 12 12 2"/><circle cx="12" cy="12" r="2.5" fill="#60A5FA" stroke="none"/></svg>`,
+    };
+  }
   if (s.includes("anthropic") || s.includes("claude")) {
     return {
       company: "Claude",
+      shortTag: "Claude",
       svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 2.5L13.9 9.2L20.2 6.2L15.6 11.4L21.5 14.5L14.7 14.9L16.3 21.5L12 16.3L7.7 21.5L9.3 14.9L2.5 14.5L8.4 11.4L3.8 6.2L10.1 9.2L12 2.5Z" fill="#D97757"/></svg>`,
     };
   }
   if (s.includes("openai") || s.includes("gpt") || s.includes("codex")) {
     return {
       company: "ChatGPT",
+      shortTag: "Codex",
       svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10A37F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 3a5 5 0 0 1 4.33 2.5l3 5.2a5 5 0 0 1 0 5l-3 5.2a5 5 0 0 1-8.66 0l-3-5.2a5 5 0 0 1 0-5l3-5.2A5 5 0 0 1 12 3Z"/></svg>`,
     };
   }
   if (s.includes("gemini") || s.includes("google")) {
     return {
       company: "Gemini",
+      shortTag: "Gemini",
       svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 2C12.4 7.3 16.7 11.6 22 12C16.7 12.4 12.4 16.7 12 22C11.6 16.7 7.3 12.4 2 12C7.3 11.6 11.6 7.3 12 2Z" fill="#4E86F5"/></svg>`,
     };
   }
   if (s.includes("deepseek")) {
     return {
       company: "DeepSeek",
+      shortTag: "DS",
       svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38BDF8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15c4 0 6-6 11-6 3.5 0 6 2.5 7 6-2 3-5.5 4.5-9.5 4.5C6.5 19.5 3 15 3 15Z"/><circle cx="15.5" cy="12.5" r="1" fill="#38BDF8"/></svg>`,
     };
   }
   return {
     company: "Ollama",
+    shortTag: "Local",
     svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>`,
   };
+}
+
+function sourceAgentMeta(source = "mirk") {
+  switch (source) {
+    case "claude_code":
+      return {
+        label: "Claude Code",
+        badge: "Claude",
+        brand: providerBrand("claude"),
+      };
+    case "antigravity":
+      return {
+        label: "Antigravity",
+        badge: "AG",
+        brand: providerBrand("antigravity"),
+      };
+    case "codex_cli":
+      return {
+        label: "Codex CLI",
+        badge: "Codex",
+        brand: providerBrand("codex"),
+      };
+    case "gemini_cli":
+      return {
+        label: "Gemini CLI",
+        badge: "Gemini",
+        brand: providerBrand("gemini"),
+      };
+    case "cursor_ide":
+      return {
+        label: "Cursor",
+        badge: "Cursor",
+        brand: providerBrand("openai"),
+      };
+    default:
+      return {
+        label: "Mirk",
+        badge: "Mirk",
+        brand: {
+          company: "Mirk",
+          svg: `<svg width="14" height="14" viewBox="0 0 48 48" fill="none"><path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/><path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/><path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/></svg>`,
+        },
+      };
+  }
 }
 
 function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.setAttribute("data-theme", theme);
   localStorage.setItem("mirk-ide-theme", theme);
+}
+
+function applyLeftRailState(collapsed) {
+  state.leftCollapsed = collapsed;
+  localStorage.setItem("mirk-rail-collapsed", collapsed ? "1" : "0");
+  document.getElementById("ide-root")?.classList.toggle("left-collapsed", collapsed);
+  renderMiniRail();
+}
+
+function applyStageExpanded(expanded) {
+  state.stageExpanded = expanded;
+  localStorage.setItem("mirk-stage-expanded", expanded ? "1" : "0");
+  document.getElementById("live-agent-stage")?.classList.toggle("is-expanded", expanded);
+  const chev = document.getElementById("toggle-stage-chevron");
+  if (chev) chev.textContent = expanded ? "▾" : "▸";
 }
 
 function runBootCurtain() {
@@ -70,7 +148,7 @@ function runBootCurtain() {
   }, 820);
 }
 
-/* ---------- Connections & Hidden BenchLM Brain ---------- */
+/* ---------- Connections, Handoff Menu & Hidden BenchLM Brain ---------- */
 async function loadConnections() {
   const res = await fetch("/api/v1/connections");
   if (!res.ok) return;
@@ -81,7 +159,9 @@ async function loadConnections() {
     state.connections[c.slug] = c.enabled;
   });
   renderConnectedDock();
+  renderMiniRail();
   renderModelPopover();
+  renderHandoffPopover();
   renderConnectionsModal();
 }
 
@@ -105,6 +185,49 @@ function renderConnectedDock() {
     }
   });
   stack.innerHTML = icons.join("");
+}
+
+function renderMiniRail() {
+  const folderStack = document.getElementById("rail-folders-stack");
+  if (folderStack) {
+    folderStack.innerHTML = state.customFolders
+      .map((f) => {
+        const isActive = f === state.activeFolder;
+        return `
+          <button type="button" class="rail-folder-btn ${
+            isActive ? "is-active" : ""
+          }" data-rail-folder="${escapeHtml(f)}" title="${escapeHtml(f)}">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>`;
+      })
+      .join("");
+  }
+
+  const provStack = document.getElementById("rail-providers-stack");
+  if (provStack) {
+    const enabledModels = state.catalog.filter((m) => state.connections[m.slug]);
+    const seen = new Set();
+    const badges = [];
+    enabledModels.forEach((m) => {
+      const b = providerBrand(`${m.creator} ${m.name}`);
+      if (!seen.has(b.company)) {
+        seen.add(b.company);
+        badges.push(
+          `<button type="button" class="provider-mini-badge" data-rail-open-companies="1" title="${b.company} Bağlı" style="cursor:pointer;">${b.svg}</button>`
+        );
+      }
+    });
+    provStack.innerHTML = badges.slice(0, 4).join("");
+  }
+
+  const activeIcon = document.getElementById("rail-active-agent-icon");
+  if (activeIcon) {
+    const modelName =
+      state.livePreviewRouting?.selected_model_name ||
+      state.messages[state.messages.length - 1]?.model_name ||
+      "Claude";
+    activeIcon.innerHTML = providerBrand(modelName).svg;
+  }
 }
 
 function renderModelPopover() {
@@ -143,6 +266,44 @@ function renderModelPopover() {
       state.modelOverride = btn.getAttribute("data-model-pick");
       pop.classList.remove("is-open");
       updateLivePreview();
+    });
+  });
+}
+
+function renderHandoffPopover() {
+  const pop = document.getElementById("handoff-popover");
+  if (!pop) return;
+  const enabledModels = state.catalog.filter((m) => state.connections[m.slug]);
+
+  let html = `
+    <div style="padding:5px 10px;font-size:11px;color:var(--text-muted);font-weight:600;">
+      STATECAPSULE İLE BAŞKA AJANA DEVRET
+    </div>
+    <button type="button" class="popover-item" data-handoff-target="auto">
+      <span style="display:inline-flex;align-items:center;gap:7px;">
+        <span>✦</span>
+        <strong>Auto (En Uygun Alternatif)</strong>
+      </span>
+      <span style="font-size:11px;color:var(--text-muted);">%~94 tasarruf</span>
+    </button>`;
+
+  enabledModels.forEach((m) => {
+    const b = providerBrand(`${m.creator} ${m.name}`);
+    html += `
+      <button type="button" class="popover-item" data-handoff-target="${escapeHtml(m.slug)}">
+        <span style="display:inline-flex;align-items:center;gap:7px;">
+          ${b.svg}
+          <span>${escapeHtml(b.company)} · ${escapeHtml(m.name.replace(" (Ollama Local)", ""))}</span>
+        </span>
+      </button>`;
+  });
+
+  pop.innerHTML = html;
+  pop.querySelectorAll("[data-handoff-target]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const target = btn.getAttribute("data-handoff-target");
+      pop.classList.remove("is-open");
+      await executeHandoff(target);
     });
   });
 }
@@ -186,7 +347,9 @@ function renderConnectionsModal() {
           body: JSON.stringify({ slug, enabled: nextVal }),
         });
         renderConnectedDock();
+        renderMiniRail();
         renderModelPopover();
+        renderHandoffPopover();
         renderConnectionsModal();
         updateLivePreview();
       });
@@ -214,7 +377,181 @@ function renderConnectionsModal() {
   }
 }
 
-/* ---------- Project Folders & Chat Threads ---------- */
+/* ---------- Apple Minimal Live Agent Stage Choreography ---------- */
+function clearStageTimers() {
+  state.stageTimers.forEach((id) => clearTimeout(id));
+  state.stageTimers = [];
+}
+
+function syncIdleStage() {
+  clearStageTimers();
+  const stage = document.getElementById("live-agent-stage");
+  if (!stage) return;
+  stage.classList.remove("is-running");
+  document.getElementById("rail-agent-pulse")?.classList.remove("is-busy");
+
+  const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
+  const lastAiMsg = [...state.messages].reverse().find((m) => m.role === "assistant");
+  const targetModel =
+    lastAiMsg?.model_name ||
+    state.livePreviewRouting?.selected_model_name ||
+    "Claude Fable 5.2";
+  const targetEffort =
+    lastAiMsg?.effort ||
+    (state.livePreviewRouting?.selected_effort
+      ? state.livePreviewRouting.selected_effort.charAt(0).toUpperCase() +
+        state.livePreviewRouting.selected_effort.slice(1)
+      : "High");
+  const targetBrand = providerBrand(targetModel);
+
+  const subCount = state.activeThread?.subagent_count || 0;
+  const hasHandoff = Boolean(state.activeThread?.handoff_from);
+  stage.classList.toggle("has-subagent", subCount > 0 || hasHandoff);
+
+  const srcIcon = document.getElementById("stage-source-icon");
+  const srcTitle = document.getElementById("stage-source-title");
+  const srcSub = document.getElementById("stage-source-sub");
+  if (srcIcon) srcIcon.innerHTML = srcMeta.brand.svg;
+  if (srcTitle) srcTitle.textContent = srcMeta.label;
+  if (srcSub) {
+    srcSub.textContent =
+      state.activeThread?.source_agent && state.activeThread.source_agent !== "mirk"
+        ? "Yerel JSONL Bağlı"
+        : "AST & Bağlam";
+  }
+
+  const coreSub = document.getElementById("stage-core-sub");
+  if (coreSub) {
+    const pct = lastAiMsg?.saved_tokens_pct ? lastAiMsg.saved_tokens_pct.toFixed(0) : "95";
+    coreSub.textContent = `%${pct} Sıkıştırma`;
+  }
+
+  const tgtIcon = document.getElementById("stage-target-icon");
+  const tgtTitle = document.getElementById("stage-target-title");
+  const tgtSub = document.getElementById("stage-target-sub");
+  if (tgtIcon) tgtIcon.innerHTML = targetBrand.svg;
+  if (tgtTitle) tgtTitle.textContent = targetBrand.company;
+  if (tgtSub) tgtSub.textContent = `Doğrulandı · ${targetEffort}`;
+
+  const subText = document.getElementById("stage-subagent-text");
+  if (subText) {
+    if (hasHandoff) {
+      subText.textContent = `${state.activeThread.handoff_from} → Devralındı`;
+    } else if (subCount > 0) {
+      subText.textContent = `${subCount} Alt-Ajan Senkron`;
+    } else {
+      subText.textContent = "Alt-Ajan · Hazır";
+    }
+  }
+
+  ["stage-node-source", "stage-node-core", "stage-node-target"].forEach((id) => {
+    const el = document.getElementById(id);
+    el?.classList.remove("is-working");
+    el?.classList.toggle("is-verified", state.messages.length > 0);
+  });
+  ["beam-in", "beam-out", "beam-sub"].forEach((id) => {
+    document.getElementById(id)?.classList.remove("is-active-beam");
+  });
+
+  const caption = document.getElementById("stage-phase-caption");
+  if (caption) {
+    if (hasHandoff) {
+      caption.textContent = `${state.activeThread.handoff_from} oturumu StateCapsule ile ${targetBrand.company} üzerine devredildi`;
+    } else if (state.activeThread?.source_agent && state.activeThread.source_agent !== "mirk") {
+      caption.textContent = `${srcMeta.label} yerel sohbet geçmişi bağlandı · Tek tıkla başka ajana devredilebilir`;
+    } else {
+      caption.textContent = `Aktif orkestrasyon hazır · ${targetBrand.company} (${targetEffort})`;
+    }
+  }
+}
+
+function runStageChoreography({
+  sourceLabel,
+  sourceSvg,
+  targetModelName,
+  targetEffort = "High",
+  subagentText = null,
+}) {
+  clearStageTimers();
+  const stage = document.getElementById("live-agent-stage");
+  if (!stage) return;
+
+  const targetBrand = providerBrand(targetModelName);
+  const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
+  const caption = document.getElementById("stage-phase-caption");
+  const nodeSrc = document.getElementById("stage-node-source");
+  const nodeCore = document.getElementById("stage-node-core");
+  const nodeTgt = document.getElementById("stage-node-target");
+  const beamIn = document.getElementById("beam-in");
+  const beamOut = document.getElementById("beam-out");
+  const beamSub = document.getElementById("beam-sub");
+
+  stage.classList.add("is-running");
+  stage.classList.toggle("has-subagent", Boolean(subagentText));
+  document.getElementById("rail-agent-pulse")?.classList.add("is-busy");
+
+  document.getElementById("stage-source-icon").innerHTML = sourceSvg || srcMeta.brand.svg;
+  document.getElementById("stage-source-title").textContent = sourceLabel || srcMeta.label;
+  document.getElementById("stage-target-icon").innerHTML = targetBrand.svg;
+  document.getElementById("stage-target-title").textContent = targetBrand.company;
+  if (subagentText) {
+    document.getElementById("stage-subagent-text").textContent = subagentText;
+  }
+
+  [nodeSrc, nodeCore, nodeTgt].forEach((n) => {
+    n?.classList.remove("is-verified", "is-working");
+  });
+
+  // Phase 1 (0ms): Reading local context / JSONL transcript
+  nodeSrc?.classList.add("is-working");
+  beamIn?.classList.add("is-active-beam");
+  document.getElementById("stage-source-sub").textContent = "Okuyor...";
+  document.getElementById("stage-core-sub").textContent = "AST Analizi";
+  document.getElementById("stage-target-sub").textContent = "Bekliyor";
+  if (caption) caption.textContent = `${sourceLabel || srcMeta.label} bağlamı ve dosya ağacı okunuyor...`;
+
+  // Phase 2 (380ms): StateCapsule compression + Sub-Agent / MCP branch
+  state.stageTimers.push(
+    setTimeout(() => {
+      nodeSrc?.classList.remove("is-working");
+      nodeSrc?.classList.add("is-verified");
+      nodeCore?.classList.add("is-working");
+      beamOut?.classList.add("is-active-beam");
+      if (subagentText) beamSub?.classList.add("is-active-beam");
+      document.getElementById("stage-source-sub").textContent = "Aktarıldı";
+      document.getElementById("stage-core-sub").textContent = "Sıkıştırıyor";
+      if (caption) {
+        caption.textContent = subagentText
+          ? `StateCapsule derlendi · ${subagentText} paralel çalışıyor...`
+          : `StateCapsule ile bağlam sıkıştırılıyor ve ${targetBrand.company}'a iletiliyor...`;
+      }
+    }, 380)
+  );
+
+  // Phase 3 (820ms): Primary target agent writing & verifying
+  state.stageTimers.push(
+    setTimeout(() => {
+      nodeCore?.classList.remove("is-working");
+      nodeCore?.classList.add("is-verified");
+      beamIn?.classList.remove("is-active-beam");
+      nodeTgt?.classList.add("is-working");
+      document.getElementById("stage-core-sub").textContent = "%95 Sıkıştırma";
+      document.getElementById("stage-target-sub").textContent = `Yazıyor · ${targetEffort}`;
+      if (caption) {
+        caption.textContent = `${targetBrand.company} (${targetEffort}) kodluyor ve Hakem (>=95) kapısında doğrulanıyor...`;
+      }
+    }, 820)
+  );
+
+  // Phase 4 (1380ms): Lock verified state cleanly
+  state.stageTimers.push(
+    setTimeout(() => {
+      syncIdleStage();
+    }, 1380)
+  );
+}
+
+/* ---------- Project Folders & Unified Agent Chat Threads ---------- */
 async function loadThreads(selectFirst = false) {
   const res = await fetch("/api/v1/threads");
   if (!res.ok) return;
@@ -229,6 +566,7 @@ async function loadThreads(selectFirst = false) {
   localStorage.setItem("mirk-folders", JSON.stringify(state.customFolders));
 
   renderFolderTree();
+  renderMiniRail();
   if (selectFirst && !state.activeThreadId && state.threads.length > 0) {
     await openThread(state.threads[0].thread_id);
   }
@@ -241,34 +579,45 @@ function renderFolderTree() {
 
   const html = state.customFolders
     .map((folder) => {
-      const folderThreads = state.threads.filter(
-        (t) =>
-          t.folder === folder &&
-          (!q ||
-            t.title.toLowerCase().includes(q) ||
-            folder.toLowerCase().includes(q))
-      );
+      const folderThreads = state.threads.filter((t) => {
+        if (t.folder !== folder) return false;
+        if (!q) return true;
+        const srcName = sourceAgentMeta(t.source_agent).label.toLowerCase();
+        return (
+          t.title.toLowerCase().includes(q) ||
+          folder.toLowerCase().includes(q) ||
+          srcName.includes(q)
+        );
+      });
       if (q && folderThreads.length === 0 && !folder.toLowerCase().includes(q)) {
         return "";
       }
       const isCollapsed = state.collapsedFolders.has(folder);
 
       const threadsMarkup = folderThreads
-        .map(
-          (t) => `
+        .map((t) => {
+          const src = sourceAgentMeta(t.source_agent);
+          const tagHtml =
+            t.source_agent && t.source_agent !== "mirk"
+              ? `<span class="thread-source-tag" title="${escapeHtml(src.label)} oturumu">${escapeHtml(
+                  src.badge
+                )}</span>`
+              : "";
+          return `
           <div class="thread-row ${
             t.thread_id === state.activeThreadId ? "is-active" : ""
           }" data-thread-id="${escapeHtml(t.thread_id)}">
             <button type="button" class="thread-select-btn" data-open-thread="${escapeHtml(
               t.thread_id
             )}">
+              ${tagHtml}
               <span class="thread-title-text">${escapeHtml(t.title)}</span>
             </button>
             <button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(
               t.thread_id
             )}" aria-label="Sohbeti Sil" title="Sohbeti Sil">✕</button>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
 
       return `
@@ -296,8 +645,9 @@ function renderFolderTree() {
   container.innerHTML = html;
 }
 
-function applyThreadPayload(data) {
+function applyThreadPayload(data, animateStage = false) {
   if (!data || !data.thread) return;
+  state.activeThread = data.thread;
   state.activeThreadId = data.thread.thread_id;
   state.activeFolder = data.thread.folder;
   state.activeSessionId = data.thread.session_id;
@@ -306,18 +656,50 @@ function applyThreadPayload(data) {
   state.sessionState = data.session?.state || "IDLE";
   state.pendingQueue = data.session?.pending_queue || [];
 
+  const srcMeta = sourceAgentMeta(data.thread.source_agent);
   const crumbFolder = document.getElementById("crumb-folder-text");
   const crumbThread = document.getElementById("crumb-thread-text");
+  const crumbOrigin = document.getElementById("crumb-origin-badge");
   const drawerLabel = document.getElementById("drawer-folder-label");
+  const cliPill = document.getElementById("cli-resume-pill");
+
   if (crumbFolder) crumbFolder.textContent = data.thread.folder;
   if (crumbThread) crumbThread.textContent = data.thread.title;
+  if (crumbOrigin) {
+    crumbOrigin.textContent = data.thread.handoff_from
+      ? `${data.thread.handoff_from} → Devralındı`
+      : srcMeta.label;
+  }
   if (drawerLabel) drawerLabel.textContent = `${data.thread.folder} Görevleri`;
+
+  if (cliPill) {
+    if (data.thread.resume_cmd) {
+      cliPill.style.display = "inline-block";
+      cliPill.textContent = data.thread.resume_cmd;
+      cliPill.setAttribute("data-copy-cmd", data.thread.resume_cmd);
+    } else {
+      cliPill.style.display = "none";
+    }
+  }
 
   subscribeWebSocketSession(state.activeSessionId);
   updateSessionPill(state.sessionState);
   renderFolderTree();
+  renderMiniRail();
   renderMessages();
   renderTasksDrawer();
+
+  if (animateStage && data.stage_agent) {
+    runStageChoreography({
+      sourceLabel: data.stage_agent.from_source || srcMeta.label,
+      sourceSvg: srcMeta.brand.svg,
+      targetModelName: data.stage_agent.model_name,
+      targetEffort: data.stage_agent.effort,
+      subagentText: data.stage_agent.subagent_label,
+    });
+  } else {
+    syncIdleStage();
+  }
 }
 
 async function createNewThread(folder) {
@@ -341,8 +723,50 @@ async function openThread(threadId) {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
     if (!res.ok) return;
     const data = await res.json();
-    applyThreadPayload(data);
+    applyThreadPayload(data, false);
   } catch (_) {}
+}
+
+async function executeHandoff(targetModelSlug = "auto") {
+  if (!state.activeThreadId || state.isSending) return;
+  state.isSending = true;
+  updateSessionPill("EXECUTING");
+
+  const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
+  runStageChoreography({
+    sourceLabel: srcMeta.label,
+    sourceSvg: srcMeta.brand.svg,
+    targetModelName: targetModelSlug === "auto" ? "Gemini 4 Neon" : targetModelSlug,
+    targetEffort: "High",
+    subagentText: `${srcMeta.label} → StateCapsule`,
+  });
+
+  try {
+    const composerVal = document.getElementById("composer-input")?.value.trim() || null;
+    const res = await fetch(
+      `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/handoff`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_model_slug: targetModelSlug,
+          continuation_prompt: composerVal,
+        }),
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (composerVal) document.getElementById("composer-input").value = "";
+      applyThreadPayload(data, true);
+      await loadThreads(false);
+    } else {
+      await openThread(state.activeThreadId);
+    }
+  } catch (_) {
+    updateSessionPill("IDLE");
+  } finally {
+    state.isSending = false;
+  }
 }
 
 /* ---------- Center Chat Rendering ---------- */
@@ -351,16 +775,17 @@ function renderMessages() {
   if (!col) return;
 
   if (state.messages.length === 0) {
+    const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
     col.innerHTML = `
       <div class="empty-welcome">
-        <svg width="42" height="42" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+        <svg width="40" height="40" viewBox="0 0 48 48" fill="none" aria-hidden="true">
           <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
           <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
           <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
         </svg>
-        <h2 class="welcome-title">${escapeHtml(state.activeFolder)} içinde ne inşa ediyoruz?</h2>
+        <h2 class="welcome-title">${escapeHtml(state.activeFolder)} · ${escapeHtml(srcMeta.label)} Oturumu</h2>
         <p class="welcome-sub">
-          Bağlı şirketleriniz arasından en uygun model ve efor otomatik seçilir; görev adımları sağ çekmecede canlı takip edilir.
+          Bağlı şirketleriniz arasından en uygun model ve efor otomatik seçilir; Claude Code ve Antigravity oturumları tek tıkla devredilebilir.
         </p>
         <div class="starter-grid">
           <button type="button" class="starter-card" data-starter="Oturum durum makinesini ve FIFO kilit yapısını refactor et, testleri doğrula">
@@ -404,6 +829,34 @@ function renderMessages() {
 
       const brand = providerBrand(m.model_name || m.model_slug || "");
       const formattedText = formatMarkdownLite(m.content);
+
+      const handoffHtml = m.handoff
+        ? `
+          <div class="handoff-capsule-card">
+            <div class="handoff-route-row">
+              <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;">
+                <span>⇄ Cross-Agent StateCapsule Devri:</span>
+                <span class="subtle-meta-pill">${escapeHtml(m.handoff.from_source)}</span>
+                <span>→</span>
+                <span class="subtle-meta-pill">${escapeHtml(m.handoff.to_model_name)} (${escapeHtml(
+                  m.handoff.to_effort
+                )})</span>
+              </span>
+              <span class="subtle-meta-pill" style="color:var(--status-ok);">
+                ${m.handoff.raw_tokens} → ${m.handoff.capsule_tokens} token (%${m.handoff.saved_tokens_pct.toFixed(
+                  0
+                )} tasarruf)
+              </span>
+            </div>
+            ${
+              m.handoff.touched_files?.length
+                ? `<div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);">Aktarılan dosyalar: ${escapeHtml(
+                    m.handoff.touched_files.join(", ")
+                  )}</div>`
+                : ""
+            }
+          </div>`
+        : "";
 
       const diffHtml = m.code_diff
         ? `
@@ -459,6 +912,7 @@ function renderMessages() {
                 : ""
             }
           </div>
+          ${handoffHtml}
           <div class="ai-prose">${formattedText}</div>
           ${diffHtml}
           ${approvalHtml}
@@ -534,6 +988,7 @@ async function updateLivePreview() {
 
     renderComposerPills();
     renderBackgroundSkillSuggestions();
+    renderMiniRail();
   } catch (_) {}
 }
 
@@ -612,22 +1067,30 @@ async function sendPrompt() {
       await createNewThread(state.activeFolder);
     }
 
+    const pickedSkills =
+      state.attachedSkills.size > 0 ? Array.from(state.attachedSkills) : null;
+
     input.value = "";
     updateSessionPill("EXECUTING");
 
-    // Optimistic instant user bubble
-    state.messages = [
-      ...state.messages,
-      { role: "user", content: prompt },
-    ];
+    state.messages = [...state.messages, { role: "user", content: prompt }];
     renderMessages();
+
+    const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
+    runStageChoreography({
+      sourceLabel: srcMeta.label,
+      sourceSvg: srcMeta.brand.svg,
+      targetModelName:
+        state.livePreviewRouting?.selected_model_name || "Claude Fable 5.2",
+      targetEffort: state.livePreviewRouting?.selected_effort || "High",
+      subagentText: pickedSkills ? `devsly::${pickedSkills[0]}` : null,
+    });
 
     const payload = {
       prompt,
       model_override: state.modelOverride === "auto" ? null : state.modelOverride,
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
-      attached_skills:
-        state.attachedSkills.size > 0 ? Array.from(state.attachedSkills) : null,
+      attached_skills: pickedSkills,
     };
     state.attachedSkills.clear();
     state.recommendedSkills = [];
@@ -644,7 +1107,7 @@ async function sendPrompt() {
 
     if (res.ok) {
       const data = await res.json();
-      applyThreadPayload(data);
+      applyThreadPayload(data, true);
       await loadThreads(false);
     } else {
       await openThread(state.activeThreadId);
@@ -748,7 +1211,10 @@ async function loadWorkflowDrawer() {
         ? st.routing.selected_effort.charAt(0).toUpperCase() +
           st.routing.selected_effort.slice(1)
         : "High";
-      const cleanModelName = st.routing.selected_model_name.replace(" (Ollama Local)", " Local");
+      const cleanModelName = st.routing.selected_model_name.replace(
+        " (Ollama Local)",
+        " Local"
+      );
       return `
         <div class="wf-step-card">
           <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -829,7 +1295,10 @@ function updateSessionPill(st) {
 function formatMarkdownLite(str) {
   return escapeHtml(str)
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/`([^`]+)`/g, '<code style="font-family:var(--font-mono);font-size:12.5px;padding:1px 5px;border-radius:5px;background:var(--bg-elevated);">$1</code>')
+    .replace(
+      /`([^`]+)`/g,
+      '<code style="font-family:var(--font-mono);font-size:12.5px;padding:1px 5px;border-radius:5px;background:var(--bg-elevated);">$1</code>'
+    )
     .replace(/\n\n/g, "<br/><br/>");
 }
 
@@ -843,9 +1312,54 @@ function escapeHtml(str) {
 
 function bindEvents() {
   const ideRoot = document.getElementById("ide-root");
+  const modal = document.getElementById("brain-modal-backdrop");
 
+  const openModal = (tab) => {
+    modal.classList.add("is-open");
+    document.querySelectorAll("[data-mtab]").forEach((b) => {
+      b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
+    });
+    document.getElementById("modal-pane-companies").style.display =
+      tab === "companies" ? "flex" : "none";
+    document.getElementById("modal-pane-bench").style.display =
+      tab === "bench" ? "flex" : "none";
+  };
+
+  // Left Sidebar <-> 56px Mini-Rail toggles
   document.getElementById("toggle-left-btn").addEventListener("click", () => {
-    ideRoot.classList.toggle("left-collapsed");
+    applyLeftRailState(!state.leftCollapsed);
+  });
+  document.getElementById("sidebar-collapse-btn").addEventListener("click", () => {
+    applyLeftRailState(true);
+  });
+  document.getElementById("rail-expand-btn").addEventListener("click", () => {
+    applyLeftRailState(false);
+  });
+  document.getElementById("rail-new-chat-btn").addEventListener("click", () => {
+    createNewThread(state.activeFolder);
+  });
+  document.getElementById("rail-live-stage-btn").addEventListener("click", () => {
+    applyStageExpanded(true);
+    document.getElementById("replay-stage-btn")?.click();
+  });
+
+  document.getElementById("rail-folders-stack").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-rail-folder]");
+    if (!btn) return;
+    const folder = btn.getAttribute("data-rail-folder");
+    state.activeFolder = folder;
+    const firstInFolder = state.threads.find((t) => t.folder === folder);
+    if (firstInFolder) {
+      await openThread(firstInFolder.thread_id);
+    } else {
+      await createNewThread(folder);
+    }
+  });
+
+  document.getElementById("rail-providers-stack").addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-rail-open-companies]")) {
+      openModal("companies");
+    }
   });
 
   document.getElementById("toggle-right-btn").addEventListener("click", () => {
@@ -855,12 +1369,33 @@ function bindEvents() {
   window.addEventListener("keydown", (ev) => {
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "b") {
       ev.preventDefault();
-      ideRoot.classList.toggle("left-collapsed");
+      applyLeftRailState(!state.leftCollapsed);
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
       ideRoot.classList.toggle("right-collapsed");
     }
+  });
+
+  // Live Agent Stage controls
+  document.getElementById("toggle-stage-btn").addEventListener("click", () => {
+    applyStageExpanded(!state.stageExpanded);
+  });
+
+  document.getElementById("replay-stage-btn").addEventListener("click", () => {
+    if (!state.stageExpanded) applyStageExpanded(true);
+    const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
+    const lastModel =
+      state.messages[state.messages.length - 1]?.model_name ||
+      state.livePreviewRouting?.selected_model_name ||
+      "Claude Fable 5.2";
+    runStageChoreography({
+      sourceLabel: srcMeta.label,
+      sourceSvg: srcMeta.brand.svg,
+      targetModelName: lastModel,
+      targetEffort: "High",
+      subagentText: "Alt-Ajan · AST & Devsly",
+    });
   });
 
   document.getElementById("theme-switch-btn").addEventListener("click", () => {
@@ -880,6 +1415,46 @@ function bindEvents() {
       localStorage.setItem("mirk-folders", JSON.stringify(state.customFolders));
     }
     await createNewThread(clean);
+  });
+
+  // Sync External Local Agent Sessions (Claude Code, Antigravity, Codex)
+  document.getElementById("sync-external-btn").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.textContent = "Taranıyor...";
+    const res = await fetch("/api/v1/external-sessions/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      await loadThreads(false);
+      if (data.imported_count > 0 && data.threads?.length) {
+        const synced = data.threads.find((t) => t.thread_id === "th-ag-sync-live") || data.threads[0];
+        await openThread(synced.thread_id);
+      }
+      btn.textContent = `✓ ${data.imported_count} yeni`;
+      setTimeout(() => {
+        btn.textContent = "↻ Eşitle";
+      }, 1800);
+    } else {
+      btn.textContent = "↻ Eşitle";
+    }
+  });
+
+  // CLI Resume copy button
+  document.getElementById("cli-resume-pill").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const cmd = btn.getAttribute("data-copy-cmd");
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+    } catch (_) {}
+    const orig = btn.textContent;
+    btn.textContent = "Kopyalandı ✓";
+    setTimeout(() => {
+      btn.textContent = orig;
+    }, 1500);
   });
 
   document.getElementById("folder-tree-container").addEventListener("click", async (ev) => {
@@ -935,20 +1510,30 @@ function bindEvents() {
 
   document.getElementById("send-message-btn").addEventListener("click", sendPrompt);
 
-  // Popovers
+  // Popovers (Model, Effort, Cross-Agent Handoff)
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");
+  const handoffPop = document.getElementById("handoff-popover");
 
   document.getElementById("model-pill-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     effortPop.classList.remove("is-open");
+    handoffPop.classList.remove("is-open");
     modelPop.classList.toggle("is-open");
   });
 
   document.getElementById("effort-pill-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     modelPop.classList.remove("is-open");
+    handoffPop.classList.remove("is-open");
     effortPop.classList.toggle("is-open");
+  });
+
+  document.getElementById("handoff-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    modelPop.classList.remove("is-open");
+    effortPop.classList.remove("is-open");
+    handoffPop.classList.toggle("is-open");
   });
 
   effortPop.querySelectorAll("[data-effort]").forEach((btn) => {
@@ -962,6 +1547,7 @@ function bindEvents() {
   window.addEventListener("click", () => {
     modelPop.classList.remove("is-open");
     effortPop.classList.remove("is-open");
+    handoffPop.classList.remove("is-open");
   });
 
   // Right Drawer Tabs
@@ -1006,19 +1592,6 @@ function bindEvents() {
     await sendPrompt();
     document.getElementById("drawer-tab-tasks").click();
   });
-
-  // Modal: Connected Companies & Hidden BenchLM Brain
-  const modal = document.getElementById("brain-modal-backdrop");
-  const openModal = (tab) => {
-    modal.classList.add("is-open");
-    document.querySelectorAll("[data-mtab]").forEach((b) => {
-      b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
-    });
-    document.getElementById("modal-pane-companies").style.display =
-      tab === "companies" ? "flex" : "none";
-    document.getElementById("modal-pane-bench").style.display =
-      tab === "bench" ? "flex" : "none";
-  };
 
   document.getElementById("open-connections-btn").addEventListener("click", () => openModal("companies"));
   document.getElementById("brain-modal-btn").addEventListener("click", () => openModal("bench"));
@@ -1067,6 +1640,8 @@ function bindEvents() {
 }
 
 applyTheme(state.theme);
+applyLeftRailState(state.leftCollapsed);
+applyStageExpanded(state.stageExpanded);
 runBootCurtain();
 bindEvents();
 connectWebSocket();

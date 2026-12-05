@@ -12,18 +12,19 @@
 
 ---
 
-## 2. 3-Pane Distraction-Free IDE Topology
+## 2. 3-Pane Meta-Orchestrator IDE Topology (`272px <-> 56px Mini-Rail`)
 
-1. **Left Sidebar (`268px`, `⌘B` Collapsible):**
-   - **Project Folder Organization:** Grouping threads under project folders (`mirk-core`, `devsly-platform`, `mobile-bridge`, `+ Yeni Klasör`, `+ Yeni Sohbet`) with instant search.
-   - **Connected Companies Dock (`Bağlı Şirketler`):** Clean vector brand marks (**Claude**, **ChatGPT**, **Gemini**, **DeepSeek**, **Ollama**) displaying active model count and opening the company connection switch sheet.
-2. **Center Stage (Pure Chat + Inline Diff + Auto Composer):**
-   - Clean conversation stream with inline Xcode/Zed-style code diff cards (`+add` / `-del`), inline `WAITING_APPROVAL` commit gates, and company/effort/token-saving pills.
-   - **Quiet Background Devsly Skill Bar:** Appears smoothly above the composer only when typing a task that matches `devsly.io/mcp` tools (`+ devsly::http_headers`, `+ devsly::audit_page_design`, etc.).
-   - **Floating Auto Composer:** Displays `Auto · <Company>` and `Effort: Auto · <Low|Medium|High|Max>` (jointly computed strictly across user-connected models), STT voice input, and a subtle slider button opening the hidden **BenchLM Brain** modal.
+1. **Left Sidebar (`272px`, `⌘B` Collapsible into `56px` Apple Mini-Rail):**
+   - **Unified Project & External Agent History:** Automatically organizes native Mirk threads alongside local **Claude Code** (`~/.claude/projects/`), **Antigravity**, **Codex CLI**, and **Cursor** sessions under shared project folders (`mirk-core`, `devsly-platform`, `mobile-bridge`).
+   - **`56px` Mini-Rail Mode:** Collapses cleanly into an Apple icon rail keeping the geometric Mirk monolith, quick `+` chat trigger, project folder icons with active indicator bar, live orbital agent pulse ring, and vertical connected-company icons visible at all times.
+   - **Connected Companies Dock (`Bağlı Şirketler`):** Clean vector brand marks (**Claude**, **ChatGPT**, **Gemini**, **DeepSeek**, **Ollama**).
+2. **Center Stage (Apple Minimal "Live Agent Stage" + Cross-Agent Handoff + Auto Composer):**
+   - **Live Agent Stage (`#live-agent-stage`):** Minimal spatial SVG telemetry strip above the chat displaying orbital rings, live signal beams (`Okuyor` -> `StateCapsule Sıkıştırma` -> `Yazıyor` -> `Doğrulandı`), and dynamic **Sub-Agent / Devsly MCP** satellite branching.
+   - **Cross-Agent `StateCapsule` Handoff (`Başka Ajana Devret`):** Compresses interrupted or quota-exhausted **Claude Code** / **Antigravity** sessions into a deterministic `StateCapsule` and transfers execution seamlessly onto **Gemini**, **ChatGPT**, or **Local Ollama** alongside native `--resume` CLI commands.
+   - **Quiet Background Devsly Skill Bar & Auto `(Model*, Effort*)` Composer:** Suggests `devsly.io/mcp` tools while typing and selects `(Model*, Effort*)` strictly across connected companies.
 3. **Right Drawer (`324px`, `⌘J` Collapsible — `Görevler` | `Workflow`):**
-   - **Project Task Checklist:** Live completion bar (`4 / 4`), interactive circular checkmarks, assigned company logos, Effort tags, and `PENDING_QUEUE` FIFO lock tray.
-   - **Folder Workflow Runner:** 4-step topological pipeline (`İndeks & Sembol Haritası` -> `Kodlama & Refactor` -> `Devsly Tasarım & Güvenlik Denetimi` -> `Test & Hakem >=95 Doğrulaması`) with one-click execution.
+   - **Project Task Checklist:** Live completion bar, interactive circular checkmarks, assigned company logos, Effort tags, and `PENDING_QUEUE` FIFO lock tray.
+   - **Folder Workflow Runner:** 4-step topological pipeline with one-click execution.
 
 ---
 

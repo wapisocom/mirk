@@ -20,7 +20,8 @@ mirk/
 │   ├── mirk-adapters/      # Anthropic/Gemini/OpenAI/Ollama SDKs, Devsly MCP OAuth 2.1 + PKCE,
 │   │                       # Live BenchLM Sync & Phase 4 Closed-Loop Verification Orchestrator
 │   ├── mirk-store/         # ACID SQLite WAL + PostgreSQL schema migrations & FIFO queue store
-│   ├── mirk-bridge/        # Windows/macOS/Linux path normalizer, live CLI streamer & WSS tunnel
+│   ├── mirk-bridge/        # Cross-OS path normalizer, Claude/Antigravity/Codex JSONL importer,
+│   │                       # StateCapsule Cross-Agent Handoff, live CLI streamer & WSS tunnel
 │   ├── mirk-server/        # `mirkd` Hybrid Local/Hub Daemon (Embedded Studio UI + WS/REST Hub)
 │   └── mirk-cli/           # Unified single-binary `mirk` CLI
 └── docs/

@@ -66,3 +66,51 @@ CREATE TABLE IF NOT EXISTS arbiter_audits (
     report_json JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS connected_models (
+    slug VARCHAR(128) PRIMARY KEY,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    auth_source VARCHAR(64) NOT NULL DEFAULT 'sdk_or_cli',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS chat_threads (
+    thread_id VARCHAR(128) PRIMARY KEY,
+    folder VARCHAR(128) NOT NULL DEFAULT 'mirk-core',
+    title TEXT NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    source_agent VARCHAR(64) NOT NULL DEFAULT 'mirk',
+    external_session_id VARCHAR(190) NULL,
+    resume_cmd TEXT NULL,
+    subagent_count INTEGER NOT NULL DEFAULT 0,
+    handoff_from VARCHAR(64) NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id VARCHAR(128) PRIMARY KEY,
+    thread_id VARCHAR(128) NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+    seq BIGINT NOT NULL,
+    role VARCHAR(32) NOT NULL,
+    content TEXT NOT NULL,
+    model_slug VARCHAR(128) NULL,
+    model_name VARCHAR(128) NULL,
+    effort VARCHAR(32) NULL,
+    selection_reason TEXT NULL,
+    saved_tokens_pct DOUBLE PRECISION NULL,
+    code_diff_json JSONB NULL,
+    handoff_json JSONB NULL,
+    needs_approval BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS thread_tasks (
+    task_id VARCHAR(128) PRIMARY KEY,
+    thread_id VARCHAR(128) NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    model_name VARCHAR(128) NOT NULL,
+    effort VARCHAR(32) NOT NULL
+);

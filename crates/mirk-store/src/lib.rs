@@ -25,6 +25,11 @@ pub struct ChatThreadSummary {
     pub folder: String,
     pub title: String,
     pub session_id: String,
+    pub source_agent: String,
+    pub external_session_id: Option<String>,
+    pub resume_cmd: Option<String>,
+    pub subagent_count: usize,
+    pub handoff_from: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -35,6 +40,17 @@ pub struct CodeDiffSnippet {
     pub additions: usize,
     pub deletions: usize,
     pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffCardData {
+    pub from_source: String,
+    pub to_model_name: String,
+    pub to_effort: String,
+    pub raw_tokens: usize,
+    pub capsule_tokens: usize,
+    pub saved_tokens_pct: f64,
+    pub touched_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +66,7 @@ pub struct ChatMessageRecord {
     pub selection_reason: Option<String>,
     pub saved_tokens_pct: Option<f64>,
     pub code_diff: Option<CodeDiffSnippet>,
+    pub handoff: Option<HandoffCardData>,
     pub needs_approval: bool,
     pub created_at: String,
 }
@@ -202,7 +219,8 @@ impl MirkStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         let mut stmt = guard.prepare(
-            "SELECT thread_id, folder, title, session_id, created_at, updated_at
+            "SELECT thread_id, folder, title, session_id, source_agent, external_session_id,
+                    resume_cmd, subagent_count, handoff_from, created_at, updated_at
              FROM chat_threads
              ORDER BY updated_at DESC
              LIMIT 100",
@@ -213,8 +231,13 @@ impl MirkStore {
                 folder: row.get(1)?,
                 title: row.get(2)?,
                 session_id: row.get(3)?,
-                created_at: row.get(4)?,
-                updated_at: row.get(5)?,
+                source_agent: row.get(4)?,
+                external_session_id: row.get(5)?,
+                resume_cmd: row.get(6)?,
+                subagent_count: row.get::<_, i64>(7)?.max(0) as usize,
+                handoff_from: row.get(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
             })
         })?;
         let mut out = Vec::new();
@@ -230,6 +253,20 @@ impl MirkStore {
         folder: &str,
         title: &str,
     ) -> Result<ChatThreadSummary> {
+        self.create_thread_with_source(thread_id, folder, title, "mirk", None, None, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_with_source(
+        &self,
+        thread_id: &str,
+        folder: &str,
+        title: &str,
+        source_agent: &str,
+        external_session_id: Option<&str>,
+        resume_cmd: Option<&str>,
+        subagent_count: usize,
+    ) -> Result<ChatThreadSummary> {
         let session_id = format!("sess-{thread_id}");
         let _ = self.get_or_create_session(&session_id)?;
 
@@ -239,9 +276,22 @@ impl MirkStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         guard.execute(
-            "INSERT OR IGNORE INTO chat_threads (thread_id, folder, title, session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![thread_id, folder, title, session_id, now, now],
+            "INSERT OR IGNORE INTO chat_threads (
+                thread_id, folder, title, session_id, source_agent,
+                external_session_id, resume_cmd, subagent_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                thread_id,
+                folder,
+                title,
+                session_id,
+                source_agent,
+                external_session_id,
+                resume_cmd,
+                subagent_count as i64,
+                now,
+                now
+            ],
         )?;
 
         Ok(ChatThreadSummary {
@@ -249,9 +299,26 @@ impl MirkStore {
             folder: folder.to_string(),
             title: title.to_string(),
             session_id,
+            source_agent: source_agent.to_string(),
+            external_session_id: external_session_id.map(ToString::to_string),
+            resume_cmd: resume_cmd.map(ToString::to_string),
+            subagent_count,
+            handoff_from: None,
             created_at: now.clone(),
             updated_at: now,
         })
+    }
+
+    pub fn mark_thread_handoff(&self, thread_id: &str, from_agent: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "UPDATE chat_threads SET handoff_from = ?2, updated_at = ?3 WHERE thread_id = ?1",
+            params![thread_id, from_agent, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ChatThreadSummary>> {
@@ -261,7 +328,9 @@ impl MirkStore {
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         guard
             .query_row(
-                "SELECT thread_id, folder, title, session_id, created_at, updated_at FROM chat_threads WHERE thread_id = ?1",
+                "SELECT thread_id, folder, title, session_id, source_agent, external_session_id,
+                        resume_cmd, subagent_count, handoff_from, created_at, updated_at
+                 FROM chat_threads WHERE thread_id = ?1",
                 params![thread_id],
                 |row| {
                     Ok(ChatThreadSummary {
@@ -269,8 +338,13 @@ impl MirkStore {
                         folder: row.get(1)?,
                         title: row.get(2)?,
                         session_id: row.get(3)?,
-                        created_at: row.get(4)?,
-                        updated_at: row.get(5)?,
+                        source_agent: row.get(4)?,
+                        external_session_id: row.get(5)?,
+                        resume_cmd: row.get(6)?,
+                        subagent_count: row.get::<_, i64>(7)?.max(0) as usize,
+                        handoff_from: row.get(8)?,
+                        created_at: row.get(9)?,
+                        updated_at: row.get(10)?,
                     })
                 },
             )
@@ -316,11 +390,15 @@ impl MirkStore {
             .code_diff
             .as_ref()
             .and_then(|d| serde_json::to_string(d).ok());
+        let handoff_json = msg
+            .handoff
+            .as_ref()
+            .and_then(|h| serde_json::to_string(h).ok());
         guard.execute(
             "INSERT INTO chat_messages (
                 message_id, thread_id, seq, role, content, model_slug, model_name,
-                effort, selection_reason, saved_tokens_pct, code_diff_json, needs_approval, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json, needs_approval, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 msg.message_id,
                 msg.thread_id,
@@ -333,6 +411,7 @@ impl MirkStore {
                 msg.selection_reason,
                 msg.saved_tokens_pct,
                 diff_json,
+                handoff_json,
                 i32::from(msg.needs_approval),
                 msg.created_at,
             ],
@@ -351,7 +430,7 @@ impl MirkStore {
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         let mut stmt = guard.prepare(
             "SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
-                    effort, selection_reason, saved_tokens_pct, code_diff_json, needs_approval, created_at
+                    effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json, needs_approval, created_at
              FROM chat_messages
              WHERE thread_id = ?1
              ORDER BY seq ASC",
@@ -359,6 +438,8 @@ impl MirkStore {
         let rows = stmt.query_map(params![thread_id], |row| {
             let diff_str: Option<String> = row.get(10)?;
             let code_diff = diff_str.and_then(|s| serde_json::from_str(&s).ok());
+            let handoff_str: Option<String> = row.get(11)?;
+            let handoff = handoff_str.and_then(|s| serde_json::from_str(&s).ok());
             Ok(ChatMessageRecord {
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -371,8 +452,9 @@ impl MirkStore {
                 selection_reason: row.get(8)?,
                 saved_tokens_pct: row.get(9)?,
                 code_diff,
-                needs_approval: row.get::<_, i32>(11)? != 0,
-                created_at: row.get(12)?,
+                handoff,
+                needs_approval: row.get::<_, i32>(12)? != 0,
+                created_at: row.get(13)?,
             })
         })?;
         let mut out = Vec::new();
@@ -753,6 +835,7 @@ mod tests {
                 selection_reason: None,
                 saved_tokens_pct: None,
                 code_diff: None,
+                handoff: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })

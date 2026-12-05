@@ -329,9 +329,9 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .await
         .unwrap();
     let threads = threads_json["threads"].as_array().unwrap();
-    assert_eq!(threads.len(), 3);
+    assert!(threads.len() >= 4);
 
-    for tid in ["th-core-router", "th-devsly-mcp", "th-win-bridge"] {
+    for tid in ["th-core-router", "th-cc-webhook", "th-devsly-mcp", "th-win-bridge"] {
         let detail: serde_json::Value = http
             .get(format!("{base}/api/v1/threads/{tid}"))
             .send()
@@ -464,5 +464,94 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .unwrap();
 
     let _ = studio_ws.close(None).await;
+    server_handle.abort();
+}
+
+/// Phase 6 Validation Test:
+/// Verifies scanning local Claude Code / Antigravity JSONL transcripts into Mirk project folders
+/// and executing a Cross-Agent `StateCapsule` Handoff (`Claude Code` -> non-Claude connected company).
+#[tokio::test]
+async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
+    let temp_dir = std::env::temp_dir().join(format!("mirk-phase6-{}", uuid::Uuid::new_v4()));
+    let cc_proj = temp_dir.join("-Users-dev-billing-service");
+    std::fs::create_dir_all(&cc_proj).unwrap();
+    std::fs::write(
+        cc_proj.join("cc-bill-77.jsonl"),
+        concat!(
+            r#"{"type":"user","sessionId":"cc-bill-77","cwd":"/Users/dev/billing-service","message":{"role":"user","content":"Stripe fatura mutabakat kuyruğunu ekle"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"cc-bill-77","message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"Kuyruk şeması yazıldı, test adımı kaldı."}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let store = MirkStore::open_in_memory().unwrap();
+    let app_state = AppState::new(DaemonMode::Local, store);
+    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
+        .await
+        .unwrap();
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Scan temporary Claude Code JSONL directory -> imports `billing-service` thread
+    let scan_resp: serde_json::Value = http
+        .post(format!("{base}/api/v1/external-sessions/scan"))
+        .json(&serde_json::json!({
+            "path": temp_dir.to_str().unwrap(),
+            "source": "claude_code"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scan_resp["imported_count"], 1);
+    let imported = scan_resp["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["folder"] == "billing-service")
+        .expect("Expected billing-service imported folder");
+    assert_eq!(imported["source_agent"], "claude_code");
+    assert_eq!(imported["resume_cmd"], "claude --resume cc-bill-77");
+
+    // 2. Execute Cross-Agent Handoff on `th-cc-webhook` (Claude Code -> alternate connected provider)
+    let handoff_resp: serde_json::Value = http
+        .post(format!("{base}/api/v1/threads/th-cc-webhook/handoff"))
+        .json(&serde_json::json!({
+            "target_model_slug": "auto"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(handoff_resp["status"], "handed_off");
+    assert_eq!(handoff_resp["thread"]["handoff_from"], "Claude Code");
+
+    let target_model = handoff_resp["capsule"]["to_model_name"]
+        .as_str()
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        !target_model.contains("claude"),
+        "Auto handoff from Claude Code should pick an alternate connected company, got: {target_model}"
+    );
+    assert!(
+        handoff_resp["capsule"]["saved_tokens_pct"]
+            .as_f64()
+            .unwrap()
+            > 15.0
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
     server_handle.abort();
 }

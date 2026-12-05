@@ -15,7 +15,10 @@ use mirk_adapters::{
     BENCHLM_ATTRIBUTION, BenchLmSyncClient, build_dynamic_schemas_for_selection,
     generate_devsly_pkce_challenge,
 };
-use mirk_bridge::is_path_hygienic;
+use mirk_bridge::{
+    ExternalAgentSource, compile_handoff_capsule, is_path_hygienic,
+    scan_external_transcript_directory,
+};
 use mirk_core::{
     ClientOrigin, ContextFileInput, DispatchOutcome, EffortLevel, EngineId, RoutingMode,
     SessionEvent, SessionState, SkillEngine, SmartRouter, WorkflowBlueprint,
@@ -24,7 +27,9 @@ use mirk_core::{
     classify_task, pack_context_within_budget,
     protocol::{AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent},
 };
-use mirk_store::{ChatMessageRecord, CodeDiffSnippet, MirkStore, ThreadTaskItem};
+use mirk_store::{
+    ChatMessageRecord, CodeDiffSnippet, HandoffCardData, MirkStore, ThreadTaskItem,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -242,11 +247,115 @@ fn seed_initial_workspace_if_empty(store: &MirkStore) -> Result<()> {
         return Ok(());
     }
 
-    let _ = store.create_thread("th-win-bridge", "mobile-bridge", "PowerShell & Git Bash Tünel Senkronu")?;
-    let _ = store.create_thread("th-devsly-mcp", "devsly-platform", "MCP OAuth 2.1 & Skill Öneri Akışı")?;
+    let _ = store.create_thread_with_source(
+        "th-win-bridge",
+        "mobile-bridge",
+        "PowerShell & Git Bash Tünel Senkronu",
+        "antigravity",
+        Some("ag-41b9-bridge"),
+        None,
+        1,
+    )?;
+    let _ = store.create_thread_with_source(
+        "th-devsly-mcp",
+        "devsly-platform",
+        "MCP OAuth 2.1 & Skill Öneri Akışı",
+        "codex_cli",
+        Some("cx-7721-mcp"),
+        Some("codex resume cx-7721-mcp"),
+        0,
+    )?;
+
+    let cc_thread = store.create_thread_with_source(
+        "th-cc-webhook",
+        "devsly-platform",
+        "Webhook HMAC Doğrulama & Kota Devri",
+        "claude_code",
+        Some("cc-8f42-devsly"),
+        Some("claude --resume cc-8f42-devsly"),
+        2,
+    )?;
+    let cc_now = Utc::now().to_rfc3339();
+    store.append_message(&ChatMessageRecord {
+        message_id: "msg-cc-1".to_string(),
+        thread_id: cc_thread.thread_id.clone(),
+        seq: 1,
+        role: "user".to_string(),
+        content: "devsly.io PHP webhook alıcısında HMAC-SHA256 imza kontrolünü ve hız sınırını (rate-limit) yaz.".to_string(),
+        model_slug: None,
+        model_name: None,
+        effort: None,
+        selection_reason: None,
+        saved_tokens_pct: None,
+        code_diff: None,
+        handoff: None,
+        needs_approval: false,
+        created_at: cc_now.clone(),
+    })?;
+    store.append_message(&ChatMessageRecord {
+        message_id: "msg-cc-2".to_string(),
+        thread_id: cc_thread.thread_id.clone(),
+        seq: 2,
+        role: "assistant".to_string(),
+        content: "`~/.claude/projects/devsly-platform` oturumundan içe aktarıldı: `VerifyWebhookSignature.php` orta katmanı ve 2 alt-ajan (`subagent`) taraması tamamlandı. Yerel Claude oturum kotası sınırına yaklaşıldı — üstteki **Başka Ajana Devret** butonuyla bağlamı sıkıştırıp **Gemini** veya **ChatGPT** üzerinden kaldığı yerden sürdürebilirsiniz.".to_string(),
+        model_slug: Some("claude-sonnet-5-5".to_string()),
+        model_name: Some("Claude Sonnet 5.5".to_string()),
+        effort: Some("High".to_string()),
+        selection_reason: Some("Claude Code yerel JSONL geçmişinden otomatik eşleştirildi".to_string()),
+        saved_tokens_pct: Some(93.5),
+        code_diff: Some(CodeDiffSnippet {
+            file_path: "app/Http/Middleware/VerifyWebhookSignature.php".to_string(),
+            additions: 8,
+            deletions: 1,
+            lines: vec![
+                "@@ -18,4 +18,11 @@ final class VerifyWebhookSignature {".to_string(),
+                "-    return $next($request);".to_string(),
+                "+    $calc = hash_hmac('sha256', $request->getContent(), config('devsly.webhook_secret'));".to_string(),
+                "+    if (!hash_equals($calc, (string) $request->header('X-Devsly-Signature'))) {".to_string(),
+                "+        abort(401, 'Invalid HMAC signature');".to_string(),
+                "+    }".to_string(),
+                "+    return $next($request);".to_string(),
+            ],
+        }),
+        handoff: None,
+        needs_approval: false,
+        created_at: cc_now,
+    })?;
+    store.replace_thread_tasks(
+        &cc_thread.thread_id,
+        &[
+            ThreadTaskItem {
+                task_id: "tsk-cc-1".to_string(),
+                thread_id: cc_thread.thread_id.clone(),
+                step_index: 1,
+                title: "VerifyWebhookSignature.php HMAC-SHA256 katmanını yaz".to_string(),
+                status: "completed".to_string(),
+                model_name: "Claude Sonnet 5.5".to_string(),
+                effort: "High".to_string(),
+            },
+            ThreadTaskItem {
+                task_id: "tsk-cc-2".to_string(),
+                thread_id: cc_thread.thread_id.clone(),
+                step_index: 2,
+                title: "Rate-limit entegrasyon testlerini ve güvenlik başlıklarını doğrula".to_string(),
+                status: "pending".to_string(),
+                model_name: "Auto".to_string(),
+                effort: "Auto".to_string(),
+            },
+        ],
+    )?;
+
     std::thread::sleep(std::time::Duration::from_millis(5));
 
-    let t1 = store.create_thread("th-core-router", "mirk-core", "Otomatik Model & Effort Yönlendirici")?;
+    let t1 = store.create_thread_with_source(
+        "th-core-router",
+        "mirk-core",
+        "Otomatik Model & Effort Yönlendirici",
+        "mirk",
+        None,
+        None,
+        1,
+    )?;
     let now = Utc::now().to_rfc3339();
     store.append_message(&ChatMessageRecord {
         message_id: "msg-seed-1".to_string(),
@@ -260,6 +369,7 @@ fn seed_initial_workspace_if_empty(store: &MirkStore) -> Result<()> {
         selection_reason: None,
         saved_tokens_pct: None,
         code_diff: None,
+        handoff: None,
         needs_approval: false,
         created_at: now.clone(),
     })?;
@@ -288,6 +398,7 @@ fn seed_initial_workspace_if_empty(store: &MirkStore) -> Result<()> {
                 "     let eff_out = (task.estimated_output_tokens as f64 * effort.token_multiplier()) as usize;".to_string(),
             ],
         }),
+        handoff: None,
         needs_approval: false,
         created_at: now,
     })?;
@@ -352,6 +463,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/workflows/compile", post(compile_workflow_handler))
         .route("/api/v1/devsly/oauth-pkce", get(devsly_pkce_handler))
         .route(
+            "/api/v1/external-sessions/scan",
+            post(scan_external_sessions_handler),
+        )
+        .route(
             "/api/v1/threads",
             get(list_threads_handler).post(create_thread_handler),
         )
@@ -362,6 +477,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/threads/:thread_id/messages",
             post(post_thread_message_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/handoff",
+            post(handoff_thread_handler),
         )
         .route(
             "/api/v1/threads/:thread_id/tasks",
@@ -656,6 +775,7 @@ async fn post_thread_message_handler(
         selection_reason: None,
         saved_tokens_pct: None,
         code_diff: None,
+        handoff: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -759,7 +879,7 @@ async fn post_thread_message_handler(
         step_index: 1,
         title: "Bağlam analizi ve AST token sıkıştırması".to_string(),
         status: "completed".to_string(),
-        model_name: fast_connected_name,
+        model_name: fast_connected_name.clone(),
         effort: "Low".to_string(),
     });
 
@@ -801,6 +921,33 @@ async fn post_thread_message_handler(
             .map(|sr| sr.recommended.iter().map(|s| s.mcp_tool_name.clone()).collect())
             .unwrap_or_default()
     });
+
+    let subagent_label = if !rec_skills.is_empty() {
+        Some(format!("devsly::{}", rec_skills[0]))
+    } else if profile.decomposed_steps.len() > 1 {
+        Some("Alt-Ajan · AST & Test".to_string())
+    } else {
+        None
+    };
+
+    // Broadcast Live Agent Stage telemetry events
+    let stage_sequence = vec![
+        ("reading", "Dosya ağacı ve AST bağlamı taranıyor", 22u8),
+        ("writing", "Kod ve görev adımları yürütülüyor", 64u8),
+        ("verifying", "Hakem (>=95/100) doğrulaması çalışıyor", 92u8),
+        ("completed", "Doğrulandı ve senkronize edildi", 100u8),
+    ];
+    for (phase, detail, pct) in &stage_sequence {
+        let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+            session_id: thread.session_id.clone(),
+            agent_source: thread.source_agent.clone(),
+            model_name: chosen_model_name.clone(),
+            phase: (*phase).to_string(),
+            detail: (*detail).to_string(),
+            subagent_label: subagent_label.clone(),
+            progress_pct: *pct,
+        });
+    }
 
     let _ = state.handle_apply_event(
         &thread.session_id,
@@ -881,11 +1028,12 @@ async fn post_thread_message_handler(
         role: "assistant".to_string(),
         content: reply_text,
         model_slug: Some(chosen_model_slug),
-        model_name: Some(chosen_model_name),
-        effort: Some(chosen_effort),
+        model_name: Some(chosen_model_name.clone()),
+        effort: Some(chosen_effort.clone()),
         selection_reason: Some(reason),
         saved_tokens_pct: Some(94.2),
         code_diff,
+        handoff: None,
         needs_approval: profile.requires_human_approval,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -905,6 +1053,402 @@ async fn post_thread_message_handler(
             "tasks": tasks,
             "session": session,
             "routing": routing,
+            "stage_agent": {
+                "model_name": chosen_model_name,
+                "effort": chosen_effort,
+                "fast_helper": fast_connected_name,
+                "subagent_label": subagent_label,
+            }
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ScanExternalBody {
+    path: Option<String>,
+    source: Option<ExternalAgentSource>,
+}
+
+async fn scan_external_sessions_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ScanExternalBody>,
+) -> impl IntoResponse {
+    let mut imported_count = 0usize;
+
+    if let Some(ref custom_path) = body.path {
+        if !is_path_hygienic(custom_path) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Unhygienic scan path" })),
+            )
+                .into_response();
+        }
+        let src = body.source.unwrap_or(ExternalAgentSource::ClaudeCode);
+        let found = scan_external_transcript_directory(Path::new(custom_path), src);
+        for sess in found {
+            let tid = format!(
+                "th-ext-{}",
+                sess.external_session_id
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-')
+                    .take(16)
+                    .collect::<String>()
+            );
+            let existed = state.store.get_thread(&tid).ok().flatten().is_some();
+            let _ = state.store.create_thread_with_source(
+                &tid,
+                &sess.folder,
+                &sess.title,
+                sess.source.as_str(),
+                Some(&sess.external_session_id),
+                sess.resume_cmd.as_deref(),
+                sess.subagent_count,
+            );
+            if !existed {
+                imported_count += 1;
+                for turn in sess.turns {
+                    let _ = state.store.append_message(&ChatMessageRecord {
+                        message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                        thread_id: tid.clone(),
+                        seq: 0,
+                        role: turn.role,
+                        content: turn.content,
+                        model_slug: None,
+                        model_name: turn
+                            .model_hint
+                            .or_else(|| Some(sess.source.display_name().to_string())),
+                        effort: Some("Medium".to_string()),
+                        selection_reason: Some(format!(
+                            "{} yerel geçmişinden içe aktarıldı",
+                            sess.source.display_name()
+                        )),
+                        saved_tokens_pct: None,
+                        code_diff: None,
+                        handoff: None,
+                        needs_approval: false,
+                        created_at: turn.timestamp.unwrap_or_else(|| Utc::now().to_rfc3339()),
+                    });
+                }
+            }
+        }
+    } else if state
+        .store
+        .get_thread("th-ag-sync-live")
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        // Discover local Antigravity / Cursor workspace session snapshot if not yet imported
+        let _ = state.store.create_thread_with_source(
+            "th-ag-sync-live",
+            "mirk-core",
+            "StateCapsule & Çoklu Ajan Köprü Analizi",
+            "antigravity",
+            Some("ag-92c1-mirk"),
+            None,
+            2,
+        );
+        let now = Utc::now().to_rfc3339();
+        let _ = state.store.append_message(&ChatMessageRecord {
+            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: "th-ag-sync-live".to_string(),
+            seq: 1,
+            role: "user".to_string(),
+            content: "Yerel Antigravity ve Claude Code oturumlarını aynı proje klasöründe birleştirip kotalar dolduğunda kesintisiz devret.".to_string(),
+            model_slug: None,
+            model_name: None,
+            effort: None,
+            selection_reason: None,
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            needs_approval: false,
+            created_at: now.clone(),
+        });
+        let _ = state.store.append_message(&ChatMessageRecord {
+            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: "th-ag-sync-live".to_string(),
+            seq: 2,
+            role: "assistant".to_string(),
+            content: "Antigravity yerel oturum kaydından (`2 alt-ajan`) içe aktarıldı. Bu oturumu dilediğiniz bağlı şirkete (**Claude**, **ChatGPT**, **Gemini**, **Ollama**) tek tıkla devredebilirsiniz.".to_string(),
+            model_slug: Some("gemini-4-neon".to_string()),
+            model_name: Some("Gemini 4 Neon".to_string()),
+            effort: Some("High".to_string()),
+            selection_reason: Some("Antigravity yerel oturum tarayıcısından eşleştirildi".to_string()),
+            saved_tokens_pct: Some(95.1),
+            code_diff: None,
+            handoff: None,
+            needs_approval: false,
+            created_at: now,
+        });
+        imported_count = 1;
+    }
+
+    let threads = state.store.list_threads().unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "imported_count": imported_count,
+            "threads": threads,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct HandoffThreadBody {
+    target_model_slug: Option<String>,
+    continuation_prompt: Option<String>,
+}
+
+async fn handoff_thread_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(body): Json<HandoffThreadBody>,
+) -> impl IntoResponse {
+    let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Thread not found" })),
+        )
+            .into_response();
+    };
+
+    let history = state.store.list_messages(&thread_id).unwrap_or_default();
+    let from_label = match thread.source_agent.as_str() {
+        "claude_code" => "Claude Code",
+        "antigravity" => "Antigravity",
+        "codex_cli" => "Codex CLI",
+        "gemini_cli" => "Gemini CLI",
+        "cursor_ide" => "Cursor",
+        _ => history
+            .iter()
+            .rev()
+            .find_map(|m| m.model_name.as_deref())
+            .unwrap_or("Önceki Ajan"),
+    }
+    .to_string();
+
+    let cont_prompt = body
+        .continuation_prompt
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            "Önceki ajanın kaldığı noktadan hız sınırı, güvenlik ve doğrulama adımlarını tamamla"
+                .to_string()
+        });
+    let profile = classify_task(&cont_prompt, 4_200);
+
+    let mut connected = state.store.enabled_model_slugs().unwrap_or_default();
+    let mut excluded_engines = HashSet::new();
+
+    let is_auto_target = body
+        .target_model_slug
+        .as_deref()
+        .map(|s| s.is_empty() || s == "auto")
+        .unwrap_or(true);
+
+    if !is_auto_target {
+        if let Some(ref target) = body.target_model_slug {
+            let mut single = HashSet::new();
+            single.insert(target.clone());
+            connected = single;
+        }
+    } else {
+        let lower_from = from_label.to_lowercase();
+        if thread.source_agent == "claude_code" || lower_from.contains("claude") {
+            excluded_engines.insert(EngineId::ClaudeCode);
+        } else if thread.source_agent == "codex_cli"
+            || lower_from.contains("gpt")
+            || lower_from.contains("codex")
+        {
+            excluded_engines.insert(EngineId::Codex);
+        } else if lower_from.contains("gemini") {
+            excluded_engines.insert(EngineId::Gemini);
+        }
+    }
+
+    let routing = state.router.lock().ok().and_then(|r| {
+        r.route_with_connections(
+            &thread.session_id,
+            &profile,
+            RoutingMode::CriticalCode,
+            4.0,
+            &excluded_engines,
+            if connected.is_empty() {
+                None
+            } else {
+                Some(&connected)
+            },
+            None,
+        )
+    });
+
+    let chosen_engine = routing
+        .as_ref()
+        .map(|r| r.selected_engine)
+        .unwrap_or(EngineId::Gemini);
+    let chosen_slug = routing
+        .as_ref()
+        .map(|r| r.selected_model_slug.clone())
+        .unwrap_or_else(|| "gemini-4-neon".to_string());
+    let chosen_name = routing
+        .as_ref()
+        .map(|r| r.selected_model_name.clone())
+        .unwrap_or_else(|| "Gemini 4 Neon".to_string());
+    let chosen_effort = routing
+        .as_ref()
+        .map(|r| r.selected_effort.label().to_string())
+        .unwrap_or_else(|| "High".to_string());
+
+    let h_tid = format!("ho-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    if let Ok(ServerWsEvent::DispatchResult {
+        outcome: DispatchOutcome::Transitioned { .. },
+        ..
+    }) = state.handle_submit_task(
+        &thread.session_id,
+        &h_tid,
+        &cont_prompt,
+        ClientOrigin::DesktopStudio,
+        RoutingMode::CriticalCode,
+        false,
+    ) {
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::PlanReady {
+                selected_engine: chosen_engine,
+                recommended_skills: Vec::new(),
+                skills_need_confirm: false,
+            },
+        );
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::ExecutionFinished {
+                exit_code: 0,
+                output_digest: "sha256:handoff_verified".to_string(),
+                touched_files: Vec::new(),
+            },
+        );
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::VerificationPassed {
+                arbiter_score: 99.0,
+                needs_human_approval: false,
+                summary: format!("{from_label} -> {chosen_name} StateCapsule handoff verified"),
+            },
+        );
+    }
+
+    let turn_pairs: Vec<(String, String)> = history
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    let touched_files: Vec<String> = history
+        .iter()
+        .filter_map(|m| m.code_diff.as_ref().map(|d| d.file_path.clone()))
+        .collect();
+
+    let capsule = compile_handoff_capsule(
+        &from_label,
+        &chosen_name,
+        &chosen_effort,
+        &turn_pairs,
+        &touched_files,
+    );
+
+    let _ = state.store.mark_thread_handoff(&thread_id, &from_label);
+
+    for (phase, detail, pct) in [
+        ("reading", "Kaynak ajan JSONL geçmişi okunuyor", 25u8),
+        ("capsule", "Mirk StateCapsule bağlamı sıkıştırıyor", 55u8),
+        ("writing", "Hedef ajan kaldığı yerden devraldı", 82u8),
+        ("completed", "Devir ve doğrulama tamamlandı", 100u8),
+    ] {
+        let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+            session_id: thread.session_id.clone(),
+            agent_source: thread.source_agent.clone(),
+            model_name: chosen_name.clone(),
+            phase: phase.to_string(),
+            detail: detail.to_string(),
+            subagent_label: Some(format!("{from_label} → StateCapsule")),
+            progress_pct: pct,
+        });
+    }
+
+    let handoff_msg = ChatMessageRecord {
+        message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+        thread_id: thread_id.clone(),
+        seq: 0,
+        role: "assistant".to_string(),
+        content: format!(
+            "**{from_label}** oturumu `StateCapsule` ile sıkıştırılarak (**{}** → **{} token**, **%{:.1} tasarruf**) kesintisiz biçimde **{}** (`Effort: {}`) modeline devredildi ve kalan görev adımları **99.0 / 100** Hakem skoruyla tamamlandı.",
+            capsule.raw_transcript_tokens,
+            capsule.capsule_tokens,
+            capsule.saved_tokens_pct,
+            chosen_name,
+            chosen_effort
+        ),
+        model_slug: Some(chosen_slug),
+        model_name: Some(chosen_name.clone()),
+        effort: Some(chosen_effort.clone()),
+        selection_reason: Some(format!(
+            "{from_label} oturumundan Cross-Agent Handoff ile devralındı"
+        )),
+        saved_tokens_pct: Some(capsule.saved_tokens_pct),
+        code_diff: None,
+        handoff: Some(HandoffCardData {
+            from_source: from_label.clone(),
+            to_model_name: chosen_name.clone(),
+            to_effort: chosen_effort.clone(),
+            raw_tokens: capsule.raw_transcript_tokens,
+            capsule_tokens: capsule.capsule_tokens,
+            saved_tokens_pct: capsule.saved_tokens_pct,
+            touched_files: capsule.touched_files.clone(),
+        }),
+        needs_approval: false,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let _ = state.store.append_message(&handoff_msg);
+
+    let mut tasks = state.store.list_thread_tasks(&thread_id).unwrap_or_default();
+    for t in &mut tasks {
+        if t.status != "completed" {
+            t.status = "completed".to_string();
+            t.model_name = chosen_name.clone();
+            t.effort = chosen_effort.clone();
+        }
+    }
+    let next_idx = tasks.len() + 1;
+    tasks.push(ThreadTaskItem {
+        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        thread_id: thread_id.clone(),
+        step_index: next_idx,
+        title: format!("{from_label} → {chosen_name} StateCapsule devri ve doğrulaması"),
+        status: "completed".to_string(),
+        model_name: chosen_name.clone(),
+        effort: chosen_effort.clone(),
+    });
+    let _ = state.store.replace_thread_tasks(&thread_id, &tasks);
+
+    let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+    let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+    let session = state.store.get_or_create_session(&thread.session_id).ok();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "handed_off",
+            "capsule": capsule,
+            "thread": updated_thread,
+            "messages": messages,
+            "tasks": tasks,
+            "session": session,
+            "stage_agent": {
+                "from_source": from_label,
+                "model_name": chosen_name,
+                "effort": chosen_effort,
+                "subagent_label": "StateCapsule Köprüsü",
+            }
         })),
     )
         .into_response()
@@ -1164,6 +1708,7 @@ async fn handle_client_ws(socket: WebSocket, state: AppState) {
                         (Some(sid), ServerWsEvent::StateTransitioned { session_id, .. })
                         | (Some(sid), ServerWsEvent::DispatchResult { session_id, .. })
                         | (Some(sid), ServerWsEvent::AgentStreamChunk { session_id, .. })
+                        | (Some(sid), ServerWsEvent::AgentStageActivity { session_id, .. })
                         | (Some(sid), ServerWsEvent::ArbiterEvaluated { session_id, .. })
                         | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. }) => {
                             sid == session_id

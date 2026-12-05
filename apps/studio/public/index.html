@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mirk — Akıllı AI Çalışma Alanı</title>
-  <meta name="description" content="Mirk: Otomatik model ve efor yönlendirmeli, klasör ve görev tabanlı çapraz platform AI IDE." />
+  <title>Mirk — Birleşik Ajan Orkestratörü &amp; Akıllı AI Çalışma Alanı</title>
+  <meta name="description" content="Mirk: Claude Code, Antigravity, Codex ve bağlı AI şirketlerini tek sahnede birleştiren çapraz platform AI orkestratörü." />
   <link rel="icon" type="image/svg+xml" href="/assets/logo-mark.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -23,63 +23,111 @@
   </div>
 
   <div id="ide-root" class="ide-layout">
-    <!-- LEFT SIDEBAR: Project Folders, Chat History & Connected Companies -->
-    <aside id="sidebar-left" class="sidebar-left" aria-label="Projeler ve Sohbet Geçmişi">
-      <div class="sidebar-top">
-        <div class="brand-lockup">
-          <svg width="22" height="22" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-            <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
-            <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
-            <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
-          </svg>
-          <h1 class="brand-name">Mirk</h1>
-        </div>
-
-        <div class="sidebar-actions">
-          <button id="new-folder-btn" type="button" class="ghost-icon-btn" title="Yeni Proje Klasörü">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
-          </button>
-          <button id="new-chat-btn" type="button" class="ghost-icon-btn" title="Yeni Sohbet Başlat">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-          </button>
-        </div>
-      </div>
-
-      <div class="sidebar-search-wrap">
-        <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Klasör veya sohbet ara..." aria-label="Sohbet ara" />
-      </div>
-
-      <div class="folder-tree">
-        <div class="section-overline">
-          <span>Projeler &amp; Sohbetler</span>
-        </div>
-        <div id="folder-tree-container"></div>
-      </div>
-
-      <div class="sidebar-footer">
-        <button id="open-connections-btn" type="button" class="connected-dock-btn">
-          <div style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;">
-            <span style="font-size:12px;font-weight:600;">Bağlı Şirketler</span>
-            <span id="connected-count-sub" style="font-size:11px;color:var(--text-muted);">5 aktif model</span>
+    <!-- LEFT SIDEBAR: Collapsible 272px Tree <-> 56px Apple Mini-Rail -->
+    <aside id="sidebar-left" class="sidebar-left" aria-label="Projeler, Ajan Geçmişleri ve Bağlı Şirketler">
+      <!-- Expanded Full Sidebar View -->
+      <div class="sidebar-expanded-wrap">
+        <div class="sidebar-top">
+          <div class="brand-lockup">
+            <svg width="22" height="22" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+              <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
+              <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
+              <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
+            </svg>
+            <h1 class="brand-name">Mirk</h1>
           </div>
-          <div id="connected-provider-avatars" class="provider-avatar-stack"></div>
-        </button>
+
+          <div class="sidebar-actions">
+            <button id="new-folder-btn" type="button" class="ghost-icon-btn" title="Yeni Proje Klasörü">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+            </button>
+            <button id="new-chat-btn" type="button" class="ghost-icon-btn" title="Yeni Sohbet Başlat">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            </button>
+            <button id="sidebar-collapse-btn" type="button" class="ghost-icon-btn" title="Dar İkon Şeridine Küçült (⌘B)" aria-label="Sol Menüyü Daralt">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="14 9 11 12 14 15"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-search-wrap">
+          <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Klasör, Claude veya Antigravity ara..." aria-label="Sohbet ara" />
+        </div>
+
+        <div class="folder-tree">
+          <div class="section-overline">
+            <span>Projeler &amp; Ajan Geçmişi</span>
+            <button id="sync-external-btn" type="button" class="mini-sync-pill" title="Claude Code, Antigravity ve Codex yerel sohbet geçmişlerini tara">
+              ↻ Eşitle
+            </button>
+          </div>
+          <div id="folder-tree-container"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <button id="open-connections-btn" type="button" class="connected-dock-btn">
+            <div style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;">
+              <span style="font-size:12px;font-weight:600;">Bağlı Şirketler</span>
+              <span id="connected-count-sub" style="font-size:11px;color:var(--text-muted);">5 aktif model</span>
+            </div>
+            <div id="connected-provider-avatars" class="provider-avatar-stack"></div>
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsed 56px Apple Mini-Rail View -->
+      <div class="sidebar-mini-rail" aria-label="Daraltılmış İkon Şeridi">
+        <div class="rail-top-group">
+          <button id="rail-expand-btn" type="button" class="rail-logo-btn" title="Kenar Çubuğunu Genişlet (⌘B)" aria-label="Sol Menüyü Genişlet">
+            <svg width="22" height="22" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+              <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
+              <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
+              <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
+            </svg>
+          </button>
+          <button id="rail-new-chat-btn" type="button" class="rail-icon-btn" title="Yeni Sohbet Başlat">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+        </div>
+
+        <div id="rail-folders-stack" class="rail-folders-stack"></div>
+
+        <div class="rail-bottom-group">
+          <button id="rail-live-stage-btn" type="button" class="rail-agent-ring-btn" title="Canlı Ajan Sahnesi">
+            <span id="rail-agent-pulse" class="rail-pulse-ring"></span>
+            <span id="rail-active-agent-icon" style="display:inline-flex;"></span>
+          </button>
+          <div id="rail-providers-stack" class="rail-providers-stack"></div>
+        </div>
       </div>
     </aside>
 
-    <!-- CENTER STAGE: Calm Pure Chat + Background Skill Bar + Auto Model/Effort Composer -->
+    <!-- CENTER STAGE: Header + Apple Live Agent Stage + Chat + Auto Composer -->
     <main class="center-stage">
       <header class="stage-header">
         <div class="breadcrumb-bar">
-          <button id="toggle-left-btn" type="button" class="ghost-icon-btn" title="Kenar Çubuğunu Aç/Kapat (⌘B)">
+          <button id="toggle-left-btn" type="button" class="ghost-icon-btn" title="Kenar Çubuğu Görünümü (⌘B)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
           </button>
           <span id="crumb-folder-text" class="crumb-folder">mirk-core</span>
           <span style="color:var(--text-muted);">/</span>
           <span id="crumb-thread-text" class="crumb-thread">Otomatik Model &amp; Effort Yönlendirici</span>
+          <span id="crumb-origin-badge" class="origin-source-pill">Mirk</span>
         </div>
 
         <div class="stage-header-right">
+          <!-- CLI Resume Copy Pill (shown for Claude Code / Codex threads) -->
+          <button id="cli-resume-pill" type="button" class="resume-cli-pill" style="display:none;" title="Yerel terminalde sürdürme komutunu kopyala"></button>
+
+          <!-- Cross-Agent Handoff Popover Trigger -->
+          <div style="position:relative;">
+            <button id="handoff-btn" type="button" class="handoff-trigger-btn" title="Bu sohbeti StateCapsule ile sıkıştırıp başka bir AI şirketine devret">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              <span>Başka Ajana Devret</span>
+            </button>
+            <div id="handoff-popover" class="popover-menu handoff-popover-menu" role="menu"></div>
+          </div>
+
           <div id="session-live-pill" class="live-state-pill">
             <span id="session-live-dot" class="state-dot"></span>
             <span id="session-live-label">Hazır</span>
@@ -92,6 +140,90 @@
           </button>
         </div>
       </header>
+
+      <!-- APPLE MINIMAL LIVE AGENT STAGE (Spatial Multi-Agent Telemetry & Sub-Agent Branching) -->
+      <section id="live-agent-stage" class="live-agent-stage is-expanded" aria-label="Canlı Ajan Orkestrasyon Sahnesi">
+        <div class="stage-strip-bar">
+          <div class="stage-strip-left">
+            <span id="stage-activity-dot" class="stage-live-indicator"></span>
+            <strong style="font-size:12px;letter-spacing:-0.01em;">Canlı Ajan Sahnesi</strong>
+            <span id="stage-phase-caption" class="stage-phase-caption">Bağlı ajanlar hazır · Otomatik yönlendirme ve alt-ajan izleme aktif</span>
+          </div>
+          <div class="stage-strip-right">
+            <button id="replay-stage-btn" type="button" class="stage-mini-btn" title="Canlı ajan akış animasyonunu oynat">
+              ▶ Akışı Canlandır
+            </button>
+            <button id="toggle-stage-btn" type="button" class="stage-mini-btn" aria-label="Canlı Sahneyi Daralt/Genişlet">
+              <span id="toggle-stage-chevron">▾</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="stage-canvas-body" class="stage-canvas-body">
+          <svg id="agent-stage-svg" class="agent-stage-svg" viewBox="0 0 760 112" fill="none" aria-hidden="true">
+            <!-- Base Architectural Guide Tracks -->
+            <path d="M138 56 C 225 56, 265 56, 344 56" class="stage-track-base" />
+            <path d="M416 56 C 488 56, 526 56, 608 56" class="stage-track-base" />
+            <path id="subagent-branch-base" d="M416 56 C 475 56, 500 22, 590 22" class="stage-track-base is-sub-track" />
+
+            <!-- Animated Signal Flow Beams -->
+            <path id="beam-in" d="M138 56 C 225 56, 265 56, 344 56" class="stage-beam" />
+            <path id="beam-out" d="M416 56 C 488 56, 526 56, 608 56" class="stage-beam" />
+            <path id="beam-sub" d="M416 56 C 475 56, 500 22, 590 22" class="stage-beam is-sub-beam" />
+          </svg>
+
+          <!-- Overlay Crisp Vector Nodes -->
+          <div class="stage-nodes-layer">
+            <!-- Node 1: Source / Local Transcript Context -->
+            <div id="stage-node-source" class="stage-node" style="left:11%;">
+              <div class="node-ring-wrap">
+                <span class="node-orbit-ring"></span>
+                <span id="stage-source-icon" class="node-icon-core"></span>
+              </div>
+              <div class="node-meta">
+                <span id="stage-source-title" class="node-title">Mirk Bağlam</span>
+                <span id="stage-source-sub" class="node-micro-action">AST &amp; Geçmiş</span>
+              </div>
+            </div>
+
+            <!-- Node 2: Mirk Central Router & StateCapsule Core -->
+            <div id="stage-node-core" class="stage-node is-center-core" style="left:50%;">
+              <div class="node-ring-wrap is-core-ring">
+                <span class="node-orbit-ring"></span>
+                <span class="node-icon-core">
+                  <svg width="18" height="18" viewBox="0 0 48 48" fill="none">
+                    <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
+                    <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
+                    <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
+                  </svg>
+                </span>
+              </div>
+              <div class="node-meta">
+                <span class="node-title">Mirk StateCapsule</span>
+                <span id="stage-core-sub" class="node-micro-action">%95 Sıkıştırma</span>
+              </div>
+            </div>
+
+            <!-- Node 3: Active Primary Execution Agent -->
+            <div id="stage-node-target" class="stage-node" style="left:84%;">
+              <div class="node-ring-wrap">
+                <span class="node-orbit-ring"></span>
+                <span id="stage-target-icon" class="node-icon-core"></span>
+              </div>
+              <div class="node-meta">
+                <span id="stage-target-title" class="node-title">Claude</span>
+                <span id="stage-target-sub" class="node-micro-action">Hazır · High</span>
+              </div>
+            </div>
+
+            <!-- Satellite Node: Sub-Agent / Devsly MCP Branch -->
+            <div id="stage-node-subagent" class="stage-subagent-pill">
+              <span class="subagent-dot"></span>
+              <span id="stage-subagent-text">Alt-Ajan · Hazır</span>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <div id="chat-scroller" class="chat-scroller">
         <div id="chat-messages-column" class="chat-column"></div>
@@ -110,7 +242,7 @@
           </div>
 
           <div class="composer-box">
-            <textarea id="composer-input" class="composer-textarea" rows="2" placeholder="Bir görev yazın, kod düzenletin veya iş akışı başlatın..."></textarea>
+            <textarea id="composer-input" class="composer-textarea" rows="2" placeholder="Bir görev yazın, Claude/Antigravity oturumunu sürdürün veya başka ajana devredin..."></textarea>
 
             <div class="composer-toolbar">
               <div class="composer-pills-left">
@@ -217,7 +349,7 @@
 
       <div id="modal-pane-companies" class="modal-body">
         <div style="font-size:12.5px;color:var(--text-secondary);">
-          Yalnızca hesabınızın veya yerel CLI aracınızın bağlı olduğu modelleri açık tutun. Otomatik Model &amp; Effort matematiği yalnızca açık olan modeller arasında hesaplama yapar.
+          Yalnızca hesabınızın veya yerel CLI aracınızın bağlı olduğu modelleri açık tutun. Otomatik Model &amp; Effort matematiği ve Cross-Agent Handoff yalnızca açık olan şirketler arasında çalışır.
         </div>
         <div id="companies-toggle-list" style="display:flex;flex-direction:column;gap:8px;"></div>
         <div style="display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--border-subtle);">

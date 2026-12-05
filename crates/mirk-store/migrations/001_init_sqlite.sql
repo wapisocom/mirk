@@ -79,6 +79,11 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     folder TEXT NOT NULL DEFAULT 'mirk-core',
     title TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    source_agent TEXT NOT NULL DEFAULT 'mirk',
+    external_session_id TEXT NULL,
+    resume_cmd TEXT NULL,
+    subagent_count INTEGER NOT NULL DEFAULT 0,
+    handoff_from TEXT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -95,6 +100,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     selection_reason TEXT NULL,
     saved_tokens_pct REAL NULL,
     code_diff_json TEXT NULL,
+    handoff_json TEXT NULL,
     needs_approval INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );

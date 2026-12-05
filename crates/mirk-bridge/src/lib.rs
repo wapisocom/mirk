@@ -1,5 +1,6 @@
 pub mod executor;
 pub mod path_norm;
+pub mod session_importer;
 pub mod tunnel;
 
 pub use executor::{
@@ -8,5 +9,10 @@ pub use executor::{
 };
 pub use path_norm::{
     is_path_hygienic, normalize_path_for_dialect, quote_shell_arg, PathNormError, ShellDialect,
+};
+pub use session_importer::{
+    compile_handoff_capsule, parse_claude_code_jsonl_file, parse_generic_agent_jsonl_file,
+    redact_sensitive_text, scan_external_transcript_directory, ExternalAgentSource, HandoffCapsule,
+    ImportedAgentSession, ImportedTurn,
 };
 pub use tunnel::{run_bridge_connection_once, run_persistent_tunnel, BridgeConfig};

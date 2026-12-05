@@ -67,6 +67,15 @@ pub enum ServerWsEvent {
         stream: StreamChannel,
         line: String,
     },
+    AgentStageActivity {
+        session_id: String,
+        agent_source: String,
+        model_name: String,
+        phase: String,
+        detail: String,
+        subagent_label: Option<String>,
+        progress_pct: u8,
+    },
     ArbiterEvaluated {
         session_id: String,
         report: ArbiterReport,
