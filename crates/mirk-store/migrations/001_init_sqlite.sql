@@ -1,5 +1,4 @@
--- Mirk Phase 1 SQLite WAL Schema
--- Enforces state validity and forbids direct EXECUTING -> COMPLETED transitions at DB level.
+-- Mirk SQLite WAL Schema: Authoritative State Machine, Connected Models, Chat Threads & Tasks
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -67,3 +66,49 @@ CREATE TABLE IF NOT EXISTS arbiter_audits (
     report_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS connected_models (
+    slug TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    auth_source TEXT NOT NULL DEFAULT 'sdk_or_cli',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_threads (
+    thread_id TEXT PRIMARY KEY,
+    folder TEXT NOT NULL DEFAULT 'mirk-core',
+    title TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    model_slug TEXT NULL,
+    model_name TEXT NULL,
+    effort TEXT NULL,
+    selection_reason TEXT NULL,
+    saved_tokens_pct REAL NULL,
+    code_diff_json TEXT NULL,
+    needs_approval INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS thread_tasks (
+    task_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    effort TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_tasks_order ON thread_tasks(thread_id, step_index ASC);

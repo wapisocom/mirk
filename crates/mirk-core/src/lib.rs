@@ -16,8 +16,8 @@ pub use benchlm::{
 };
 pub use circuit_breaker::{BreakerDecision, CircuitBreaker};
 pub use router::{
-    CandidateScore, EngineId, RoutingDecision, RoutingMode, SmartRouter, TaskCategory, TaskProfile,
-    classify_task,
+    CandidateScore, EffortLevel, EngineId, RoutingDecision, RoutingMode, SmartRouter, TaskCategory,
+    TaskProfile, classify_task,
 };
 pub use skills::{ScoredSkill, SkillEngine, SkillSelectionReport};
 pub use state_machine::{

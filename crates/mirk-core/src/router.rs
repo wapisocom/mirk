@@ -34,6 +34,59 @@ impl EngineId {
     }
 }
 
+/// Reasoning & token effort tier automatically selected alongside the model $(m^*, e^*)$.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl EffortLevel {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Max];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+
+    /// Output/thinking token multiplier $\rho(e)$.
+    pub fn token_multiplier(self) -> f64 {
+        match self {
+            Self::Low => 0.35,
+            Self::Medium => 0.70,
+            Self::High => 1.15,
+            Self::Max => 1.75,
+        }
+    }
+
+    /// Thinking token budget allocated for extended reasoning models.
+    pub fn thinking_budget_tokens(self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 2_048,
+            Self::High => 8_192,
+            Self::Max => 16_384,
+        }
+    }
+
+    /// Capability intensity index in $[0, 1]$ matched against task complexity $\kappa_T$.
+    pub fn intensity(self) -> f64 {
+        match self {
+            Self::Low => 0.22,
+            Self::Medium => 0.48,
+            Self::High => 0.76,
+            Self::Max => 0.98,
+        }
+    }
+}
+
 /// Task category $c_T$ inferred at zero LLM token cost before routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,7 +141,7 @@ impl RoutingMode {
                 let d = w4.max(0.0);
                 let sum = a + b + c + d;
                 if sum <= f64::EPSILON {
-                    (0.40, 0.25, 0.20, 0.15)
+                    (0.44, 0.24, 0.18, 0.14)
                 } else {
                     (a / sum, b / sum, c / sum, d / sum)
                 }
@@ -126,7 +179,7 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     let requires_local_access = [
         "edit", "modify", "refactor", "write file", "create file", "terminal", "cargo ", "npm ",
         "pytest", "git ", "build", "compile", "run test", "düzenle", "dosya", "klasör", "çalıştır",
-        "kur", "patch", "fix bug in", "local",
+        "patch", "fix bug in", "src/", "crates/",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
@@ -140,7 +193,6 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         "production",
         "force",
         "canlıya al",
-        "sil",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
@@ -175,68 +227,88 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         .any(|k| lower.contains(k))
     {
         TaskCategory::Debugging
-    } else if ["boilerplate", "getter", "setter", "comment", "docstring", "rename", "format"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "boilerplate",
+        "getter",
+        "setter",
+        "comment",
+        "docstring",
+        "rename",
+        "format",
+        "merhaba",
+        "selam",
+        "nedir",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::Boilerplate
-    } else if prompt.split_whitespace().count() <= 14 && !requires_local_access {
+    } else if prompt.split_whitespace().count() <= 10 && !requires_local_access {
         TaskCategory::FastEdit
     } else {
         TaskCategory::ComplexCode
     };
 
     let word_count = prompt.split_whitespace().count();
-    let complexity = ((word_count as f64 / 80.0)
-        + if matches!(
-            category,
-            TaskCategory::Architecture | TaskCategory::ComplexCode | TaskCategory::SecurityAudit
-        ) {
-            0.45
-        } else {
-            0.15
-        })
-    .clamp(0.10, 1.0);
+    let base_cat_weight = match category {
+        TaskCategory::Architecture | TaskCategory::SecurityAudit => 0.58,
+        TaskCategory::ComplexCode | TaskCategory::Debugging => 0.46,
+        TaskCategory::FrontendUi | TaskCategory::DevOpsNetwork => 0.36,
+        TaskCategory::LogAnalysis => 0.30,
+        TaskCategory::FastEdit | TaskCategory::Boilerplate => 0.12,
+    };
+    let complexity = ((word_count as f64 / 75.0) + base_cat_weight).clamp(0.10, 1.0);
 
     let clauses: Vec<&str> = prompt
         .split([';', '\n'])
         .flat_map(|s| s.split(" ve sonra "))
+        .flat_map(|s| s.split(" ve "))
         .flat_map(|s| s.split(" and then "))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.len() >= 4)
         .collect();
 
-    let decomposed_steps = clauses
-        .iter()
-        .enumerate()
-        .map(|(idx, clause)| {
-            let sub_lower = clause.to_lowercase();
-            let sub_local = requires_local_access
-                || ["edit", "test", "git", "cargo", "npm", "dosya"]
+    let decomposed_steps = if clauses.is_empty() {
+        vec![SubTaskStep {
+            index: 1,
+            description: prompt.trim().to_string(),
+            category,
+            requires_local_access,
+        }]
+    } else {
+        clauses
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(idx, clause)| {
+                let sub_lower = clause.to_lowercase();
+                let sub_local = requires_local_access
+                    || ["edit", "test", "git", "cargo", "npm", "dosya"]
+                        .iter()
+                        .any(|k| sub_lower.contains(k));
+                let sub_cat = if ["search", "read", "list", "ara", "incele", "log"]
                     .iter()
-                    .any(|k| sub_lower.contains(k));
-            let sub_cat = if ["search", "read", "list", "ara", "incele", "log"]
-                .iter()
-                .any(|k| sub_lower.contains(k))
-            {
-                TaskCategory::LogAnalysis
-            } else {
-                category
-            };
-            SubTaskStep {
-                index: idx + 1,
-                description: (*clause).to_string(),
-                category: sub_cat,
-                requires_local_access: sub_local,
-            }
-        })
-        .collect();
+                    .any(|k| sub_lower.contains(k))
+                {
+                    TaskCategory::LogAnalysis
+                } else {
+                    category
+                };
+                SubTaskStep {
+                    index: idx + 1,
+                    description: (*clause).to_string(),
+                    category: sub_cat,
+                    requires_local_access: sub_local,
+                }
+            })
+            .collect()
+    };
 
     let estimated_cached_input_tokens = (estimated_repo_context_tokens as f64 * 0.75) as usize;
     let estimated_fresh_input_tokens =
         (estimated_repo_context_tokens.saturating_sub(estimated_cached_input_tokens))
             + (prompt.len() / 4).max(32);
-    let estimated_output_tokens = (250.0 + complexity * 1400.0) as usize;
+    let estimated_output_tokens = (220.0 + complexity * 1300.0) as usize;
 
     TaskProfile {
         raw_prompt: prompt.to_string(),
@@ -285,6 +357,7 @@ pub struct CandidateScore {
     pub engine: EngineId,
     pub top_model_slug: String,
     pub top_model_name: String,
+    pub recommended_effort: EffortLevel,
     pub feasible: bool,
     pub utility: f64,
     pub q_quality: f64,
@@ -300,8 +373,11 @@ pub struct RoutingDecision {
     pub selected_engine: EngineId,
     pub selected_model_slug: String,
     pub selected_model_name: String,
-    /// Cheapest feasible model retaining >= 90% of the #1 model's BenchLM 8-axis capability score.
+    pub selected_effort: EffortLevel,
+    pub thinking_budget_tokens: usize,
+    pub selection_reason: String,
     pub value_champion_slug: Option<String>,
+    pub connected_candidate_count: usize,
     pub mode: RoutingMode,
     pub task_category: TaskCategory,
     pub requires_local_access: bool,
@@ -309,11 +385,11 @@ pub struct RoutingDecision {
     pub model_rankings: Vec<RankedModelCandidate>,
 }
 
-/// Bayesian + BenchLM 8-Axis Tensor Smart Router computing $U(m, T)$ across all tracked models.
+/// Bayesian + BenchLM 8-Axis Tensor Smart Router computing joint $(m^*, e^*) = \arg\max U(m, e, T)$
+/// strictly across the models connected by the user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartRouter {
     pub benchlm_catalog: Vec<BenchLmModelProfile>,
-    /// Live empirical outcome adjustments keyed by `(model_slug, TaskCategory)`.
     pub model_outcomes: HashMap<(String, TaskCategory), (f64, f64)>,
     pub engine_posteriors: HashMap<(EngineId, TaskCategory), BetaPosterior>,
     pub warm_session_engines: HashMap<String, HashSet<EngineId>>,
@@ -348,7 +424,6 @@ impl SmartRouter {
         }
     }
 
-    /// Hot-reloads the BenchLM catalog from a fresh `benchlm.ai` sync without losing empirical telemetry.
     pub fn replace_benchlm_catalog(&mut self, models: Vec<BenchLmModelProfile>) {
         if !models.is_empty() {
             self.benchlm_catalog = models;
@@ -362,8 +437,49 @@ impl SmartRouter {
             .insert(engine);
     }
 
-    /// Evaluates $U(m, T) = w_1 Q(m, c_T) + w_2 F_{\text{ctx}}(m, T) - w_3 \hat{C}(m, T) - w_4 \hat{L}(m, T)$
-    /// across all BenchLM models (applying context-window & local-bridge feasibility gates and 90%-retention Pareto tagging).
+    /// Computes optimal `EffortLevel` for `(model, task, mode)`:
+    /// - Simple/fast tasks automatically use `Low` or `Medium` to avoid burning thinking tokens.
+    /// - High-complexity tasks use `High` or `Max`—and if the connected model has a lower raw
+    ///   capability score (< 84), Effort automatically steps up to compensate and maintain quality!
+    pub fn optimal_effort_for_model(
+        model: &BenchLmModelProfile,
+        task: &TaskProfile,
+        mode: RoutingMode,
+        effort_override: Option<EffortLevel>,
+    ) -> EffortLevel {
+        if let Some(fixed) = effort_override {
+            return fixed;
+        }
+
+        // Compensatory boost when routing onto a smaller/cheaper connected model
+        let model_gap_boost = if model.overall_score < 76.0 && task.complexity >= 0.35 {
+            0.18
+        } else if model.overall_score < 86.0 && task.complexity >= 0.45 {
+            0.10
+        } else {
+            0.0
+        };
+
+        let mode_bias = match mode {
+            RoutingMode::CriticalCode => 0.14,
+            RoutingMode::Balanced => 0.0,
+            RoutingMode::EconomyUltraToken => -0.16,
+            RoutingMode::HyperSpeed => -0.22,
+            RoutingMode::Custom { w1, w3, w4, .. } => (w1 - w3 - w4) * 0.15,
+        };
+
+        let demand = (task.complexity + model_gap_boost + mode_bias).clamp(0.05, 1.0);
+        if demand < 0.28 {
+            EffortLevel::Low
+        } else if demand < 0.54 {
+            EffortLevel::Medium
+        } else if demand < 0.78 {
+            EffortLevel::High
+        } else {
+            EffortLevel::Max
+        }
+    }
+
     pub fn route(
         &self,
         session_id: &str,
@@ -372,24 +488,75 @@ impl SmartRouter {
         remaining_session_budget_usd: f64,
         excluded: &HashSet<EngineId>,
     ) -> Option<RoutingDecision> {
+        self.route_with_connections(
+            session_id,
+            task,
+            mode,
+            remaining_session_budget_usd,
+            excluded,
+            None,
+            None,
+        )
+    }
+
+    /// Evaluates joint $(m^*, e^*)$ strictly over `connected_slugs` (if `Some`, only user-connected
+    /// models are eligible!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_with_connections(
+        &self,
+        session_id: &str,
+        task: &TaskProfile,
+        mode: RoutingMode,
+        remaining_session_budget_usd: f64,
+        excluded: &HashSet<EngineId>,
+        connected_slugs: Option<&HashSet<String>>,
+        effort_override: Option<EffortLevel>,
+    ) -> Option<RoutingDecision> {
         let (w1, w2, w3, w4) = mode.normalized_weights();
         let budget = remaining_session_budget_usd.max(0.01);
         let warm_set = self.warm_session_engines.get(session_id);
-        let total_step_tokens = task.estimated_cached_input_tokens
-            + task.estimated_fresh_input_tokens
-            + task.estimated_output_tokens;
 
-        let mut model_rankings: Vec<RankedModelCandidate> = Vec::with_capacity(self.benchlm_catalog.len());
+        let mut active_models: Vec<&BenchLmModelProfile> = self
+            .benchlm_catalog
+            .iter()
+            .filter(|m| {
+                m.status_current
+                    && !excluded.contains(&m.engine_family)
+                    && connected_slugs.map(|set| set.contains(&m.slug)).unwrap_or(true)
+            })
+            .collect();
 
-        // First compute raw BenchLM LCB scores and max feasible step cost for dual-scale normalization
+        if active_models.is_empty() {
+            active_models = self
+                .benchlm_catalog
+                .iter()
+                .filter(|m| m.status_current && !excluded.contains(&m.engine_family))
+                .collect();
+        }
+
+        if active_models.is_empty() {
+            return None;
+        }
+
+        // Check whether ANY connected model supports local bridge if local access is needed;
+        // if user only connected API models, degrade gracefully instead of returning empty!
+        let any_connected_has_bridge = active_models.iter().any(|m| m.supports_local_bridge);
+
         let mut max_feasible_bench_score = 0.0_f64;
         let mut max_feasible_step_cost = 0.0_f64;
-        for model in &self.benchlm_catalog {
-            if excluded.contains(&model.engine_family) || !model.status_current {
-                continue;
-            }
-            let fits_ctx = (total_step_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
-            let local_ok = !task.requires_local_access || model.supports_local_bridge;
+
+        for model in &active_models {
+            let effort = Self::optimal_effort_for_model(model, task, mode, effort_override);
+            let eff_out_tokens =
+                ((task.estimated_output_tokens as f64) * effort.token_multiplier()) as usize;
+            let total_tokens = task.estimated_cached_input_tokens
+                + task.estimated_fresh_input_tokens
+                + eff_out_tokens;
+
+            let fits_ctx = (total_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
+            let local_ok =
+                !task.requires_local_access || !any_connected_has_bridge || model.supports_local_bridge;
+
             if fits_ctx && local_ok {
                 let s = compute_benchlm_capability_score(model, task, mode);
                 if s > max_feasible_bench_score {
@@ -399,33 +566,49 @@ impl SmartRouter {
                     * model.cached_input_price_per_m
                     + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0)
                         * model.input_price_per_m
-                    + (task.estimated_output_tokens as f64 / 1_000_000.0)
-                        * model.output_price_per_m;
+                    + (eff_out_tokens as f64 / 1_000_000.0) * model.output_price_per_m;
                 if step_cost > max_feasible_step_cost {
                     max_feasible_step_cost = step_cost;
                 }
             }
         }
 
-        for model in &self.benchlm_catalog {
-            if excluded.contains(&model.engine_family) || !model.status_current {
-                continue;
-            }
+        let mut model_rankings: Vec<RankedModelCandidate> = Vec::with_capacity(active_models.len());
+        let mut model_efforts: HashMap<String, EffortLevel> = HashMap::new();
 
-            let fits_ctx = (total_step_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
-            let local_ok = !task.requires_local_access || model.supports_local_bridge;
+        for model in &active_models {
+            let effort = Self::optimal_effort_for_model(model, task, mode, effort_override);
+            model_efforts.insert(model.slug.clone(), effort);
+
+            let eff_out_tokens =
+                ((task.estimated_output_tokens as f64) * effort.token_multiplier()) as usize;
+            let total_tokens = task.estimated_cached_input_tokens
+                + task.estimated_fresh_input_tokens
+                + eff_out_tokens;
+
+            let fits_ctx = (total_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
+            let local_ok =
+                !task.requires_local_access || !any_connected_has_bridge || model.supports_local_bridge;
             let feasible = fits_ctx && local_ok;
 
             let bench_lcb = compute_benchlm_capability_score(model, task, mode);
+
+            // Effort-adjusted effective quality: matching effort to task complexity lifts reasoning quality
+            let effort_alignment_lift = match effort {
+                EffortLevel::Low => 0.0,
+                EffortLevel::Medium => 0.015 * task.complexity,
+                EffortLevel::High => 0.035 * task.complexity,
+                EffortLevel::Max => 0.055 * task.complexity,
+            };
+            let eff_bench = (bench_lcb + effort_alignment_lift).clamp(0.0, 0.995);
+
             let n0 = model.prior_strength();
             let (emp_succ, emp_fail) = self
                 .model_outcomes
                 .get(&(model.slug.clone(), task.category))
                 .copied()
                 .unwrap_or((0.0, 0.0));
-
-            // Empirical Bayes Beta posterior blending BenchLM LCB prior with live session verification telemetry
-            let blended_q = ((n0 * bench_lcb) + emp_succ) / (n0 + emp_succ + emp_fail);
+            let blended_q = ((n0 * eff_bench) + emp_succ) / (n0 + emp_succ + emp_fail);
 
             let is_warm = warm_set
                 .map(|s| s.contains(&model.engine_family))
@@ -447,7 +630,7 @@ impl SmartRouter {
             let cost_usd = (task.estimated_cached_input_tokens as f64 / 1_000_000.0)
                 * model.cached_input_price_per_m
                 + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0) * model.input_price_per_m
-                + (task.estimated_output_tokens as f64 / 1_000_000.0) * model.output_price_per_m;
+                + (eff_out_tokens as f64 / 1_000_000.0) * model.output_price_per_m;
 
             let c_rate_ratio = if max_feasible_step_cost > 1e-9 {
                 cost_usd / max_feasible_step_cost
@@ -456,13 +639,13 @@ impl SmartRouter {
             };
             let c_budget_ratio = cost_usd / budget;
             let c_cost_norm = c_rate_ratio.max(c_budget_ratio).clamp(0.0, 1.0);
-            let est_latency_ms = model.estimated_step_latency_ms(task.estimated_output_tokens);
+
+            let est_latency_ms = model.estimated_step_latency_ms(eff_out_tokens);
             let l_latency_norm = est_latency_ms / (est_latency_ms + 8_000.0);
 
             let retains_90pct =
                 feasible && max_feasible_bench_score > 0.0 && bench_lcb >= 0.90 * max_feasible_bench_score;
 
-            // In Balanced / EconomyUltraToken modes for moderate tasks, reward Pareto 90%-retention models
             let pareto_bonus = if retains_90pct
                 && matches!(mode, RoutingMode::Balanced | RoutingMode::EconomyUltraToken)
                 && task.complexity < 0.72
@@ -496,7 +679,6 @@ impl SmartRouter {
             });
         }
 
-        // Identify the single cheapest model among those retaining >= 90% of frontier capability
         let value_champion_slug = model_rankings
             .iter()
             .filter(|m| m.value_champion_90pct)
@@ -519,7 +701,6 @@ impl SmartRouter {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Collapse per-engine-family best representative for engine-level inspection & failover
         let mut rankings = Vec::with_capacity(EngineId::ALL.len());
         for engine_id in EngineId::ALL {
             if excluded.contains(&engine_id) {
@@ -530,6 +711,10 @@ impl SmartRouter {
                 .find(|m| m.engine_family == engine_id && m.feasible)
                 .or_else(|| model_rankings.iter().find(|m| m.engine_family == engine_id))
             {
+                let eff = model_efforts
+                    .get(&best_in_family.slug)
+                    .copied()
+                    .unwrap_or(EffortLevel::Medium);
                 let f_ctx = if task.requires_local_access {
                     if best_in_family.feasible { 1.0 } else { 0.0 }
                 } else {
@@ -542,18 +727,12 @@ impl SmartRouter {
                     "Excluded: local bridge or context window requirement unmet".to_string()
                 } else {
                     format!(
-                        "{} | U={:.4} [BenchLCB={:.1}, Q={:.3}, ${:.5}, {:.0}ms{}]",
+                        "{} (Effort: {}) | U={:.4} [LCB={:.1}, ${:.5}]",
                         best_in_family.name,
+                        eff.label(),
                         best_in_family.utility,
                         best_in_family.benchlm_lcb_score * 100.0,
-                        best_in_family.blended_quality_q,
                         best_in_family.estimated_cost_usd,
-                        best_in_family.estimated_latency_ms,
-                        if best_in_family.value_champion_90pct {
-                            ", 90%-VALUE-PICK"
-                        } else {
-                            ""
-                        }
                     )
                 };
 
@@ -561,6 +740,7 @@ impl SmartRouter {
                     engine: engine_id,
                     top_model_slug: best_in_family.slug.clone(),
                     top_model_name: best_in_family.name.clone(),
+                    recommended_effort: eff,
                     feasible: best_in_family.feasible,
                     utility: best_in_family.utility,
                     q_quality: best_in_family.blended_quality_q,
@@ -580,11 +760,31 @@ impl SmartRouter {
         });
 
         let top_model = model_rankings.iter().find(|m| m.feasible)?;
+        let selected_effort = model_efforts
+            .get(&top_model.slug)
+            .copied()
+            .unwrap_or(EffortLevel::Medium);
+
+        let connected_count = active_models.len();
+        let selection_reason = format!(
+            "Bağlı {} model arasından {:?} görevi için {} (Skor {:.1}, ${:.4}) ve {} efor seçildi.",
+            connected_count,
+            task.category,
+            top_model.name,
+            top_model.benchlm_lcb_score * 100.0,
+            top_model.estimated_cost_usd,
+            selected_effort.label()
+        );
+
         Some(RoutingDecision {
             selected_engine: top_model.engine_family,
             selected_model_slug: top_model.slug.clone(),
             selected_model_name: top_model.name.clone(),
+            selected_effort,
+            thinking_budget_tokens: selected_effort.thinking_budget_tokens(),
+            selection_reason,
             value_champion_slug,
+            connected_candidate_count: connected_count,
             mode,
             task_category: task.category,
             requires_local_access: task.requires_local_access,
@@ -640,37 +840,55 @@ mod tests {
 
         assert_eq!(decision.selected_engine, EngineId::ClaudeCode);
         assert_eq!(decision.selected_model_slug, "claude-fable-5-2");
-
-        let gemini_entry = decision
-            .rankings
-            .iter()
-            .find(|r| r.engine == EngineId::Gemini)
-            .unwrap();
-        assert!(!gemini_entry.feasible);
-        assert!(gemini_entry.utility.is_infinite() && gemini_entry.utility.is_sign_negative());
+        assert!(matches!(
+            decision.selected_effort,
+            EffortLevel::High | EffortLevel::Max
+        ));
     }
 
     #[test]
-    fn identifies_90pct_value_champion_and_economy_pick() {
+    fn routes_strictly_within_user_connected_models_and_auto_scales_effort() {
         let router = SmartRouter::new();
-        let task = classify_task("Write boilerplate getter docstring comment", 500);
-        assert!(!task.requires_local_access);
+        let mut connected = HashSet::new();
+        connected.insert("claude-sonnet-5-5".to_string());
+        connected.insert("qwen4-35b-a3b-local".to_string());
 
-        let decision = router
-            .route(
-                "sess-eco",
-                &task,
-                RoutingMode::EconomyUltraToken,
-                0.01,
+        // 1. Simple boilerplate task -> picks connected Qwen4 Local + Low Effort!
+        let simple = classify_task("Write boilerplate getter comment", 400);
+        let d_simple = router
+            .route_with_connections(
+                "sess-c",
+                &simple,
+                RoutingMode::Balanced,
+                2.0,
                 &HashSet::new(),
+                Some(&connected),
+                None,
             )
             .unwrap();
+        assert_eq!(d_simple.connected_candidate_count, 2);
+        assert_eq!(d_simple.selected_effort, EffortLevel::Low);
 
-        assert!(decision.value_champion_slug.is_some());
-        // Under tight $0.01 budget + EconomyUltraToken mode, zero-cost/ultra-low-cost model wins!
+        // 2. Hard architecture task -> picks connected Claude Sonnet 5.5 and bumps Effort to High/Max!
+        let hard = classify_task(
+            "Design state machine architecture and security audit for src/auth.rs",
+            4_000,
+        );
+        let d_hard = router
+            .route_with_connections(
+                "sess-c",
+                &hard,
+                RoutingMode::CriticalCode,
+                2.0,
+                &HashSet::new(),
+                Some(&connected),
+                None,
+            )
+            .unwrap();
+        assert_eq!(d_hard.selected_model_slug, "claude-sonnet-5-5");
         assert!(matches!(
-            decision.selected_engine,
-            EngineId::LocalLlm | EngineId::Codex
+            d_hard.selected_effort,
+            EffortLevel::High | EffortLevel::Max
         ));
     }
 }

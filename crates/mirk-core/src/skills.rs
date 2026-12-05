@@ -23,6 +23,7 @@ impl DeterministicSemanticEmbedder {
         let mut extra = String::new();
         let map = [
             ("tasarım", " design ui audit css page contrast layout "),
+            ("sayfa", " page design ui audit discover landing "),
             ("denetim", " audit design security check inspect "),
             ("arayüz", " ui design page layout audit "),
             ("güvenlik", " security headers http ssl ssrf dns "),

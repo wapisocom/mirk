@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" role="img" aria-label="Mirk Mark">
+  <rect width="48" height="48" rx="12" fill="#141417"/>
+  <!-- Left architectural wing -->
+  <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="#F5F5F7"/>
+  <!-- Right interlocking prism wing -->
+  <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="#A1A1AA"/>
+  <!-- Suspended precision apex diamond -->
+  <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="#F5F5F7"/>
+</svg>

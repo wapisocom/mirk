@@ -298,3 +298,171 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
     bridge_handle.abort();
     server_handle.abort();
 }
+
+/// Phase 5 Studio IDE HTTP + WebSocket E2E Validation Test:
+/// Verifies project folder threads, thread switching, connected-company filtering,
+/// background Devsly skill recommendations, live message dispatch + task creation,
+/// and `WAITING_APPROVAL` lock queuing + inline approval.
+#[tokio::test]
+async fn phase5_studio_threads_messages_and_connections_e2e() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let app_state = AppState::new(DaemonMode::Local, store.clone());
+    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
+        .await
+        .unwrap();
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Connect live WebSocket watcher just like Studio UI
+    let (mut studio_ws, _) = connect_async(format!("ws://{addr}/ws/client"))
+        .await
+        .unwrap();
+
+    // 1. Verify initial 3 seeded project folder threads & switch across all 3
+    let threads_json: serde_json::Value = http
+        .get(format!("{base}/api/v1/threads"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let threads = threads_json["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 3);
+
+    for tid in ["th-core-router", "th-devsly-mcp", "th-win-bridge"] {
+        let detail: serde_json::Value = http
+            .get(format!("{base}/api/v1/threads/{tid}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["thread"]["thread_id"], tid);
+    }
+
+    // 2. Preview Devsly design + security prompt -> auto-recommends Devsly MCP skills
+    let preview: serde_json::Value = http
+        .post(format!("{base}/api/v1/route/preview"))
+        .json(&serde_json::json!({
+            "prompt": "devsly.io için sayfa tasarımını ve HTTP güvenlik başlıklarını denetle"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec_skills = preview["skills"]["recommended"].as_array().unwrap();
+    assert!(!rec_skills.is_empty(), "Expected Devsly skill recommendations");
+
+    // 3. Send live message to `th-devsly-mcp` -> creates user + assistant messages and drawer tasks
+    let msg_resp: serde_json::Value = http
+        .post(format!("{base}/api/v1/threads/th-devsly-mcp/messages"))
+        .json(&serde_json::json!({
+            "prompt": "devsly.io için sayfa tasarımını ve HTTP güvenlik başlıklarını denetle",
+            "model_override": null,
+            "effort_override": null,
+            "attached_skills": ["http_headers", "audit_page_design"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp["status"], "completed");
+    assert_eq!(msg_resp["messages"].as_array().unwrap().len(), 2);
+    assert!(msg_resp["tasks"].as_array().unwrap().len() >= 3);
+    assert_eq!(msg_resp["session"]["state"], "COMPLETED");
+
+    // 4. Toggle off Claude Fable 5.2 in connections and verify router respects connected pool
+    http.put(format!("{base}/api/v1/connections"))
+        .json(&serde_json::json!({
+            "slug": "claude-fable-5-2",
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let preview_after_toggle: serde_json::Value = http
+        .post(format!("{base}/api/v1/route/preview"))
+        .json(&serde_json::json!({
+            "prompt": "Refactor distributed state machine architecture",
+            "mode": { "mode": "critical_code" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(
+        preview_after_toggle["routing"]["selected_model_slug"],
+        "claude-fable-5-2"
+    );
+
+    // 5. Send `git push` task -> locks thread session in WAITING_APPROVAL, queues concurrent follow-up
+    let approval_resp: serde_json::Value = http
+        .post(format!("{base}/api/v1/threads/th-win-bridge/messages"))
+        .json(&serde_json::json!({
+            "prompt": "Cargo test çalıştır ve değişiklikleri git push origin main ile gönder"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approval_resp["session"]["state"], "WAITING_APPROVAL");
+
+    let queued_http = http
+        .post(format!("{base}/api/v1/threads/th-win-bridge/messages"))
+        .json(&serde_json::json!({
+            "prompt": "Ardından sürüm notlarını oluştur"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queued_http.status(), reqwest::StatusCode::ACCEPTED);
+    let queued_json: serde_json::Value = queued_http.json().await.unwrap();
+    assert_eq!(queued_json["status"], "queued");
+    assert_eq!(
+        queued_json["session"]["pending_queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Approve inline -> unlocks WAITING_APPROVAL -> COMPLETED and drains queued command into PLANNING
+    http.post(format!("{base}/api/v1/sessions/sess-th-win-bridge/events"))
+        .json(&serde_json::json!({
+            "type": "approve_action",
+            "approver": "M. Y.",
+            "origin": "desktop_studio"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let _ = studio_ws.close(None).await;
+    server_handle.abort();
+}

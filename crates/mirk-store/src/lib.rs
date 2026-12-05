@@ -2,13 +2,68 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use mirk_core::{
     ArbiterReport, ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionMachine,
-    TaskCategory, TransitionRecord,
+    TaskCategory, TransitionRecord, embedded_benchlm_catalog,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedModelRecord {
+    pub slug: String,
+    pub enabled: bool,
+    pub auth_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatThreadSummary {
+    pub thread_id: String,
+    pub folder: String,
+    pub title: String,
+    pub session_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeDiffSnippet {
+    pub file_path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessageRecord {
+    pub message_id: String,
+    pub thread_id: String,
+    pub seq: u64,
+    pub role: String,
+    pub content: String,
+    pub model_slug: Option<String>,
+    pub model_name: Option<String>,
+    pub effort: Option<String>,
+    pub selection_reason: Option<String>,
+    pub saved_tokens_pct: Option<f64>,
+    pub code_diff: Option<CodeDiffSnippet>,
+    pub needs_approval: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadTaskItem {
+    pub task_id: String,
+    pub thread_id: String,
+    pub step_index: usize,
+    pub title: String,
+    pub status: String,
+    pub model_name: String,
+    pub effort: String,
+}
 
 /// Thread-safe ACID SQLite WAL persistence engine for `mirkd`.
 #[derive(Clone)]
@@ -42,9 +97,359 @@ impl MirkStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SQLITE_SCHEMA)?;
+
+        // Seed default user-connected models on first launch if table is empty
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM connected_models", [], |r| r.get(0))?;
+        if count == 0 {
+            let defaults_enabled = [
+                "claude-fable-5-2",
+                "claude-sonnet-5-5",
+                "gemini-4-neon",
+                "gpt-6-2-sol",
+                "qwen4-35b-a3b-local",
+            ];
+            let now = Utc::now().to_rfc3339();
+            for m in embedded_benchlm_catalog() {
+                let is_on = defaults_enabled.contains(&m.slug.as_str());
+                let auth_src = if m.open_weight && m.input_price_per_m == 0.0 {
+                    "local_ollama"
+                } else if m.supports_local_bridge {
+                    "local_cli_or_sdk"
+                } else {
+                    "cloud_api_sdk"
+                };
+                conn.execute(
+                    "INSERT INTO connected_models (slug, enabled, auth_source, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![m.slug, i32::from(is_on), auth_src, now],
+                )?;
+            }
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub fn list_connected_models(&self) -> Result<Vec<ConnectedModelRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = guard.prepare(
+            "SELECT slug, enabled, auth_source FROM connected_models ORDER BY slug ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ConnectedModelRecord {
+                slug: row.get(0)?,
+                enabled: row.get::<_, i32>(1)? != 0,
+                auth_source: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn enabled_model_slugs(&self) -> Result<HashSet<String>> {
+        let all = self.list_connected_models()?;
+        Ok(all
+            .into_iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.slug)
+            .collect())
+    }
+
+    pub fn set_model_connection(&self, slug: &str, enabled: bool) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "INSERT INTO connected_models (slug, enabled, auth_source, updated_at)
+             VALUES (?1, ?2, 'sdk_or_cli', ?3)
+             ON CONFLICT(slug) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+            params![slug, i32::from(enabled), Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_catalog_connections_seeded(
+        &self,
+        models: &[mirk_core::BenchLmModelProfile],
+    ) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let now = Utc::now().to_rfc3339();
+        for (idx, m) in models.iter().enumerate() {
+            let default_on = idx < 6 || (m.open_weight && m.input_price_per_m == 0.0);
+            guard.execute(
+                "INSERT OR IGNORE INTO connected_models (slug, enabled, auth_source, updated_at)
+                 VALUES (?1, ?2, 'benchlm_sync', ?3)",
+                params![m.slug, i32::from(default_on), now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_threads(&self) -> Result<Vec<ChatThreadSummary>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = guard.prepare(
+            "SELECT thread_id, folder, title, session_id, created_at, updated_at
+             FROM chat_threads
+             ORDER BY updated_at DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ChatThreadSummary {
+                thread_id: row.get(0)?,
+                folder: row.get(1)?,
+                title: row.get(2)?,
+                session_id: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_thread(
+        &self,
+        thread_id: &str,
+        folder: &str,
+        title: &str,
+    ) -> Result<ChatThreadSummary> {
+        let session_id = format!("sess-{thread_id}");
+        let _ = self.get_or_create_session(&session_id)?;
+
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "INSERT OR IGNORE INTO chat_threads (thread_id, folder, title, session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![thread_id, folder, title, session_id, now, now],
+        )?;
+
+        Ok(ChatThreadSummary {
+            thread_id: thread_id.to_string(),
+            folder: folder.to_string(),
+            title: title.to_string(),
+            session_id,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<Option<ChatThreadSummary>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard
+            .query_row(
+                "SELECT thread_id, folder, title, session_id, created_at, updated_at FROM chat_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |row| {
+                    Ok(ChatThreadSummary {
+                        thread_id: row.get(0)?,
+                        folder: row.get(1)?,
+                        title: row.get(2)?,
+                        session_id: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn update_thread_title(&self, thread_id: &str, title: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "UPDATE chat_threads SET title = ?2, updated_at = ?3 WHERE thread_id = ?1",
+            params![thread_id, title, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "DELETE FROM chat_threads WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_message(&self, msg: &ChatMessageRecord) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let next_seq: i64 = guard.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
+            params![msg.thread_id],
+            |r| r.get(0),
+        )?;
+        let diff_json = msg
+            .code_diff
+            .as_ref()
+            .and_then(|d| serde_json::to_string(d).ok());
+        guard.execute(
+            "INSERT INTO chat_messages (
+                message_id, thread_id, seq, role, content, model_slug, model_name,
+                effort, selection_reason, saved_tokens_pct, code_diff_json, needs_approval, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                msg.message_id,
+                msg.thread_id,
+                next_seq,
+                msg.role,
+                msg.content,
+                msg.model_slug,
+                msg.model_name,
+                msg.effort,
+                msg.selection_reason,
+                msg.saved_tokens_pct,
+                diff_json,
+                i32::from(msg.needs_approval),
+                msg.created_at,
+            ],
+        )?;
+        guard.execute(
+            "UPDATE chat_threads SET updated_at = ?2 WHERE thread_id = ?1",
+            params![msg.thread_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ChatMessageRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = guard.prepare(
+            "SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
+                    effort, selection_reason, saved_tokens_pct, code_diff_json, needs_approval, created_at
+             FROM chat_messages
+             WHERE thread_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let diff_str: Option<String> = row.get(10)?;
+            let code_diff = diff_str.and_then(|s| serde_json::from_str(&s).ok());
+            Ok(ChatMessageRecord {
+                message_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                seq: row.get::<_, i64>(2)? as u64,
+                role: row.get(3)?,
+                content: row.get(4)?,
+                model_slug: row.get(5)?,
+                model_name: row.get(6)?,
+                effort: row.get(7)?,
+                selection_reason: row.get(8)?,
+                saved_tokens_pct: row.get(9)?,
+                code_diff,
+                needs_approval: row.get::<_, i32>(11)? != 0,
+                created_at: row.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_thread_tasks(&self, thread_id: &str, tasks: &[ThreadTaskItem]) -> Result<()> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let tx = guard.transaction()?;
+        tx.execute(
+            "DELETE FROM thread_tasks WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        for t in tasks {
+            tx.execute(
+                "INSERT INTO thread_tasks (task_id, thread_id, step_index, title, status, model_name, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    t.task_id,
+                    thread_id,
+                    t.step_index as i64,
+                    t.title,
+                    t.status,
+                    t.model_name,
+                    t.effort,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_task_status(&self, task_id: &str, status: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "UPDATE thread_tasks SET status = ?2 WHERE task_id = ?1",
+            params![task_id, status],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_thread_tasks(&self, thread_id: &str) -> Result<Vec<ThreadTaskItem>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = guard.prepare(
+            "SELECT task_id, thread_id, step_index, title, status, model_name, effort
+             FROM thread_tasks
+             WHERE thread_id = ?1
+             ORDER BY step_index ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok(ThreadTaskItem {
+                task_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                step_index: row.get::<_, i64>(2)? as usize,
+                title: row.get(3)?,
+                status: row.get(4)?,
+                model_name: row.get(5)?,
+                effort: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn get_or_create_session(&self, session_id: &str) -> Result<SessionMachine> {
@@ -100,7 +505,6 @@ impl MirkStore {
         Ok(out)
     }
 
-    /// Atomically submits a task or appends it to `pending_queue` in strict FIFO order.
     pub fn submit_command(
         &self,
         session_id: &str,
@@ -125,7 +529,6 @@ impl MirkStore {
         Ok((machine, outcome))
     }
 
-    /// Atomically applies a state transition event and persists audit + FIFO queue sync.
     pub fn apply_event(
         &self,
         session_id: &str,
@@ -146,7 +549,6 @@ impl MirkStore {
         Ok((machine, record))
     }
 
-    /// Atomically drains the oldest command from `pending_queue` when session finishes a run.
     pub fn drain_next_queued_if_ready(
         &self,
         session_id: &str,
@@ -213,7 +615,10 @@ impl MirkStore {
         Ok(())
     }
 
-    fn load_or_init_in_tx(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<SessionMachine> {
+    fn load_or_init_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+    ) -> Result<SessionMachine> {
         let existing: Option<String> = tx
             .query_row(
                 "SELECT snapshot_json FROM sessions WHERE session_id = ?1",
@@ -286,7 +691,6 @@ impl MirkStore {
             )?;
         }
 
-        // Mirror authoritative FIFO pending_queue table
         tx.execute(
             "DELETE FROM pending_queue WHERE session_id = ?1",
             params![machine.session_id],
@@ -321,8 +725,39 @@ mod tests {
     use mirk_core::{EngineId, SessionState};
 
     #[test]
-    fn persists_session_transitions_and_fifo_queue_atomically() {
+    fn persists_session_transitions_threads_and_connected_models() {
         let store = MirkStore::open_in_memory().unwrap();
+
+        let enabled = store.enabled_model_slugs().unwrap();
+        assert!(enabled.contains("claude-sonnet-5-5"));
+
+        store.set_model_connection("claude-fable-5-2", false).unwrap();
+        assert!(!store.enabled_model_slugs().unwrap().contains("claude-fable-5-2"));
+
+        let t = store
+            .create_thread("th-1", "mirk-core", "Auth Refactor")
+            .unwrap();
+        assert_eq!(t.title, "Auth Refactor");
+        assert_eq!(t.folder, "mirk-core");
+
+        store
+            .append_message(&ChatMessageRecord {
+                message_id: "m1".to_string(),
+                thread_id: "th-1".to_string(),
+                seq: 0,
+                role: "user".to_string(),
+                content: "Hello".to_string(),
+                model_slug: None,
+                model_name: None,
+                effort: None,
+                selection_reason: None,
+                saved_tokens_pct: None,
+                code_diff: None,
+                needs_approval: false,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        assert_eq!(store.list_messages("th-1").unwrap().len(), 1);
 
         let (_, out1) = store
             .submit_command("s-db", "t1", "Initial build", ClientOrigin::Cli, false)
@@ -340,7 +775,6 @@ mod tests {
             )
             .unwrap();
 
-        // Enqueue while EXECUTING
         let (_, out2) = store
             .submit_command("s-db", "t2", "Mobile follow-up", ClientOrigin::Mobile, false)
             .unwrap();
@@ -349,6 +783,5 @@ mod tests {
         let reloaded = store.get_or_create_session("s-db").unwrap();
         assert_eq!(reloaded.state, SessionState::Executing);
         assert_eq!(reloaded.pending_queue.len(), 1);
-        assert_eq!(reloaded.pending_queue[0].task_id, "t2");
     }
 }

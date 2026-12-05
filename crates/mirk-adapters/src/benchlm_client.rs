@@ -68,7 +68,8 @@ impl BenchLmSyncClient {
     pub fn new(api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("mirk-router/0.1 (+https://github.com/wapisocom/mirk)")
-            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_millis(1500))
+            .timeout(std::time::Duration::from_millis(2500))
             .build()
             .unwrap_or_default();
         Self { http, api_key }

@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mirk — Akıllı AI Çalışma Alanı</title>
+  <meta name="description" content="Mirk: Otomatik model ve efor yönlendirmeli, klasör ve görev tabanlı çapraz platform AI IDE." />
+  <link rel="icon" type="image/svg+xml" href="/assets/logo-mark.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Cinematic Apple Spring Launch Curtain -->
+  <div id="boot-curtain" class="boot-curtain" aria-hidden="true">
+    <svg class="boot-mark" width="54" height="54" viewBox="0 0 48 48" fill="none">
+      <path class="wing-left" d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="#F4F4F6"/>
+      <path class="wing-right" d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="#8E8E98"/>
+      <path class="apex-diamond" d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="#F4F4F6"/>
+    </svg>
+    <span class="boot-wordmark">mirk</span>
+  </div>
+
+  <div id="ide-root" class="ide-layout">
+    <!-- LEFT SIDEBAR: Project Folders, Chat History & Connected Companies -->
+    <aside id="sidebar-left" class="sidebar-left" aria-label="Projeler ve Sohbet Geçmişi">
+      <div class="sidebar-top">
+        <div class="brand-lockup">
+          <svg width="22" height="22" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+            <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
+            <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
+            <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
+          </svg>
+          <h1 class="brand-name">Mirk</h1>
+        </div>
+
+        <div class="sidebar-actions">
+          <button id="new-folder-btn" type="button" class="ghost-icon-btn" title="Yeni Proje Klasörü">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+          </button>
+          <button id="new-chat-btn" type="button" class="ghost-icon-btn" title="Yeni Sohbet Başlat">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-search-wrap">
+        <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Klasör veya sohbet ara..." aria-label="Sohbet ara" />
+      </div>
+
+      <div class="folder-tree">
+        <div class="section-overline">
+          <span>Projeler &amp; Sohbetler</span>
+        </div>
+        <div id="folder-tree-container"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="open-connections-btn" type="button" class="connected-dock-btn">
+          <div style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;">
+            <span style="font-size:12px;font-weight:600;">Bağlı Şirketler</span>
+            <span id="connected-count-sub" style="font-size:11px;color:var(--text-muted);">5 aktif model</span>
+          </div>
+          <div id="connected-provider-avatars" class="provider-avatar-stack"></div>
+        </button>
+      </div>
+    </aside>
+
+    <!-- CENTER STAGE: Calm Pure Chat + Background Skill Bar + Auto Model/Effort Composer -->
+    <main class="center-stage">
+      <header class="stage-header">
+        <div class="breadcrumb-bar">
+          <button id="toggle-left-btn" type="button" class="ghost-icon-btn" title="Kenar Çubuğunu Aç/Kapat (⌘B)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+          </button>
+          <span id="crumb-folder-text" class="crumb-folder">mirk-core</span>
+          <span style="color:var(--text-muted);">/</span>
+          <span id="crumb-thread-text" class="crumb-thread">Otomatik Model &amp; Effort Yönlendirici</span>
+        </div>
+
+        <div class="stage-header-right">
+          <div id="session-live-pill" class="live-state-pill">
+            <span id="session-live-dot" class="state-dot"></span>
+            <span id="session-live-label">Hazır</span>
+          </div>
+          <button id="theme-switch-btn" type="button" class="ghost-icon-btn" title="Açık / Koyu Görünüm">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button id="toggle-right-btn" type="button" class="ghost-icon-btn" title="Görevler &amp; Workflow Panelini Aç/Kapat (⌘J)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="chat-scroller" class="chat-scroller">
+        <div id="chat-messages-column" class="chat-column"></div>
+      </div>
+
+      <!-- Floating Composer + Background Devsly Skill Auto-Recommender -->
+      <div class="composer-zone">
+        <div class="composer-container">
+          <!-- Quiet background Devsly skill recommendation bar -->
+          <div id="skill-suggest-bar" class="skill-suggest-bar">
+            <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              Önerilen Devsly Skill:
+            </span>
+            <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+          </div>
+
+          <div class="composer-box">
+            <textarea id="composer-input" class="composer-textarea" rows="2" placeholder="Bir görev yazın, kod düzenletin veya iş akışı başlatın..."></textarea>
+
+            <div class="composer-toolbar">
+              <div class="composer-pills-left">
+                <!-- Auto / Company Model Selector -->
+                <button id="model-pill-btn" type="button" class="selector-pill">
+                  <span id="model-pill-icon" style="display:inline-flex;"></span>
+                  <span id="model-pill-label">Auto · Claude</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+
+                <!-- Auto Effort Selector -->
+                <button id="effort-pill-btn" type="button" class="selector-pill">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span id="effort-pill-label">Effort: Auto · Medium</span>
+                </button>
+
+                <!-- Model Popover -->
+                <div id="model-popover" class="popover-menu" role="menu"></div>
+
+                <!-- Effort Popover -->
+                <div id="effort-popover" class="popover-menu" style="left:140px;min-width:190px;" role="menu">
+                  <button type="button" class="popover-item" data-effort="auto"><span>✦ Otomatik Seçim</span><span style="color:var(--text-muted);font-size:11px;">Önerilen</span></button>
+                  <button type="button" class="popover-item" data-effort="low"><span>Low</span><span style="color:var(--text-muted);font-size:11px;">Hızlı · Az Token</span></button>
+                  <button type="button" class="popover-item" data-effort="medium"><span>Medium</span><span style="color:var(--text-muted);font-size:11px;">Dengeli</span></button>
+                  <button type="button" class="popover-item" data-effort="high"><span>High</span><span style="color:var(--text-muted);font-size:11px;">Derin Analiz</span></button>
+                  <button type="button" class="popover-item" data-effort="max"><span>Max</span><span style="color:var(--text-muted);font-size:11px;">Mimari / Kritik</span></button>
+                </div>
+              </div>
+
+              <div class="composer-actions-right">
+                <button id="brain-modal-btn" type="button" class="ghost-icon-btn" title="Beyin Motoru &amp; BenchLM Matrisi">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                </button>
+                <button id="voice-mic-btn" type="button" class="ghost-icon-btn" title="Sesle Yazdır (STT)">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                </button>
+                <button id="send-message-btn" type="button" class="send-circle-btn" aria-label="Mesajı Gönder">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- RIGHT DRAWER: Project Task Tracker & Workflow Manager -->
+    <aside id="drawer-right" class="drawer-right" aria-label="Görev Takibi ve İş Akışı Yöneticisi">
+      <div class="drawer-top">
+        <div class="segmented-switch" role="tablist">
+          <button id="drawer-tab-tasks" type="button" class="seg-btn is-active" data-dtab="tasks">Görevler</button>
+          <button id="drawer-tab-workflow" type="button" class="seg-btn" data-dtab="workflow">Workflow</button>
+        </div>
+      </div>
+
+      <!-- Tasks Pane -->
+      <div id="drawer-pane-tasks" class="drawer-body">
+        <div class="progress-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+            <strong id="drawer-folder-label">mirk-core Görevleri</strong>
+            <span id="tasks-progress-text" style="color:var(--text-secondary);font-variant-numeric:tabular-nums;">0 / 0</span>
+          </div>
+          <div class="progress-bar-bg">
+            <div id="tasks-progress-fill" class="progress-bar-fill" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div id="tasks-list-container" class="task-list"></div>
+
+        <form id="add-task-form" class="add-task-form">
+          <input id="new-task-input" type="text" class="add-task-input" placeholder="+ Yeni görev ekle..." />
+        </form>
+
+        <div id="queue-section" style="display:none;padding-top:10px;border-top:1px solid var(--border-subtle);">
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-muted);margin-bottom:6px;">SIRADA BEKLEYENLER (FIFO)</div>
+          <div id="queue-items-box" class="task-list"></div>
+        </div>
+      </div>
+
+      <!-- Workflow Manager Pane -->
+      <div id="drawer-pane-workflow" class="drawer-body" style="display:none;">
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.5;">
+          Bu klasördeki çok adımlı iş akışı her adımı bağlı şirketleriniz arasından en uygun model ve eforla otomatik yürütür.
+        </div>
+        <div id="workflow-steps-container" style="display:flex;flex-direction:column;gap:4px;"></div>
+        <button id="run-folder-workflow-btn" type="button" class="solid-action-btn">Workflow Akışını Çalıştır</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- MODAL: Connected Companies & Hidden Brain (BenchLM Engine) -->
+  <div id="brain-modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title-text">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:12px;">
+          <strong id="modal-title-text" style="font-size:14.5px;">Bağlı Şirketler &amp; Yönlendirme Beyni</strong>
+          <div class="segmented-switch" style="width:240px;">
+            <button id="modal-tab-companies" type="button" class="seg-btn is-active" data-mtab="companies">Şirketler</button>
+            <button id="modal-tab-bench" type="button" class="seg-btn" data-mtab="bench">BenchLM Beyni</button>
+          </div>
+        </div>
+        <button id="close-modal-btn" type="button" class="ghost-icon-btn" aria-label="Kapat">✕</button>
+      </div>
+
+      <div id="modal-pane-companies" class="modal-body">
+        <div style="font-size:12.5px;color:var(--text-secondary);">
+          Yalnızca hesabınızın veya yerel CLI aracınızın bağlı olduğu modelleri açık tutun. Otomatik Model &amp; Effort matematiği yalnızca açık olan modeller arasında hesaplama yapar.
+        </div>
+        <div id="companies-toggle-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--border-subtle);">
+          <span style="font-size:12px;color:var(--text-secondary);">Devsly MCP Hesap &amp; Skill Kütüphanesi (OAuth 2.1)</span>
+          <button id="devsly-oauth-btn" type="button" class="selector-pill">Devsly.io Bağla</button>
+        </div>
+      </div>
+
+      <div id="modal-pane-bench" class="modal-body" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span style="font-size:12px;color:var(--text-secondary);">Arka plan yetenek, hız ve fiyat matrisi (<a href="https://benchlm.ai" target="_blank" rel="noopener" style="color:var(--text-primary);">BenchLM.ai</a>)</span>
+          <button id="sync-bench-modal-btn" type="button" class="selector-pill">Canlı Veriyi Güncelle</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="brain-table">
+            <thead>
+              <tr>
+                <th>Şirket / Model</th>
+                <th>Skor</th>
+                <th>Kod</th>
+                <th>Muhakeme</th>
+                <th>Fiyat (1M)</th>
+                <th>Durum</th>
+              </tr>
+            </thead>
+            <tbody id="brain-bench-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
