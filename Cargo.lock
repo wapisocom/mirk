@@ -921,6 +921,7 @@ dependencies = [
  "futures-util",
  "hex",
  "mirk-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

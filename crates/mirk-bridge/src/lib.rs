@@ -11,7 +11,8 @@ pub use path_norm::{
     is_path_hygienic, normalize_path_for_dialect, quote_shell_arg, PathNormError, ShellDialect,
 };
 pub use session_importer::{
-    compile_handoff_capsule, parse_claude_code_jsonl_file, parse_generic_agent_jsonl_file,
+    compile_handoff_capsule, discover_default_local_agent_sessions, parse_claude_code_jsonl_file,
+    parse_cursor_vscdb_readonly, parse_generic_agent_jsonl_file, parse_raw_transcript_payload,
     redact_sensitive_text, scan_external_transcript_directory, ExternalAgentSource, HandoffCapsule,
     ImportedAgentSession, ImportedTurn,
 };

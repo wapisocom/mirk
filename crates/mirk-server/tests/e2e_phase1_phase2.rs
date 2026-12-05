@@ -552,6 +552,25 @@ async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
             > 15.0
     );
 
+    // 3. Direct `.json` / `.jsonl` file upload import (`POST /api/v1/external-sessions/import-raw`)
+    let raw_upload: serde_json::Value = http
+        .post(format!("{base}/api/v1/external-sessions/import-raw"))
+        .json(&serde_json::json!({
+            "filename": "antigravity-session.jsonl",
+            "content": "{\"role\":\"user\",\"content\":\"Mobil onay akışını test et\"}\n{\"role\":\"assistant\",\"content\":\"Test tamamlandı.\"}\n",
+            "folder": "mobile-bridge",
+            "source": "antigravity"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(raw_upload["thread_id"].as_str().unwrap().starts_with("th-ext-"));
+
     let _ = std::fs::remove_dir_all(&temp_dir);
     server_handle.abort();
 }

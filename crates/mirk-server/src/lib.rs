@@ -16,7 +16,8 @@ use mirk_adapters::{
     generate_devsly_pkce_challenge,
 };
 use mirk_bridge::{
-    ExternalAgentSource, compile_handoff_capsule, is_path_hygienic,
+    ExternalAgentSource, ImportedAgentSession, compile_handoff_capsule,
+    discover_default_local_agent_sessions, is_path_hygienic, parse_raw_transcript_payload,
     scan_external_transcript_directory,
 };
 use mirk_core::{
@@ -465,6 +466,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/external-sessions/scan",
             post(scan_external_sessions_handler),
+        )
+        .route(
+            "/api/v1/external-sessions/import-raw",
+            post(import_raw_external_session_handler),
         )
         .route(
             "/api/v1/threads",
@@ -1064,6 +1069,54 @@ async fn post_thread_message_handler(
         .into_response()
 }
 
+fn persist_imported_session(store: &MirkStore, sess: ImportedAgentSession) -> Option<String> {
+    let tid = format!(
+        "th-ext-{}",
+        sess.external_session_id
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-')
+            .take(16)
+            .collect::<String>()
+    );
+    let existed = store.get_thread(&tid).ok().flatten().is_some();
+    let _ = store.create_thread_with_source(
+        &tid,
+        &sess.folder,
+        &sess.title,
+        sess.source.as_str(),
+        Some(&sess.external_session_id),
+        sess.resume_cmd.as_deref(),
+        sess.subagent_count,
+    );
+    if existed {
+        return None;
+    }
+    for turn in sess.turns {
+        let _ = store.append_message(&ChatMessageRecord {
+            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: tid.clone(),
+            seq: 0,
+            role: turn.role,
+            content: turn.content,
+            model_slug: None,
+            model_name: turn
+                .model_hint
+                .or_else(|| Some(sess.source.display_name().to_string())),
+            effort: Some("Medium".to_string()),
+            selection_reason: Some(format!(
+                "{} yerel geçmişinden içe aktarıldı",
+                sess.source.display_name()
+            )),
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            needs_approval: false,
+            created_at: turn.timestamp.unwrap_or_else(|| Utc::now().to_rfc3339()),
+        });
+    }
+    Some(tid)
+}
+
 #[derive(Deserialize)]
 struct ScanExternalBody {
     path: Option<String>,
@@ -1087,102 +1140,71 @@ async fn scan_external_sessions_handler(
         let src = body.source.unwrap_or(ExternalAgentSource::ClaudeCode);
         let found = scan_external_transcript_directory(Path::new(custom_path), src);
         for sess in found {
-            let tid = format!(
-                "th-ext-{}",
-                sess.external_session_id
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '-')
-                    .take(16)
-                    .collect::<String>()
-            );
-            let existed = state.store.get_thread(&tid).ok().flatten().is_some();
-            let _ = state.store.create_thread_with_source(
-                &tid,
-                &sess.folder,
-                &sess.title,
-                sess.source.as_str(),
-                Some(&sess.external_session_id),
-                sess.resume_cmd.as_deref(),
-                sess.subagent_count,
-            );
-            if !existed {
+            if persist_imported_session(&state.store, sess).is_some() {
                 imported_count += 1;
-                for turn in sess.turns {
-                    let _ = state.store.append_message(&ChatMessageRecord {
-                        message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
-                        thread_id: tid.clone(),
-                        seq: 0,
-                        role: turn.role,
-                        content: turn.content,
-                        model_slug: None,
-                        model_name: turn
-                            .model_hint
-                            .or_else(|| Some(sess.source.display_name().to_string())),
-                        effort: Some("Medium".to_string()),
-                        selection_reason: Some(format!(
-                            "{} yerel geçmişinden içe aktarıldı",
-                            sess.source.display_name()
-                        )),
-                        saved_tokens_pct: None,
-                        code_diff: None,
-                        handoff: None,
-                        needs_approval: false,
-                        created_at: turn.timestamp.unwrap_or_else(|| Utc::now().to_rfc3339()),
-                    });
-                }
             }
         }
-    } else if state
-        .store
-        .get_thread("th-ag-sync-live")
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        // Discover local Antigravity / Cursor workspace session snapshot if not yet imported
-        let _ = state.store.create_thread_with_source(
-            "th-ag-sync-live",
-            "mirk-core",
-            "StateCapsule & Çoklu Ajan Köprü Analizi",
-            "antigravity",
-            Some("ag-92c1-mirk"),
-            None,
-            2,
-        );
-        let now = Utc::now().to_rfc3339();
-        let _ = state.store.append_message(&ChatMessageRecord {
-            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
-            thread_id: "th-ag-sync-live".to_string(),
-            seq: 1,
-            role: "user".to_string(),
-            content: "Yerel Antigravity ve Claude Code oturumlarını aynı proje klasöründe birleştirip kotalar dolduğunda kesintisiz devret.".to_string(),
-            model_slug: None,
-            model_name: None,
-            effort: None,
-            selection_reason: None,
-            saved_tokens_pct: None,
-            code_diff: None,
-            handoff: None,
-            needs_approval: false,
-            created_at: now.clone(),
-        });
-        let _ = state.store.append_message(&ChatMessageRecord {
-            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
-            thread_id: "th-ag-sync-live".to_string(),
-            seq: 2,
-            role: "assistant".to_string(),
-            content: "Antigravity yerel oturum kaydından (`2 alt-ajan`) içe aktarıldı. Bu oturumu dilediğiniz bağlı şirkete (**Claude**, **ChatGPT**, **Gemini**, **Ollama**) tek tıkla devredebilirsiniz.".to_string(),
-            model_slug: Some("gemini-4-neon".to_string()),
-            model_name: Some("Gemini 4 Neon".to_string()),
-            effort: Some("High".to_string()),
-            selection_reason: Some("Antigravity yerel oturum tarayıcısından eşleştirildi".to_string()),
-            saved_tokens_pct: Some(95.1),
-            code_diff: None,
-            handoff: None,
-            needs_approval: false,
-            created_at: now,
-        });
-        imported_count = 1;
+    } else {
+        // 1. Scan real developer machine directories (`~/.claude/projects`, `~/.codex/sessions`, Cursor `state.vscdb`, etc.)
+        for sess in discover_default_local_agent_sessions() {
+            if persist_imported_session(&state.store, sess).is_some() {
+                imported_count += 1;
+            }
+        }
+
+        // 2. In isolated preview environments with no local CLI dirs yet, seed a clean Antigravity snapshot once
+        if imported_count == 0
+            && state
+                .store
+                .get_thread("th-ag-sync-live")
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            let _ = state.store.create_thread_with_source(
+                "th-ag-sync-live",
+                "mirk-core",
+                "StateCapsule & Çoklu Ajan Köprü Analizi",
+                "antigravity",
+                Some("ag-92c1-mirk"),
+                None,
+                2,
+            );
+            let now = Utc::now().to_rfc3339();
+            let _ = state.store.append_message(&ChatMessageRecord {
+                message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                thread_id: "th-ag-sync-live".to_string(),
+                seq: 1,
+                role: "user".to_string(),
+                content: "Yerel Antigravity ve Claude Code oturumlarını aynı proje klasöründe birleştirip kotalar dolduğunda kesintisiz devret.".to_string(),
+                model_slug: None,
+                model_name: None,
+                effort: None,
+                selection_reason: None,
+                saved_tokens_pct: None,
+                code_diff: None,
+                handoff: None,
+                needs_approval: false,
+                created_at: now.clone(),
+            });
+            let _ = state.store.append_message(&ChatMessageRecord {
+                message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                thread_id: "th-ag-sync-live".to_string(),
+                seq: 2,
+                role: "assistant".to_string(),
+                content: "Antigravity yerel oturum kaydından (`2 alt-ajan`) içe aktarıldı. Bu oturumu dilediğiniz bağlı şirkete (**Claude**, **ChatGPT**, **Gemini**, **Ollama**) tek tıkla devredebilirsiniz.".to_string(),
+                model_slug: Some("gemini-4-neon".to_string()),
+                model_name: Some("Gemini 4 Neon".to_string()),
+                effort: Some("High".to_string()),
+                selection_reason: Some("Antigravity yerel oturum tarayıcısından eşleştirildi".to_string()),
+                saved_tokens_pct: Some(95.1),
+                code_diff: None,
+                handoff: None,
+                needs_approval: false,
+                created_at: now,
+            });
+            imported_count = 1;
+        }
     }
 
     let threads = state.store.list_threads().unwrap_or_default();
@@ -1190,6 +1212,52 @@ async fn scan_external_sessions_handler(
         StatusCode::OK,
         Json(serde_json::json!({
             "imported_count": imported_count,
+            "threads": threads,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportRawSessionBody {
+    filename: String,
+    content: String,
+    folder: Option<String>,
+    source: Option<ExternalAgentSource>,
+}
+
+async fn import_raw_external_session_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ImportRawSessionBody>,
+) -> impl IntoResponse {
+    let Some(sess) = parse_raw_transcript_payload(
+        &body.filename,
+        &body.content,
+        body.folder.as_deref(),
+        body.source,
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Sohbet dosyası çözümlenemedi (.jsonl veya .json bekleniyor)" })),
+        )
+            .into_response();
+    };
+
+    let created_tid = persist_imported_session(&state.store, sess.clone()).unwrap_or_else(|| {
+        format!(
+            "th-ext-{}",
+            sess.external_session_id
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-')
+                .take(16)
+                .collect::<String>()
+        )
+    });
+    let threads = state.store.list_threads().unwrap_or_default();
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "thread_id": created_tid,
             "threads": threads,
         })),
     )

@@ -1,7 +1,7 @@
 const state = {
   theme: localStorage.getItem("mirk-ide-theme") || "dark",
   leftCollapsed: localStorage.getItem("mirk-rail-collapsed") === "1",
-  stageExpanded: localStorage.getItem("mirk-stage-expanded") !== "0",
+  stageTakeover: false,
   threads: [],
   activeThread: null,
   activeThreadId: null,
@@ -27,7 +27,6 @@ const state = {
   ws: null,
   searchQuery: "",
   isSending: false,
-  stageTimers: [],
 };
 
 /* ---------- Clean Vector Marks for Companies & External Coding Agents ---------- */
@@ -37,88 +36,500 @@ function providerBrand(creatorOrName = "") {
     return {
       company: "Antigravity",
       shortTag: "AG",
-      svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 12 12 22 3 12 12 2"/><circle cx="12" cy="12" r="2.5" fill="#60A5FA" stroke="none"/></svg>`,
+      color: "#60A5FA",
+      svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 12 12 22 3 12 12 2"/><circle cx="12" cy="12" r="2.5" fill="#60A5FA" stroke="none"/></svg>`,
     };
   }
   if (s.includes("anthropic") || s.includes("claude")) {
     return {
       company: "Claude",
       shortTag: "Claude",
-      svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 2.5L13.9 9.2L20.2 6.2L15.6 11.4L21.5 14.5L14.7 14.9L16.3 21.5L12 16.3L7.7 21.5L9.3 14.9L2.5 14.5L8.4 11.4L3.8 6.2L10.1 9.2L12 2.5Z" fill="#D97757"/></svg>`,
+      color: "#D97757",
+      svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 2.5L13.9 9.2L20.2 6.2L15.6 11.4L21.5 14.5L14.7 14.9L16.3 21.5L12 16.3L7.7 21.5L9.3 14.9L2.5 14.5L8.4 11.4L3.8 6.2L10.1 9.2L12 2.5Z" fill="#D97757"/></svg>`,
     };
   }
-  if (s.includes("openai") || s.includes("gpt") || s.includes("codex")) {
+  if (s.includes("openai") || s.includes("gpt") || s.includes("codex") || s.includes("cursor")) {
     return {
       company: "ChatGPT",
       shortTag: "Codex",
-      svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10A37F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 3a5 5 0 0 1 4.33 2.5l3 5.2a5 5 0 0 1 0 5l-3 5.2a5 5 0 0 1-8.66 0l-3-5.2a5 5 0 0 1 0-5l3-5.2A5 5 0 0 1 12 3Z"/></svg>`,
+      color: "#10A37F",
+      svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10A37F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 3a5 5 0 0 1 4.33 2.5l3 5.2a5 5 0 0 1 0 5l-3 5.2a5 5 0 0 1-8.66 0l-3-5.2a5 5 0 0 1 0-5l3-5.2A5 5 0 0 1 12 3Z"/></svg>`,
     };
   }
   if (s.includes("gemini") || s.includes("google")) {
     return {
       company: "Gemini",
       shortTag: "Gemini",
-      svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 2C12.4 7.3 16.7 11.6 22 12C16.7 12.4 12.4 16.7 12 22C11.6 16.7 7.3 12.4 2 12C7.3 11.6 11.6 7.3 12 2Z" fill="#4E86F5"/></svg>`,
+      color: "#4E86F5",
+      svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 2C12.4 7.3 16.7 11.6 22 12C16.7 12.4 12.4 16.7 12 22C11.6 16.7 7.3 12.4 2 12C7.3 11.6 11.6 7.3 12 2Z" fill="#4E86F5"/></svg>`,
     };
   }
   if (s.includes("deepseek")) {
     return {
       company: "DeepSeek",
       shortTag: "DS",
-      svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38BDF8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15c4 0 6-6 11-6 3.5 0 6 2.5 7 6-2 3-5.5 4.5-9.5 4.5C6.5 19.5 3 15 3 15Z"/><circle cx="15.5" cy="12.5" r="1" fill="#38BDF8"/></svg>`,
+      color: "#38BDF8",
+      svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#38BDF8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15c4 0 6-6 11-6 3.5 0 6 2.5 7 6-2 3-5.5 4.5-9.5 4.5C6.5 19.5 3 15 3 15Z"/><circle cx="15.5" cy="12.5" r="1" fill="#38BDF8"/></svg>`,
     };
   }
   return {
     company: "Ollama",
     shortTag: "Local",
-    svg: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>`,
+    color: "#34D399",
+    svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>`,
   };
 }
 
 function sourceAgentMeta(source = "mirk") {
   switch (source) {
     case "claude_code":
-      return {
-        label: "Claude Code",
-        badge: "Claude",
-        brand: providerBrand("claude"),
-      };
+      return { label: "Claude Code", badge: "Claude", brand: providerBrand("claude") };
     case "antigravity":
-      return {
-        label: "Antigravity",
-        badge: "AG",
-        brand: providerBrand("antigravity"),
-      };
+      return { label: "Antigravity", badge: "AG", brand: providerBrand("antigravity") };
     case "codex_cli":
-      return {
-        label: "Codex CLI",
-        badge: "Codex",
-        brand: providerBrand("codex"),
-      };
+      return { label: "Codex CLI", badge: "Codex", brand: providerBrand("codex") };
     case "gemini_cli":
-      return {
-        label: "Gemini CLI",
-        badge: "Gemini",
-        brand: providerBrand("gemini"),
-      };
+      return { label: "Gemini CLI", badge: "Gemini", brand: providerBrand("gemini") };
     case "cursor_ide":
-      return {
-        label: "Cursor",
-        badge: "Cursor",
-        brand: providerBrand("openai"),
-      };
+      return { label: "Cursor", badge: "Cursor", brand: providerBrand("cursor") };
     default:
       return {
         label: "Mirk",
         badge: "Mirk",
         brand: {
           company: "Mirk",
-          svg: `<svg width="14" height="14" viewBox="0 0 48 48" fill="none"><path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/><path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/><path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/></svg>`,
+          color: "#F4F4F6",
+          svg: `<svg width="15" height="15" viewBox="0 0 48 48" fill="none"><path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/><path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/><path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/></svg>`,
         },
       };
   }
 }
 
+/* ==========================================================================
+   60FPS HIGH-DPI SPATIAL AGENT STAGE ENGINE (Full-Screen On-Demand Takeover)
+   ========================================================================== */
+const stageEngine = {
+  rafId: null,
+  tickAngle: 0,
+  packets: [],
+  ripples: [],
+  seqTimers: [],
+  nodes: {
+    "src-claude": { xPct: 0.17, yPct: 0.25, label: "Claude Code", sub: "~/.claude/projects", brandKey: "claude", kind: "station" },
+    "src-ag": { xPct: 0.17, yPct: 0.47, label: "Antigravity", sub: "Yerel Oturum & Alt-Ajan", brandKey: "antigravity", kind: "station" },
+    "src-codex": { xPct: 0.17, yPct: 0.69, label: "Codex & Cursor", sub: "CLI & state.vscdb", brandKey: "codex", kind: "station" },
+    core: { xPct: 0.50, yPct: 0.47, label: "Mirk StateCapsule", sub: "%95 Sıkıştırma", kind: "core" },
+    "sat-mcp": { xPct: 0.50, yPct: 0.17, label: "devsly::http_headers · audit_page_design", kind: "satellite" },
+    "sat-verify": { xPct: 0.50, yPct: 0.77, label: "Alt-Ajan · Cargo Test & Hakem (>=95)", kind: "satellite" },
+    "tgt-claude": { xPct: 0.83, yPct: 0.23, label: "Claude Fable 5.2", sub: "Hazır · High", brandKey: "claude", kind: "station" },
+    "tgt-gemini": { xPct: 0.83, yPct: 0.40, label: "Gemini 4 Neon", sub: "Hazır · Max", brandKey: "gemini", kind: "station" },
+    "tgt-chatgpt": { xPct: 0.83, yPct: 0.57, label: "GPT-6.2 Sol", sub: "Hazır · High", brandKey: "chatgpt", kind: "station" },
+    "tgt-ollama": { xPct: 0.83, yPct: 0.74, label: "Qwen4 Local", sub: "Yerel $0 · Low", brandKey: "ollama", kind: "station" },
+  },
+  links: [
+    ["src-claude", "core"],
+    ["src-ag", "core"],
+    ["src-codex", "core"],
+    ["core", "sat-mcp"],
+    ["core", "sat-verify"],
+    ["core", "tgt-claude"],
+    ["core", "tgt-gemini"],
+    ["core", "tgt-chatgpt"],
+    ["core", "tgt-ollama"],
+  ],
+};
+
+function mountSpatialStageNodes() {
+  const container = document.getElementById("spatial-nodes-container");
+  if (!container) return;
+
+  let html = "";
+  Object.entries(stageEngine.nodes).forEach(([id, n]) => {
+    const left = `${n.xPct * 100}%`;
+    const top = `${n.yPct * 100}%`;
+    if (n.kind === "core") {
+      html += `
+        <div id="snode-${id}" class="spatial-core-hub" style="left:${left};top:${top};">
+          <div class="core-reactor-disc">
+            <span class="core-outer-ring"></span>
+            <svg width="32" height="32" viewBox="0 0 48 48" fill="none">
+              <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
+              <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
+              <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
+            </svg>
+          </div>
+          <div class="core-label-pill">
+            <span>Mirk StateCapsule</span>
+            <span style="color:var(--status-ok);font-family:var(--font-mono);" id="snode-core-pct">%95</span>
+          </div>
+        </div>`;
+    } else if (n.kind === "satellite") {
+      html += `
+        <div id="snode-${id}" class="spatial-satellite" style="left:${left};top:${top};">
+          <span class="stage-orb-dot"></span>
+          <span id="snode-sub-${id}">${escapeHtml(n.label)}</span>
+        </div>`;
+    } else {
+      const b = providerBrand(n.brandKey);
+      html += `
+        <div id="snode-${id}" class="spatial-station" data-stage-station="${id}" style="left:${left};top:${top};">
+          <div class="station-orb">
+            <span class="station-spin-ring"></span>
+            ${b.svg}
+          </div>
+          <div class="station-info">
+            <span class="station-name">${escapeHtml(n.label)}</span>
+            <span class="station-state-tag" id="snode-sub-${id}">${escapeHtml(n.sub)}</span>
+          </div>
+        </div>`;
+    }
+  });
+
+  container.innerHTML = html;
+  container.querySelectorAll("[data-stage-station]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const id = card.getAttribute("data-stage-station");
+      if (id.startsWith("src-")) {
+        playStageHandoffSequence(id, "tgt-gemini");
+      } else if (id.startsWith("tgt-")) {
+        playStageWorkflowSequence(id);
+      }
+    });
+  });
+}
+
+function setHudStatus(stepBadge, caption) {
+  const b = document.getElementById("hud-step-badge");
+  const c = document.getElementById("hud-live-caption");
+  if (b) b.textContent = stepBadge;
+  if (c) c.textContent = caption;
+}
+
+function clearStageSeq() {
+  stageEngine.seqTimers.forEach((t) => clearTimeout(t));
+  stageEngine.seqTimers = [];
+  document.querySelectorAll(".spatial-station").forEach((el) => {
+    el.classList.remove("is-active-node", "is-verified-node");
+  });
+  document.querySelectorAll(".spatial-satellite").forEach((el) => {
+    el.classList.remove("is-firing");
+  });
+  document.getElementById("snode-core")?.classList.remove("is-compressing");
+}
+
+function setStationSub(id, text, cls = null) {
+  const el = document.getElementById(`snode-${id}`);
+  const sub = document.getElementById(`snode-sub-${id}`);
+  if (sub) sub.textContent = text;
+  if (el) {
+    el.classList.remove("is-active-node", "is-verified-node");
+    if (cls) el.classList.add(cls);
+  }
+}
+
+function spawnSignalPacket(fromId, toId, color, durationMs = 680, onArrive = null) {
+  stageEngine.packets.push({
+    fromId,
+    toId,
+    color,
+    start: performance.now(),
+    duration: durationMs,
+    onArrive,
+  });
+}
+
+function spawnRipple(nodeId, color) {
+  stageEngine.ripples.push({
+    nodeId,
+    color,
+    start: performance.now(),
+    duration: 760,
+  });
+}
+
+function playStageWorkflowSequence(preferredTargetId = "tgt-claude") {
+  clearStageSeq();
+  const srcId =
+    state.activeThread?.source_agent === "antigravity"
+      ? "src-ag"
+      : state.activeThread?.source_agent === "codex_cli"
+      ? "src-codex"
+      : "src-claude";
+
+  // Wave 1: Local zero-cost discovery + source transcript ingestion
+  setStationSub(srcId, "JSONL & AST Okuyor", "is-active-node");
+  setStationSub("tgt-ollama", "İndeks Tarama · Low", "is-active-node");
+  setHudStatus("01 / 04", "Yerel AST indeksi ve bağlı ajan oturum geçmişi taranıyor...");
+  spawnSignalPacket(srcId, "core", "#60A5FA", 640, () => {
+    document.getElementById("snode-core")?.classList.add("is-compressing");
+    spawnRipple("core", "#F4F4F6");
+  });
+  spawnSignalPacket("core", "tgt-ollama", "#34D399", 620, () => {
+    setStationSub("tgt-ollama", "İndeks Hazır · $0", "is-verified-node");
+    spawnRipple("tgt-ollama", "#34D399");
+  });
+
+  // Wave 2: Parallel Devsly MCP skill satellite + Primary connected company execution
+  stageEngine.seqTimers.push(
+    setTimeout(() => {
+      setStationSub(srcId, "Bağlam Aktarıldı", "is-verified-node");
+      document.getElementById("snode-sat-mcp")?.classList.add("is-firing");
+      setHudStatus("02 / 04", "StateCapsule %95 sıkıştırıldı · Devsly MCP ve ana model paralel çalışıyor...");
+      spawnSignalPacket("core", "sat-mcp", "#34D399", 560, () => {
+        spawnRipple("sat-mcp", "#34D399");
+      });
+      spawnSignalPacket("core", preferredTargetId, "#D97757", 680, () => {
+        setStationSub(preferredTargetId, "Kod Yazıyor · High", "is-active-node");
+        spawnRipple(preferredTargetId, "#D97757");
+      });
+    }, 680)
+  );
+
+  // Wave 3: Sub-Agent test runner + Arbiter >=95 verification gate
+  stageEngine.seqTimers.push(
+    setTimeout(() => {
+      document.getElementById("snode-sat-verify")?.classList.add("is-firing");
+      setHudStatus("03 / 04", "Alt-Ajan testleri koşuyor ve 100 puanlık Hakem (>=95) kapısı denetliyor...");
+      spawnSignalPacket(preferredTargetId, "core", "#F4F4F6", 540);
+      spawnSignalPacket("core", "sat-verify", "#34D399", 560, () => {
+        spawnRipple("sat-verify", "#34D399");
+      });
+    }, 1420)
+  );
+
+  // Wave 4: Verified Lock
+  stageEngine.seqTimers.push(
+    setTimeout(() => {
+      document.getElementById("snode-core")?.classList.remove("is-compressing");
+      setStationSub(preferredTargetId, "Doğrulandı · 98.5/100", "is-verified-node");
+      spawnRipple("core", "#34D399");
+      spawnRipple(preferredTargetId, "#34D399");
+      setHudStatus("DOĞRULANDI", "Tüm ajan adımları 98.5 / 100 Hakem skoruyla tamamlandı ve senkronize edildi.");
+    }, 2150)
+  );
+}
+
+function playStageHandoffSequence(fromSrcId = "src-claude", toTgtId = "tgt-gemini") {
+  clearStageSeq();
+  const fromName = stageEngine.nodes[fromSrcId]?.label || "Claude Code";
+  const toName = stageEngine.nodes[toTgtId]?.label || "Gemini 4 Neon";
+
+  setStationSub(fromSrcId, "Kota Sınırı · Aktarılıyor", "is-active-node");
+  setHudStatus("DEVİR 01/03", `${fromName} geçmişi okunuyor ve gizli anahtarlar maskeleniyor...`);
+  spawnSignalPacket(fromSrcId, "core", "#D97757", 650, () => {
+    setStationSub(fromSrcId, "StateCapsule'e Aktarıldı", "is-verified-node");
+    document.getElementById("snode-core")?.classList.add("is-compressing");
+    spawnRipple("core", "#F4F4F6");
+  });
+
+  stageEngine.seqTimers.push(
+    setTimeout(() => {
+      setHudStatus("DEVİR 02/03", `Mirk StateCapsule bağlamı %94 sıkıştırıp ${toName} istasyonuna devrediyor...`);
+      spawnSignalPacket("core", toTgtId, "#4E86F5", 680, () => {
+        setStationSub(toTgtId, "Devraldı · Yazıyor", "is-active-node");
+        spawnRipple(toTgtId, "#4E86F5");
+      });
+    }, 700)
+  );
+
+  stageEngine.seqTimers.push(
+    setTimeout(() => {
+      document.getElementById("snode-core")?.classList.remove("is-compressing");
+      setStationSub(toTgtId, "Devir Doğrulandı · 99.0", "is-verified-node");
+      spawnRipple(toTgtId, "#34D399");
+      setHudStatus("DEVİR TAMAM", `${fromName} → ${toName} kesintisiz devir tamamlandı (Hakem 99.0 / 100).`);
+    }, 1550)
+  );
+}
+
+function bezierPoint(p0, p1, p2, p3, t) {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+    y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y,
+  };
+}
+
+function getSplineControlPoints(a, b, w, h) {
+  const p0 = { x: a.xPct * w, y: a.yPct * h };
+  const p3 = { x: b.xPct * w, y: b.yPct * h };
+  const dx = p3.x - p0.x;
+  const dy = p3.y - p0.y;
+  if (Math.abs(dx) < 8) {
+    return [p0, { x: p0.x, y: p0.y + dy * 0.4 }, { x: p3.x, y: p0.y + dy * 0.6 }, p3];
+  }
+  return [
+    p0,
+    { x: p0.x + dx * 0.46, y: p0.y },
+    { x: p0.x + dx * 0.54, y: p3.y },
+    p3,
+  ];
+}
+
+function renderSpatialCanvasFrame(now) {
+  if (!state.stageTakeover) {
+    stageEngine.rafId = null;
+    return;
+  }
+
+  const canvas = document.getElementById("spatial-stage-canvas");
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const targetW = Math.max(1, Math.floor(rect.width * dpr));
+  const targetH = Math.max(1, Math.floor(rect.height * dpr));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const w = rect.width;
+  const h = rect.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const isLight = state.theme === "light";
+  const trackStroke = isLight ? "rgba(22, 22, 26, 0.12)" : "rgba(244, 244, 246, 0.11)";
+  const dialStroke = isLight ? "rgba(22, 22, 26, 0.16)" : "rgba(244, 244, 246, 0.16)";
+
+  // 1. Precision calibrated 60-tick machined instrument ring around Mirk Core
+  const cx = stageEngine.nodes.core.xPct * w;
+  const cy = stageEngine.nodes.core.yPct * h;
+  stageEngine.tickAngle += 0.0022;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(stageEngine.tickAngle);
+  ctx.strokeStyle = dialStroke;
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 60; i++) {
+    const ang = (i / 60) * Math.PI * 2;
+    const rInner = i % 5 === 0 ? 58 : 61;
+    const rOuter = 65;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(ang) * rInner, Math.sin(ang) * rInner);
+    ctx.lineTo(Math.cos(ang) * rOuter, Math.sin(ang) * rOuter);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // 2. Smooth Cubic Bezier Base Conduits
+  ctx.strokeStyle = trackStroke;
+  ctx.lineWidth = 1.35;
+  ctx.setLineDash([3, 5]);
+  stageEngine.links.forEach(([fromId, toId]) => {
+    const a = stageEngine.nodes[fromId];
+    const b = stageEngine.nodes[toId];
+    if (!a || !b) return;
+    const [p0, p1, p2, p3] = getSplineControlPoints(a, b, w, h);
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+    ctx.stroke();
+  });
+  ctx.setLineDash([]);
+
+  // 3. Harmonic Verification Ripples
+  stageEngine.ripples = stageEngine.ripples.filter((rip) => {
+    const t = (now - rip.start) / rip.duration;
+    if (t >= 1) return false;
+    const n = stageEngine.nodes[rip.nodeId];
+    if (!n) return false;
+    const ease = 1 - Math.pow(1 - t, 3);
+    const radius = 24 + ease * 46;
+    ctx.save();
+    ctx.strokeStyle = rip.color;
+    ctx.globalAlpha = (1 - t) * 0.55;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(n.xPct * w, n.yPct * h, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+    return true;
+  });
+
+  // 4. Tapered Bezier Signal Comets
+  stageEngine.packets = stageEngine.packets.filter((pkt) => {
+    const rawT = (now - pkt.start) / pkt.duration;
+    if (rawT >= 1) {
+      if (pkt.onArrive) pkt.onArrive();
+      return false;
+    }
+    const easeT = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2;
+    const a = stageEngine.nodes[pkt.fromId];
+    const b = stageEngine.nodes[pkt.toId];
+    if (!a || !b) return false;
+    const [p0, p1, p2, p3] = getSplineControlPoints(a, b, w, h);
+
+    // Draw tapered luminous tail
+    const steps = 12;
+    for (let i = 0; i < steps; i++) {
+      const t0 = Math.max(0, easeT - (i + 1) * 0.014);
+      const t1 = Math.max(0, easeT - i * 0.014);
+      const pt0 = bezierPoint(p0, p1, p2, p3, t0);
+      const pt1 = bezierPoint(p0, p1, p2, p3, t1);
+      ctx.save();
+      ctx.strokeStyle = pkt.color;
+      ctx.globalAlpha = ((steps - i) / steps) * 0.85;
+      ctx.lineWidth = 2.6 - (i / steps) * 1.8;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(pt0.x, pt0.y);
+      ctx.lineTo(pt1.x, pt1.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const head = bezierPoint(p0, p1, p2, p3, easeT);
+    ctx.save();
+    ctx.fillStyle = pkt.color;
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return true;
+  });
+
+  ctx.restore();
+  stageEngine.rafId = requestAnimationFrame(renderSpatialCanvasFrame);
+}
+
+function toggleImmersiveStage(forceState = null) {
+  const next = forceState === null ? !state.stageTakeover : Boolean(forceState);
+  state.stageTakeover = next;
+
+  const root = document.getElementById("ide-root");
+  const overlay = document.getElementById("immersive-stage-overlay");
+  const btn = document.getElementById("immersive-stage-btn");
+  const lbl = document.getElementById("immersive-stage-btn-label");
+  const folderTag = document.getElementById("immersive-folder-tag");
+
+  root?.classList.toggle("stage-takeover", next);
+  overlay?.setAttribute("aria-hidden", next ? "false" : "true");
+  btn?.setAttribute("aria-pressed", next ? "true" : "false");
+  if (lbl) lbl.textContent = next ? "Sahneyi Kapat" : "Canlı Sahne";
+  if (folderTag) folderTag.textContent = state.activeFolder;
+
+  if (next) {
+    if (!stageEngine.rafId) {
+      stageEngine.rafId = requestAnimationFrame(renderSpatialCanvasFrame);
+    }
+    playStageWorkflowSequence("tgt-claude");
+  } else {
+    clearStageSeq();
+    if (stageEngine.rafId) {
+      cancelAnimationFrame(stageEngine.rafId);
+      stageEngine.rafId = null;
+    }
+  }
+}
+
+/* ---------- Theme, Boot & Left Rail ---------- */
 function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.setAttribute("data-theme", theme);
@@ -130,14 +541,6 @@ function applyLeftRailState(collapsed) {
   localStorage.setItem("mirk-rail-collapsed", collapsed ? "1" : "0");
   document.getElementById("ide-root")?.classList.toggle("left-collapsed", collapsed);
   renderMiniRail();
-}
-
-function applyStageExpanded(expanded) {
-  state.stageExpanded = expanded;
-  localStorage.setItem("mirk-stage-expanded", expanded ? "1" : "0");
-  document.getElementById("live-agent-stage")?.classList.toggle("is-expanded", expanded);
-  const chev = document.getElementById("toggle-stage-chevron");
-  if (chev) chev.textContent = expanded ? "▾" : "▸";
 }
 
 function runBootCurtain() {
@@ -377,180 +780,6 @@ function renderConnectionsModal() {
   }
 }
 
-/* ---------- Apple Minimal Live Agent Stage Choreography ---------- */
-function clearStageTimers() {
-  state.stageTimers.forEach((id) => clearTimeout(id));
-  state.stageTimers = [];
-}
-
-function syncIdleStage() {
-  clearStageTimers();
-  const stage = document.getElementById("live-agent-stage");
-  if (!stage) return;
-  stage.classList.remove("is-running");
-  document.getElementById("rail-agent-pulse")?.classList.remove("is-busy");
-
-  const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
-  const lastAiMsg = [...state.messages].reverse().find((m) => m.role === "assistant");
-  const targetModel =
-    lastAiMsg?.model_name ||
-    state.livePreviewRouting?.selected_model_name ||
-    "Claude Fable 5.2";
-  const targetEffort =
-    lastAiMsg?.effort ||
-    (state.livePreviewRouting?.selected_effort
-      ? state.livePreviewRouting.selected_effort.charAt(0).toUpperCase() +
-        state.livePreviewRouting.selected_effort.slice(1)
-      : "High");
-  const targetBrand = providerBrand(targetModel);
-
-  const subCount = state.activeThread?.subagent_count || 0;
-  const hasHandoff = Boolean(state.activeThread?.handoff_from);
-  stage.classList.toggle("has-subagent", subCount > 0 || hasHandoff);
-
-  const srcIcon = document.getElementById("stage-source-icon");
-  const srcTitle = document.getElementById("stage-source-title");
-  const srcSub = document.getElementById("stage-source-sub");
-  if (srcIcon) srcIcon.innerHTML = srcMeta.brand.svg;
-  if (srcTitle) srcTitle.textContent = srcMeta.label;
-  if (srcSub) {
-    srcSub.textContent =
-      state.activeThread?.source_agent && state.activeThread.source_agent !== "mirk"
-        ? "Yerel JSONL Bağlı"
-        : "AST & Bağlam";
-  }
-
-  const coreSub = document.getElementById("stage-core-sub");
-  if (coreSub) {
-    const pct = lastAiMsg?.saved_tokens_pct ? lastAiMsg.saved_tokens_pct.toFixed(0) : "95";
-    coreSub.textContent = `%${pct} Sıkıştırma`;
-  }
-
-  const tgtIcon = document.getElementById("stage-target-icon");
-  const tgtTitle = document.getElementById("stage-target-title");
-  const tgtSub = document.getElementById("stage-target-sub");
-  if (tgtIcon) tgtIcon.innerHTML = targetBrand.svg;
-  if (tgtTitle) tgtTitle.textContent = targetBrand.company;
-  if (tgtSub) tgtSub.textContent = `Doğrulandı · ${targetEffort}`;
-
-  const subText = document.getElementById("stage-subagent-text");
-  if (subText) {
-    if (hasHandoff) {
-      subText.textContent = `${state.activeThread.handoff_from} → Devralındı`;
-    } else if (subCount > 0) {
-      subText.textContent = `${subCount} Alt-Ajan Senkron`;
-    } else {
-      subText.textContent = "Alt-Ajan · Hazır";
-    }
-  }
-
-  ["stage-node-source", "stage-node-core", "stage-node-target"].forEach((id) => {
-    const el = document.getElementById(id);
-    el?.classList.remove("is-working");
-    el?.classList.toggle("is-verified", state.messages.length > 0);
-  });
-  ["beam-in", "beam-out", "beam-sub"].forEach((id) => {
-    document.getElementById(id)?.classList.remove("is-active-beam");
-  });
-
-  const caption = document.getElementById("stage-phase-caption");
-  if (caption) {
-    if (hasHandoff) {
-      caption.textContent = `${state.activeThread.handoff_from} oturumu StateCapsule ile ${targetBrand.company} üzerine devredildi`;
-    } else if (state.activeThread?.source_agent && state.activeThread.source_agent !== "mirk") {
-      caption.textContent = `${srcMeta.label} yerel sohbet geçmişi bağlandı · Tek tıkla başka ajana devredilebilir`;
-    } else {
-      caption.textContent = `Aktif orkestrasyon hazır · ${targetBrand.company} (${targetEffort})`;
-    }
-  }
-}
-
-function runStageChoreography({
-  sourceLabel,
-  sourceSvg,
-  targetModelName,
-  targetEffort = "High",
-  subagentText = null,
-}) {
-  clearStageTimers();
-  const stage = document.getElementById("live-agent-stage");
-  if (!stage) return;
-
-  const targetBrand = providerBrand(targetModelName);
-  const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
-  const caption = document.getElementById("stage-phase-caption");
-  const nodeSrc = document.getElementById("stage-node-source");
-  const nodeCore = document.getElementById("stage-node-core");
-  const nodeTgt = document.getElementById("stage-node-target");
-  const beamIn = document.getElementById("beam-in");
-  const beamOut = document.getElementById("beam-out");
-  const beamSub = document.getElementById("beam-sub");
-
-  stage.classList.add("is-running");
-  stage.classList.toggle("has-subagent", Boolean(subagentText));
-  document.getElementById("rail-agent-pulse")?.classList.add("is-busy");
-
-  document.getElementById("stage-source-icon").innerHTML = sourceSvg || srcMeta.brand.svg;
-  document.getElementById("stage-source-title").textContent = sourceLabel || srcMeta.label;
-  document.getElementById("stage-target-icon").innerHTML = targetBrand.svg;
-  document.getElementById("stage-target-title").textContent = targetBrand.company;
-  if (subagentText) {
-    document.getElementById("stage-subagent-text").textContent = subagentText;
-  }
-
-  [nodeSrc, nodeCore, nodeTgt].forEach((n) => {
-    n?.classList.remove("is-verified", "is-working");
-  });
-
-  // Phase 1 (0ms): Reading local context / JSONL transcript
-  nodeSrc?.classList.add("is-working");
-  beamIn?.classList.add("is-active-beam");
-  document.getElementById("stage-source-sub").textContent = "Okuyor...";
-  document.getElementById("stage-core-sub").textContent = "AST Analizi";
-  document.getElementById("stage-target-sub").textContent = "Bekliyor";
-  if (caption) caption.textContent = `${sourceLabel || srcMeta.label} bağlamı ve dosya ağacı okunuyor...`;
-
-  // Phase 2 (380ms): StateCapsule compression + Sub-Agent / MCP branch
-  state.stageTimers.push(
-    setTimeout(() => {
-      nodeSrc?.classList.remove("is-working");
-      nodeSrc?.classList.add("is-verified");
-      nodeCore?.classList.add("is-working");
-      beamOut?.classList.add("is-active-beam");
-      if (subagentText) beamSub?.classList.add("is-active-beam");
-      document.getElementById("stage-source-sub").textContent = "Aktarıldı";
-      document.getElementById("stage-core-sub").textContent = "Sıkıştırıyor";
-      if (caption) {
-        caption.textContent = subagentText
-          ? `StateCapsule derlendi · ${subagentText} paralel çalışıyor...`
-          : `StateCapsule ile bağlam sıkıştırılıyor ve ${targetBrand.company}'a iletiliyor...`;
-      }
-    }, 380)
-  );
-
-  // Phase 3 (820ms): Primary target agent writing & verifying
-  state.stageTimers.push(
-    setTimeout(() => {
-      nodeCore?.classList.remove("is-working");
-      nodeCore?.classList.add("is-verified");
-      beamIn?.classList.remove("is-active-beam");
-      nodeTgt?.classList.add("is-working");
-      document.getElementById("stage-core-sub").textContent = "%95 Sıkıştırma";
-      document.getElementById("stage-target-sub").textContent = `Yazıyor · ${targetEffort}`;
-      if (caption) {
-        caption.textContent = `${targetBrand.company} (${targetEffort}) kodluyor ve Hakem (>=95) kapısında doğrulanıyor...`;
-      }
-    }, 820)
-  );
-
-  // Phase 4 (1380ms): Lock verified state cleanly
-  state.stageTimers.push(
-    setTimeout(() => {
-      syncIdleStage();
-    }, 1380)
-  );
-}
-
 /* ---------- Project Folders & Unified Agent Chat Threads ---------- */
 async function loadThreads(selectFirst = false) {
   const res = await fetch("/api/v1/threads");
@@ -645,7 +874,7 @@ function renderFolderTree() {
   container.innerHTML = html;
 }
 
-function applyThreadPayload(data, animateStage = false) {
+function applyThreadPayload(data) {
   if (!data || !data.thread) return;
   state.activeThread = data.thread;
   state.activeThreadId = data.thread.thread_id;
@@ -662,9 +891,11 @@ function applyThreadPayload(data, animateStage = false) {
   const crumbOrigin = document.getElementById("crumb-origin-badge");
   const drawerLabel = document.getElementById("drawer-folder-label");
   const cliPill = document.getElementById("cli-resume-pill");
+  const stageFolder = document.getElementById("immersive-folder-tag");
 
   if (crumbFolder) crumbFolder.textContent = data.thread.folder;
   if (crumbThread) crumbThread.textContent = data.thread.title;
+  if (stageFolder) stageFolder.textContent = data.thread.folder;
   if (crumbOrigin) {
     crumbOrigin.textContent = data.thread.handoff_from
       ? `${data.thread.handoff_from} → Devralındı`
@@ -688,18 +919,6 @@ function applyThreadPayload(data, animateStage = false) {
   renderMiniRail();
   renderMessages();
   renderTasksDrawer();
-
-  if (animateStage && data.stage_agent) {
-    runStageChoreography({
-      sourceLabel: data.stage_agent.from_source || srcMeta.label,
-      sourceSvg: srcMeta.brand.svg,
-      targetModelName: data.stage_agent.model_name,
-      targetEffort: data.stage_agent.effort,
-      subagentText: data.stage_agent.subagent_label,
-    });
-  } else {
-    syncIdleStage();
-  }
 }
 
 async function createNewThread(folder) {
@@ -723,7 +942,7 @@ async function openThread(threadId) {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
     if (!res.ok) return;
     const data = await res.json();
-    applyThreadPayload(data, false);
+    applyThreadPayload(data);
   } catch (_) {}
 }
 
@@ -731,15 +950,11 @@ async function executeHandoff(targetModelSlug = "auto") {
   if (!state.activeThreadId || state.isSending) return;
   state.isSending = true;
   updateSessionPill("EXECUTING");
+  document.getElementById("header-stage-dot")?.classList.add("is-busy");
 
-  const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
-  runStageChoreography({
-    sourceLabel: srcMeta.label,
-    sourceSvg: srcMeta.brand.svg,
-    targetModelName: targetModelSlug === "auto" ? "Gemini 4 Neon" : targetModelSlug,
-    targetEffort: "High",
-    subagentText: `${srcMeta.label} → StateCapsule`,
-  });
+  if (state.stageTakeover) {
+    playStageHandoffSequence("src-claude", "tgt-gemini");
+  }
 
   try {
     const composerVal = document.getElementById("composer-input")?.value.trim() || null;
@@ -757,7 +972,7 @@ async function executeHandoff(targetModelSlug = "auto") {
     if (res.ok) {
       const data = await res.json();
       if (composerVal) document.getElementById("composer-input").value = "";
-      applyThreadPayload(data, true);
+      applyThreadPayload(data);
       await loadThreads(false);
     } else {
       await openThread(state.activeThreadId);
@@ -765,6 +980,7 @@ async function executeHandoff(targetModelSlug = "auto") {
   } catch (_) {
     updateSessionPill("IDLE");
   } finally {
+    document.getElementById("header-stage-dot")?.classList.remove("is-busy");
     state.isSending = false;
   }
 }
@@ -1057,6 +1273,8 @@ async function sendPrompt() {
   if (!prompt) return;
 
   state.isSending = true;
+  document.getElementById("header-stage-dot")?.classList.add("is-busy");
+  document.getElementById("rail-agent-pulse")?.classList.add("is-busy");
   if (previewTimer) {
     clearTimeout(previewTimer);
     previewTimer = null;
@@ -1075,16 +1293,6 @@ async function sendPrompt() {
 
     state.messages = [...state.messages, { role: "user", content: prompt }];
     renderMessages();
-
-    const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
-    runStageChoreography({
-      sourceLabel: srcMeta.label,
-      sourceSvg: srcMeta.brand.svg,
-      targetModelName:
-        state.livePreviewRouting?.selected_model_name || "Claude Fable 5.2",
-      targetEffort: state.livePreviewRouting?.selected_effort || "High",
-      subagentText: pickedSkills ? `devsly::${pickedSkills[0]}` : null,
-    });
 
     const payload = {
       prompt,
@@ -1107,7 +1315,7 @@ async function sendPrompt() {
 
     if (res.ok) {
       const data = await res.json();
-      applyThreadPayload(data, true);
+      applyThreadPayload(data);
       await loadThreads(false);
     } else {
       await openThread(state.activeThreadId);
@@ -1115,6 +1323,8 @@ async function sendPrompt() {
   } catch (_) {
     updateSessionPill("IDLE");
   } finally {
+    document.getElementById("header-stage-dot")?.classList.remove("is-busy");
+    document.getElementById("rail-agent-pulse")?.classList.remove("is-busy");
     state.isSending = false;
     updateLivePreview();
   }
@@ -1325,8 +1535,29 @@ function bindEvents() {
       tab === "bench" ? "flex" : "none";
   };
 
+  // Top Icon & Mini-Rail: Full-Screen Immersive Stage Toggle
+  document.getElementById("immersive-stage-btn").addEventListener("click", () => {
+    toggleImmersiveStage();
+  });
+  document.getElementById("rail-live-stage-btn").addEventListener("click", () => {
+    toggleImmersiveStage(true);
+  });
+  document.getElementById("stage-exit-btn").addEventListener("click", () => {
+    toggleImmersiveStage(false);
+  });
+  document.getElementById("stage-sim-workflow-btn").addEventListener("click", () => {
+    playStageWorkflowSequence("tgt-claude");
+  });
+  document.getElementById("stage-sim-handoff-btn").addEventListener("click", () => {
+    playStageHandoffSequence("src-claude", "tgt-gemini");
+  });
+
   // Left Sidebar <-> 56px Mini-Rail toggles
   document.getElementById("toggle-left-btn").addEventListener("click", () => {
+    if (state.stageTakeover) {
+      toggleImmersiveStage(false);
+      return;
+    }
     applyLeftRailState(!state.leftCollapsed);
   });
   document.getElementById("sidebar-collapse-btn").addEventListener("click", () => {
@@ -1337,10 +1568,6 @@ function bindEvents() {
   });
   document.getElementById("rail-new-chat-btn").addEventListener("click", () => {
     createNewThread(state.activeFolder);
-  });
-  document.getElementById("rail-live-stage-btn").addEventListener("click", () => {
-    applyStageExpanded(true);
-    document.getElementById("replay-stage-btn")?.click();
   });
 
   document.getElementById("rail-folders-stack").addEventListener("click", async (ev) => {
@@ -1363,39 +1590,25 @@ function bindEvents() {
   });
 
   document.getElementById("toggle-right-btn").addEventListener("click", () => {
+    if (state.stageTakeover) toggleImmersiveStage(false);
     ideRoot.classList.toggle("right-collapsed");
   });
 
   window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.stageTakeover) {
+      toggleImmersiveStage(false);
+      return;
+    }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "b") {
       ev.preventDefault();
+      if (state.stageTakeover) toggleImmersiveStage(false);
       applyLeftRailState(!state.leftCollapsed);
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
+      if (state.stageTakeover) toggleImmersiveStage(false);
       ideRoot.classList.toggle("right-collapsed");
     }
-  });
-
-  // Live Agent Stage controls
-  document.getElementById("toggle-stage-btn").addEventListener("click", () => {
-    applyStageExpanded(!state.stageExpanded);
-  });
-
-  document.getElementById("replay-stage-btn").addEventListener("click", () => {
-    if (!state.stageExpanded) applyStageExpanded(true);
-    const srcMeta = sourceAgentMeta(state.activeThread?.source_agent || "mirk");
-    const lastModel =
-      state.messages[state.messages.length - 1]?.model_name ||
-      state.livePreviewRouting?.selected_model_name ||
-      "Claude Fable 5.2";
-    runStageChoreography({
-      sourceLabel: srcMeta.label,
-      sourceSvg: srcMeta.brand.svg,
-      targetModelName: lastModel,
-      targetEffort: "High",
-      subagentText: "Alt-Ajan · AST & Devsly",
-    });
   });
 
   document.getElementById("theme-switch-btn").addEventListener("click", () => {
@@ -1417,7 +1630,7 @@ function bindEvents() {
     await createNewThread(clean);
   });
 
-  // Sync External Local Agent Sessions (Claude Code, Antigravity, Codex)
+  // Auto-Scan Local OS Agent Histories (~/.claude/projects, ~/.codex/sessions, Cursor state.vscdb, etc.)
   document.getElementById("sync-external-btn").addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
     btn.textContent = "Taranıyor...";
@@ -1430,7 +1643,8 @@ function bindEvents() {
       const data = await res.json();
       await loadThreads(false);
       if (data.imported_count > 0 && data.threads?.length) {
-        const synced = data.threads.find((t) => t.thread_id === "th-ag-sync-live") || data.threads[0];
+        const synced =
+          data.threads.find((t) => t.thread_id === "th-ag-sync-live") || data.threads[0];
         await openThread(synced.thread_id);
       }
       btn.textContent = `✓ ${data.imported_count} yeni`;
@@ -1442,7 +1656,32 @@ function bindEvents() {
     }
   });
 
-  // CLI Resume copy button
+  // Upload .jsonl / .json Chat Transcript Export directly from disk
+  const uploadInput = document.getElementById("upload-transcript-input");
+  document.getElementById("upload-transcript-btn").addEventListener("click", () => {
+    uploadInput?.click();
+  });
+  uploadInput?.addEventListener("change", async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    const content = await file.text();
+    const res = await fetch("/api/v1/external-sessions/import-raw", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: file.name,
+        content,
+        folder: state.activeFolder,
+      }),
+    });
+    uploadInput.value = "";
+    if (res.ok) {
+      const data = await res.json();
+      await loadThreads(false);
+      if (data.thread_id) await openThread(data.thread_id);
+    }
+  });
+
   document.getElementById("cli-resume-pill").addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
     const cmd = btn.getAttribute("data-copy-cmd");
@@ -1510,7 +1749,6 @@ function bindEvents() {
 
   document.getElementById("send-message-btn").addEventListener("click", sendPrompt);
 
-  // Popovers (Model, Effort, Cross-Agent Handoff)
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");
   const handoffPop = document.getElementById("handoff-popover");
@@ -1550,7 +1788,6 @@ function bindEvents() {
     handoffPop.classList.remove("is-open");
   });
 
-  // Right Drawer Tabs
   document.querySelectorAll("[data-dtab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.getAttribute("data-dtab");
@@ -1641,7 +1878,7 @@ function bindEvents() {
 
 applyTheme(state.theme);
 applyLeftRailState(state.leftCollapsed);
-applyStageExpanded(state.stageExpanded);
+mountSpatialStageNodes();
 runBootCurtain();
 bindEvents();
 connectWebSocket();

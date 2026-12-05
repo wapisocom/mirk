@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Mirk — Birleşik Ajan Orkestratörü &amp; Akıllı AI Çalışma Alanı</title>
-  <meta name="description" content="Mirk: Claude Code, Antigravity, Codex ve bağlı AI şirketlerini tek sahnede birleştiren çapraz platform AI orkestratörü." />
+  <meta name="description" content="Mirk: Claude Code, Antigravity, Codex ve bağlı AI şirketlerini tek çatı altında birleştiren minimal AI çalışma alanı." />
   <link rel="icon" type="image/svg+xml" href="/assets/logo-mark.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -25,7 +25,6 @@
   <div id="ide-root" class="ide-layout">
     <!-- LEFT SIDEBAR: Collapsible 272px Tree <-> 56px Apple Mini-Rail -->
     <aside id="sidebar-left" class="sidebar-left" aria-label="Projeler, Ajan Geçmişleri ve Bağlı Şirketler">
-      <!-- Expanded Full Sidebar View -->
       <div class="sidebar-expanded-wrap">
         <div class="sidebar-top">
           <div class="brand-lockup">
@@ -56,10 +55,16 @@
 
         <div class="folder-tree">
           <div class="section-overline">
-            <span>Projeler &amp; Ajan Geçmişi</span>
-            <button id="sync-external-btn" type="button" class="mini-sync-pill" title="Claude Code, Antigravity ve Codex yerel sohbet geçmişlerini tara">
-              ↻ Eşitle
-            </button>
+            <span>Projeler &amp; Geçmiş</span>
+            <div style="display:flex;gap:4px;">
+              <button id="sync-external-btn" type="button" class="mini-sync-pill" title="Bilgisayardaki Claude Code, Antigravity, Codex ve Cursor geçmişlerini tara">
+                ↻ Eşitle
+              </button>
+              <button id="upload-transcript-btn" type="button" class="mini-sync-pill" title=".jsonl veya .json sohbet dışa aktarma dosyasını içeri al">
+                ↑ İçe Al
+              </button>
+              <input id="upload-transcript-input" type="file" accept=".jsonl,.json" style="display:none;" />
+            </div>
           </div>
           <div id="folder-tree-container"></div>
         </div>
@@ -93,7 +98,7 @@
         <div id="rail-folders-stack" class="rail-folders-stack"></div>
 
         <div class="rail-bottom-group">
-          <button id="rail-live-stage-btn" type="button" class="rail-agent-ring-btn" title="Canlı Ajan Sahnesi">
+          <button id="rail-live-stage-btn" type="button" class="rail-agent-ring-btn" title="Tam Ekran Canlı Ajan Sahnesini Aç">
             <span id="rail-agent-pulse" class="rail-pulse-ring"></span>
             <span id="rail-active-agent-icon" style="display:inline-flex;"></span>
           </button>
@@ -102,7 +107,7 @@
       </div>
     </aside>
 
-    <!-- CENTER STAGE: Header + Apple Live Agent Stage + Chat + Auto Composer -->
+    <!-- CENTER STAGE: Calm Pure Chat (Zero Fatigue) + Top Stage Toggle Icon -->
     <main class="center-stage">
       <header class="stage-header">
         <div class="breadcrumb-bar">
@@ -116,17 +121,29 @@
         </div>
 
         <div class="stage-header-right">
-          <!-- CLI Resume Copy Pill (shown for Claude Code / Codex threads) -->
+          <!-- CLI Resume Copy Pill -->
           <button id="cli-resume-pill" type="button" class="resume-cli-pill" style="display:none;" title="Yerel terminalde sürdürme komutunu kopyala"></button>
 
           <!-- Cross-Agent Handoff Popover Trigger -->
-          <div style="position:relative;">
+          <div id="handoff-wrap" style="position:relative;">
             <button id="handoff-btn" type="button" class="handoff-trigger-btn" title="Bu sohbeti StateCapsule ile sıkıştırıp başka bir AI şirketine devret">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
-              <span>Başka Ajana Devret</span>
+              <span>Devret</span>
             </button>
             <div id="handoff-popover" class="popover-menu handoff-popover-menu" role="menu"></div>
           </div>
+
+          <!-- TOP ICON TRIGGER: Full-Canvas Live Agent Stage Toggle -->
+          <button id="immersive-stage-btn" type="button" class="stage-toggle-pill" title="Canlı Ajan Sahnesini Aç / Kapat (Ekrandaki panelleri gizler ve canlı orkestrasyon sahnesini açar)" aria-pressed="false">
+            <span id="header-stage-dot" class="stage-orb-dot"></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M12 2a10 10 0 0 1 10 10"/>
+              <path d="M12 22a10 10 0 0 1-10-10"/>
+              <circle cx="19" cy="5" r="1.5" fill="currentColor" stroke="none"/>
+            </svg>
+            <span id="immersive-stage-btn-label">Canlı Sahne</span>
+          </button>
 
           <div id="session-live-pill" class="live-state-pill">
             <span id="session-live-dot" class="state-dot"></span>
@@ -141,152 +158,102 @@
         </div>
       </header>
 
-      <!-- APPLE MINIMAL LIVE AGENT STAGE (Spatial Multi-Agent Telemetry & Sub-Agent Branching) -->
-      <section id="live-agent-stage" class="live-agent-stage is-expanded" aria-label="Canlı Ajan Orkestrasyon Sahnesi">
-        <div class="stage-strip-bar">
-          <div class="stage-strip-left">
-            <span id="stage-activity-dot" class="stage-live-indicator"></span>
-            <strong style="font-size:12px;letter-spacing:-0.01em;">Canlı Ajan Sahnesi</strong>
-            <span id="stage-phase-caption" class="stage-phase-caption">Bağlı ajanlar hazır · Otomatik yönlendirme ve alt-ajan izleme aktif</span>
-          </div>
-          <div class="stage-strip-right">
-            <button id="replay-stage-btn" type="button" class="stage-mini-btn" title="Canlı ajan akış animasyonunu oynat">
-              ▶ Akışı Canlandır
-            </button>
-            <button id="toggle-stage-btn" type="button" class="stage-mini-btn" aria-label="Canlı Sahneyi Daralt/Genişlet">
-              <span id="toggle-stage-chevron">▾</span>
-            </button>
-          </div>
+      <!-- CALM MAIN CHAT VIEW (Hidden smoothly when Canlı Ajan Sahnesi takes over) -->
+      <div id="calm-workspace-pane" class="calm-workspace-pane">
+        <div id="chat-scroller" class="chat-scroller">
+          <div id="chat-messages-column" class="chat-column"></div>
         </div>
 
-        <div id="stage-canvas-body" class="stage-canvas-body">
-          <svg id="agent-stage-svg" class="agent-stage-svg" viewBox="0 0 760 112" fill="none" aria-hidden="true">
-            <!-- Base Architectural Guide Tracks -->
-            <path d="M138 56 C 225 56, 265 56, 344 56" class="stage-track-base" />
-            <path d="M416 56 C 488 56, 526 56, 608 56" class="stage-track-base" />
-            <path id="subagent-branch-base" d="M416 56 C 475 56, 500 22, 590 22" class="stage-track-base is-sub-track" />
-
-            <!-- Animated Signal Flow Beams -->
-            <path id="beam-in" d="M138 56 C 225 56, 265 56, 344 56" class="stage-beam" />
-            <path id="beam-out" d="M416 56 C 488 56, 526 56, 608 56" class="stage-beam" />
-            <path id="beam-sub" d="M416 56 C 475 56, 500 22, 590 22" class="stage-beam is-sub-beam" />
-          </svg>
-
-          <!-- Overlay Crisp Vector Nodes -->
-          <div class="stage-nodes-layer">
-            <!-- Node 1: Source / Local Transcript Context -->
-            <div id="stage-node-source" class="stage-node" style="left:11%;">
-              <div class="node-ring-wrap">
-                <span class="node-orbit-ring"></span>
-                <span id="stage-source-icon" class="node-icon-core"></span>
-              </div>
-              <div class="node-meta">
-                <span id="stage-source-title" class="node-title">Mirk Bağlam</span>
-                <span id="stage-source-sub" class="node-micro-action">AST &amp; Geçmiş</span>
-              </div>
+        <div class="composer-zone">
+          <div class="composer-container">
+            <div id="skill-suggest-bar" class="skill-suggest-bar">
+              <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                Önerilen Devsly Skill:
+              </span>
+              <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
             </div>
 
-            <!-- Node 2: Mirk Central Router & StateCapsule Core -->
-            <div id="stage-node-core" class="stage-node is-center-core" style="left:50%;">
-              <div class="node-ring-wrap is-core-ring">
-                <span class="node-orbit-ring"></span>
-                <span class="node-icon-core">
-                  <svg width="18" height="18" viewBox="0 0 48 48" fill="none">
-                    <path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
-                    <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
-                    <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
-                  </svg>
-                </span>
-              </div>
-              <div class="node-meta">
-                <span class="node-title">Mirk StateCapsule</span>
-                <span id="stage-core-sub" class="node-micro-action">%95 Sıkıştırma</span>
-              </div>
-            </div>
+            <div class="composer-box">
+              <textarea id="composer-input" class="composer-textarea" rows="2" placeholder="Bir görev yazın, Claude/Antigravity oturumunu sürdürün veya başka ajana devredin..."></textarea>
 
-            <!-- Node 3: Active Primary Execution Agent -->
-            <div id="stage-node-target" class="stage-node" style="left:84%;">
-              <div class="node-ring-wrap">
-                <span class="node-orbit-ring"></span>
-                <span id="stage-target-icon" class="node-icon-core"></span>
-              </div>
-              <div class="node-meta">
-                <span id="stage-target-title" class="node-title">Claude</span>
-                <span id="stage-target-sub" class="node-micro-action">Hazır · High</span>
-              </div>
-            </div>
+              <div class="composer-toolbar">
+                <div class="composer-pills-left">
+                  <button id="model-pill-btn" type="button" class="selector-pill">
+                    <span id="model-pill-icon" style="display:inline-flex;"></span>
+                    <span id="model-pill-label">Auto · Claude</span>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
 
-            <!-- Satellite Node: Sub-Agent / Devsly MCP Branch -->
-            <div id="stage-node-subagent" class="stage-subagent-pill">
-              <span class="subagent-dot"></span>
-              <span id="stage-subagent-text">Alt-Ajan · Hazır</span>
+                  <button id="effort-pill-btn" type="button" class="selector-pill">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    <span id="effort-pill-label">Effort: Auto · Medium</span>
+                  </button>
+
+                  <div id="model-popover" class="popover-menu" role="menu"></div>
+
+                  <div id="effort-popover" class="popover-menu" style="left:140px;min-width:190px;" role="menu">
+                    <button type="button" class="popover-item" data-effort="auto"><span>✦ Otomatik Seçim</span><span style="color:var(--text-muted);font-size:11px;">Önerilen</span></button>
+                    <button type="button" class="popover-item" data-effort="low"><span>Low</span><span style="color:var(--text-muted);font-size:11px;">Hızlı · Az Token</span></button>
+                    <button type="button" class="popover-item" data-effort="medium"><span>Medium</span><span style="color:var(--text-muted);font-size:11px;">Dengeli</span></button>
+                    <button type="button" class="popover-item" data-effort="high"><span>High</span><span style="color:var(--text-muted);font-size:11px;">Derin Analiz</span></button>
+                    <button type="button" class="popover-item" data-effort="max"><span>Max</span><span style="color:var(--text-muted);font-size:11px;">Mimari / Kritik</span></button>
+                  </div>
+                </div>
+
+                <div class="composer-actions-right">
+                  <button id="brain-modal-btn" type="button" class="ghost-icon-btn" title="Beyin Motoru &amp; BenchLM Matrisi">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                  </button>
+                  <button id="voice-mic-btn" type="button" class="ghost-icon-btn" title="Sesle Yazdır (STT)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                  </button>
+                  <button id="send-message-btn" type="button" class="send-circle-btn" aria-label="Mesajı Gönder">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                  </button>
+                </div>
+              </div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- FULL-SCREEN IMMERSIVE "CANLI AJAN SAHNESİ" (Unveiled when top icon is clicked; hides everything else!) -->
+      <section id="immersive-stage-overlay" class="immersive-stage-overlay" aria-label="Tam Ekran Canlı Ajan Orkestrasyon Sahnesi" aria-hidden="true">
+        <div class="immersive-dot-grid"></div>
+        <canvas id="spatial-stage-canvas" class="spatial-stage-canvas"></canvas>
+
+        <!-- Spatial Instrument Nodes Layer -->
+        <div id="spatial-nodes-container" class="spatial-nodes-container"></div>
+
+        <!-- Top-Left Minimal Stage Title Watermark -->
+        <div class="immersive-top-badge">
+          <span class="stage-orb-dot is-live"></span>
+          <strong style="font-size:12.5px;letter-spacing:-0.01em;">Mirk Canlı Orkestrasyon Sahnesi</strong>
+          <span style="color:var(--text-muted);">·</span>
+          <span id="immersive-folder-tag" style="font-size:12px;color:var(--text-secondary);">mirk-core</span>
+        </div>
+
+        <!-- Bottom Floating Apple HUD Dock -->
+        <div class="immersive-hud-dock">
+          <div class="hud-telemetry-readout">
+            <span id="hud-step-badge" class="hud-step-pill">HAZIR</span>
+            <span id="hud-live-caption" class="hud-live-caption">Tüm bağlı ajan istasyonları senkronize · Akışı canlandırın veya devir başlatın</span>
+          </div>
+
+          <div class="hud-actions-group">
+            <button id="stage-sim-workflow-btn" type="button" class="hud-btn is-primary">
+              ▶ Çoklu Ajan Akışı
+            </button>
+            <button id="stage-sim-handoff-btn" type="button" class="hud-btn">
+              ⇄ StateCapsule Devri
+            </button>
+            <button id="stage-exit-btn" type="button" class="hud-btn" title="Sohbet Ekranına Dön (Esc)">
+              ✕ Sohbete Dön
+            </button>
           </div>
         </div>
       </section>
-
-      <div id="chat-scroller" class="chat-scroller">
-        <div id="chat-messages-column" class="chat-column"></div>
-      </div>
-
-      <!-- Floating Composer + Background Devsly Skill Auto-Recommender -->
-      <div class="composer-zone">
-        <div class="composer-container">
-          <!-- Quiet background Devsly skill recommendation bar -->
-          <div id="skill-suggest-bar" class="skill-suggest-bar">
-            <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-              Önerilen Devsly Skill:
-            </span>
-            <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
-          </div>
-
-          <div class="composer-box">
-            <textarea id="composer-input" class="composer-textarea" rows="2" placeholder="Bir görev yazın, Claude/Antigravity oturumunu sürdürün veya başka ajana devredin..."></textarea>
-
-            <div class="composer-toolbar">
-              <div class="composer-pills-left">
-                <!-- Auto / Company Model Selector -->
-                <button id="model-pill-btn" type="button" class="selector-pill">
-                  <span id="model-pill-icon" style="display:inline-flex;"></span>
-                  <span id="model-pill-label">Auto · Claude</span>
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
-                </button>
-
-                <!-- Auto Effort Selector -->
-                <button id="effort-pill-btn" type="button" class="selector-pill">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                  <span id="effort-pill-label">Effort: Auto · Medium</span>
-                </button>
-
-                <!-- Model Popover -->
-                <div id="model-popover" class="popover-menu" role="menu"></div>
-
-                <!-- Effort Popover -->
-                <div id="effort-popover" class="popover-menu" style="left:140px;min-width:190px;" role="menu">
-                  <button type="button" class="popover-item" data-effort="auto"><span>✦ Otomatik Seçim</span><span style="color:var(--text-muted);font-size:11px;">Önerilen</span></button>
-                  <button type="button" class="popover-item" data-effort="low"><span>Low</span><span style="color:var(--text-muted);font-size:11px;">Hızlı · Az Token</span></button>
-                  <button type="button" class="popover-item" data-effort="medium"><span>Medium</span><span style="color:var(--text-muted);font-size:11px;">Dengeli</span></button>
-                  <button type="button" class="popover-item" data-effort="high"><span>High</span><span style="color:var(--text-muted);font-size:11px;">Derin Analiz</span></button>
-                  <button type="button" class="popover-item" data-effort="max"><span>Max</span><span style="color:var(--text-muted);font-size:11px;">Mimari / Kritik</span></button>
-                </div>
-              </div>
-
-              <div class="composer-actions-right">
-                <button id="brain-modal-btn" type="button" class="ghost-icon-btn" title="Beyin Motoru &amp; BenchLM Matrisi">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-                </button>
-                <button id="voice-mic-btn" type="button" class="ghost-icon-btn" title="Sesle Yazdır (STT)">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-                </button>
-                <button id="send-message-btn" type="button" class="send-circle-btn" aria-label="Mesajı Gönder">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
     </main>
 
     <!-- RIGHT DRAWER: Project Task Tracker & Workflow Manager -->
@@ -298,7 +265,6 @@
         </div>
       </div>
 
-      <!-- Tasks Pane -->
       <div id="drawer-pane-tasks" class="drawer-body">
         <div class="progress-card">
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
@@ -322,7 +288,6 @@
         </div>
       </div>
 
-      <!-- Workflow Manager Pane -->
       <div id="drawer-pane-workflow" class="drawer-body" style="display:none;">
         <div style="font-size:12px;color:var(--text-secondary);line-height:1.5;">
           Bu klasördeki çok adımlı iş akışı her adımı bağlı şirketleriniz arasından en uygun model ve eforla otomatik yürütür.

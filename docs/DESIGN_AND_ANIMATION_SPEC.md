@@ -18,10 +18,10 @@
    - **Unified Project & External Agent History:** Automatically organizes native Mirk threads alongside local **Claude Code** (`~/.claude/projects/`), **Antigravity**, **Codex CLI**, and **Cursor** sessions under shared project folders (`mirk-core`, `devsly-platform`, `mobile-bridge`).
    - **`56px` Mini-Rail Mode:** Collapses cleanly into an Apple icon rail keeping the geometric Mirk monolith, quick `+` chat trigger, project folder icons with active indicator bar, live orbital agent pulse ring, and vertical connected-company icons visible at all times.
    - **Connected Companies Dock (`Bağlı Şirketler`):** Clean vector brand marks (**Claude**, **ChatGPT**, **Gemini**, **DeepSeek**, **Ollama**).
-2. **Center Stage (Apple Minimal "Live Agent Stage" + Cross-Agent Handoff + Auto Composer):**
-   - **Live Agent Stage (`#live-agent-stage`):** Minimal spatial SVG telemetry strip above the chat displaying orbital rings, live signal beams (`Okuyor` -> `StateCapsule Sıkıştırma` -> `Yazıyor` -> `Doğrulandı`), and dynamic **Sub-Agent / Devsly MCP** satellite branching.
-   - **Cross-Agent `StateCapsule` Handoff (`Başka Ajana Devret`):** Compresses interrupted or quota-exhausted **Claude Code** / **Antigravity** sessions into a deterministic `StateCapsule` and transfers execution seamlessly onto **Gemini**, **ChatGPT**, or **Local Ollama** alongside native `--resume` CLI commands.
-   - **Quiet Background Devsly Skill Bar & Auto `(Model*, Effort*)` Composer:** Suggests `devsly.io/mcp` tools while typing and selects `(Model*, Effort*)` strictly across connected companies.
+2. **Center Stage (Zero-Fatigue Calm Chat + Top-Bar Full-Screen Spatial Stage Toggle):**
+   - **Calm Main Workspace:** Zero inline diagrams or banners on the main screen — pure conversation stream, Xcode/Zed-style diff cards, and floating Auto `(Model*, Effort*)` composer.
+   - **Full-Screen On-Demand "Canlı Ajan Sahnesi" (`#immersive-stage-btn` / `Esc`):** Clicking the top `Canlı Sahne` icon smoothly hides all sidebars and chat panels (`stage-takeover`) to unveil a 60fps Retina `<canvas>` spatial telemetry stage with a 60-tick machined Mirk `StateCapsule` reactor, tapered Bezier signal comets, harmonic verification ripples, and interactive station cards; clicking again restores the exact chat view at 0% idle CPU.
+   - **Cross-Agent `StateCapsule` Handoff & Local OS Auto-Discovery:** Automatically scans `~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp`, local Antigravity transcripts, and read-only Cursor `state.vscdb` SQLite databases (plus `.jsonl/.json` file upload), allowing 1-click `StateCapsule` handoff across connected companies.
 3. **Right Drawer (`324px`, `⌘J` Collapsible — `Görevler` | `Workflow`):**
    - **Project Task Checklist:** Live completion bar, interactive circular checkmarks, assigned company logos, Effort tags, and `PENDING_QUEUE` FIFO lock tray.
    - **Folder Workflow Runner:** 4-step topological pipeline with one-click execution.

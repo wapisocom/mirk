@@ -371,17 +371,16 @@ pub fn parse_generic_agent_jsonl_file(
     }))
 }
 
-/// Scans a directory root for `.jsonl` transcripts from Claude Code, Codex CLI, or Antigravity.
+/// Scans a directory root for `.jsonl` transcripts from Claude Code, Codex CLI, Gemini CLI, or Antigravity.
 pub fn scan_external_transcript_directory(
     root: &Path,
     source_hint: ExternalAgentSource,
 ) -> Vec<ImportedAgentSession> {
     let mut files = Vec::new();
-    collect_jsonl_files(root, 0, 3, &mut files);
+    collect_jsonl_files(root, 0, 4, &mut files);
 
     let mut sessions = Vec::new();
-    for file in files.into_iter().take(30) {
-        // Skip nested subagent files when scanning top-level sessions
+    for file in files.into_iter().take(40) {
         if file
             .components()
             .any(|c| c.as_os_str().to_str() == Some("subagents"))
@@ -399,6 +398,258 @@ pub fn scan_external_transcript_directory(
         }
     }
     sessions
+}
+
+/// Automatically discovers local coding agent chat histories on the developer's machine
+/// (macOS, Windows, Linux) across Claude Code, Codex CLI, Gemini CLI, Antigravity, and Cursor IDE.
+pub fn discover_default_local_agent_sessions() -> Vec<ImportedAgentSession> {
+    let mut discovered = Vec::new();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    let Some(home_dir) = home else {
+        return discovered;
+    };
+
+    // 1. Claude Code (`$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`)
+    let claude_projects = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(|d| PathBuf::from(d).join("projects"))
+        .unwrap_or_else(|| home_dir.join(".claude").join("projects"));
+    if claude_projects.is_dir() {
+        discovered.extend(scan_external_transcript_directory(
+            &claude_projects,
+            ExternalAgentSource::ClaudeCode,
+        ));
+    }
+
+    // 2. OpenAI Codex CLI (`$CODEX_HOME/sessions` or `~/.codex/sessions`)
+    let codex_sessions = std::env::var_os("CODEX_HOME")
+        .map(|d| PathBuf::from(d).join("sessions"))
+        .unwrap_or_else(|| home_dir.join(".codex").join("sessions"));
+    if codex_sessions.is_dir() {
+        discovered.extend(scan_external_transcript_directory(
+            &codex_sessions,
+            ExternalAgentSource::CodexCli,
+        ));
+    }
+
+    // 3. Gemini CLI & Local Antigravity (skip cloud sandbox's own active runtime folder)
+    if !Path::new("/opt/antigravity/tokens").exists() {
+        let gemini_tmp = home_dir.join(".gemini").join("tmp");
+        if gemini_tmp.is_dir() {
+            discovered.extend(scan_external_transcript_directory(
+                &gemini_tmp,
+                ExternalAgentSource::GeminiCli,
+            ));
+        }
+        let ag_brain = home_dir.join(".gemini").join("jetski").join("brain");
+        if ag_brain.is_dir() {
+            discovered.extend(scan_external_transcript_directory(
+                &ag_brain,
+                ExternalAgentSource::Antigravity,
+            ));
+        }
+    }
+
+    // 4. Cursor IDE read-only SQLite `state.vscdb` (`aiService.prompts`)
+    for cursor_ws_root in [
+        home_dir
+            .join("Library/Application Support/Cursor/User/workspaceStorage"),
+        home_dir.join(".config/Cursor/User/workspaceStorage"),
+        std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("Cursor/User/workspaceStorage"))
+            .unwrap_or_default(),
+    ] {
+        if !cursor_ws_root.as_os_str().is_empty() && cursor_ws_root.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&cursor_ws_root) {
+                for entry in entries.filter_map(|e| e.ok()).take(15) {
+                    let vscdb = entry.path().join("state.vscdb");
+                    if vscdb.is_file() {
+                        if let Some(sess) = parse_cursor_vscdb_readonly(&vscdb) {
+                            discovered.push(sess);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    discovered
+}
+
+/// Reads Cursor IDE's local `state.vscdb` in strict `SQLITE_OPEN_READ_ONLY` mode to extract recent Composer prompts.
+pub fn parse_cursor_vscdb_readonly(vscdb_path: &Path) -> Option<ImportedAgentSession> {
+    let conn = rusqlite::Connection::open_with_flags(
+        vscdb_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+
+    let raw_json: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key IN ('aiService.prompts', 'workbench.panel.aichat.view.aichat.chatdata') LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+
+    let val: Value = serde_json::from_str(&raw_json).ok()?;
+    let mut turns = Vec::new();
+
+    if let Some(arr) = val.as_array() {
+        for item in arr.iter().take(12) {
+            if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                if !txt.trim().is_empty() {
+                    turns.push(ImportedTurn {
+                        role: "user".to_string(),
+                        content: redact_sensitive_text(txt.trim()),
+                        model_hint: Some("Cursor Agent".to_string()),
+                        tool_actions: Vec::new(),
+                        timestamp: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if turns.is_empty() {
+        return None;
+    }
+
+    let ws_hash = vscdb_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("cursor-ws");
+    let short_id: String = ws_hash.chars().take(12).collect();
+    let title = turns[0].content.chars().take(46).collect();
+
+    Some(ImportedAgentSession {
+        source: ExternalAgentSource::CursorIde,
+        external_session_id: format!("cur-{short_id}"),
+        folder: "cursor-workspace".to_string(),
+        title,
+        resume_cmd: None,
+        subagent_count: 0,
+        touched_files: Vec::new(),
+        turns,
+        transcript_path: vscdb_path.to_string_lossy().to_string(),
+    })
+}
+
+/// Parses an uploaded `.jsonl` or `.json` chat export (Claude Code, Antigravity, Codex, Claude Web, ChatGPT Web).
+pub fn parse_raw_transcript_payload(
+    filename: &str,
+    content: &str,
+    folder_override: Option<&str>,
+    source_override: Option<ExternalAgentSource>,
+) -> Option<ImportedAgentSession> {
+    let target_folder = folder_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("mirk-core")
+        .to_string();
+
+    let inferred_source = source_override.unwrap_or_else(|| {
+        let lower = filename.to_lowercase();
+        if lower.contains("claude") || content.contains("\"sessionId\"") {
+            ExternalAgentSource::ClaudeCode
+        } else if lower.contains("antigravity") || lower.contains("transcript") {
+            ExternalAgentSource::Antigravity
+        } else if lower.contains("codex") || lower.contains("rollout") {
+            ExternalAgentSource::CodexCli
+        } else {
+            ExternalAgentSource::ClaudeCode
+        }
+    });
+
+    // Case 1: JSON array / object export (e.g. `claude.ai` `conversations.json` or JSON chat array)
+    let trimmed = content.trim();
+    if trimmed.starts_with('[') || (trimmed.starts_with('{') && !trimmed.contains('\n')) {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let mut turns = Vec::new();
+            let conv_obj = val.as_array().and_then(|a| a.first()).unwrap_or(&val);
+            if let Some(msgs) = conv_obj
+                .get("chat_messages")
+                .or_else(|| conv_obj.get("messages"))
+                .and_then(Value::as_array)
+            {
+                for m in msgs {
+                    let sender = m
+                        .get("sender")
+                        .or_else(|| m.get("role"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("user");
+                    let role = if sender == "human" || sender == "user" {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    if let Some(txt) = m
+                        .get("text")
+                        .or_else(|| m.get("content"))
+                        .and_then(Value::as_str)
+                    {
+                        if !txt.trim().is_empty() {
+                            turns.push(ImportedTurn {
+                                role: role.to_string(),
+                                content: redact_sensitive_text(txt.trim()),
+                                model_hint: Some(inferred_source.display_name().to_string()),
+                                tool_actions: Vec::new(),
+                                timestamp: None,
+                            });
+                        }
+                    }
+                }
+            }
+            if !turns.is_empty() {
+                let title = conv_obj
+                    .get("name")
+                    .or_else(|| conv_obj.get("title"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.chars().take(46).collect())
+                    .unwrap_or_else(|| turns[0].content.chars().take(46).collect());
+                let clean_stem: String = filename
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-')
+                    .take(14)
+                    .collect();
+                return Some(ImportedAgentSession {
+                    source: inferred_source,
+                    external_session_id: format!("imp-{clean_stem}"),
+                    folder: target_folder,
+                    title,
+                    resume_cmd: None,
+                    subagent_count: 0,
+                    touched_files: Vec::new(),
+                    turns,
+                    transcript_path: filename.to_string(),
+                });
+            }
+        }
+    }
+
+    // Case 2: JSONL transcript lines via temp file reuse
+    let tmp_file = std::env::temp_dir().join(format!("mirk-upload-{}.jsonl", std::process::id()));
+    std::fs::write(&tmp_file, content).ok()?;
+    let mut parsed = if inferred_source == ExternalAgentSource::ClaudeCode
+        && content.contains("\"message\"")
+    {
+        parse_claude_code_jsonl_file(&tmp_file).ok().flatten()
+    } else {
+        parse_generic_agent_jsonl_file(&tmp_file, inferred_source, &target_folder)
+            .ok()
+            .flatten()
+    };
+    let _ = std::fs::remove_file(&tmp_file);
+
+    if let Some(ref mut sess) = parsed {
+        if folder_override.is_some() {
+            sess.folder = target_folder;
+        }
+    }
+    parsed
 }
 
 /// Compiles a deterministic `HandoffCapsule` that compresses prior conversation turns from one
@@ -568,5 +819,35 @@ mod tests {
         assert!(capsule.saved_tokens_pct > 50.0);
         assert!(capsule.system_handoff_prompt.contains("Antigravity"));
         assert!(capsule.system_handoff_prompt.contains("GPT-6.2 Sol"));
+    }
+
+    #[test]
+    fn reads_cursor_vscdb_readonly_and_parses_web_export_json() {
+        let tmp = std::env::temp_dir().join(format!("mirk-cursor-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("state.vscdb");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES ('aiService.prompts', ?1)",
+                [r#"[{"text":"Cursor içinde auth middleware refactor et"}]"#],
+            )
+            .unwrap();
+        }
+
+        let cur = parse_cursor_vscdb_readonly(&db_path).expect("Expected Cursor session");
+        assert_eq!(cur.source, ExternalAgentSource::CursorIde);
+        assert!(cur.turns[0].content.contains("auth middleware"));
+
+        let web_json = r#"[{"name":"Web Export","chat_messages":[{"sender":"human","text":"API şemasını incele"},{"sender":"assistant","text":"Şema doğrulandı."}]}]"#;
+        let imp = parse_raw_transcript_payload("claude-export.json", web_json, Some("devsly-platform"), None)
+            .expect("Expected parsed JSON export");
+        assert_eq!(imp.folder, "devsly-platform");
+        assert_eq!(imp.turns.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

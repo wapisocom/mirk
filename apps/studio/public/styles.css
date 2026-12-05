@@ -212,6 +212,17 @@ body {
   grid-template-columns: 56px minmax(0, 1fr) 0px;
 }
 
+.ide-layout.stage-takeover {
+  grid-template-columns: 0px minmax(0, 1fr) 0px !important;
+}
+
+.ide-layout.stage-takeover .sidebar-left,
+.ide-layout.stage-takeover .drawer-right {
+  opacity: 0;
+  pointer-events: none;
+  border-color: transparent;
+}
+
 /* ---------- Left Sidebar: Project Folders, External Histories & 56px Mini-Rail ---------- */
 .sidebar-left {
   background-color: var(--bg-sidebar);
@@ -221,6 +232,7 @@ body {
   min-width: 0;
   overflow: hidden;
   user-select: none;
+  transition: opacity 240ms var(--ease-apple);
 }
 
 .sidebar-expanded-wrap {
@@ -722,134 +734,360 @@ body {
   min-width: 265px;
 }
 
-/* ---------- Apple Minimal Live Agent Stage ---------- */
-.live-agent-stage {
-  border-bottom: 1px solid var(--border-subtle);
-  background-color: var(--bg-sidebar);
-  flex-shrink: 0;
-  overflow: hidden;
-  transition: max-height 260ms var(--ease-apple);
-}
-
-.stage-strip-bar {
-  height: 36px;
-  padding: 0 16px;
-  display: flex;
+/* ---------- Top Stage Icon Trigger & Calm Main Workspace ---------- */
+.stage-toggle-pill {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), transform 150ms var(--ease-apple);
 }
 
-.stage-strip-left,
-.stage-strip-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
+.stage-toggle-pill:hover {
+  background-color: var(--bg-active);
 }
 
-.stage-live-indicator {
-  width: 7px;
-  height: 7px;
+.ide-layout.stage-takeover .stage-toggle-pill {
+  background-color: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+  border-color: transparent;
+}
+
+.stage-orb-dot {
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background-color: var(--status-ok);
   flex-shrink: 0;
 }
 
-.live-agent-stage.is-running .stage-live-indicator {
+.stage-orb-dot.is-busy {
   background-color: var(--status-warn);
 }
 
-.stage-phase-caption {
+.calm-workspace-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  transition: opacity 260ms var(--ease-apple), transform 280ms var(--ease-apple);
+}
+
+.ide-layout.stage-takeover .calm-workspace-pane {
+  opacity: 0;
+  transform: scale(0.985);
+  pointer-events: none;
+}
+
+/* ---------- Full-Screen Immersive "Canlı Ajan Sahnesi" ---------- */
+.immersive-stage-overlay {
+  position: absolute;
+  top: 52px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  background-color: var(--bg-sidebar);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: scale(1.015);
+  transition: opacity 300ms var(--ease-apple), transform 340ms var(--ease-apple), visibility 300ms var(--ease-apple);
+  overflow: hidden;
+}
+
+.ide-layout.stage-takeover .immersive-stage-overlay {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: scale(1);
+}
+
+.immersive-dot-grid {
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 76% 70% at 50% 48%, #000 42%, transparent 96%);
+  -webkit-mask-image: radial-gradient(ellipse 76% 70% at 50% 48%, #000 42%, transparent 96%);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.spatial-stage-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.spatial-nodes-container {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* Tactile Spatial Station Cards */
+.spatial-station {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 13px 9px 10px;
+  border-radius: 14px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-composer);
+  cursor: pointer;
+  transition: transform 240ms var(--ease-apple), border-color 220ms var(--ease-apple);
+}
+
+.spatial-station:hover {
+  transform: translate(-50%, calc(-50% - 2px));
+  border-color: var(--border-strong);
+}
+
+.spatial-station.is-active-node {
+  border-color: var(--text-primary);
+}
+
+.spatial-station.is-verified-node {
+  border-color: var(--status-ok);
+}
+
+.station-orb {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.station-spin-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.6px solid transparent;
+}
+
+.spatial-station.is-active-node .station-spin-ring {
+  border-color: var(--text-primary);
+  border-right-color: transparent;
+  animation: spinOrbit 900ms linear infinite;
+}
+
+.spatial-station.is-verified-node .station-spin-ring {
+  border-color: var(--status-ok);
+}
+
+.station-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.station-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.station-state-tag {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* Central Mirk StateCapsule Reactor */
+.spatial-core-hub {
+  position: absolute;
+  left: 50%;
+  top: 47%;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.core-reactor-disc {
+  position: relative;
+  width: 82px;
+  height: 82px;
+  border-radius: 50%;
+  background-color: var(--bg-canvas);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.core-outer-ring {
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  border: 1px dashed var(--border-strong);
+  animation: spinOrbit 18s linear infinite;
+}
+
+.spatial-core-hub.is-compressing .core-outer-ring {
+  border-color: var(--text-primary);
+  animation-duration: 2.8s;
+}
+
+.core-label-pill {
+  padding: 4px 11px;
+  border-radius: 999px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
   font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: var(--shadow-composer);
+}
+
+/* Satellite Sub-Agent Pills */
+.spatial-satellite {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 5px 11px;
+  border-radius: 999px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0.65;
+  transition: opacity 220ms var(--ease-apple), border-color 220ms var(--ease-apple), transform 240ms var(--ease-apple);
+}
+
+.spatial-satellite.is-firing {
+  opacity: 1;
+  border-color: var(--status-ok);
+  color: var(--text-primary);
+  transform: translate(-50%, calc(-50% - 3px));
+}
+
+.immersive-top-badge {
+  position: absolute;
+  top: 18px;
+  left: 22px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Bottom Floating Apple HUD Dock */
+.immersive-hud-dock {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(820px, calc(100% - 40px));
+  padding: 10px 14px;
+  border-radius: 16px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.hud-telemetry-readout {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hud-step-pill {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.hud-live-caption {
+  font-size: 12.5px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.stage-mini-btn {
+.hud-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hud-btn {
   appearance: none;
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
-  color: var(--text-secondary);
+  color: var(--text-primary);
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 9px;
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
   cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  transition: border-color 150ms var(--ease-apple), opacity 150ms var(--ease-apple);
 }
 
-.stage-mini-btn:hover {
-  color: var(--text-primary);
+.hud-btn:hover {
   border-color: var(--border-strong);
 }
 
-.stage-canvas-body {
-  display: none;
-  position: relative;
-  height: 112px;
-  max-width: 780px;
-  margin: 0 auto;
-  padding: 0 16px;
-}
-
-.live-agent-stage.is-expanded .stage-canvas-body {
-  display: block;
-}
-
-.agent-stage-svg {
-  width: 100%;
-  height: 112px;
-  display: block;
-}
-
-.stage-track-base {
-  stroke: var(--border-strong);
-  stroke-width: 1.4;
-  stroke-dasharray: 3 4;
-}
-
-.stage-track-base.is-sub-track {
-  opacity: 0.45;
-  transition: opacity 200ms var(--ease-apple);
-}
-
-.live-agent-stage.has-subagent .stage-track-base.is-sub-track {
-  opacity: 0.95;
-}
-
-.stage-beam {
-  stroke: var(--text-primary);
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-dasharray: 12 160;
-  stroke-dashoffset: 172;
-  opacity: 0;
-  transition: opacity 180ms var(--ease-apple);
-}
-
-.stage-beam.is-sub-beam {
-  stroke: var(--status-ok);
-}
-
-.live-agent-stage.is-running .stage-beam.is-active-beam {
-  opacity: 0.95;
-  animation: stageBeamTravel 900ms linear infinite;
-}
-
-@keyframes stageBeamTravel {
-  from {
-    stroke-dashoffset: 172;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
+.hud-btn.is-primary {
+  background-color: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+  border-color: transparent;
+  font-weight: 600;
 }
 
 @keyframes spinOrbit {
@@ -859,119 +1097,6 @@ body {
   to {
     transform: rotate(360deg);
   }
-}
-
-.stage-nodes-layer {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.stage-node {
-  position: absolute;
-  top: 50%;
-  transform: translate(-50%, -44%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-}
-
-.node-ring-wrap {
-  position: relative;
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-strong);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.node-ring-wrap.is-core-ring {
-  width: 44px;
-  height: 44px;
-}
-
-.node-orbit-ring {
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  border: 1.6px solid transparent;
-  transition: border-color 200ms var(--ease-apple);
-}
-
-.stage-node.is-working .node-orbit-ring {
-  border-color: var(--text-primary);
-  border-right-color: transparent;
-  animation: spinOrbit 920ms linear infinite;
-}
-
-.stage-node.is-verified .node-orbit-ring {
-  border-color: var(--status-ok);
-}
-
-.node-icon-core {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.node-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1px;
-  text-align: center;
-}
-
-.node-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-}
-
-.node-micro-action {
-  font-size: 10.5px;
-  color: var(--text-secondary);
-  padding: 1px 6px;
-  border-radius: 999px;
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  white-space: nowrap;
-}
-
-.stage-subagent-pill {
-  position: absolute;
-  right: 17%;
-  top: 7px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-secondary);
-  opacity: 0.55;
-  transition: opacity 200ms var(--ease-apple), border-color 200ms var(--ease-apple);
-}
-
-.live-agent-stage.has-subagent .stage-subagent-pill {
-  opacity: 1;
-  border-color: var(--status-ok);
-  color: var(--text-primary);
-}
-
-.subagent-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background-color: var(--status-ok);
 }
 
 .live-state-pill {
