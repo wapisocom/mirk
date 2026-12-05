@@ -10,6 +10,10 @@ description = "Unified cross-platform CLI (mirk) for session orchestration, Baye
 name = "mirk"
 path = "src/main.rs"
 
+[[bin]]
+name = "Mirk-Studio"
+path = "src/studio_win.rs"
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

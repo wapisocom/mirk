@@ -182,14 +182,18 @@ fn default_user_db_path() -> PathBuf {
 fn open_native_desktop_window(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        // Try frameless Edge App window first, fall back to default browser
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let app_arg = format!("--app={url}");
         let edge_ok = std::process::Command::new("cmd")
-            .args(["/C", "start", "", "msedge", &format!("--app={url}")])
+            .args(["/C", "start", "", "msedge", &app_arg])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .is_ok();
         if !edge_ok {
             let _ = std::process::Command::new("cmd")
                 .args(["/C", "start", "", url])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
     }
@@ -221,16 +225,27 @@ async fn main() -> Result<()> {
 
     match command {
         Commands::Studio { bind, db, no_open } => {
+            let url = format!("http://{bind}");
+            if std::net::TcpStream::connect_timeout(&bind, std::time::Duration::from_millis(180))
+                .is_ok()
+            {
+                println!("Mirk zaten çalışıyor -> pencere açılıyor: {url}");
+                if !no_open {
+                    open_native_desktop_window(&url);
+                }
+                return Ok(());
+            }
+
             let db_path = db.unwrap_or_else(default_user_db_path);
             let store = MirkStore::open(&db_path)?;
             let state = AppState::new(DaemonMode::Local, store);
             let (addr, handle) = spawn_server(bind, state).await?;
-            let url = format!("http://{addr}");
-            println!("Mirk Çalışma Alanı hazır: {url}");
+            let live_url = format!("http://{addr}");
+            println!("Mirk Çalışma Alanı hazır: {live_url}");
             println!("  Veritabanı : {}", db_path.display());
             println!("  Kapatmak için: Ctrl+C");
             if !no_open {
-                open_native_desktop_window(&url);
+                open_native_desktop_window(&live_url);
             }
             handle.await??;
         }

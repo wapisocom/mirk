@@ -20,18 +20,18 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             target_label: windows-x64
-            bin_name: mirk.exe
-            asset_name: mirk-windows-x64.exe
+            bin_name: Mirk-Studio.exe
+            asset_name: Mirk-Studio-Windows-x64.exe
           - os: macos-latest
             target: aarch64-apple-darwin
             target_label: macos-arm64
-            bin_name: mirk
-            asset_name: mirk-macos-arm64
+            bin_name: Mirk-Studio
+            asset_name: Mirk-Studio-macOS-arm64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             target_label: linux-x64
-            bin_name: mirk
-            asset_name: mirk-linux-x64
+            bin_name: Mirk-Studio
+            asset_name: Mirk-Studio-Linux-x64
 
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release single-binary
+      - name: Build release desktop & CLI binaries
         run: cargo build --release -p mirk-cli --target ${{ matrix.target }}
 
       - name: Stage binary artifact
