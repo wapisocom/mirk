@@ -32,25 +32,25 @@ mirk/
 
 ---
 
-## Quickstart
+## Install & Launch on Your PC (Windows, macOS, Linux)
+
+```powershell
+# Windows (PowerShell) — 1-line install & launch:
+irm https://raw.githubusercontent.com/wapisocom/mirk/main/scripts/install.ps1 | iex
+mirk
+```
 
 ```bash
-# Run workspace unit + WebSocket E2E + Phase 4 Orchestrator tests
+# macOS / Linux — 1-line install & launch:
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/main/scripts/install.sh | bash
+mirk
+```
+
+```bash
+# Or build & run from a local clone:
 cargo test --workspace
-
-# Run 100-Point Arbiter self-audit (enforces >= 95.0/100)
 cargo run -p mirk-cli -- audit
-
-# Launch Mirk Daemon + Embedded Visual Studio (serves Studio + WS Hub on 127.0.0.1:7420)
-cargo run -p mirk-cli -- daemon --mode local
-
-# Attach local workstation bridge (Windows PowerShell/GitBash, macOS, Linux)
-cargo run -p mirk-cli -- agent --hub ws://127.0.0.1:7420/ws/agent
-
-# Inspect 8-axis BenchLM models, compile Workflow DAG, or preview Smart Routing
-cargo run -p mirk-cli -- models
-cargo run -p mirk-cli -- workflow
-cargo run -p mirk-cli -- route "Check HTTP security headers and DNS records on devsly.io"
+cargo run --release -p mirk-cli
 ```
 
 ---

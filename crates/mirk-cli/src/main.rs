@@ -31,7 +31,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -82,6 +82,15 @@ enum ServerModeArg {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Launch Mirk Desktop/Web Studio IDE locally, auto-import local agent histories, and open window
+    Studio {
+        #[arg(long, default_value = "127.0.0.1:7420", env = "MIRK_BIND")]
+        bind: SocketAddr,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Start the Mirk daemon (`mirkd`) in local workstation or cloud hub mode
     Daemon {
         #[arg(long, value_enum, default_value = "local")]
@@ -161,6 +170,39 @@ enum SessionAction {
     Watch { session_id: String },
 }
 
+fn default_user_db_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".mirk")
+        .join("mirk.db")
+}
+
+fn open_native_desktop_window(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        // Try frameless Edge App window first, fall back to default browser
+        let edge_ok = std::process::Command::new("cmd")
+            .args(["/C", "start", "", "msedge", &format!("--app={url}")])
+            .spawn()
+            .is_ok();
+        if !edge_ok {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -171,8 +213,28 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Commands::Studio {
+        bind: "127.0.0.1:7420".parse().expect("valid default bind"),
+        db: None,
+        no_open: false,
+    });
 
-    match cli.command {
+    match command {
+        Commands::Studio { bind, db, no_open } => {
+            let db_path = db.unwrap_or_else(default_user_db_path);
+            let store = MirkStore::open(&db_path)?;
+            let state = AppState::new(DaemonMode::Local, store);
+            let (addr, handle) = spawn_server(bind, state).await?;
+            let url = format!("http://{addr}");
+            println!("Mirk Çalışma Alanı hazır: {url}");
+            println!("  Veritabanı : {}", db_path.display());
+            println!("  Kapatmak için: Ctrl+C");
+            if !no_open {
+                open_native_desktop_window(&url);
+            }
+            handle.await??;
+        }
+
         Commands::Daemon { mode, bind, db } => {
             let dm = match mode {
                 ServerModeArg::Local => DaemonMode::Local,

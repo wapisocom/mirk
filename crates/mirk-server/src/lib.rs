@@ -248,6 +248,11 @@ fn seed_initial_workspace_if_empty(store: &MirkStore) -> Result<()> {
         return Ok(());
     }
 
+    // Auto-import any real local sessions discovered on the developer's workstation
+    for sess in discover_default_local_agent_sessions() {
+        let _ = persist_imported_session(store, sess);
+    }
+
     let _ = store.create_thread_with_source(
         "th-win-bridge",
         "mobile-bridge",
