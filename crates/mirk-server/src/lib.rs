@@ -456,6 +456,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/styles.css", get(studio_css_handler))
         .route("/app.js", get(studio_js_handler))
         .route("/assets/logo-mark.svg", get(studio_logo_handler))
+        .route("/download/Mirk-Studio.exe", get(download_windows_exe_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/models", get(list_models_handler))
         .route("/api/v1/models/sync", post(sync_models_handler))
@@ -549,6 +550,33 @@ async fn studio_js_handler() -> impl IntoResponse {
 
 async fn studio_logo_handler() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/svg+xml")], STUDIO_LOGO_SVG)
+}
+
+async fn download_windows_exe_handler() -> impl IntoResponse {
+    let candidates = [
+        "target/x86_64-pc-windows-gnu/release/Mirk-Studio.exe",
+        "target/x86_64-pc-windows-msvc/release/Mirk-Studio.exe",
+    ];
+    for p in candidates {
+        if let Ok(bytes) = tokio::fs::read(p).await {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"Mirk-Studio.exe\"",
+                    ),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+    axum::response::Redirect::temporary(
+        "https://github.com/wapisocom/mirk/releases/latest/download/Mirk-Studio-Windows-x64.exe",
+    )
+    .into_response()
 }
 
 #[derive(Serialize)]
