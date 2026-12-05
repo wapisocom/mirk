@@ -82,8 +82,9 @@
 
 :root {
   --ease-apple: cubic-bezier(0.16, 1, 0.3, 1);
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  /* System fonts only: no third-party font requests. */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Cascadia Code", "Cascadia Mono", "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 html,
@@ -833,7 +834,7 @@ body.is-desktop-app .app-titlebar {
   pointer-events: none;
 }
 
-/* ---------- Full-Screen Immersive "Canlı Ajan Sahnesi" ---------- */
+/* ---------- Full-Screen Immersive "Live Agent Stage" ---------- */
 .immersive-stage-overlay {
   position: absolute;
   inset: 0;
@@ -1207,7 +1208,8 @@ body.is-desktop-app .app-titlebar {
 /* Messages */
 .msg-user-wrap {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
 }
 
 .msg-user-bubble {
@@ -1219,6 +1221,7 @@ body.is-desktop-app .app-titlebar {
   font-size: 14.5px;
   line-height: 1.55;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .msg-ai-wrap {
@@ -1309,6 +1312,228 @@ body.is-desktop-app .app-titlebar {
 .diff-line.is-del {
   background-color: var(--diff-del-bg);
   color: var(--diff-del-fg);
+}
+
+.diff-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* ---------- Markdown prose ---------- */
+.ai-prose .md-p {
+  margin: 0;
+}
+
+.ai-prose .md-gap {
+  height: 8px;
+}
+
+.ai-prose .md-h {
+  margin: 10px 0 4px;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+}
+
+.ai-prose h3.md-h {
+  font-size: 15.5px;
+}
+
+.ai-prose .md-list {
+  margin: 2px 0;
+  padding-left: 22px;
+}
+
+.ai-prose .md-list li {
+  margin: 2px 0;
+}
+
+.ai-prose a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+.ai-prose a:hover {
+  text-decoration-color: currentColor;
+}
+
+.inline-code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Code cards ---------- */
+.code-card {
+  margin: 8px 0;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-sidebar);
+  overflow: hidden;
+}
+
+.code-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 6px 5px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-hover);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.code-lang {
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
+}
+
+.code-meta {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.code-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 2px;
+}
+
+.code-act,
+.msg-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 11.5px var(--font-sans);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-apple), color 140ms var(--ease-apple);
+}
+
+.code-act:hover,
+.msg-act:hover {
+  background-color: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.code-act:focus-visible,
+.msg-act:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.code-act.is-on {
+  color: var(--text-primary);
+  background-color: var(--bg-active);
+}
+
+.code-act.is-copied,
+.msg-act.is-copied {
+  color: var(--status-ok);
+}
+
+.code-pre {
+  margin: 0;
+  padding: 11px 0;
+  overflow-x: auto;
+  max-height: 520px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  tab-size: 4;
+}
+
+.code-pre code {
+  display: block;
+  min-width: max-content;
+  font-family: inherit;
+}
+
+.code-ln {
+  display: block;
+  padding: 0 14px;
+  white-space: pre;
+}
+
+.code-ln:empty::before {
+  content: " ";
+}
+
+.code-ln.is-add {
+  background-color: var(--diff-add-bg);
+  color: var(--diff-add-fg);
+}
+
+.code-ln.is-del {
+  background-color: var(--diff-del-bg);
+  color: var(--diff-del-fg);
+}
+
+.code-ln.is-hunk {
+  color: var(--text-muted);
+}
+
+.code-card.is-wrapped .code-pre code {
+  min-width: 0;
+}
+
+.code-card.is-wrapped .code-ln {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Per-message actions (appear on hover) ---------- */
+.msg-actions {
+  display: flex;
+  gap: 2px;
+  margin-top: -4px;
+  opacity: 0;
+  transition: opacity 160ms var(--ease-apple);
+}
+
+.msg-actions.is-user {
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+.msg-ai-wrap:hover .msg-actions,
+.msg-user-wrap:hover .msg-actions,
+.msg-actions:focus-within {
+  opacity: 1;
+}
+
+.msg-act {
+  padding: 0 7px;
+  color: var(--text-muted);
+}
+
+@media (hover: none) {
+  .msg-actions {
+    opacity: 1;
+  }
 }
 
 .inline-approval-card {

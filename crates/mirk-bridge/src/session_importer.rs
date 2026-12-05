@@ -81,37 +81,345 @@ pub struct HandoffCapsule {
     pub system_handoff_prompt: String,
 }
 
-/// Redacts common secret token prefixes (`sk-`, `ghp_`, `github_pat_`, `AIza`, `Bearer `)
-/// before persisting local transcript turns into Mirk's workspace store.
-pub fn redact_sensitive_text(input: &str) -> String {
-    let prefixes = ["sk-ant-", "sk-", "ghp_", "github_pat_", "AIza"];
-    let mut out = String::with_capacity(input.len());
+const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
 
-    for token in input.split_inclusive(char::is_whitespace) {
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-        });
-        let is_secret = prefixes
+/// Redacts credentials before local transcript turns or SDK replies are persisted into
+/// Mirk's workspace store:
+/// - PEM private-key blocks,
+/// - `Authorization: Bearer|Basic <value>` style credentials,
+/// - values of sensitive keys (`password=…`, `"api_key": "…"`, `CLIENT_SECRET: …`),
+/// - well-known token formats (`sk-…`, `ghp_…`, `github_pat_…`, `glpat-…`, `xox?-…`,
+///   `npm_…`, `hf_…`, `pypi-…`, Stripe live keys, `AIza…`, `ya29.…`, `1//0…`,
+///   AWS `AKIA…`/`ASIA…` key ids and JWTs).
+pub fn redact_sensitive_text(input: &str) -> String {
+    let text = redact_pem_private_keys(input);
+    let text = redact_auth_schemes(&text);
+    let text = redact_sensitive_key_values(&text);
+    redact_token_literals(&text)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(BEGIN) {
+        let label_start = start + BEGIN.len();
+        let Some(label_len) = rest[label_start..].find("-----") else {
+            break;
+        };
+        let label = &rest[label_start..label_start + label_len];
+        let header_end = label_start + label_len + 5;
+        if label.len() > 48 || !label.contains("PRIVATE KEY") {
+            out.push_str(&rest[..header_end]);
+            rest = &rest[header_end..];
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        let tail = &rest[header_end..];
+        rest = match tail.find(END) {
+            Some(e) => {
+                let footer = e + END.len();
+                match tail[footer..].find("-----") {
+                    Some(f) => &tail[footer + f + 5..],
+                    None => "",
+                }
+            }
+            // truncated key: drop everything after the header
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `Bearer <token>` / `Basic <base64>`: keep the scheme word, hide the credential.
+fn redact_auth_schemes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        let scheme_len = ["bearer ", "basic "]
             .iter()
-            .any(|p| trimmed.starts_with(p) && trimmed.len() >= p.len() + 8);
-        if is_secret {
-            let ws_suffix: String = token
-                .chars()
-                .rev()
-                .take_while(|c| c.is_whitespace())
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            out.push_str("[REDACTED_SECRET]");
-            out.push_str(&ws_suffix);
-        } else {
-            out.push_str(token);
+            .find(|kw| at_boundary && lower[i..].starts_with(kw.as_bytes()))
+            .map(|kw| kw.len());
+        if let Some(len) = scheme_len {
+            let mut j = i + len;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let value_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || b"-._~+/=".contains(&bytes[j]))
+            {
+                j += 1;
+            }
+            let value = &bytes[value_start..j];
+            if value.len() >= 16 && value.iter().any(u8::is_ascii_digit) {
+                out.push_str(&input[copied..value_start]);
+                out.push_str(REDACTED_SECRET);
+                copied = j;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+const SENSITIVE_KEY_SUFFIXES: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "api-key",
+    "accesskey",
+    "access_key",
+    "private_key",
+    "privatekey",
+    "secret_key",
+    "client_secret",
+];
+
+fn looks_like_secret_value(value: &str, quoted: bool) -> bool {
+    let v = value.trim();
+    if v.chars().count() < 4 || v.starts_with("[REDACTED") {
+        return false;
+    }
+    let lower = v.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "null"
+            | "none"
+            | "nil"
+            | "true"
+            | "false"
+            | "undefined"
+            | "string"
+            | "required"
+            | "optional"
+    ) {
+        return false;
+    }
+    // placeholders and references: <token>, ${TOKEN}, {{ secret }}, $TOKEN, %TOKEN%, xxxx, ****
+    if v.starts_with(['<', '$', '%', '{']) {
+        return false;
+    }
+    let first = v.chars().next().unwrap_or(' ');
+    if v.chars().all(|c| c == first) {
+        return false;
+    }
+    if lower.starts_with("your") || lower.contains("example") || lower.contains("placeholder") {
+        return false;
+    }
+    if quoted {
+        return true;
+    }
+    // unquoted values: only literal-looking secrets, not code expressions like `Token::new()`
+    !v.contains(['(', ')']) && v.chars().any(|c| c.is_ascii_digit())
+}
+
+/// `password=…`, `api_key: …`, `"client_secret": "…"`, `TOKEN := "…"`, `secret => '…'`.
+fn redact_sensitive_key_values(input: &str) -> String {
+    let b = input.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut copied = 0;
+    let mut i = 0;
+    while i < n {
+        let starts_key =
+            (b[i].is_ascii_alphabetic() || b[i] == b'_') && (i == 0 || !is_word_byte(b[i - 1]));
+        if !starts_key {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && is_word_byte(b[j]) {
+            j += 1;
+        }
+        let key_end = j;
+        let key = input[i..key_end].to_ascii_lowercase();
+        if !SENSITIVE_KEY_SUFFIXES.iter().any(|s| key.ends_with(s)) {
+            i = key_end;
+            continue;
+        }
+        if j < n && (b[j] == b'"' || b[j] == b'\'') {
+            j += 1;
+        }
+        while j < n && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
+        }
+        if j >= n || !(b[j] == b':' || b[j] == b'=') {
+            i = key_end;
+            continue;
+        }
+        let sep = b[j];
+        j += 1;
+        if j < n && sep == b'=' && b[j] == b'=' {
+            // comparison, not an assignment
+            i = key_end;
+            continue;
+        }
+        if j < n && ((sep == b':' && b[j] == b'=') || (sep == b'=' && b[j] == b'>')) {
+            j += 1;
+        }
+        while j < n && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
+        }
+        let quote = (j < n && matches!(b[j], b'"' | b'\'' | b'`')).then(|| b[j]);
+        let value_start = if quote.is_some() { j + 1 } else { j };
+        let mut value_end = value_start;
+        match quote {
+            Some(q) => {
+                while value_end < n && b[value_end] != q && b[value_end] != b'\n' {
+                    if b[value_end] == b'\\' {
+                        value_end += 1;
+                    }
+                    value_end += 1;
+                }
+                value_end = value_end.min(n);
+                // an escaped multi-byte char could leave us mid-character
+                while !input.is_char_boundary(value_end) {
+                    value_end += 1;
+                }
+            }
+            None => {
+                while value_end < n
+                    && !b[value_end].is_ascii_whitespace()
+                    && !b",;&)}]\"'`<>".contains(&b[value_end])
+                {
+                    value_end += 1;
+                }
+            }
+        }
+        if looks_like_secret_value(&input[value_start..value_end], quote.is_some()) {
+            out.push_str(&input[copied..value_start]);
+            out.push_str(REDACTED_SECRET);
+            copied = value_end;
+        }
+        i = value_end.max(key_end);
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// (prefix, minimum body length, extra body characters besides ASCII alphanumerics)
+const TOKEN_PREFIXES: &[(&str, usize, &[u8])] = &[
+    ("sk-ant-", 12, b"-_"),
+    ("sk-proj-", 12, b"-_"),
+    ("sk_live_", 12, b""),
+    ("sk_test_", 12, b""),
+    ("rk_live_", 12, b""),
+    ("pk_live_", 12, b""),
+    ("sk-", 16, b"-_"),
+    ("github_pat_", 20, b"_"),
+    ("ghp_", 20, b""),
+    ("gho_", 20, b""),
+    ("ghu_", 20, b""),
+    ("ghs_", 20, b""),
+    ("ghr_", 20, b""),
+    ("glpat-", 16, b"-_"),
+    ("xoxb-", 12, b"-"),
+    ("xoxp-", 12, b"-"),
+    ("xoxa-", 12, b"-"),
+    ("xoxs-", 12, b"-"),
+    ("xapp-", 12, b"-"),
+    ("npm_", 20, b""),
+    ("hf_", 20, b""),
+    ("pypi-", 20, b"-_"),
+    ("AIza", 24, b"-_"),
+    ("ya29.", 20, b".-_"),
+    ("1//0", 20, b"-_"),
+    ("AKIA", 16, b""),
+    ("ASIA", 16, b""),
+];
+
+fn secret_literal_end(text: &str, start: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let rest = &b[start..];
+
+    // JWT: three base64url segments, header starts with `{"` => `eyJ`
+    if rest.starts_with(b"eyJ") {
+        let mut j = start;
+        while j < b.len() && (is_word_byte(b[j]) || b[j] == b'.') {
+            j += 1;
+        }
+        while j > start && b[j - 1] == b'.' {
+            j -= 1;
+        }
+        let candidate = &text[start..j];
+        let segments = candidate.split('.').filter(|s| !s.is_empty()).count();
+        if candidate.matches('.').count() >= 2 && segments >= 3 && candidate.len() >= 40 {
+            return Some(j);
         }
     }
+
+    for (prefix, min_body, extra) in TOKEN_PREFIXES {
+        if !rest.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let body_start = start + prefix.len();
+        let mut j = body_start;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || extra.contains(&b[j])) {
+            j += 1;
+        }
+        while j > body_start && matches!(b[j - 1], b'.' | b'-' | b'_') {
+            j -= 1;
+        }
+        let body = &b[body_start..j];
+        let is_aws = matches!(*prefix, "AKIA" | "ASIA");
+        let ok = if is_aws {
+            body.len() == 16
+                && body
+                    .iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && (j == b.len() || !b[j].is_ascii_alphanumeric())
+        } else {
+            body.len() >= *min_body
+                && body.iter().any(u8::is_ascii_digit)
+                && body.iter().any(u8::is_ascii_alphabetic)
+        };
+        if ok {
+            return Some(j);
+        }
+        // a longer, more specific prefix failed (e.g. `sk-ant-`): keep trying shorter ones
+    }
+    None
+}
+
+fn redact_token_literals(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let at_boundary = i == 0 || !(is_word_byte(b[i - 1]) || b[i - 1] == b'.');
+        if at_boundary && b[i].is_ascii_alphanumeric() {
+            if let Some(end) = secret_literal_end(input, i) {
+                out.push_str(&input[copied..i]);
+                out.push_str(REDACTED_SECRET);
+                copied = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[copied..]);
     out
 }
 
@@ -224,7 +532,7 @@ pub fn parse_claude_code_jsonl_file(path: &Path) -> Result<Option<ImportedAgentS
                 turns.push(ImportedTurn {
                     role: entry_type.to_string(),
                     content: if joined.is_empty() {
-                        format!("Araç çalıştırıldı: {}", tool_actions.join(", "))
+                        format!("Tools run: {}", tool_actions.join(", "))
                     } else {
                         joined
                     },
@@ -906,7 +1214,7 @@ pub fn compile_handoff_capsule(
         .iter()
         .find(|(r, _)| r == "user")
         .map(|(_, c)| c.chars().take(160).collect::<String>())
-        .unwrap_or_else(|| "Mevcut oturumu kesintisiz sürdür".to_string());
+        .unwrap_or_else(|| "Continue the current session seamlessly".to_string());
 
     let mut key_decisions: Vec<String> = turns
         .iter()
@@ -923,11 +1231,11 @@ pub fn compile_handoff_capsule(
 
     if key_decisions.is_empty() {
         key_decisions
-            .push("Önceki ajan bağlamı doğrulandı ve durum kapsülüne aktarıldı".to_string());
+            .push("Previous agent context verified and moved into the state capsule".to_string());
     }
 
     let files_list = if touched_files.is_empty() {
-        "Henüz dosya değiştirilmedi".to_string()
+        "No files changed yet".to_string()
     } else {
         touched_files.join(", ")
     };
@@ -1091,5 +1399,93 @@ mod tests {
         assert_eq!(imp.turns.len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redacts_well_known_token_formats() {
+        let samples = [
+            "sk-ant-api03-AbCdEf0123456789xyz",
+            "sk-proj-Ab12Cd34Ef56Gh78Ij90",
+            "ghp_0123456789abcdefABCDEF0123456789abcd",
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "glpat-Ab12Cd34Ef56Gh78Ij90",
+            "xoxb-123456789012-1234567890123-AbCdEfGh",
+            "npm_Ab12Cd34Ef56Gh78Ij90Kl12",
+            "hf_Ab12Cd34Ef56Gh78Ij90Kl12Mn",
+            "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4",
+            "sk_live_Ab12Cd34Ef56Gh78",
+            "AIzaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv",
+            "ya29.a0AfH6SMBx1y2z3-AbCdEfGhIjKlMn",
+            "1//0gAbCdEf123456789-XyZ_abcdefg",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ];
+        for secret in samples {
+            let text = format!("use this: {secret}, thanks");
+            let out = redact_sensitive_text(&text);
+            assert!(!out.contains(secret), "not redacted: {secret} -> {out}");
+            assert!(out.contains("[REDACTED_SECRET]"), "{out}");
+            assert!(
+                out.starts_with("use this: ") && out.ends_with(", thanks"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_sensitive_key_values_and_auth_headers() {
+        let cases = [
+            ("DB_PASSWORD=hunter2", "hunter2"),
+            ("\"api_key\": \"q8w7e6r5t4y3\"", "q8w7e6r5t4y3"),
+            ("client_secret: 'abcDEF123ghi'", "abcDEF123ghi"),
+            ("token := \"plain-text-value\"", "plain-text-value"),
+            (
+                "Authorization: Bearer abc123def456ghi789jkl",
+                "abc123def456ghi789jkl",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==",
+                "dXNlcjpwYXNzd29yZDEyMw==",
+            ),
+        ];
+        for (text, secret) in cases {
+            let out = redact_sensitive_text(text);
+            assert!(!out.contains(secret), "not redacted: {text} -> {out}");
+            assert!(out.contains("[REDACTED_SECRET]"), "{out}");
+        }
+        assert_eq!(
+            redact_sensitive_text("Authorization: Bearer abc123def456ghi789jkl"),
+            "Authorization: Bearer [REDACTED_SECRET]"
+        );
+    }
+
+    #[test]
+    fn redacts_pem_private_keys() {
+        let text = "key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nAAAA\n-----END RSA PRIVATE KEY-----\ndone";
+        assert_eq!(
+            redact_sensitive_text(text),
+            "key:\n[REDACTED_PRIVATE_KEY]\ndone"
+        );
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        assert_eq!(redact_sensitive_text(cert), cert);
+    }
+
+    #[test]
+    fn leaves_ordinary_text_and_code_alone() {
+        let samples = [
+            "Open task-list and run sk-learn-pipeline-components later",
+            "max_tokens: 4096, input_tokens: 120",
+            "let token = Token::new(kind);",
+            "password: &str, api_key: String,",
+            "if token == expected { return; }",
+            "API_KEY=${API_KEY} and password=<your-password> and secret=xxxxxxxx",
+            "\"token\": null, \"secret\": \"\"",
+            "The Basic plan and the Bearer of bad news",
+            "Webhook imza doğrulamasını ekle, güvenlik başlıklarını denetle",
+            "eyJ is how a JWT header starts",
+        ];
+        for text in samples {
+            assert_eq!(redact_sensitive_text(text), text, "changed: {text}");
+        }
     }
 }

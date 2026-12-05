@@ -236,7 +236,7 @@ async fn main() -> Result<()> {
             if std::net::TcpStream::connect_timeout(&bind, std::time::Duration::from_millis(180))
                 .is_ok()
             {
-                println!("Mirk zaten çalışıyor -> pencere açılıyor: {url}");
+                println!("Mirk is already running -> opening window: {url}");
                 if !no_open {
                     open_native_desktop_window(&url);
                 }
@@ -248,9 +248,9 @@ async fn main() -> Result<()> {
             let state = AppState::new(DaemonMode::Local, store);
             let (addr, handle) = spawn_server(bind, state).await?;
             let live_url = format!("http://{addr}");
-            println!("Mirk Çalışma Alanı hazır: {live_url}");
-            println!("  Veritabanı : {}", db_path.display());
-            println!("  Kapatmak için: Ctrl+C");
+            println!("Mirk workspace ready: {live_url}");
+            println!("  Database : {}", db_path.display());
+            println!("  Press Ctrl+C to stop");
             if !no_open {
                 open_native_desktop_window(&live_url);
             }

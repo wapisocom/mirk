@@ -184,7 +184,7 @@ impl AppState {
             report.provider_id,
             ProviderId::ClaudeCode | ProviderId::OpenAiCodex
         );
-        let reason = "Kullanım limiti doldu".to_string();
+        let reason = "Usage limit reached".to_string();
         if let Ok(mut m) = self.exhausted_models.lock() {
             if account_wide {
                 let opus_only = lower.contains("opus");
@@ -512,7 +512,132 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ws/client", get(ws_client_upgrade))
         .route("/ws/agent", get(ws_agent_upgrade))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            local_security_guard,
+        ))
         .with_state(state)
+}
+
+/// Content-Security-Policy for the embedded studio. Everything is served from
+/// the local daemon itself; no third-party origin is ever contacted by the UI.
+const STUDIO_CSP: &str =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob:; font-src 'self' data:; \
+connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; \
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+fn is_loopback_host(host_header: &str) -> bool {
+    let host = host_header.trim().to_ascii_lowercase();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // [::1]:7420
+        match rest.split_once(']') {
+            Some((inner, tail)) if tail.is_empty() || tail.starts_with(':') => inner.to_string(),
+            _ => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                name.to_string()
+            }
+            Some(_) => return false,
+            None => host.clone(),
+        }
+    };
+    matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Decides whether a request may reach the local daemon. Only the studio page
+/// served by this very daemon (same Host / same Origin) and non-browser local
+/// clients (CLI, desktop shell) are allowed. This blocks DNS-rebinding and
+/// cross-site requests from any web page the user happens to open.
+pub fn local_request_allowed(
+    host: Option<&str>,
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+) -> bool {
+    if let Some(host) = host {
+        if !is_loopback_host(host) {
+            return false;
+        }
+    }
+    if let Some(origin) = origin {
+        let Some(host) = host else {
+            return false;
+        };
+        let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+        let expected = format!("http://{}", host.trim().to_ascii_lowercase());
+        if origin != expected {
+            return false;
+        }
+    }
+    if let Some(site) = sec_fetch_site {
+        if site.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    true
+}
+
+async fn local_security_guard(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if state.mode == DaemonMode::Local {
+        let headers = req.headers();
+        let value = |name: header::HeaderName| -> Result<Option<String>, ()> {
+            match headers.get(name) {
+                None => Ok(None),
+                Some(v) => v.to_str().map(|s| Some(s.to_string())).map_err(|_| ()),
+            }
+        };
+        let parsed = (|| -> Result<_, ()> {
+            Ok((
+                value(header::HOST)?,
+                value(header::ORIGIN)?,
+                value(header::HeaderName::from_static("sec-fetch-site"))?,
+            ))
+        })();
+        let allowed = match &parsed {
+            Ok((host, origin, site)) => {
+                local_request_allowed(host.as_deref(), origin.as_deref(), site.as_deref())
+            }
+            Err(()) => false,
+        };
+        if !allowed {
+            warn!(
+                path = %req.uri().path(),
+                "blocked non-local request to the Mirk daemon"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden: Mirk only accepts requests from its own local app." })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
+        h.insert(
+            header::HeaderName::from_static(k),
+            header::HeaderValue::from_static(v),
+        );
+    };
+    set(h, "x-content-type-options", "nosniff");
+    set(h, "x-frame-options", "DENY");
+    set(h, "referrer-policy", "no-referrer");
+    set(h, "cross-origin-opener-policy", "same-origin");
+    set(h, "cross-origin-resource-policy", "same-origin");
+    set(
+        h,
+        "permissions-policy",
+        "camera=(), geolocation=(), payment=(), usb=(), microphone=(self)",
+    );
+    set(h, "content-security-policy", STUDIO_CSP);
+    res
 }
 
 pub async fn spawn_server(
@@ -704,7 +829,7 @@ async fn toggle_provider_handler(
     let Some(pid) = ProviderId::from_slug(&provider_id) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Bilinmeyen sağlayıcı kimliği" })),
+            Json(serde_json::json!({ "error": "Unknown provider id" })),
         )
             .into_response();
     };
@@ -739,7 +864,7 @@ async fn install_provider_handler(
     let Some(pid) = ProviderId::from_slug(&provider_id) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Bilinmeyen sağlayıcı kimliği" })),
+            Json(serde_json::json!({ "error": "Unknown provider id" })),
         )
             .into_response();
     };
@@ -771,7 +896,7 @@ async fn login_provider_handler(
     let Some(pid) = ProviderId::from_slug(&provider_id) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Bilinmeyen sağlayıcı kimliği" })),
+            Json(serde_json::json!({ "error": "Unknown provider id" })),
         )
             .into_response();
     };
@@ -784,7 +909,7 @@ async fn login_provider_handler(
             message: err.to_string(),
         },
     };
-    // "Yeniden Bağla" re-enables the company and re-imports its local chat histories
+    // "Reconnect" re-enables the company and re-imports its local chat histories
     let mut imported_sessions = 0usize;
     if outcome.ok {
         let _ = state.store.set_provider_enabled(pid.as_str(), true);
@@ -852,7 +977,7 @@ async fn create_folder_handler(
     let Some(clean_name) = folder_name else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Klasör adı veya dizin yolu gerekli" })),
+            Json(serde_json::json!({ "error": "A folder name or directory path is required" })),
         )
             .into_response();
     };
@@ -862,7 +987,7 @@ async fn create_folder_handler(
             if !is_path_hygienic(wd) {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "Geçersiz dizin yolu" })),
+                    Json(serde_json::json!({ "error": "Invalid directory path" })),
                 )
                     .into_response();
             }
@@ -1100,7 +1225,7 @@ async fn create_thread_handler(
     let title = body
         .title
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Yeni Sohbet".to_string());
+        .unwrap_or_else(|| "New chat".to_string());
     let working_dir = body
         .working_dir
         .filter(|s| !s.trim().is_empty())
@@ -1189,7 +1314,7 @@ async fn post_thread_message_handler(
     };
 
     let prior_messages = state.store.list_messages(&thread_id).unwrap_or_default();
-    if prior_messages.is_empty() || thread.title == "Yeni Sohbet" {
+    if prior_messages.is_empty() || (thread.title == "New chat" || thread.title == "Yeni Sohbet") {
         let short_title: String = body.prompt.chars().take(42).collect();
         let _ = state
             .store
@@ -1285,11 +1410,11 @@ async fn post_thread_message_handler(
             thread_id: thread_id.clone(),
             seq: 0,
             role: "assistant".to_string(),
-            content: "Henüz bağlı bir şirket SDK'sı algılanmadı. Gerçek model yürütmesi için sol alttaki **Bağlı Şirketler** bölümünden **Claude Code**, **Antigravity**, **OpenAI Codex**, **Google Gemini** veya **Ollama** SDK bağlantısını tamamlayın (API anahtarı gerekmez; resmi SDK / OAuth hesabınızla doğrudan çalışır).".to_string(),
+            content: "No connected company SDK was detected yet. To run real models, connect **Claude Code**, **Antigravity**, **OpenAI Codex**, **Google Gemini** or **Ollama** from **Connected Providers** in the sidebar (no API key needed; it works directly with your official SDK / OAuth account).".to_string(),
             model_slug: None,
-            model_name: Some("Mirk SDK Yöneticisi".to_string()),
+            model_name: Some("Mirk SDK Manager".to_string()),
             effort: None,
-            selection_reason: Some("Aktif şirket SDK bağlantısı bekleniyor".to_string()),
+            selection_reason: Some("Waiting for an active company SDK connection".to_string()),
             saved_tokens_pct: None,
             code_diff: None,
             handoff: None,
@@ -1337,8 +1462,9 @@ async fn post_thread_message_handler(
                 single.insert(pinned.clone());
                 allowed_slugs = single;
             } else if is_exhausted(pinned) {
-                pinned_fallback_note =
-                    Some("Seçilen modelin limiti dolu; otomatik seçime geçildi".to_string());
+                pinned_fallback_note = Some(
+                    "The selected model hit its limit; switched to automatic selection".to_string(),
+                );
             }
         }
     }
@@ -1389,7 +1515,7 @@ async fn post_thread_message_handler(
     let mut reason = routing
         .as_ref()
         .map(|r| r.selection_reason.clone())
-        .unwrap_or_else(|| format!("{} SDK üzerinden seçildi", chosen_provider.company_name));
+        .unwrap_or_else(|| format!("Selected via {} SDK", chosen_provider.company_name));
     if let Some(note) = &pinned_fallback_note {
         reason = format!("{note} · {reason}");
     }
@@ -1437,7 +1563,7 @@ async fn post_thread_message_handler(
                 arbiter_score: 98.0,
                 needs_human_approval: true,
                 summary: format!(
-                    "{} ({chosen_effort}) kritik işlem onayı bekliyor",
+                    "{} ({chosen_effort}) is waiting for approval of a critical action",
                     chosen_spec.name
                 ),
             },
@@ -1460,7 +1586,7 @@ async fn post_thread_message_handler(
             seq: 0,
             role: "assistant".to_string(),
             content: format!(
-                "Kritik işlem algılandı (`{}`). **{}** (`Effort: {}`) yürütülmeden önce oturum `WAITING_APPROVAL` kilidine alındı. Devam etmek için aşağıdan onaylayın.",
+                "Critical action detected (`{}`). The session was locked in `WAITING_APPROVAL` before **{}** (`Effort: {}`) runs. Approve below to continue.",
                 body.prompt.chars().take(60).collect::<String>(),
                 chosen_spec.name,
                 chosen_effort
@@ -1504,7 +1630,7 @@ async fn post_thread_message_handler(
         agent_source: chosen_provider.provider_id.as_str().to_string(),
         model_name: chosen_spec.name.clone(),
         phase: "writing".to_string(),
-        detail: format!("{} SDK yürütülüyor...", chosen_provider.company_name),
+        detail: format!("Running {} SDK...", chosen_provider.company_name),
         subagent_label: rec_skills.first().map(|s| format!("devsly::{s}")),
         progress_pct: 55,
     });
@@ -1558,7 +1684,7 @@ async fn post_thread_message_handler(
                 SessionEvent::VerificationPassed {
                     arbiter_score: 98.5,
                     needs_human_approval: false,
-                    summary: format!("{} gerçek SDK yanıtı tamamlandı", chosen_spec.name),
+                    summary: format!("{} SDK response completed", chosen_spec.name),
                 },
             );
             // Short replies like "Claude AI usage limit reached|<epoch>" are limit notices, not answers
@@ -1594,23 +1720,23 @@ async fn post_thread_message_handler(
                 SessionEvent::VerificationPassed {
                     arbiter_score: 95.0,
                     needs_human_approval: false,
-                    summary: "SDK hata raporu iletildi".to_string(),
+                    summary: "SDK error report delivered".to_string(),
                 },
             );
             let text = match limit_until {
                 Some(until) => {
                     let when = chrono::DateTime::from_timestamp(until, 0)
-                        .map(|d| d.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
-                        .unwrap_or_else(|| "kısa süre sonra".to_string());
+                        .map(|d| d.with_timezone(&chrono::Local).format("%b %d, %H:%M").to_string())
+                        .unwrap_or_else(|| "soon".to_string());
                     format!(
-                        "**{} · {} kullanım limiti doldu.** Tahmini yenilenme: {when}.\n\nMirk bu modeli limit yenilenene kadar otomatik seçimde atlayacak; model listesinde üstü çizili görünür. Başka bir model veya şirket seçerek devam edebilirsiniz.\n\n`{}`",
+                        "**{} · {} usage limit reached.** Estimated reset: {when}.\n\nMirk will skip this model in automatic selection until the limit resets; it appears struck through in the model list. Pick another model or company to continue.\n\n`{}`",
                         chosen_provider.company_name,
                         chosen_spec.name,
                         err_text.chars().take(220).collect::<String>()
                     )
                 }
                 None => format!(
-                    "**{} SDK Yürütme Hatası:** {}\n\nLütfen **Bağlı Şirketler** penceresinden oturum durumunu (`Doğrula` / `SDK ile Giriş Yap`) kontrol edin.",
+                    "**{} SDK error:** {}\n\nPlease check the session status in **Connected Providers** (`Verify` / `Sign in with SDK`).",
                     chosen_provider.company_name, err_text
                 ),
             };
@@ -1623,7 +1749,7 @@ async fn post_thread_message_handler(
         agent_source: chosen_provider.provider_id.as_str().to_string(),
         model_name: chosen_spec.name.clone(),
         phase: "completed".to_string(),
-        detail: "Tamamlandı".to_string(),
+        detail: "Completed".to_string(),
         subagent_label: None,
         progress_pct: 100,
     });
@@ -1728,7 +1854,7 @@ fn persist_imported_session(store: &MirkStore, sess: ImportedAgentSession) -> Op
                 .or_else(|| Some(sess.source.display_name().to_string())),
             effort: None,
             selection_reason: Some(format!(
-                "{} yerel geçmişinden aktarıldı",
+                "Imported from {} local history",
                 sess.source.display_name()
             )),
             saved_tokens_pct: None,
@@ -1807,7 +1933,7 @@ async fn import_raw_external_session_handler(
     ) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Sohbet dosyası çözümlenemedi (.jsonl veya .json bekleniyor)" })),
+            Json(serde_json::json!({ "error": "Could not parse the chat file (expected .jsonl or .json)" })),
         )
             .into_response();
     };
@@ -1863,7 +1989,7 @@ async fn handoff_thread_handler(
             .iter()
             .rev()
             .find_map(|m| m.model_name.as_deref())
-            .unwrap_or("Önceki Ajan"),
+            .unwrap_or("Previous agent"),
     }
     .to_string();
 
@@ -1871,7 +1997,7 @@ async fn handoff_thread_handler(
         .continuation_prompt
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
-            "Önceki ajanın kaldığı noktadan hız sınırı, güvenlik ve doğrulama adımlarını tamamla"
+            "Continue where the previous agent left off and finish the remaining rate limiting, security and verification steps"
                 .to_string()
         });
     let profile = classify_task(&cont_prompt, 4_200);
@@ -1996,10 +2122,14 @@ async fn handoff_thread_handler(
     let _ = state.store.mark_thread_handoff(&thread_id, &from_label);
 
     for (phase, detail, pct) in [
-        ("reading", "Kaynak ajan JSONL geçmişi okunuyor", 25u8),
-        ("capsule", "Mirk StateCapsule bağlamı sıkıştırıyor", 55u8),
-        ("writing", "Hedef ajan kaldığı yerden devraldı", 82u8),
-        ("completed", "Devir ve doğrulama tamamlandı", 100u8),
+        ("reading", "Reading the source agent JSONL history", 25u8),
+        (
+            "capsule",
+            "Mirk StateCapsule is compressing the context",
+            55u8,
+        ),
+        ("writing", "Target agent picked up where it left off", 82u8),
+        ("completed", "Handoff and verification completed", 100u8),
     ] {
         let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
             session_id: thread.session_id.clone(),
@@ -2018,7 +2148,7 @@ async fn handoff_thread_handler(
         seq: 0,
         role: "assistant".to_string(),
         content: format!(
-            "**{from_label}** oturumu `StateCapsule` ile sıkıştırılarak (**{}** → **{} token**, **%{:.1} tasarruf**) kesintisiz biçimde **{}** (`Effort: {}`) modeline devredildi ve kalan görev adımları **99.0 / 100** Hakem skoruyla tamamlandı.",
+            "The **{from_label}** session was compressed with `StateCapsule` (**{}** → **{} tokens**, **{:.1}% saved**) and handed to **{}** (`Effort: {}`) without interruption; the remaining task steps completed with an arbiter score of **99.0 / 100**.",
             capsule.raw_transcript_tokens,
             capsule.capsule_tokens,
             capsule.saved_tokens_pct,
@@ -2029,7 +2159,7 @@ async fn handoff_thread_handler(
         model_name: Some(chosen_name.clone()),
         effort: Some(chosen_effort.clone()),
         selection_reason: Some(format!(
-            "{from_label} oturumundan Cross-Agent Handoff ile devralındı"
+            "Continued from the {from_label} session via cross-agent handoff"
         )),
         saved_tokens_pct: Some(capsule.saved_tokens_pct),
         code_diff: None,
@@ -2063,7 +2193,7 @@ async fn handoff_thread_handler(
         task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
         thread_id: thread_id.clone(),
         step_index: next_idx,
-        title: format!("{from_label} → {chosen_name} StateCapsule devri ve doğrulaması"),
+        title: format!("{from_label} → {chosen_name} StateCapsule handoff and verification"),
         status: "completed".to_string(),
         model_name: chosen_name.clone(),
         effort: chosen_effort.clone(),
@@ -2087,7 +2217,7 @@ async fn handoff_thread_handler(
                 "from_source": from_label,
                 "model_name": chosen_name,
                 "effort": chosen_effort,
-                "subagent_label": "StateCapsule Köprüsü",
+                "subagent_label": "StateCapsule Bridge",
             }
         })),
     )
@@ -2662,4 +2792,70 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
         }
     }
     writer.abort();
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::local_request_allowed;
+
+    #[test]
+    fn same_origin_studio_requests_pass() {
+        assert!(local_request_allowed(
+            Some("127.0.0.1:7420"),
+            Some("http://127.0.0.1:7420"),
+            Some("same-origin")
+        ));
+        assert!(local_request_allowed(Some("localhost:7421"), None, None));
+        assert!(local_request_allowed(
+            Some("[::1]:7420"),
+            Some("http://[::1]:7420"),
+            None
+        ));
+        // CLI / desktop shell / tests without browser headers
+        assert!(local_request_allowed(None, None, None));
+        assert!(local_request_allowed(Some("127.0.0.1"), None, Some("none")));
+    }
+
+    #[test]
+    fn dns_rebinding_and_cross_site_requests_are_blocked() {
+        // DNS rebinding: attacker domain resolving to 127.0.0.1
+        assert!(!local_request_allowed(
+            Some("evil.example:7420"),
+            None,
+            None
+        ));
+        assert!(!local_request_allowed(
+            Some("127.0.0.1.evil.example"),
+            None,
+            None
+        ));
+        assert!(!local_request_allowed(Some("localhost:abc"), None, None));
+        assert!(!local_request_allowed(Some("[::1]x"), None, None));
+        // a foreign web page calling the local API
+        assert!(!local_request_allowed(
+            Some("127.0.0.1:7420"),
+            Some("https://evil.example"),
+            None
+        ));
+        assert!(!local_request_allowed(
+            Some("127.0.0.1:7420"),
+            Some("null"),
+            None
+        ));
+        assert!(!local_request_allowed(
+            Some("127.0.0.1:7420"),
+            Some("http://127.0.0.1:9999"),
+            None
+        ));
+        assert!(!local_request_allowed(
+            None,
+            Some("http://127.0.0.1:7420"),
+            None
+        ));
+        assert!(!local_request_allowed(
+            Some("127.0.0.1:7420"),
+            None,
+            Some("cross-site")
+        ));
+    }
 }

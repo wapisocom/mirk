@@ -832,10 +832,10 @@ impl SmartRouter {
 
         let connected_count = active_models.len();
         let selection_reason = format!(
-            "Bağlı {} model arasından {:?} görevi için {} (Skor {:.1}, ${:.4}) ve {} efor seçildi.",
-            connected_count,
-            task.category,
+            "Picked {} for the {:?} task from {} connected models (score {:.1}, ${:.4}) with {} effort.",
             top_model.name,
+            task.category,
+            connected_count,
             top_model.benchlm_lcb_score * 100.0,
             top_model.estimated_cost_usd,
             selected_effort.label()

@@ -96,17 +96,52 @@ pub struct MirkStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// After deleting chat history, make sure the removed content does not linger on
+/// disk: `secure_delete` zeroes freed pages, the checkpoint flushes and truncates
+/// the WAL file (which may still hold old copies of the pages).
+fn purge_freed_pages(conn: &Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
+/// The database holds private chat history: keep it readable by the current user only.
+#[cfg(unix)]
+fn restrict_db_permissions(path: &Path, created_parent: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if created_parent {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let p = std::path::PathBuf::from(p);
+        if p.exists() {
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+/// On Windows the database lives in the user's profile, which is already
+/// protected by per-user ACLs.
+#[cfg(not(unix))]
+fn restrict_db_permissions(_path: &Path, _created_parent: bool) {}
+
 impl MirkStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mut created_parent = false;
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
+                created_parent = !parent.exists();
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("Failed to create DB directory {:?}", parent))?;
             }
         }
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("Failed to open SQLite database {:?}", path.as_ref()))?;
-        Self::init_conn(conn)
+        let store = Self::init_conn(conn)?;
+        restrict_db_permissions(path.as_ref(), created_parent);
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -119,6 +154,7 @@ impl MirkStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SQLITE_SCHEMA)?;
@@ -511,6 +547,7 @@ impl MirkStore {
             "DELETE FROM chat_threads WHERE thread_id = ?1",
             params![thread_id],
         )?;
+        purge_freed_pages(&guard);
         Ok(())
     }
 
@@ -527,6 +564,9 @@ impl MirkStore {
                 "DELETE FROM chat_threads WHERE source_agent = ?1",
                 params![src],
             )?;
+        }
+        if removed > 0 {
+            purge_freed_pages(&guard);
         }
         Ok(removed)
     }

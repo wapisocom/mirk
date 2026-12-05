@@ -63,11 +63,11 @@ impl ProviderId {
 
     pub fn sdk_label(self) -> &'static str {
         match self {
-            Self::Antigravity => "Antigravity (AGY Masaüstü & Yerel SDK)",
+            Self::Antigravity => "Antigravity (AGY Desktop & Local SDK)",
             Self::ClaudeCode => "Claude Code SDK (@anthropic-ai/claude-code)",
             Self::OpenAiCodex => "OpenAI Codex SDK (@openai/codex · ChatGPT OAuth)",
             Self::GoogleGemini => "Google Gemini SDK (@google/gemini-cli · Google OAuth)",
-            Self::OllamaLocal => "Ollama Yerel Çalışma Zamanı (127.0.0.1:11434)",
+            Self::OllamaLocal => "Ollama Local Runtime (127.0.0.1:11434)",
         }
     }
 
@@ -803,7 +803,7 @@ fn check_claude_auth(home: &Path) -> (bool, String) {
         if raw.contains("claudeAiOauth") || raw.contains("accessToken") {
             return (
                 true,
-                "Claude OAuth hesabı bağlı (~/.claude/.credentials.json)".to_string(),
+                "Claude OAuth account connected (~/.claude/.credentials.json)".to_string(),
             );
         }
     }
@@ -814,8 +814,8 @@ fn check_claude_auth(home: &Path) -> (bool, String) {
                 let email = acct
                     .get("emailAddress")
                     .and_then(Value::as_str)
-                    .unwrap_or("OAuth aktif");
-                return (true, format!("Claude Code hesabı bağlı ({email})"));
+                    .unwrap_or("OAuth active");
+                return (true, format!("Claude Code account connected ({email})"));
             }
         }
     }
@@ -828,12 +828,12 @@ fn check_claude_auth(home: &Path) -> (bool, String) {
     {
         return (
             true,
-            "Claude Code yerel oturum dizini algılandı (~/.claude/projects)".to_string(),
+            "Claude Code local session folder detected (~/.claude/projects)".to_string(),
         );
     }
     (
         false,
-        "Claude Code SDK girişi bekleniyor (`claude auth login`)".to_string(),
+        "Waiting for Claude Code SDK sign-in (`claude auth login`)".to_string(),
     )
 }
 
@@ -958,7 +958,7 @@ fn check_antigravity_install_and_auth(
             None,
             None,
             false,
-            "Antigravity masaüstü uygulaması veya AGY CLI bulunamadı".to_string(),
+            "Antigravity desktop app or AGY CLI not found".to_string(),
         );
     }
 
@@ -966,12 +966,10 @@ fn check_antigravity_install_and_auth(
     let authenticated = has_user_state || bin.is_some();
     let email = antigravity_signed_in_email(home);
     let detail = match (&email, has_user_state, app.is_some()) {
-        (Some(e), _, _) => format!("Antigravity hesabı bağlı ({e})"),
-        (None, true, _) => "Antigravity yerel çalışma alanı ve oturumu algılandı".to_string(),
-        (None, false, true) => {
-            "Antigravity uygulaması algılandı · bir kez açıp giriş yapın".to_string()
-        }
-        _ => "AGY CLI algılandı".to_string(),
+        (Some(e), _, _) => format!("Antigravity account connected ({e})"),
+        (None, true, _) => "Antigravity local workspace and session detected".to_string(),
+        (None, false, true) => "Antigravity app detected · open it once and sign in".to_string(),
+        _ => "AGY CLI detected".to_string(),
     };
     (installed, bin, app, authenticated, detail)
 }
@@ -984,13 +982,13 @@ fn check_codex_auth(home: &Path) -> (bool, String) {
         if raw.contains("tokens") || raw.contains("access_token") || raw.len() > 20 {
             return (
                 true,
-                "ChatGPT OAuth oturumu bağlı (~/.codex/auth.json)".to_string(),
+                "ChatGPT OAuth session connected (~/.codex/auth.json)".to_string(),
             );
         }
     }
     (
         false,
-        "ChatGPT OAuth girişi bekleniyor (`codex login`)".to_string(),
+        "Waiting for ChatGPT OAuth sign-in (`codex login`)".to_string(),
     )
 }
 
@@ -1000,19 +998,19 @@ fn check_gemini_auth(home: &Path) -> (bool, String) {
         if raw.contains("refresh_token") || raw.contains("access_token") {
             return (
                 true,
-                "Google OAuth oturumu bağlı (~/.gemini/oauth_creds.json)".to_string(),
+                "Google OAuth session connected (~/.gemini/oauth_creds.json)".to_string(),
             );
         }
     }
     let accts = home.join(".gemini").join("google_accounts.json");
     if let Ok(raw) = std::fs::read_to_string(&accts) {
         if raw.contains('@') {
-            return (true, "Google hesabı bağlı (~/.gemini)".to_string());
+            return (true, "Google account connected (~/.gemini)".to_string());
         }
     }
     (
         false,
-        "Google OAuth girişi bekleniyor (`gemini` ilk çalıştırma)".to_string(),
+        "Waiting for Google OAuth sign-in (first `gemini` run)".to_string(),
     )
 }
 
@@ -1047,8 +1045,8 @@ pub async fn probe_all_providers(
                 .as_deref()
                 .and_then(|b| read_quick_version(b, "--version")),
             auth_detail: detail,
-            install_hint: "Antigravity Masaüstü / AGY CLI kurulumu".to_string(),
-            login_hint: "Antigravity uygulamasını açıp Google hesabınızla giriş yapın".to_string(),
+            install_hint: "Install Antigravity Desktop / AGY CLI".to_string(),
+            login_hint: "Open the Antigravity app and sign in with your Google account".to_string(),
             models: build_antigravity_models(),
             desktop_app: app.as_deref().map(display_path),
         });
@@ -1072,20 +1070,20 @@ pub async fn probe_all_providers(
         } else if desktop_app.is_some() {
             (
                 false,
-                "Claude masaüstü uygulaması algılandı · Mirk'te çalıştırmak için Claude Code gerekli (uygulamada Code sekmesini bir kez açın veya SDK'yı kurun)"
+                "Claude desktop app detected · Mirk needs Claude Code to run it (open the Code tab in the app once, or install the SDK)"
                     .to_string(),
             )
         } else {
             (
                 false,
-                "Claude Code SDK henüz kurulu değil (`npm i -g @anthropic-ai/claude-code`)"
+                "Claude Code SDK is not installed yet (`npm i -g @anthropic-ai/claude-code`)"
                     .to_string(),
             )
         };
         // Custom override scripts in tests (`MIRK_CLAUDE_BIN`) are immediately executable
         if std::env::var_os("MIRK_CLAUDE_BIN").is_some() && installed {
             authenticated = true;
-            detail = "MIRK_CLAUDE_BIN yerel SDK köprüsü hazır".to_string();
+            detail = "MIRK_CLAUDE_BIN local SDK bridge ready".to_string();
         }
         let default_on = installed && authenticated;
         let enabled = saved_prefs
@@ -1107,7 +1105,7 @@ pub async fn probe_all_providers(
                 .and_then(|b| read_quick_version(b, "--version")),
             auth_detail: detail,
             install_hint: "npm install -g @anthropic-ai/claude-code".to_string(),
-            login_hint: "claude auth login (Tarayıcı OAuth · API Key gerekmez)".to_string(),
+            login_hint: "claude auth login (browser OAuth · no API key needed)".to_string(),
             models: build_claude_models(&home),
             desktop_app: desktop_app.as_deref().map(display_path),
         });
@@ -1127,18 +1125,18 @@ pub async fn probe_all_providers(
         } else if desktop_app.is_some() {
             (
                 false,
-                "Codex masaüstü uygulaması algılandı · Mirk'te çalıştırmak için Codex CLI gerekli (`npm i -g @openai/codex`)"
+                "Codex desktop app detected · Mirk needs the Codex CLI to run it (`npm i -g @openai/codex`)"
                     .to_string(),
             )
         } else {
             (
                 false,
-                "OpenAI Codex SDK henüz kurulu değil (`npm i -g @openai/codex`)".to_string(),
+                "OpenAI Codex SDK is not installed yet (`npm i -g @openai/codex`)".to_string(),
             )
         };
         if std::env::var_os("MIRK_CODEX_BIN").is_some() && installed {
             authenticated = true;
-            detail = "MIRK_CODEX_BIN yerel SDK köprüsü hazır".to_string();
+            detail = "MIRK_CODEX_BIN local SDK bridge ready".to_string();
         }
         let default_on = installed && authenticated;
         let enabled = saved_prefs
@@ -1160,7 +1158,7 @@ pub async fn probe_all_providers(
                 .and_then(|b| read_quick_version(b, "--version")),
             auth_detail: detail,
             install_hint: "npm install -g @openai/codex".to_string(),
-            login_hint: "codex login (ChatGPT Hesabı OAuth · API Key gerekmez)".to_string(),
+            login_hint: "codex login (ChatGPT account OAuth · no API key needed)".to_string(),
             models: build_codex_models(&home),
             desktop_app: desktop_app.as_deref().map(display_path),
         });
@@ -1180,18 +1178,19 @@ pub async fn probe_all_providers(
         } else if desktop_app.is_some() {
             (
                 false,
-                "Gemini Windows uygulaması algılandı · Mirk'te çalıştırmak için Gemini CLI gerekli (`npm i -g @google/gemini-cli`)"
+                "Gemini Windows app detected · Mirk needs the Gemini CLI to run it (`npm i -g @google/gemini-cli`)"
                     .to_string(),
             )
         } else {
             (
                 false,
-                "Google Gemini CLI henüz kurulu değil (`npm i -g @google/gemini-cli`)".to_string(),
+                "Google Gemini CLI is not installed yet (`npm i -g @google/gemini-cli`)"
+                    .to_string(),
             )
         };
         if std::env::var_os("MIRK_GEMINI_BIN").is_some() && installed {
             authenticated = true;
-            detail = "MIRK_GEMINI_BIN yerel SDK köprüsü hazır".to_string();
+            detail = "MIRK_GEMINI_BIN local SDK bridge ready".to_string();
         }
         let default_on = installed && authenticated;
         let enabled = saved_prefs
@@ -1213,7 +1212,7 @@ pub async fn probe_all_providers(
                 .and_then(|b| read_quick_version(b, "--version")),
             auth_detail: detail,
             install_hint: "npm install -g @google/gemini-cli".to_string(),
-            login_hint: "Google OAuth ile tarayıcıdan giriş yapın".to_string(),
+            login_hint: "Sign in from the browser with Google OAuth".to_string(),
             models: build_gemini_models(),
             desktop_app: desktop_app.as_deref().map(display_path),
         });
@@ -1230,14 +1229,17 @@ pub async fn probe_all_providers(
         let installed = bin.is_some() || daemon_alive;
         let authenticated = daemon_alive && !live_models.is_empty();
         let detail = if authenticated {
-            format!("Ollama aktif · {} yerel model yüklü", live_models.len())
+            format!(
+                "Ollama running · {} local models installed",
+                live_models.len()
+            )
         } else if daemon_alive {
-            "Ollama çalışıyor ancak henüz indirilmiş model yok (`ollama pull qwen2.5-coder:7b`)"
+            "Ollama is running but no models are downloaded yet (`ollama pull qwen2.5-coder:7b`)"
                 .to_string()
         } else if installed {
-            "Ollama kurulu ancak servis kapalı (`ollama serve`)".to_string()
+            "Ollama is installed but the service is stopped (`ollama serve`)".to_string()
         } else {
-            "Ollama kurulu değil (ollama.com)".to_string()
+            "Ollama is not installed (ollama.com)".to_string()
         };
         let default_on = installed && authenticated;
         let enabled = saved_prefs
@@ -1304,7 +1306,7 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
                     action: "install".to_string(),
                     ok: false,
                     message: format!(
-                        "`{pkg}` kurulumu için Node.js/npm gerekiyor. Resmi Node.js indirme sayfası açıldı; kurulumdan sonra tekrar 'SDK Kur' butonuna basın."
+                        "Installing `{pkg}` requires Node.js/npm. The official Node.js download page was opened; press 'Install SDK' again after installing it."
                     ),
                 });
             };
@@ -1324,7 +1326,7 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
                     provider_id: provider,
                     action: "install".to_string(),
                     ok: true,
-                    message: format!("`{pkg}` başarıyla kuruldu. Şimdi 'SDK ile Giriş Yap' adımıyla hesabınızı bağlayın."),
+                    message: format!("`{pkg}` installed successfully. Now connect your account with 'Sign in with SDK'."),
                 })
             } else {
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -1333,7 +1335,7 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
                     action: "install".to_string(),
                     ok: false,
                     message: format!(
-                        "Kurulum hatası: {}",
+                        "Install error: {}",
                         err.lines().take(3).collect::<Vec<_>>().join(" ")
                     ),
                 })
@@ -1345,7 +1347,7 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
                 provider_id: provider,
                 action: "install".to_string(),
                 ok: true,
-                message: "Resmi Antigravity indirme sayfası tarayıcınızda açıldı. Kurulumdan sonra 'Yeniden Tara' butonuna tıklayın.".to_string(),
+                message: "The official Antigravity download page was opened in your browser. Click 'Verify' after installing.".to_string(),
             })
         }
         ProviderId::OllamaLocal => {
@@ -1354,7 +1356,7 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
                 provider_id: provider,
                 action: "install".to_string(),
                 ok: true,
-                message: "Resmi Ollama indirme sayfası tarayıcınızda açıldı. Kurulumdan sonra 'Yeniden Tara' butonuna tıklayın.".to_string(),
+                message: "The official Ollama download page was opened in your browser. Click 'Verify' after installing.".to_string(),
             })
         }
     }
@@ -1369,8 +1371,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Önce 'SDK Kur' butonuyla Claude Code SDK kurulumunu tamamlayın."
-                        .to_string(),
+                    message: "Install the Claude Code SDK first with 'Install SDK'.".to_string(),
                 });
             };
             spawn_interactive_login_terminal(&bin, &["auth", "login"], "Claude Code SDK Giris");
@@ -1378,7 +1379,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                 provider_id: provider,
                 action: "login".to_string(),
                 ok: true,
-                message: "Claude Code OAuth girişi başlatıldı. Açılan pencerede / tarayıcıda hesabınızı onayladıktan sonra 'Doğrula' butonuna tıklayın.".to_string(),
+                message: "Claude Code OAuth sign-in started. Approve your account in the window / browser that opened, then click 'Verify'.".to_string(),
             })
         }
         ProviderId::OpenAiCodex => {
@@ -1387,8 +1388,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Önce 'SDK Kur' butonuyla OpenAI Codex SDK kurulumunu tamamlayın."
-                        .to_string(),
+                    message: "Install the OpenAI Codex SDK first with 'Install SDK'.".to_string(),
                 });
             };
             spawn_interactive_login_terminal(&bin, &["login"], "OpenAI Codex OAuth Giris");
@@ -1396,7 +1396,9 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                 provider_id: provider,
                 action: "login".to_string(),
                 ok: true,
-                message: "ChatGPT OAuth girişi başlatıldı. Tarayıcıda giriş yaptıktan sonra 'Doğrula' butonuna tıklayın.".to_string(),
+                message:
+                    "ChatGPT OAuth sign-in started. Sign in in the browser, then click 'Verify'."
+                        .to_string(),
             })
         }
         ProviderId::GoogleGemini => {
@@ -1405,8 +1407,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Önce 'SDK Kur' butonuyla Gemini CLI kurulumunu tamamlayın."
-                        .to_string(),
+                    message: "Install the Gemini CLI first with 'Install SDK'.".to_string(),
                 });
             };
             spawn_interactive_login_terminal(&bin, &[], "Google Gemini OAuth Giris");
@@ -1414,7 +1415,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                 provider_id: provider,
                 action: "login".to_string(),
                 ok: true,
-                message: "Gemini CLI Google OAuth penceresi açıldı. Google hesabınızla giriş yaptıktan sonra 'Doğrula' butonuna tıklayın.".to_string(),
+                message: "The Gemini CLI Google OAuth window opened. Sign in with your Google account, then click 'Verify'.".to_string(),
             })
         }
         ProviderId::Antigravity => {
@@ -1427,17 +1428,16 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
             };
             if launched_from.is_some() {
                 let status = if authenticated {
-                    format!("Bağlantı yenilendi · {detail}.")
+                    format!("Connection refreshed · {detail}.")
                 } else {
-                    "Uygulamada Google hesabınızla giriş yapın, ardından 'Doğrula'ya basın."
-                        .to_string()
+                    "Sign in with your Google account in the app, then press 'Verify'.".to_string()
                 };
                 Ok(SdkActionOutcome {
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: true,
                     message: format!(
-                        "Antigravity uygulaması açıldı (zaten açıksa öne getirildi). {status}"
+                        "Antigravity app opened (brought to front if already running). {status}"
                     ),
                 })
             } else if authenticated {
@@ -1446,7 +1446,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     action: "login".to_string(),
                     ok: true,
                     message: format!(
-                        "Antigravity uygulaması başlatılamadı ama yerel oturum geçerli · {detail}. Bağlantı ve sohbet geçmişleri yenilendi."
+                        "Could not launch the Antigravity app, but the local session is valid · {detail}. Connection and chat history refreshed."
                     ),
                 })
             } else {
@@ -1455,7 +1455,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Antigravity uygulaması bulunamadı; resmi indirme sayfası açıldı."
+                    message: "Antigravity app not found; the official download page was opened."
                         .to_string(),
                 })
             }
@@ -1471,7 +1471,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: true,
-                    message: "`ollama pull qwen2.5-coder:7b` başlatıldı. İndirme tamamlanınca 'Doğrula' butonuna tıklayın.".to_string(),
+                    message: "`ollama pull qwen2.5-coder:7b` started. Click 'Verify' when the download finishes.".to_string(),
                 })
             } else {
                 open_system_url("https://ollama.com/download");
@@ -1479,7 +1479,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
                     provider_id: provider,
                     action: "login".to_string(),
                     ok: false,
-                    message: "Önce Ollama kurulumunu tamamlayın.".to_string(),
+                    message: "Install Ollama first.".to_string(),
                 })
             }
         }
@@ -1489,7 +1489,7 @@ pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkAction
 fn spawn_interactive_login_terminal(bin: &Path, args: &[&str], title: &str) {
     #[cfg(target_os = "windows")]
     {
-        // Opens a dedicated interactive console ONLY when the user explicitly clicks "SDK ile Giriş Yap"
+        // Opens a dedicated interactive console ONLY when the user explicitly clicks "Sign in with SDK"
         let bin_str = bin.to_string_lossy().to_string();
         let mut cmd_args = vec!["/C", "start", title, &bin_str];
         cmd_args.extend_from_slice(args);
@@ -1519,18 +1519,14 @@ fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> S
 
     let recent: Vec<&(String, String)> = history.iter().rev().take(8).collect();
     let mut ctx = String::from(
-        "Aşağıda bu projedeki önceki konuşma adımları yer alıyor. Önceki adımları tekrarlamadan doğrudan son kullanıcı isteğini yerine getir:\n\n",
+        "Below are the previous conversation turns in this project. Without repeating earlier steps, directly fulfil the latest user request:\n\n",
     );
     for (role, content) in recent.into_iter().rev() {
-        let tag = if role == "user" {
-            "Kullanıcı"
-        } else {
-            "Ajan"
-        };
+        let tag = if role == "user" { "User" } else { "Agent" };
         let clipped: String = content.chars().take(1_200).collect();
         ctx.push_str(&format!("[{tag}]: {clipped}\n\n"));
     }
-    ctx.push_str(&format!("[Yeni İstek]: {user_prompt}"));
+    ctx.push_str(&format!("[New request]: {user_prompt}"));
     ctx
 }
 
@@ -1672,9 +1668,9 @@ pub async fn execute_provider_chat_turn(
                 }))
                 .send()
                 .await
-                .context("Ollama yerel servisine bağlanılamadı (127.0.0.1:11434)")?
+                .context("Could not connect to the local Ollama service (127.0.0.1:11434)")?
                 .error_for_status()
-                .context("Ollama yanıt hatası döndürdü")?;
+                .context("Ollama returned an error response")?;
             let val: Value = resp.json().await?;
             val.get("message")
                 .and_then(|m| m.get("content"))
@@ -1693,7 +1689,7 @@ pub async fn execute_provider_chat_turn(
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["claude"], &extra))
-                .context("Claude Code SDK ikili dosyası bulunamadı")?;
+                .context("Claude Code SDK binary not found")?;
 
             let mut cmd = Command::new(&bin);
             cmd.args([
@@ -1713,13 +1709,13 @@ pub async fn execute_provider_chat_turn(
             let out = cmd
                 .output()
                 .await
-                .context("Claude Code SDK çalıştırılamadı")?;
+                .context("Could not run the Claude Code SDK")?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             let parsed = parse_claude_cli_output(&stdout);
             if !out.status.success() && parsed.is_empty() {
                 anyhow::bail!(
-                    "Claude Code SDK hatası: {}",
+                    "Claude Code SDK error: {}",
                     stderr.trim().chars().take(400).collect::<String>()
                 );
             }
@@ -1735,7 +1731,7 @@ pub async fn execute_provider_chat_turn(
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["codex"], &extra))
-                .context("OpenAI Codex SDK ikili dosyası bulunamadı")?;
+                .context("OpenAI Codex SDK binary not found")?;
 
             let mut cmd = Command::new(&bin);
             cmd.args([
@@ -1752,12 +1748,12 @@ pub async fn execute_provider_chat_turn(
             let _ = effort;
             apply_no_window_tokio(&mut cmd);
 
-            let out = cmd.output().await.context("Codex SDK çalıştırılamadı")?;
+            let out = cmd.output().await.context("Could not run the Codex SDK")?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if !out.status.success() && stdout.is_empty() {
                 anyhow::bail!(
-                    "Codex SDK hatası: {}",
+                    "Codex SDK error: {}",
                     stderr.chars().take(400).collect::<String>()
                 );
             }
@@ -1773,7 +1769,7 @@ pub async fn execute_provider_chat_turn(
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["gemini"], &extra))
-                .context("Google Gemini CLI bulunamadı")?;
+                .context("Google Gemini CLI not found")?;
 
             let mut cmd = Command::new(&bin);
             cmd.args(["-p", &contextual_prompt, "-m", &model.api_model_id])
@@ -1783,12 +1779,12 @@ pub async fn execute_provider_chat_turn(
                 .stderr(Stdio::piped());
             apply_no_window_tokio(&mut cmd);
 
-            let out = cmd.output().await.context("Gemini CLI çalıştırılamadı")?;
+            let out = cmd.output().await.context("Could not run the Gemini CLI")?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if !out.status.success() && stdout.is_empty() {
                 anyhow::bail!(
-                    "Gemini SDK hatası: {}",
+                    "Gemini SDK error: {}",
                     stderr.chars().take(400).collect::<String>()
                 );
             }
@@ -1849,7 +1845,7 @@ pub async fn execute_provider_chat_turn(
                 }
             }
             anyhow::bail!(
-                "Antigravity model yürütmesi için yerel Gemini CLI veya Claude Code SDK oturumunu Bağlı Şirketler penceresinden doğrulayın."
+                "To run Antigravity models, verify a local Gemini CLI or Claude Code SDK session in Connected Providers."
             );
         }
     };

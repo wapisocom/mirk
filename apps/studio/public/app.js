@@ -151,14 +151,14 @@ const stageEngine = {
   ripples: [],
   seqTimers: [],
   nodes: {
-    "sdk-antigravity": { xPct: 0.18, yPct: 0.26, label: "Antigravity SDK", sub: "Kontrol ediliyor", brandKey: "antigravity", providerId: "antigravity", kind: "station" },
-    "sdk-claude": { xPct: 0.18, yPct: 0.48, label: "Claude Code SDK", sub: "Kontrol ediliyor", brandKey: "claude", providerId: "claude_code", kind: "station" },
-    "sdk-codex": { xPct: 0.18, yPct: 0.70, label: "OpenAI Codex SDK", sub: "Kontrol ediliyor", brandKey: "openai", providerId: "openai_codex", kind: "station" },
-    core: { xPct: 0.50, yPct: 0.48, label: "Mirk Orkestratör", sub: "Auto Model & Effort", kind: "core" },
-    "sat-mcp": { xPct: 0.50, yPct: 0.18, label: "Devsly MCP · Dinamik Araç Katmanı", kind: "satellite" },
-    "sat-verify": { xPct: 0.50, yPct: 0.78, label: "Doğrulama & Durum Makinesi", kind: "satellite" },
-    "sdk-gemini": { xPct: 0.82, yPct: 0.34, label: "Google Gemini SDK", sub: "Kontrol ediliyor", brandKey: "gemini", providerId: "google_gemini", kind: "station" },
-    "sdk-ollama": { xPct: 0.82, yPct: 0.62, label: "Ollama Yerel", sub: "Kontrol ediliyor", brandKey: "ollama", providerId: "ollama_local", kind: "station" },
+    "sdk-antigravity": { xPct: 0.18, yPct: 0.26, label: "Antigravity SDK", sub: "Checking", brandKey: "antigravity", providerId: "antigravity", kind: "station" },
+    "sdk-claude": { xPct: 0.18, yPct: 0.48, label: "Claude Code SDK", sub: "Checking", brandKey: "claude", providerId: "claude_code", kind: "station" },
+    "sdk-codex": { xPct: 0.18, yPct: 0.70, label: "OpenAI Codex SDK", sub: "Checking", brandKey: "openai", providerId: "openai_codex", kind: "station" },
+    core: { xPct: 0.50, yPct: 0.48, label: "Mirk Orchestrator", sub: "Auto Model & Effort", kind: "core" },
+    "sat-mcp": { xPct: 0.50, yPct: 0.18, label: "Devsly MCP · Dynamic Tool Layer", kind: "satellite" },
+    "sat-verify": { xPct: 0.50, yPct: 0.78, label: "Verification & State Machine", kind: "satellite" },
+    "sdk-gemini": { xPct: 0.82, yPct: 0.34, label: "Google Gemini SDK", sub: "Checking", brandKey: "gemini", providerId: "google_gemini", kind: "station" },
+    "sdk-ollama": { xPct: 0.82, yPct: 0.62, label: "Ollama Local", sub: "Checking", brandKey: "ollama", providerId: "ollama_local", kind: "station" },
   },
   links: [
     ["sdk-antigravity", "core"],
@@ -191,7 +191,7 @@ function mountSpatialStageNodes() {
             </svg>
           </div>
           <div class="core-label-pill">
-            <span>Mirk Orkestratör</span>
+            <span>Mirk Orchestrator</span>
           </div>
         </div>`;
     } else if (n.kind === "satellite") {
@@ -234,13 +234,13 @@ function syncStageStationStatuses() {
     if (!el || !sub) return;
     if (rep?.ready) {
       el.classList.remove("is-offline-node");
-      sub.textContent = `Bağlı · ${rep.models.length} model`;
+      sub.textContent = `Connected · ${rep.models.length} models`;
     } else if (rep?.installed) {
       el.classList.add("is-offline-node");
-      sub.textContent = "OAuth Girişi Gerekli";
+      sub.textContent = "Sign-in required";
     } else {
       el.classList.add("is-offline-node");
-      sub.textContent = "SDK Bağlı Değil";
+      sub.textContent = "Not connected";
     }
   });
 }
@@ -292,7 +292,7 @@ function playStageWorkflowSequence() {
     .map(([id]) => id);
 
   if (readyIds.length === 0) {
-    setHudStatus("SDK GEREKLİ", "Henüz bağlı şirket SDK'sı yok. Sağdaki 'Şirket SDK Bağlantıları' butonuyla bağlayın.");
+    setHudStatus("SDK REQUIRED", "No company SDK connected yet. Use 'Company connections' to connect one.");
     spawnRipple("core", "#FBBF24");
     return;
   }
@@ -301,7 +301,7 @@ function playStageWorkflowSequence() {
   const secondId = readyIds[1] || readyIds[0];
 
   document.getElementById(`snode-${firstId}`)?.classList.add("is-active-node");
-  setHudStatus("01 / 03", "Proje bağlamı analiz ediliyor ve uygun şirket SDK'sına yönlendiriliyor...");
+  setHudStatus("01 / 03", "Analyzing project context and routing to the best company SDK...");
   spawnSignalPacket(firstId, "core", "#60A5FA", 620, () => {
     document.getElementById("snode-core")?.classList.add("is-compressing");
     spawnRipple("core", "#F4F4F6");
@@ -310,7 +310,7 @@ function playStageWorkflowSequence() {
   stageEngine.seqTimers.push(
     setTimeout(() => {
       document.getElementById("snode-sat-mcp")?.classList.add("is-firing");
-      setHudStatus("02 / 03", "Seçilen model ve Devsly MCP araçları paralel yürütülüyor...");
+      setHudStatus("02 / 03", "Running the selected model and Devsly MCP tools in parallel...");
       spawnSignalPacket("core", "sat-mcp", "#34D399", 540, () => spawnRipple("sat-mcp", "#34D399"));
       spawnSignalPacket("core", secondId, "#D97757", 640, () => {
         document.getElementById(`snode-${secondId}`)?.classList.add("is-active-node");
@@ -325,7 +325,7 @@ function playStageWorkflowSequence() {
       document.getElementById("snode-sat-verify")?.classList.add("is-firing");
       document.getElementById(`snode-${secondId}`)?.classList.replace("is-active-node", "is-verified-node");
       spawnSignalPacket("core", "sat-verify", "#34D399", 520, () => spawnRipple("sat-verify", "#34D399"));
-      setHudStatus("AKTİF", `${readyIds.length} bağlı şirket SDK'sı koordineli çalışmaya hazır.`);
+      setHudStatus("ACTIVE", `${readyIds.length} connected company SDK(s) ready to work together.`);
     }, 1450)
   );
 }
@@ -486,8 +486,8 @@ function toggleImmersiveStage(forceState = null) {
   root?.classList.toggle("stage-takeover", next);
   overlay?.setAttribute("aria-hidden", next ? "false" : "true");
   btn?.setAttribute("aria-pressed", next ? "true" : "false");
-  if (lbl) lbl.textContent = next ? "Sahneyi Kapat" : "Canlı Sahne";
-  if (folderTag) folderTag.textContent = state.activeFolder || "Çalışma Alanı";
+  if (lbl) lbl.textContent = next ? "Close Stage" : "Live Stage";
+  if (folderTag) folderTag.textContent = state.activeFolder || "Workspace";
 
   if (next) {
     syncStageStationStatuses();
@@ -567,9 +567,9 @@ function renderConnectedDock() {
   const sub = document.getElementById("connected-count-sub");
   if (sub) {
     if (readyCompanies.length === 0) {
-      sub.textContent = "Şirket SDK bağlamak için tıklayın";
+      sub.textContent = "Click to connect a company SDK";
     } else {
-      sub.textContent = `${readyCompanies.length} bağlı şirket · ${state.activeModels.length} model`;
+      sub.textContent = `${readyCompanies.length} connected · ${state.activeModels.length} models`;
     }
   }
 
@@ -578,7 +578,7 @@ function renderConnectedDock() {
   stack.innerHTML = readyCompanies
     .map((p) => {
       const b = providerBrand(p.provider_id);
-      return `<span class="provider-mini-badge" title="${escapeHtml(p.company_name)} Bağlı">${b.svg}</span>`;
+      return `<span class="provider-mini-badge" title="${escapeHtml(p.company_name)} connected">${b.svg}</span>`;
     })
     .join("");
 }
@@ -607,7 +607,7 @@ function renderMiniRail() {
         const b = providerBrand(p.provider_id);
         return `<button type="button" class="provider-mini-badge" data-rail-open-companies="1" title="${escapeHtml(
           p.company_name
-        )} Bağlı" style="cursor:pointer;">${b.svg}</button>`;
+        )} connected" style="cursor:pointer;">${b.svg}</button>`;
       })
       .join("");
   }
@@ -630,10 +630,10 @@ function renderModelPopover() {
   if (readyProviders.length === 0) {
     pop.innerHTML = `
       <div style="padding:10px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;">
-        Henüz bağlı bir şirket SDK'sı yok. Bağladığınız şirketlerin modelleri burada otomatik listelenir.
+        No company SDK connected yet. Models from the companies you connect are listed here automatically.
       </div>
       <button type="button" class="solid-action-btn" data-open-sdk-setup="1" style="margin:4px;">
-        Şirket SDK Bağlantılarını Aç
+        Open company connections
       </button>`;
     pop.querySelector("[data-open-sdk-setup]")?.addEventListener("click", () => {
       pop.classList.remove("is-open");
@@ -648,9 +648,9 @@ function renderModelPopover() {
     }" data-model-pick="auto">
       <span style="display:inline-flex;align-items:center;gap:7px;">
         <span>✦</span>
-        <strong>Otomatik (Mirk Matematiksel Seçim)</strong>
+        <strong>Auto (Mirk picks the best model)</strong>
       </span>
-      <span style="font-size:11px;color:var(--text-muted);">${state.activeModels.length} model</span>
+      <span style="font-size:11px;color:var(--text-muted);">${state.activeModels.length} models</span>
     </button>`;
 
   readyProviders.forEach((prov) => {
@@ -664,14 +664,14 @@ function renderModelPopover() {
       let badge = "";
       if (exhausted) {
         badge = `<span class="limit-badge is-out">${
-          st.resets_at ? `${formatResetTime(st.resets_at)}'de yenilenir` : "Limit doldu"
+          st.resets_at ? `Resets ${formatResetTime(st.resets_at)}` : "Limit reached"
         }</span>`;
       } else if (st && typeof st.remaining_pct === "number") {
         const pct = Math.round(st.remaining_pct);
-        badge = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">%${pct} kaldı</span>`;
+        badge = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">${pct}% left</span>`;
       }
       const tip = exhausted
-        ? `${st.reason || "Limit doldu"}${st.resets_at ? ` · ${formatResetTime(st.resets_at)}'de yenilenir` : ""}`
+        ? `${st.reason || "Limit reached"}${st.resets_at ? ` · resets ${formatResetTime(st.resets_at)}` : ""}`
         : m.api_model_id;
       html += `
         <button type="button" class="popover-item ${
@@ -729,23 +729,23 @@ async function loadUsage(force = false) {
 function formatResetTime(unixSecs) {
   const d = new Date(unixSecs * 1000);
   const now = new Date();
-  const hm = d.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+  const hm = d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
   if (d.toDateString() === now.toDateString()) return hm;
-  const day = d.toLocaleDateString("tr-TR", { day: "numeric", month: "short" });
+  const day = d.toLocaleDateString("en-US", { day: "numeric", month: "short" });
   return `${day} ${hm}`;
 }
 
 function providerLimitLine(providerId) {
   const u = state.usage.find((x) => x.provider_id === providerId);
   if (!u) return "";
-  if (u.unlimited) return "Yerel · limit yok";
+  if (u.unlimited) return "Local · no limit";
   const parts = (u.windows || [])
     .filter((w) => !w.scope)
     .map((w) => {
       const left = Math.max(0, Math.round(100 - w.used_percent));
       const cls = left <= 0 ? "is-out" : left <= 15 ? "is-low" : "";
       const reset = w.resets_at ? ` · ${formatResetTime(w.resets_at)}` : "";
-      return `<span class="${cls}">${escapeHtml(w.label)}: %${left} kaldı${reset}</span>`;
+      return `<span class="${cls}">${escapeHtml(w.label)}: ${left}% left${reset}</span>`;
     });
   if (parts.length > 0) return parts.join(" &nbsp;·&nbsp; ");
   return u.note ? escapeHtml(u.note) : "";
@@ -759,20 +759,20 @@ function renderConnectionsModal() {
     list.innerHTML = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
-        let badgeHtml = `<span class="sdk-status-badge">Kurulu Değil</span>`;
+        let badgeHtml = `<span class="sdk-status-badge">Not installed</span>`;
         if (p.ready) {
-          badgeHtml = `<span class="sdk-status-badge is-ok">● Bağlı · Hazır</span>`;
+          badgeHtml = `<span class="sdk-status-badge is-ok">● Connected · Ready</span>`;
         } else if (p.installed && p.authenticated && !p.enabled) {
-          badgeHtml = `<span class="sdk-status-badge">Devre Dışı</span>`;
+          badgeHtml = `<span class="sdk-status-badge">Disabled</span>`;
         } else if (p.installed && !p.authenticated) {
-          badgeHtml = `<span class="sdk-status-badge is-warn">● OAuth Girişi Bekleniyor</span>`;
+          badgeHtml = `<span class="sdk-status-badge is-warn">● Waiting for sign-in</span>`;
         }
 
         let controlsHtml = "";
         if (!p.installed) {
           controlsHtml = `
             <button type="button" class="selector-pill" data-sdk-install="${escapeHtml(p.provider_id)}">
-              1. SDK Kur
+              1. Install SDK
             </button>`;
         } else if (!p.authenticated) {
           controlsHtml = `
@@ -780,21 +780,21 @@ function renderConnectionsModal() {
               <button type="button" class="selector-pill" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;" data-sdk-login="${escapeHtml(
                 p.provider_id
               )}">
-                SDK ile Giriş Yap (OAuth)
+                Sign in with SDK (OAuth)
               </button>
-              <button type="button" class="selector-pill" data-sdk-verify="1">Doğrula</button>
+              <button type="button" class="selector-pill" data-sdk-verify="1">Verify</button>
             </div>`;
         } else {
           controlsHtml = `
             <div style="display:flex;align-items:center;gap:8px;">
               <button type="button" class="mini-sync-pill" data-sdk-login="${escapeHtml(
                 p.provider_id
-              )}" title="Hesabı yenile veya değiştir">Yeniden Bağla</button>
+              )}" title="Refresh or switch account">Reconnect</button>
               <button type="button" class="apple-switch ${
                 p.enabled ? "is-on" : ""
               }" data-toggle-provider="${escapeHtml(p.provider_id)}" aria-label="${escapeHtml(
             p.company_name
-          )} aktifliğini değiştir"></button>
+          )} — toggle connection"></button>
             </div>`;
         }
 
@@ -818,7 +818,7 @@ function renderConnectionsModal() {
                     ${badgeHtml}
                     ${
                       p.desktop_app
-                        ? `<span class="sdk-app-chip" title="${escapeHtml(p.desktop_app)}">Masaüstü uygulaması algılandı</span>`
+                        ? `<span class="sdk-app-chip" title="${escapeHtml(p.desktop_app)}">Desktop app detected</span>`
                         : ""
                     }
                   </div>
@@ -844,7 +844,7 @@ function renderConnectionsModal() {
           turningOff &&
           pid !== "ollama_local" &&
           !window.confirm(
-            `${cur.company_name} bağlantısı kesilecek ve bu şirketin sohbet geçmişleri Mirk'ten kaldırılacak.\n(Orijinal dosyalara dokunulmaz; yeniden bağlayınca tekrar aktarılır.)\n\nDevam edilsin mi?`
+            `${cur.company_name} will be disconnected and its chat history will be removed from Mirk.\n(Original files are not touched; reconnecting imports them again.)\n\nContinue?`
           )
         ) {
           return;
@@ -875,15 +875,15 @@ function renderConnectionsModal() {
             const n = data.removed_threads || 0;
             showSdkBanner(
               n > 0
-                ? `${cur.company_name} bağlantısı kesildi · ${n} sohbet geçmişi kaldırıldı.`
-                : `${cur.company_name} bağlantısı kesildi.`
+                ? `${cur.company_name} disconnected · ${n} chat histories removed.`
+                : `${cur.company_name} disconnected.`
             );
           } else {
             const n = data.imported_sessions || 0;
             showSdkBanner(
               n > 0
-                ? `${cur.company_name} yeniden bağlandı · ${n} sohbet geçmişi aktarıldı.`
-                : `${cur.company_name} yeniden bağlandı.`
+                ? `${cur.company_name} reconnected · ${n} chat histories imported.`
+                : `${cur.company_name} reconnected.`
             );
           }
           await loadWorkflowDrawer();
@@ -916,8 +916,8 @@ function renderConnectionsModal() {
         const label = btn.textContent;
         btn.disabled = true;
         btn.classList.add("is-busy");
-        btn.textContent = "Bağlanıyor…";
-        showSdkBanner(`${prov?.company_name || "Şirket"} bağlantısı yenileniyor…`);
+        btn.textContent = "Connecting…";
+        showSdkBanner(`Refreshing ${prov?.company_name || "company"} connection…`);
         try {
           const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/login`, {
             method: "POST",
@@ -926,9 +926,9 @@ function renderConnectionsModal() {
             const data = await res.json();
             applyProvidersPayload(data);
             await loadFoldersAndThreads(false);
-            let msg = data.outcome?.message || "Bağlantı yenilendi.";
+            let msg = data.outcome?.message || "Connection refreshed.";
             if (data.imported_sessions > 0) {
-              msg += ` · ${data.imported_sessions} sohbet geçmişi aktarıldı.`;
+              msg += ` · ${data.imported_sessions} chat histories imported.`;
             }
             showSdkBanner(msg);
             // Login flows finish in another window: re-verify quietly a bit later
@@ -940,10 +940,10 @@ function renderConnectionsModal() {
               }
             }, 4000);
           } else {
-            showSdkBanner("Bağlantı yenilenemedi. Lütfen tekrar deneyin.");
+            showSdkBanner("Could not refresh the connection. Please try again.");
           }
         } catch (_) {
-          showSdkBanner("Mirk servisine ulaşılamadı.");
+          showSdkBanner("Could not reach the Mirk service.");
         } finally {
           btn.disabled = false;
           btn.classList.remove("is-busy");
@@ -972,9 +972,9 @@ function renderConnectionsModal() {
             <td style="display:flex;align-items:center;gap:7px;">${b.svg} <strong>${escapeHtml(
           m.name
         )}</strong></td>
-            <td>${m.overall_score.toFixed(1)}</td>
-            <td>${m.categories.coding ?? "—"}</td>
-            <td>${m.categories.reasoning ?? "—"}</td>
+            <td>${(Number(m.overall_score) || 0).toFixed(1)}</td>
+            <td>${escapeHtml(m.categories?.coding ?? "—")}</td>
+            <td>${escapeHtml(m.categories?.reasoning ?? "—")}</td>
             <td>${ctxStr}</td>
           </tr>`;
       })
@@ -984,7 +984,7 @@ function renderConnectionsModal() {
 
 async function probeAllSdksAndHistory() {
   const probeBtn = document.getElementById("probe-sdks-btn");
-  if (probeBtn) probeBtn.textContent = "Doğrulanıyor...";
+  if (probeBtn) probeBtn.textContent = "Verifying...";
   const res = await fetch("/api/v1/providers/probe", { method: "POST" });
   if (res.ok) {
     const data = await res.json();
@@ -993,12 +993,12 @@ async function probeAllSdksAndHistory() {
     await loadWorkflowDrawer();
     await updateLivePreview();
     if (data.imported_sessions > 0) {
-      showSdkBanner(`SDK durumu güncellendi ve ${data.imported_sessions} yeni yerel sohbet geçmişi aktarıldı.`);
+      showSdkBanner(`SDK status updated · ${data.imported_sessions} new local chat histories imported.`);
     } else {
-      showSdkBanner("Tüm şirket SDK ve yerel oturum durumları doğrulandı.");
+      showSdkBanner("All company SDKs and local sessions verified.");
     }
   }
-  if (probeBtn) probeBtn.textContent = "↻ SDK & Geçmişleri Doğrula";
+  if (probeBtn) probeBtn.textContent = "↻ Verify SDKs & History";
 }
 
 /* ---------- Real Project Folders & Real Chat Histories ---------- */
@@ -1047,13 +1047,13 @@ function renderEmptyOrHeader() {
   const crumbThread = document.getElementById("crumb-thread-text");
   const crumbOrigin = document.getElementById("crumb-origin-badge");
   const drawerLabel = document.getElementById("drawer-folder-label");
-  if (crumbFolder) crumbFolder.textContent = state.activeFolder || "Çalışma Alanı";
-  if (crumbThread) crumbThread.textContent = "Yeni Sohbet";
+  if (crumbFolder) crumbFolder.textContent = state.activeFolder || "Workspace";
+  if (crumbThread) crumbThread.textContent = "New chat";
   if (crumbOrigin) crumbOrigin.style.display = "none";
   if (drawerLabel) {
     drawerLabel.textContent = state.activeFolder
-      ? `${state.activeFolder} Görevleri`
-      : "Proje Görevleri";
+      ? `${state.activeFolder} tasks`
+      : "Project tasks";
   }
 }
 
@@ -1065,8 +1065,8 @@ function renderFolderTree() {
   if (state.folders.length === 0 && state.threads.length === 0) {
     container.innerHTML = `
       <div style="padding:14px 10px;font-size:12px;color:var(--text-muted);line-height:1.55;">
-        Henüz bağlı bir proje klasörü veya yerel ajan geçmişi yok.<br/>
-        Üstteki <strong>↻ Eşitle</strong> ile bilgisayarınızdaki geçmişleri tarayabilir veya <strong>+</strong> ikonuyla gerçek bir proje dizini bağlayabilirsiniz.
+        No project folder or local agent history yet.<br/>
+        Use <strong>↻ Sync</strong> above to scan your computer for chat history, or <strong>+</strong> to add a real project folder.
       </div>`;
     return;
   }
@@ -1094,7 +1094,7 @@ function renderFolderTree() {
           const src = sourceAgentMeta(t.source_agent);
           const tagHtml =
             t.source_agent && t.source_agent !== "mirk"
-              ? `<span class="thread-source-tag" title="${escapeHtml(src.label)} geçmişi">${escapeHtml(
+              ? `<span class="thread-source-tag" title="${escapeHtml(src.label)} history">${escapeHtml(
                   src.badge
                 )}</span>`
               : "";
@@ -1110,7 +1110,7 @@ function renderFolderTree() {
               </button>
               <button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(
                 t.thread_id
-              )}" aria-label="Sohbeti Sil" title="Sohbeti Sil">✕</button>
+              )}" aria-label="Delete chat" title="Delete chat">✕</button>
             </div>`;
         })
         .join("");
@@ -1131,12 +1131,12 @@ function renderFolderTree() {
             </div>
             <button type="button" class="tb-icon-btn" style="width:22px;height:22px;" data-new-in-folder="${escapeHtml(
               folder
-            )}" title="Bu projede yeni sohbet">+</button>
+            )}" title="New chat in this project">+</button>
           </div>
           <div class="folder-threads">
             ${
               threadsMarkup ||
-              '<div style="font-size:11.5px;color:var(--text-muted);padding:4px 8px;">Henüz sohbet yok</div>'
+              '<div style="font-size:11.5px;color:var(--text-muted);padding:4px 8px;">No chats yet</div>'
             }
           </div>
         </div>`;
@@ -1176,7 +1176,7 @@ function applyThreadPayload(data) {
       crumbOrigin.style.display = "none";
     }
   }
-  if (drawerLabel) drawerLabel.textContent = `${data.thread.folder} Görevleri`;
+  if (drawerLabel) drawerLabel.textContent = `${data.thread.folder} tasks`;
 
   if (cliPill) {
     if (data.thread.resume_cmd) {
@@ -1205,7 +1205,7 @@ async function createNewThread(folder) {
     body: JSON.stringify({
       folder: targetFolder,
       working_dir: folderRec?.working_dir || null,
-      title: "Yeni Sohbet",
+      title: "New chat",
     }),
   });
   if (!res.ok) return;
@@ -1235,8 +1235,8 @@ function renderMessages() {
     const readyCount = state.providers.filter((p) => p.ready).length;
     const sdkSubtitle =
       readyCount > 0
-        ? `${readyCount} şirket SDK'sı bağlı ve kullanıma hazır (${state.activeModels.length} gerçek model)`
-        : "Claude Code, Antigravity, Codex, Gemini veya Ollama hesabınızı bağlayın";
+        ? `${readyCount} company SDK(s) connected and ready (${state.activeModels.length} models)`
+        : "Connect your Claude Code, Antigravity, Codex, Gemini or Ollama account";
 
     col.innerHTML = `
       <div class="empty-welcome">
@@ -1245,22 +1245,22 @@ function renderMessages() {
           <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
           <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
         </svg>
-        <h2 class="welcome-title">${escapeHtml(state.activeFolder || "Mirk Çalışma Alanı")}</h2>
+        <h2 class="welcome-title">${escapeHtml(state.activeFolder || "Mirk Workspace")}</h2>
         <p class="welcome-sub">
-          API anahtarı gerekmez. Bağladığınız şirket SDK'ları aynı proje ve sohbet üzerinde birlikte çalışır; model ve efor görev karmaşıklığına göre otomatik seçilir.
+          No API keys needed. Your connected company SDKs work together on the same project and chat; model and effort are picked automatically from task complexity.
         </p>
         <div class="action-card-grid">
           <button type="button" class="starter-card" data-empty-action="sdk">
-            <strong style="font-size:13px;">1. Şirket SDK'larını Bağla</strong>
+            <strong style="font-size:13px;">1. Connect company SDKs</strong>
             <span style="font-size:12px;color:var(--text-secondary);">${escapeHtml(sdkSubtitle)}</span>
           </button>
           <button type="button" class="starter-card" data-empty-action="sync">
-            <strong style="font-size:13px;">2. Ajan Geçmişlerini Eşitle</strong>
-            <span style="font-size:12px;color:var(--text-secondary);">Bilgisayardaki Claude Code, Antigravity, Codex ve Cursor sohbetlerini aktar</span>
+            <strong style="font-size:13px;">2. Sync agent history</strong>
+            <span style="font-size:12px;color:var(--text-secondary);">Import Claude Code, Antigravity, Codex and Cursor chats from this computer</span>
           </button>
           <button type="button" class="starter-card" data-empty-action="folder">
-            <strong style="font-size:13px;">3. Proje Klasörü Bağla</strong>
-            <span style="font-size:12px;color:var(--text-secondary);">Bilgisayarınızdaki gerçek bir git/kod dizinini çalışma alanına ekleyin</span>
+            <strong style="font-size:13px;">3. Add a project folder</strong>
+            <span style="font-size:12px;color:var(--text-secondary);">Add a real git/code folder from your computer to the workspace</span>
           </button>
         </div>
       </div>`;
@@ -1281,21 +1281,24 @@ function renderMessages() {
   }
 
   col.innerHTML = state.messages
-    .map((m) => {
+    .map((m, idx) => {
       if (m.role === "user") {
         return `
           <div class="msg-user-wrap">
             <div class="msg-user-bubble">${escapeHtml(m.content)}</div>
+            <div class="msg-actions is-user">
+              <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
+            </div>
           </div>`;
       }
 
       const brand = providerBrand(m.model_slug || m.model_name || "");
       const formattedText = formatMarkdownLite(m.content);
       const needSdkBtn =
-        m.model_name === "Mirk SDK Yöneticisi"
+        m.model_name === "Mirk SDK Manager"
           ? `<div style="margin-top:6px;">
               <button type="button" class="selector-pill" data-msg-open-sdk="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">
-                Şirket SDK Bağlantılarını Aç
+                Open company connections
               </button>
              </div>`
           : "";
@@ -1304,11 +1307,14 @@ function renderMessages() {
         ? `
           <div class="diff-card">
             <div class="diff-header">
-              <span>${escapeHtml(m.code_diff.file_path)}</span>
-              <span><strong style="color:var(--diff-add-fg)">+${m.code_diff.additions}</strong> <strong style="color:var(--diff-del-fg)">-${m.code_diff.deletions}</strong></span>
+              <span class="diff-path">${escapeHtml(m.code_diff.file_path)}</span>
+              <span class="diff-head-right">
+                <span><strong style="color:var(--diff-add-fg)">+${Number(m.code_diff.additions) || 0}</strong> <strong style="color:var(--diff-del-fg)">-${Number(m.code_diff.deletions) || 0}</strong></span>
+                <button type="button" class="code-act" data-diff-copy="1" title="Copy diff">${ICON_COPY}<span>Copy</span></button>
+              </span>
             </div>
             <div class="diff-body">
-              ${m.code_diff.lines
+              ${(m.code_diff.lines || [])
                 .map((ln) => {
                   const cls = ln.startsWith("+")
                     ? "is-add"
@@ -1327,11 +1333,11 @@ function renderMessages() {
           ? `
           <div class="inline-approval-card">
             <div style="font-size:13px;">
-              <strong>Onay Bekleniyor</strong> · <span style="color:var(--text-secondary);">Kritik işlem için onay verin veya iptal edin.</span>
+              <strong>Approval required</strong> · <span style="color:var(--text-secondary);">Approve or cancel this critical action.</span>
             </div>
             <div style="display:flex;gap:8px;">
-              <button type="button" class="selector-pill" data-approve-inline="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">Onayla</button>
-              <button type="button" class="selector-pill" data-reject-inline="1">İptal Et</button>
+              <button type="button" class="selector-pill" data-approve-inline="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">Approve</button>
+              <button type="button" class="selector-pill" data-reject-inline="1">Cancel</button>
             </div>
           </div>`
           : "";
@@ -1353,6 +1359,9 @@ function renderMessages() {
           ${needSdkBtn}
           ${diffHtml}
           ${approvalHtml}
+          <div class="msg-actions">
+            <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}<span>Copy</span></button>
+          </div>
         </div>`;
     })
     .join("");
@@ -1369,7 +1378,7 @@ function renderMessages() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           type: "approve_action",
-          approver: "Kullanıcı",
+          approver: "User",
           origin: "desktop_studio",
         }),
       });
@@ -1385,7 +1394,7 @@ function renderMessages() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           type: "reject_action",
-          reason: "İptal edildi",
+          reason: "Cancelled by user",
           origin: "desktop_studio",
         }),
       });
@@ -1443,7 +1452,7 @@ function renderComposerPills() {
 
   if (state.activeModels.length === 0) {
     if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
-    if (modelLabelEl) modelLabelEl.textContent = "Şirket SDK Bağla";
+    if (modelLabelEl) modelLabelEl.textContent = "Connect a company SDK";
   } else if (state.modelOverride !== "auto") {
     const picked = state.activeModels.find((m) => m.slug === state.modelOverride);
     const b = providerBrand(picked?.provider_id || picked?.company || "");
@@ -1589,7 +1598,7 @@ function renderTasksDrawer() {
 
   if (total === 0) {
     listEl.innerHTML =
-      '<div style="font-size:12px;color:var(--text-muted);padding:8px 2px;">Bu sohbette henüz görev adımı yok.</div>';
+      '<div style="font-size:12px;color:var(--text-muted);padding:8px 2px;">No task steps in this chat yet.</div>';
   } else {
     listEl.innerHTML = state.tasks
       .map((t) => {
@@ -1640,7 +1649,7 @@ function renderTasksDrawer() {
       qBox.innerHTML = state.pendingQueue
         .map(
           (q) =>
-            `<div class="task-row"><span class="subtle-meta-pill">#${q.seq_no}</span><span class="task-title">${escapeHtml(
+            `<div class="task-row"><span class="subtle-meta-pill">#${Number(q.seq_no) || 0}</span><span class="task-title">${escapeHtml(
               q.prompt
             )}</span></div>`
         )
@@ -1660,7 +1669,7 @@ async function loadWorkflowDrawer() {
   if (steps.length === 0) {
     container.innerHTML = `
       <div style="padding:10px 4px;font-size:12px;color:var(--text-muted);line-height:1.5;">
-        Çoklu ajan iş akışı planı oluşturmak için önce en az bir şirket SDK'sı bağlayın.
+        Connect at least one company SDK to build a multi-agent workflow plan.
       </div>`;
     return;
   }
@@ -1675,13 +1684,13 @@ async function loadWorkflowDrawer() {
       return `
         <div class="wf-step-card">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong style="font-size:12.5px;">0${st.order_index} · ${escapeHtml(st.node.title)}</strong>
+            <strong style="font-size:12.5px;">0${Number(st.order_index) || 0} · ${escapeHtml(st.node.title)}</strong>
           </div>
           <div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);">
             ${b.svg}
             <span>${escapeHtml(st.routing.selected_model_name)}</span>
             <span>·</span>
-            <span>Effort: ${eff}</span>
+            <span>Effort: ${escapeHtml(eff)}</span>
           </div>
         </div>
         ${idx < steps.length - 1 ? '<div class="wf-connector"></div>' : ""}`;
@@ -1708,14 +1717,14 @@ async function openFolderModal() {
   const list = document.getElementById("discovered-projects-list");
   if (!modal || !list) return;
   modal.classList.add("is-open");
-  list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Bilgisayardaki projeler taranıyor...</div>`;
+  list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Scanning projects on this computer...</div>`;
 
   const res = await fetch("/api/v1/fs/discover-projects");
   if (!res.ok) return;
   const data = await res.json();
   const projects = data.projects || [];
   if (projects.length === 0) {
-    list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Standart klasörlerde git projesi bulunamadı; yukarıdaki kutuya tam klasör yolunu yapıştırabilirsiniz.</div>`;
+    list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">No git projects found in the usual folders; paste a full folder path in the box above.</div>`;
     return;
   }
 
@@ -1815,23 +1824,209 @@ function updateSessionPill(st) {
 }
 
 /* ---------- Utilities & Event Bindings ---------- */
-function formatMarkdownLite(str) {
-  return escapeHtml(str)
+const ICON_COPY =
+  '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+const ICON_CHECK =
+  '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+const ICON_WRAP =
+  '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M3 12h15a3 3 0 0 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><path d="M3 18h7"/></svg>';
+
+const LANG_ALIASES = {
+  js: "JavaScript", javascript: "JavaScript", jsx: "JSX", ts: "TypeScript", typescript: "TypeScript", tsx: "TSX",
+  rs: "Rust", rust: "Rust", py: "Python", python: "Python", sh: "Shell", bash: "Bash", zsh: "Shell", shell: "Shell",
+  ps1: "PowerShell", powershell: "PowerShell", pwsh: "PowerShell", cmd: "CMD", bat: "Batch", json: "JSON", jsonc: "JSON",
+  yaml: "YAML", yml: "YAML", toml: "TOML", html: "HTML", xml: "XML", css: "CSS", scss: "SCSS", sql: "SQL", go: "Go",
+  java: "Java", kt: "Kotlin", kotlin: "Kotlin", swift: "Swift", c: "C", h: "C", cpp: "C++", "c++": "C++", cs: "C#",
+  csharp: "C#", rb: "Ruby", ruby: "Ruby", php: "PHP", md: "Markdown", markdown: "Markdown", diff: "Diff", patch: "Diff",
+  dockerfile: "Dockerfile", docker: "Dockerfile", make: "Makefile", makefile: "Makefile", lua: "Lua", dart: "Dart",
+  vue: "Vue", svelte: "Svelte", ini: "INI", env: "ENV", txt: "Text", text: "Text", plaintext: "Text", console: "Console",
+};
+
+function renderCodeCard(code, lang) {
+  const key = String(lang || "").trim().toLowerCase();
+  const label = LANG_ALIASES[key] || (key ? key : "Code");
+  const lines = code.replace(/\n$/, "").split("\n");
+  const isDiff = key === "diff" || key === "patch";
+  const body = lines
+    .map((ln) => {
+      let cls = "code-ln";
+      if (isDiff) {
+        if (ln.startsWith("+") && !ln.startsWith("+++")) cls += " is-add";
+        else if (ln.startsWith("-") && !ln.startsWith("---")) cls += " is-del";
+        else if (ln.startsWith("@@")) cls += " is-hunk";
+      }
+      return `<span class="${cls}">${escapeHtml(ln)}</span>`;
+    })
+    .join("");
+  return `<div class="code-card">
+    <div class="code-card-head">
+      <span class="code-lang">${escapeHtml(label)}</span>
+      <span class="code-meta">${lines.length} ${lines.length === 1 ? "line" : "lines"}</span>
+      <span class="code-actions">
+        <button type="button" class="code-act" data-code-wrap="1" title="Toggle line wrap" aria-pressed="false">${ICON_WRAP}<span>Wrap</span></button>
+        <button type="button" class="code-act" data-code-copy="1" title="Copy code">${ICON_COPY}<span>Copy</span></button>
+      </span>
+    </div>
+    <pre class="code-pre"><code>${body}</code></pre>
+  </div>`;
+}
+
+// Inline markdown on already-escaped text: code spans, bold, italic, safe links.
+function formatInlineMd(escaped) {
+  const codeSpans = [];
+  let out = escaped.replace(/`([^`\n]+)`/g, (_, c) => {
+    codeSpans.push(c);
+    return `\u0000${codeSpans.length - 1}\u0000`;
+  });
+  out = out
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(
-      /`([^`]+)`/g,
-      '<code style="font-family:var(--font-mono);font-size:12.5px;padding:1px 5px;border-radius:5px;background:var(--bg-elevated);">$1</code>'
-    )
-    .replace(/\n\n/g, "<br/><br/>")
-    .replace(/\n/g, "<br/>");
+    .replace(/(^|[\s(])\*(?!\s)([^*\n]+?)\*(?=[\s).,:;!?]|$)/g, "$1<em>$2</em>")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"]+)\)/g, (_, text, url) => {
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+    });
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline-code">${codeSpans[Number(i)]}</code>`);
+}
+
+function formatProseBlock(text) {
+  const lines = text.split("\n");
+  const html = [];
+  let list = null; // "ul" | "ol"
+  const closeList = () => {
+    if (list) html.push(`</${list}>`);
+    list = null;
+  };
+  for (const raw of lines) {
+    const esc = escapeHtml(raw);
+    const h = raw.match(/^(#{1,4})\s+(.*)$/);
+    const ul = raw.match(/^\s*[-*•]\s+(.*)$/);
+    const ol = raw.match(/^\s*(\d+)[.)]\s+(.*)$/);
+    if (h) {
+      closeList();
+      const lvl = Math.min(4, h[1].length + 2);
+      html.push(`<h${lvl} class="md-h">${formatInlineMd(escapeHtml(h[2]))}</h${lvl}>`);
+    } else if (ul) {
+      if (list !== "ul") {
+        closeList();
+        list = "ul";
+        html.push('<ul class="md-list">');
+      }
+      html.push(`<li>${formatInlineMd(escapeHtml(ul[1]))}</li>`);
+    } else if (ol) {
+      if (list !== "ol") {
+        closeList();
+        list = "ol";
+        html.push(`<ol class="md-list" start="${Number(ol[1]) || 1}">`);
+      }
+      html.push(`<li>${formatInlineMd(escapeHtml(ol[2]))}</li>`);
+    } else if (raw.trim() === "") {
+      closeList();
+      html.push('<div class="md-gap"></div>');
+    } else {
+      closeList();
+      html.push(`<p class="md-p">${formatInlineMd(esc)}</p>`);
+    }
+  }
+  closeList();
+  return html.join("");
+}
+
+function formatMarkdownLite(str) {
+  const src = String(str || "").replace(/\r\n?/g, "\n");
+  const out = [];
+  const fence = /```[ \t]*([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
+  let last = 0;
+  let m;
+  while ((m = fence.exec(src)) !== null) {
+    if (m.index > last) out.push(formatProseBlock(src.slice(last, m.index).replace(/^\n+|\n+$/g, "")));
+    out.push(renderCodeCard(m[2], m[1]));
+    last = fence.lastIndex;
+  }
+  if (last < src.length) out.push(formatProseBlock(src.slice(last).replace(/^\n+|\n+$/g, "")));
+  return out.join("");
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext !== false) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {
+    /* fall back below */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+function flashCopied(btn, ok) {
+  if (!btn) return;
+  const label = btn.querySelector("span");
+  const original = btn.dataset.originalHtml || btn.innerHTML;
+  btn.dataset.originalHtml = original;
+  btn.classList.toggle("is-copied", ok);
+  btn.innerHTML = `${ok ? ICON_CHECK : ICON_COPY}${label ? `<span>${ok ? "Copied" : "Copy failed"}</span>` : ""}`;
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn.innerHTML = original;
+    btn.classList.remove("is-copied");
+  }, 1600);
+}
+
+// One delegated handler for every copy / wrap control inside the chat column.
+function bindChatCopyControls() {
+  const col = document.getElementById("chat-messages-column");
+  if (!col || col.dataset.copyBound) return;
+  col.dataset.copyBound = "1";
+  col.addEventListener("click", async (ev) => {
+    const copyBtn = ev.target.closest("[data-code-copy]");
+    if (copyBtn) {
+      const lines = [...(copyBtn.closest(".code-card")?.querySelectorAll(".code-ln") || [])].map((el) => el.textContent);
+      flashCopied(copyBtn, lines.length ? await copyTextToClipboard(lines.join("\n")) : false);
+      return;
+    }
+    const wrapBtn = ev.target.closest("[data-code-wrap]");
+    if (wrapBtn) {
+      const card = wrapBtn.closest(".code-card");
+      const on = !card?.classList.contains("is-wrapped");
+      card?.classList.toggle("is-wrapped", on);
+      wrapBtn.setAttribute("aria-pressed", on ? "true" : "false");
+      wrapBtn.classList.toggle("is-on", on);
+      return;
+    }
+    const diffBtn = ev.target.closest("[data-diff-copy]");
+    if (diffBtn) {
+      const lines = [...(diffBtn.closest(".diff-card")?.querySelectorAll(".diff-line") || [])].map((el) => el.textContent);
+      flashCopied(diffBtn, lines.length ? await copyTextToClipboard(lines.join("\n")) : false);
+      return;
+    }
+    const msgBtn = ev.target.closest("[data-msg-copy]");
+    if (msgBtn) {
+      const msg = state.messages[Number(msgBtn.getAttribute("data-msg-copy"))];
+      flashCopied(msgBtn, msg ? await copyTextToClipboard(String(msg.content || "")) : false);
+    }
+  });
 }
 
 function escapeHtml(str) {
-  return String(str || "")
+  return String(str ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function bindEvents() {
@@ -1955,7 +2150,7 @@ function bindEvents() {
   // Auto-Scan Real Local OS Agent Histories
   document.getElementById("sync-external-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
-    btn.textContent = "Taranıyor...";
+    btn.textContent = "Scanning...";
     const res = await fetch("/api/v1/external-sessions/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1967,12 +2162,12 @@ function bindEvents() {
       if (data.threads?.length > 0 && !state.activeThreadId) {
         await openThread(data.threads[0].thread_id);
       }
-      btn.textContent = data.imported_count > 0 ? `✓ ${data.imported_count} yeni` : "✓ Güncel";
+      btn.textContent = data.imported_count > 0 ? `✓ ${data.imported_count} new` : "✓ Up to date";
       setTimeout(() => {
-        btn.textContent = "↻ Eşitle";
+        btn.textContent = "↻ Sync";
       }, 1800);
     } else {
-      btn.textContent = "↻ Eşitle";
+      btn.textContent = "↻ Sync";
     }
   });
 
@@ -2010,7 +2205,7 @@ function bindEvents() {
       await navigator.clipboard.writeText(cmd);
     } catch (_) {}
     const orig = btn.textContent;
-    btn.textContent = "Kopyalandı ✓";
+    btn.textContent = "Copied ✓";
     setTimeout(() => {
       btn.textContent = orig;
     }, 1500);
@@ -2146,9 +2341,9 @@ function bindEvents() {
       openBrainModal("companies");
       return;
     }
-    const target = state.activeFolder || "proje";
+    const target = state.activeFolder || "the project";
     document.getElementById("composer-input").value =
-      `${target} dizinini analiz et, eksik görev adımlarını tamamla ve testleri doğrula`;
+      `Analyze ${target}, finish the missing task steps and verify the tests`;
     await sendPrompt();
     document.getElementById("drawer-tab-tasks")?.click();
   });
@@ -2170,9 +2365,9 @@ function bindEvents() {
     btn.textContent = "Senkronize ediliyor...";
     await fetch("/api/v1/models/sync", { method: "POST" });
     await loadProviders();
-    btn.textContent = "Güncellendi ✓";
+    btn.textContent = "Updated ✓";
     setTimeout(() => {
-      btn.textContent = "Canlı Veriyi Güncelle";
+      btn.textContent = "Refresh live data";
     }, 1800);
   });
 
@@ -2187,7 +2382,7 @@ function bindEvents() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) return;
     const rec = new SpeechRec();
-    rec.lang = "tr-TR";
+    rec.lang = navigator.language || "en-US";
     rec.onresult = (e) => {
       if (composer) composer.value = e.results[0][0].transcript;
       updateLivePreview();
@@ -2202,6 +2397,7 @@ applyLeftRailState(state.leftCollapsed);
 mountSpatialStageNodes();
 runBootCurtain();
 bindEvents();
+bindChatCopyControls();
 connectWebSocket();
 await loadProviders();
 loadUsage(true);

@@ -8,3 +8,10 @@
 .mirk/
 node_modules/
 dist/
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+*.pfx
+.env.*

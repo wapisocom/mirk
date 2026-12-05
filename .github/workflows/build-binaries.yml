@@ -10,8 +10,22 @@ permissions:
   contents: write
 
 jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan full git history for leaked credentials
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --config /repo/.gitleaks.toml --redact --verbose --no-banner
+
   build:
     name: Build (${{ matrix.target_label }})
+    needs: secret-scan
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

@@ -134,7 +134,7 @@ fn start_daemon_thread(bind: SocketAddr) -> Result<SocketAddr> {
 
     addr_rx
         .recv_timeout(Duration::from_secs(8))
-        .map_err(|e| anyhow::anyhow!("Mirk arka plan servisi başlatılamadı: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Could not start the Mirk background service: {e}"))?
 }
 
 fn ensure_background_daemon(bind: SocketAddr) -> Result<SocketAddr> {
@@ -290,9 +290,9 @@ const DESKTOP_CHROME_SCRIPT: &str = r#"
       const box = document.createElement('div');
       box.id = 'mirk-native-winctrls';
       box.innerHTML =
-        '<button data-win-cmd="minimize" title="Küçült"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" stroke-width="1.2"/></svg></button>' +
-        '<button data-win-cmd="toggle_maximize" title="Ekranı Kapla"><svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>' +
-        '<button data-win-cmd="close" title="Kapat"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.3"/></svg></button>';
+        '<button data-win-cmd="minimize" title="Minimize"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" stroke-width="1.2"/></svg></button>' +
+        '<button data-win-cmd="toggle_maximize" title="Maximize"><svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>' +
+        '<button data-win-cmd="close" title="Close"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.3"/></svg></button>';
       document.body.appendChild(box);
     }
   };
@@ -305,23 +305,67 @@ const DESKTOP_CHROME_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Opens an external http(s) link in the user's default browser.
+/// `rundll32 url.dll` is used instead of `cmd /C start` so that characters such as
+/// `&` or `|` inside a URL can never be interpreted as shell syntax.
+#[cfg(target_os = "windows")]
+fn open_in_system_browser(url: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let safe = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && !url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '"');
+    if !safe {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+/// True when `target` belongs to the local studio served by this process.
+#[cfg(target_os = "windows")]
+fn is_app_url(app_origin: &str, target: &str) -> bool {
+    target == app_origin
+        || target.strip_prefix(app_origin).is_some_and(|rest| {
+            rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn app_icon(size: u32) -> Option<tao::window::Icon> {
+    use tao::{dpi::PhysicalSize, platform::windows::IconExtWindows, window::Icon};
+    // Resource id 1 is embedded by build.rs (assets/mirk.ico).
+    Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok()
+}
+
 #[cfg(target_os = "windows")]
 fn run_native_frameless_window(url: &str) -> Result<()> {
     use tao::{
         dpi::LogicalSize,
         event::{Event, WindowEvent},
         event_loop::{ControlFlow, EventLoopBuilder},
+        platform::windows::WindowBuilderExtWindows,
         window::WindowBuilder,
     };
-    use wry::WebViewBuilder;
+    use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 
     let event_loop = EventLoopBuilder::<WinIpcCmd>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("Mirk")
+        .with_title("Mirk Studio")
+        .with_window_icon(app_icon(32))
+        .with_taskbar_icon(app_icon(256))
         .with_decorations(false)
+        // keeps the native drop shadow + snap behaviour of a normal window
+        .with_undecorated_shadow(true)
         .with_resizable(true)
+        .with_minimizable(true)
+        .with_maximizable(true)
         .with_inner_size(LogicalSize::new(1420.0, 880.0))
         .with_min_inner_size(LogicalSize::new(900.0, 580.0))
         .build(&event_loop)?;
@@ -334,9 +378,30 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
     let _ = std::fs::create_dir_all(&user_data_dir);
     let mut web_context = wry::WebContext::new(Some(user_data_dir));
 
+    let app_origin = url.trim_end_matches('/').to_string();
+    let nav_origin = app_origin.clone();
+    let popup_origin = app_origin.clone();
     let webview_res = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(url)
         .with_initialization_script(DESKTOP_CHROME_SCRIPT)
+        // The window only ever shows the local studio. Any other link opens in the
+        // user's browser; non-http(s) schemes (file:, javascript:, …) are refused.
+        .with_navigation_handler(move |target| {
+            if is_app_url(&nav_origin, &target) || target == "about:blank" {
+                return true;
+            }
+            open_in_system_browser(&target);
+            false
+        })
+        .with_new_window_req_handler(move |target| {
+            if !is_app_url(&popup_origin, &target) {
+                open_in_system_browser(&target);
+            }
+            false
+        })
+        .with_download_started_handler(|_, _| false)
+        .with_devtools(cfg!(debug_assertions))
+        .with_browser_accelerator_keys(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             if let Some(cmd) = parse_win_ipc(req.body()) {
                 let _ = proxy.send_event(cmd);
@@ -348,12 +413,7 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
         Ok(wv) => wv,
         Err(_) => {
             // Graceful fallback if WebView2 runtime is missing on stripped Windows LTSC
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            open_in_system_browser(url);
             return Ok(());
         }
     };

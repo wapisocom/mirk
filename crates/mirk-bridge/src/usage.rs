@@ -20,7 +20,7 @@ use std::time::Duration;
 pub struct UsageWindow {
     /// Stable key, e.g. `five_hour`, `seven_day`, `seven_day_opus`.
     pub key: String,
-    /// Human label (Turkish), e.g. `5 saat`, `Haftalık`.
+    /// Human label, e.g. `5h`, `Weekly`.
     pub label: String,
     pub used_percent: f64,
     /// Unix seconds when this window resets.
@@ -92,10 +92,10 @@ fn http_client() -> Option<reqwest::Client> {
 /// Parses the Claude OAuth usage payload (`five_hour`, `seven_day`, `seven_day_opus`, ...).
 pub fn parse_claude_usage_payload(val: &Value) -> Vec<UsageWindow> {
     let specs: [(&str, &str, Option<&str>); 4] = [
-        ("five_hour", "5 saat", None),
-        ("seven_day", "Haftalık", None),
-        ("seven_day_opus", "Haftalık · Opus", Some("opus")),
-        ("seven_day_sonnet", "Haftalık · Sonnet", Some("sonnet")),
+        ("five_hour", "5h", None),
+        ("seven_day", "Weekly", None),
+        ("seven_day_opus", "Weekly · Opus", Some("opus")),
+        ("seven_day_sonnet", "Weekly · Sonnet", Some("sonnet")),
     ];
     let mut out = Vec::new();
     for (key, label, scope) in specs {
@@ -126,19 +126,18 @@ async fn fetch_claude_usage(home: &Path) -> ProviderUsage {
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     else {
-        usage.note = Some("Claude OAuth bilgisi okunamadı".to_string());
+        usage.note = Some("Could not read Claude OAuth credentials".to_string());
         return usage;
     };
     let oauth = creds.get("claudeAiOauth").unwrap_or(&Value::Null);
     let Some(token) = oauth.get("accessToken").and_then(Value::as_str) else {
-        usage.note = Some("Claude OAuth bilgisi okunamadı".to_string());
+        usage.note = Some("Could not read Claude OAuth credentials".to_string());
         return usage;
     };
     if let Some(exp_ms) = oauth.get("expiresAt").and_then(Value::as_i64) {
         if exp_ms / 1000 <= Utc::now().timestamp() {
-            usage.note = Some(
-                "Claude oturum anahtarı yenilenmeli (Claude Code'u bir kez çalıştırın)".to_string(),
-            );
+            usage.note =
+                Some("Claude session token needs a refresh (run Claude Code once)".to_string());
             return usage;
         }
     }
@@ -159,12 +158,12 @@ async fn fetch_claude_usage(home: &Path) -> ProviderUsage {
         }
         Ok(resp) => {
             usage.note = Some(format!(
-                "Claude limit servisi yanıtı: HTTP {}",
+                "Claude usage service responded: HTTP {}",
                 resp.status().as_u16()
             ));
         }
         Err(_) => {
-            usage.note = Some("Claude limit servisine ulaşılamadı".to_string());
+            usage.note = Some("Could not reach the Claude usage service".to_string());
         }
     }
     usage
@@ -176,11 +175,11 @@ fn codex_window_label(minutes: i64) -> String {
     if minutes <= 0 {
         "Limit".to_string()
     } else if minutes >= 10_000 {
-        "Haftalık".to_string()
+        "Weekly".to_string()
     } else if minutes % 60 == 0 {
-        format!("{} saat", minutes / 60)
+        format!("{}h", minutes / 60)
     } else {
-        format!("{minutes} dk")
+        format!("{minutes}m")
     }
 }
 
@@ -291,7 +290,7 @@ fn fetch_codex_usage(home: &Path) -> ProviderUsage {
             return usage;
         }
     }
-    usage.note = Some("Henüz Codex limit kaydı yok (bir Codex turu sonrası görünür)".to_string());
+    usage.note = Some("No Codex limit data yet (appears after one Codex turn)".to_string());
     usage
 }
 
@@ -327,11 +326,11 @@ async fn fetch_gemini_usage(home: &Path) -> ProviderUsage {
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let Some(creds) = creds else {
-        usage.note = Some("Gemini OAuth bilgisi okunamadı".to_string());
+        usage.note = Some("Could not read Gemini OAuth credentials".to_string());
         return usage;
     };
     let Some(token) = creds.get("access_token").and_then(Value::as_str) else {
-        usage.note = Some("Gemini OAuth bilgisi okunamadı".to_string());
+        usage.note = Some("Could not read Gemini OAuth credentials".to_string());
         return usage;
     };
     let expiry_ms = creds
@@ -339,7 +338,7 @@ async fn fetch_gemini_usage(home: &Path) -> ProviderUsage {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     if expiry_ms / 1000 <= Utc::now().timestamp() {
-        usage.note = Some("Limit bilgisi için Gemini CLI'yi bir kez çalıştırın".to_string());
+        usage.note = Some("Run the Gemini CLI once to see limits".to_string());
         return usage;
     }
     let Some(client) = http_client() else {
@@ -392,7 +391,7 @@ async fn fetch_gemini_usage(home: &Path) -> ProviderUsage {
             }
         }
         _ => {
-            usage.note = Some("Gemini limit servisine ulaşılamadı".to_string());
+            usage.note = Some("Could not reach the Gemini quota service".to_string());
         }
     }
     usage
@@ -410,12 +409,12 @@ pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<Provid
             ProviderId::OllamaLocal => {
                 let mut u = ProviderUsage::empty(ProviderId::OllamaLocal, "local");
                 u.unlimited = true;
-                u.note = Some("Yerel model · limit yok".to_string());
+                u.note = Some("Local model · no limit".to_string());
                 u
             }
             ProviderId::Antigravity => {
                 let mut u = ProviderUsage::empty(ProviderId::Antigravity, "runtime");
-                u.note = Some("Limitler kullanım sırasında algılanır".to_string());
+                u.note = Some("Limits are detected during use".to_string());
                 u
             }
         };
@@ -524,7 +523,7 @@ pub fn compute_model_limit_status(
                     remaining = Some(remaining.map_or(rem, |r: f64| r.min(rem)));
                     if rem <= 0.5 {
                         blocking_reset = blocking_reset.max(w.resets_at);
-                        reason = Some(format!("{} limiti doldu", w.label));
+                        reason = Some(format!("{} limit reached", w.label));
                     }
                 }
                 if let Some(rem) = pu.model_remaining.get(&m.api_model_id).copied() {
@@ -533,7 +532,7 @@ pub fn compute_model_limit_status(
                         remaining = Some(remaining.map_or(rem, |r: f64| r.min(rem)));
                         if rem <= 0.5 {
                             blocking_reset = blocking_reset.max(reset);
-                            reason = Some("Model kotası doldu".to_string());
+                            reason = Some("Model quota exhausted".to_string());
                         }
                     }
                 }
@@ -586,8 +585,8 @@ mod tests {
         let line = r#"{"timestamp":"2030-03-17T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1900003600},"secondary":{"used_percent":40.5,"window_minutes":10080,"resets_at":1900500000}}}}"#;
         let w = parse_codex_rate_limits_line(line, now).expect("windows");
         assert_eq!(w.len(), 2);
-        assert_eq!(w[0].label, "5 saat");
-        assert_eq!(w[1].label, "Haftalık");
+        assert_eq!(w[0].label, "5h");
+        assert_eq!(w[1].label, "Weekly");
         assert!((w[0].used_percent - 100.0).abs() < f64::EPSILON);
         // expired window resets to 0
         let w2 = parse_codex_rate_limits_line(line, 1_900_003_700).expect("windows");
