@@ -223,6 +223,11 @@ body:not(.is-desktop-app) .app-titlebar {
   padding-right: 10px;
 }
 
+body.is-desktop-app .app-titlebar {
+  position: relative;
+  z-index: 200;
+}
+
 .titlebar-left {
   display: flex;
   align-items: center;

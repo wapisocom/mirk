@@ -115,6 +115,10 @@ function initDesktopWindowChrome() {
   const winCtrls = document.getElementById("desktop-win-controls");
   if (winCtrls) winCtrls.style.display = "inline-flex";
 
+  // The desktop shell injects its own chrome handler (drag, resize, — □ ✕).
+  // Binding here too would send every command twice.
+  if (window.__MIRK_NATIVE_CHROME__) return;
+
   document.getElementById("win-min-btn")?.addEventListener("click", () => sendDesktopIpc("win:minimize"));
   document.getElementById("win-max-btn")?.addEventListener("click", () => sendDesktopIpc("win:toggle_maximize"));
   document.getElementById("win-close-btn")?.addEventListener("click", () => sendDesktopIpc("win:close"));
@@ -122,14 +126,7 @@ function initDesktopWindowChrome() {
   document.getElementById("app-titlebar")?.addEventListener("mousedown", (ev) => {
     if (ev.button !== 0) return;
     if (ev.target.closest("button, a, input")) return;
-    if (ev.target.closest("[data-win-drag]")) {
-      sendDesktopIpc("win:drag");
-    }
-  });
-
-  document.getElementById("app-titlebar")?.addEventListener("dblclick", (ev) => {
-    if (ev.target.closest("button, a, input")) return;
-    sendDesktopIpc("win:toggle_maximize");
+    sendDesktopIpc(ev.detail >= 2 ? "win:toggle_maximize" : "win:drag");
   });
 
   document.querySelectorAll("[data-win-resize]").forEach((grip) => {

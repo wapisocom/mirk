@@ -16,11 +16,87 @@ fn default_user_db_path() -> PathBuf {
         .join("mirk.db")
 }
 
-fn ensure_background_daemon(bind: SocketAddr) -> Result<SocketAddr> {
-    if TcpStream::connect_timeout(&bind, Duration::from_millis(160)).is_ok() {
-        return Ok(bind);
-    }
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn port_in_use(addr: &SocketAddr) -> bool {
+    TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+}
+
+/// Asks the instance on `addr` for its version.
+/// `None` = nothing answered as Mirk, `Some(None)` = an old Mirk without version info.
+fn running_mirk_version(addr: &SocketAddr) -> Option<Option<String>> {
+    use std::io::{Read, Write};
+    let mut stream = TcpStream::connect_timeout(addr, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    stream
+        .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split("\r\n\r\n").nth(1)?;
+    let json: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    json.get("status")?;
+    Some(
+        json.get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    )
+}
+
+/// Terminates an older Mirk process listening on `port` (left behind by v0.1.0,
+/// which kept its server running hidden after the window was closed).
+#[cfg(target_os = "windows")]
+fn terminate_stale_mirk(port: u16) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let me = std::process::id();
+    let Ok(out) = std::process::Command::new("netstat")
+        .args(["-ano", "-p", "TCP"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return;
+    };
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let local = format!(":{port}");
+    let mut pids: Vec<u32> = listing
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            // Proto  Local  Foreign  State(localized)  PID — listening sockets have foreign 0.0.0.0:0
+            if cols.len() >= 5 && cols[1].ends_with(&local) && cols[2] == "0.0.0.0:0" {
+                cols.last()?.parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+        .filter(|pid| *pid != me && *pid != 0)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+
+    for pid in pids {
+        let image = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+            .unwrap_or_default();
+        if image.contains("mirk") {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn terminate_stale_mirk(_port: u16) {}
+
+fn start_daemon_thread(bind: SocketAddr) -> Result<SocketAddr> {
     let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<Result<SocketAddr>>(1);
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -61,6 +137,35 @@ fn ensure_background_daemon(bind: SocketAddr) -> Result<SocketAddr> {
         .map_err(|e| anyhow::anyhow!("Mirk arka plan servisi başlatılamadı: {e}"))?
 }
 
+fn ensure_background_daemon(bind: SocketAddr) -> Result<SocketAddr> {
+    if port_in_use(&bind) {
+        match running_mirk_version(&bind) {
+            // Same release already running (e.g. second window) — share it.
+            Some(Some(v)) if v == APP_VERSION => return Ok(bind),
+            // An older Mirk (or unknown version) is holding the port: replace it.
+            Some(_) => {
+                terminate_stale_mirk(bind.port());
+                for _ in 0..25 {
+                    if !port_in_use(&bind) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            // Some other program owns the port — leave it alone.
+            None => {}
+        }
+    }
+
+    if !port_in_use(&bind) {
+        if let Ok(addr) = start_daemon_thread(bind) {
+            return Ok(addr);
+        }
+    }
+    // Port still occupied: run on a free loopback port so the current UI always loads.
+    let fallback: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+    start_daemon_thread(fallback)
+}
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone)]
 enum WinIpcCmd {
@@ -91,6 +196,115 @@ fn parse_win_ipc(raw: &str) -> Option<WinIpcCmd> {
     }
 }
 
+/// Injected into every page before its own scripts run. Owns all window chrome
+/// behaviour so the window can always be moved, resized, minimized and closed —
+/// independent of the page's own JS, overlays or UI version.
+#[cfg(target_os = "windows")]
+const DESKTOP_CHROME_SCRIPT: &str = r#"
+(() => {
+  if (window.__MIRK_CHROME_INIT__) return;
+  window.__MIRK_CHROME_INIT__ = true;
+  window.__MIRK_DESKTOP__ = true;
+  window.__MIRK_NATIVE_CHROME__ = true;
+
+  const send = (cmd) => { try { window.ipc.postMessage(cmd); } catch (_) {} };
+  const INTERACTIVE = 'button, a, input, textarea, select, option, label, summary, [role="button"], [contenteditable=""], [contenteditable="true"], [data-no-drag]';
+  const CTRL_SEL = '#win-min-btn, #win-max-btn, #win-close-btn, [data-win-cmd]';
+
+  const cmdFor = (el) => {
+    const c = el.getAttribute('data-win-cmd');
+    if (c) return c;
+    if (el.id === 'win-min-btn') return 'minimize';
+    if (el.id === 'win-max-btn') return 'toggle_maximize';
+    return 'close';
+  };
+
+  document.addEventListener('mousedown', (ev) => {
+    if (ev.button !== 0 || !(ev.target instanceof Element)) return;
+    const t = ev.target;
+    const grip = t.closest('[data-win-resize]');
+    if (grip) {
+      ev.preventDefault();
+      send('win:resize:' + grip.getAttribute('data-win-resize'));
+      return;
+    }
+    if (t.closest(CTRL_SEL) || t.closest(INTERACTIVE)) return;
+    const bar = document.getElementById('app-titlebar');
+    const onBar = bar ? !!t.closest('#app-titlebar, [data-win-drag]') : ev.clientY <= 32;
+    if (!onBar) return;
+    ev.preventDefault();
+    send(ev.detail >= 2 ? 'win:toggle_maximize' : 'win:drag');
+  }, true);
+
+  document.addEventListener('click', (ev) => {
+    if (!(ev.target instanceof Element)) return;
+    const ctl = ev.target.closest(CTRL_SEL);
+    if (!ctl) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    send('win:' + cmdFor(ctl));
+  }, true);
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'F4' && ev.altKey) { ev.preventDefault(); send('win:close'); }
+    else if (ev.key === 'F11') { ev.preventDefault(); send('win:toggle_maximize'); }
+  }, true);
+
+  const ensureChrome = () => {
+    if (!document.body) return;
+    document.body.classList.add('is-desktop-app');
+
+    const style = document.createElement('style');
+    style.textContent = `
+      .mirk-nat-grip{position:fixed;z-index:2147483646;background:transparent}
+      .mirk-nat-grip[data-win-resize=n]{top:0;left:8px;right:8px;height:4px;cursor:ns-resize}
+      .mirk-nat-grip[data-win-resize=s]{bottom:0;left:8px;right:8px;height:5px;cursor:ns-resize}
+      .mirk-nat-grip[data-win-resize=w]{left:0;top:8px;bottom:8px;width:5px;cursor:ew-resize}
+      .mirk-nat-grip[data-win-resize=e]{right:0;top:8px;bottom:8px;width:5px;cursor:ew-resize}
+      .mirk-nat-grip[data-win-resize=nw]{top:0;left:0;width:9px;height:9px;cursor:nwse-resize}
+      .mirk-nat-grip[data-win-resize=ne]{top:0;right:0;width:9px;height:9px;cursor:nesw-resize}
+      .mirk-nat-grip[data-win-resize=sw]{bottom:0;left:0;width:9px;height:9px;cursor:nesw-resize}
+      .mirk-nat-grip[data-win-resize=se]{bottom:0;right:0;width:9px;height:9px;cursor:nwse-resize}
+      #mirk-native-winctrls{position:fixed;top:0;right:0;height:32px;display:flex;z-index:2147483647}
+      #mirk-native-winctrls button{all:unset;width:46px;height:32px;display:flex;align-items:center;justify-content:center;color:#a1a1aa;cursor:default}
+      #mirk-native-winctrls button:hover{background:rgba(127,127,127,.18);color:#fafafa}
+      #mirk-native-winctrls button[data-win-cmd=close]:hover{background:#e11d48;color:#fff}
+    `;
+    document.head ? document.head.appendChild(style) : document.body.appendChild(style);
+
+    // Resize edges: always present, above every overlay.
+    if (!document.querySelector('.mirk-nat-grip')) {
+      for (const d of ['n','s','e','w','nw','ne','sw','se']) {
+        const g = document.createElement('div');
+        g.className = 'mirk-nat-grip';
+        g.setAttribute('data-win-resize', d);
+        document.body.appendChild(g);
+      }
+    }
+
+    // Caption buttons: use the page's integrated ones, or provide our own.
+    const pageCtrls = document.getElementById('desktop-win-controls');
+    if (pageCtrls) {
+      pageCtrls.style.display = 'inline-flex';
+    } else if (!document.getElementById('mirk-native-winctrls')) {
+      const box = document.createElement('div');
+      box.id = 'mirk-native-winctrls';
+      box.innerHTML =
+        '<button data-win-cmd="minimize" title="Küçült"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" stroke-width="1.2"/></svg></button>' +
+        '<button data-win-cmd="toggle_maximize" title="Ekranı Kapla"><svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>' +
+        '<button data-win-cmd="close" title="Kapat"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.3"/></svg></button>';
+      document.body.appendChild(box);
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', ensureChrome);
+  } else {
+    ensureChrome();
+  }
+})();
+"#;
+
 #[cfg(target_os = "windows")]
 fn run_native_frameless_window(url: &str) -> Result<()> {
     use tao::{
@@ -107,6 +321,7 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
     let window = WindowBuilder::new()
         .with_title("Mirk")
         .with_decorations(false)
+        .with_resizable(true)
         .with_inner_size(LogicalSize::new(1420.0, 880.0))
         .with_min_inner_size(LogicalSize::new(900.0, 580.0))
         .build(&event_loop)?;
@@ -121,7 +336,7 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
 
     let webview_res = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(url)
-        .with_initialization_script("window.__MIRK_DESKTOP__ = true;")
+        .with_initialization_script(DESKTOP_CHROME_SCRIPT)
         .with_ipc_handler(move |req| {
             if let Some(cmd) = parse_win_ipc(req.body()) {
                 let _ = proxy.send_event(cmd);
@@ -167,7 +382,9 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
                 WinIpcCmd::Resize(dir) => {
-                    let _ = window.drag_resize_window(dir);
+                    if !window.is_maximized() {
+                        let _ = window.drag_resize_window(dir);
+                    }
                 }
             },
             _ => {}

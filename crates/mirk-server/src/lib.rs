@@ -391,32 +391,56 @@ pub async fn spawn_server(
     Ok((local_addr, handle))
 }
 
+const NO_STORE: &str = "no-store, no-cache, must-revalidate";
+
 async fn studio_index_handler() -> impl IntoResponse {
+    let ver = env!("CARGO_PKG_VERSION");
+    let html = STUDIO_INDEX_HTML
+        .replace(
+            "href=\"/styles.css\"",
+            &format!("href=\"/styles.css?v={ver}\""),
+        )
+        .replace("src=\"/app.js\"", &format!("src=\"/app.js?v={ver}\""));
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        STUDIO_INDEX_HTML,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
+        html,
     )
 }
 
 async fn studio_css_handler() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
         STUDIO_STYLES_CSS,
     )
 }
 
 async fn studio_js_handler() -> impl IntoResponse {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
         STUDIO_APP_JS,
     )
 }
 
 async fn studio_logo_handler() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], STUDIO_LOGO_SVG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
+        STUDIO_LOGO_SVG,
+    )
 }
 
 async fn download_windows_exe_handler() -> impl IntoResponse {
@@ -449,6 +473,8 @@ async fn download_windows_exe_handler() -> impl IntoResponse {
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
+    app: &'static str,
+    version: &'static str,
     mode: DaemonMode,
     min_arbiter_score: f64,
     connected_agents: Vec<ConnectedAgentInfo>,
@@ -457,6 +483,8 @@ struct HealthResponse {
 async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
+        app: "mirk",
+        version: env!("CARGO_PKG_VERSION"),
         mode: state.mode,
         min_arbiter_score: MIN_ARBITER_SCORE,
         connected_agents: state.connected_agents(),
