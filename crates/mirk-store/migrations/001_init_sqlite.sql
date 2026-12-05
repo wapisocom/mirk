@@ -74,9 +74,22 @@ CREATE TABLE IF NOT EXISTS connected_models (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS connected_providers (
+    provider_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_folders (
+    folder_name TEXT PRIMARY KEY,
+    working_dir TEXT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chat_threads (
     thread_id TEXT PRIMARY KEY,
-    folder TEXT NOT NULL DEFAULT 'mirk-core',
+    folder TEXT NOT NULL DEFAULT 'genel',
+    working_dir TEXT NULL,
     title TEXT NOT NULL,
     session_id TEXT NOT NULL,
     source_agent TEXT NOT NULL DEFAULT 'mirk',

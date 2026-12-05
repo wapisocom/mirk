@@ -58,7 +58,10 @@ fn parse_any_path(raw: &str) -> Result<ParsedWinOrUnixPath, PathNormError> {
     if trimmed.is_empty() {
         return Err(PathNormError::EmptyPath);
     }
-    if trimmed.chars().any(|c| c == '\0' || (c.is_control() && c != '\t')) {
+    if trimmed
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && c != '\t'))
+    {
         return Err(PathNormError::ControlCharacter);
     }
 
@@ -139,10 +142,16 @@ fn clean_segments(rest: &str) -> Vec<String> {
 
 /// Normalizes any path (`C:\Users\...`, `/c/Users/...`, `/mnt/c/Users/...`, `/home/...`)
 /// into the canonical representation expected by `target` dialect.
-pub fn normalize_path_for_dialect(raw: &str, target: ShellDialect) -> Result<String, PathNormError> {
+pub fn normalize_path_for_dialect(
+    raw: &str,
+    target: ShellDialect,
+) -> Result<String, PathNormError> {
     let parsed = parse_any_path(raw)?;
     match (parsed, target) {
-        (ParsedWinOrUnixPath::WindowsDrive { drive, segments }, ShellDialect::PowerShell | ShellDialect::Cmd) => {
+        (
+            ParsedWinOrUnixPath::WindowsDrive { drive, segments },
+            ShellDialect::PowerShell | ShellDialect::Cmd,
+        ) => {
             if segments.is_empty() {
                 Ok(format!("{drive}:\\"))
             } else {
@@ -157,7 +166,10 @@ pub fn normalize_path_for_dialect(raw: &str, target: ShellDialect) -> Result<Str
                 Ok(format!("/{lower}/{}", segments.join("/")))
             }
         }
-        (ParsedWinOrUnixPath::WindowsDrive { drive, segments }, ShellDialect::Wsl | ShellDialect::Posix) => {
+        (
+            ParsedWinOrUnixPath::WindowsDrive { drive, segments },
+            ShellDialect::Wsl | ShellDialect::Posix,
+        ) => {
             let lower = drive.to_ascii_lowercase();
             if segments.is_empty() {
                 Ok(format!("/mnt/{lower}"))
@@ -165,7 +177,10 @@ pub fn normalize_path_for_dialect(raw: &str, target: ShellDialect) -> Result<Str
                 Ok(format!("/mnt/{lower}/{}", segments.join("/")))
             }
         }
-        (ParsedWinOrUnixPath::AbsoluteUnix { segments }, ShellDialect::PowerShell | ShellDialect::Cmd) => {
+        (
+            ParsedWinOrUnixPath::AbsoluteUnix { segments },
+            ShellDialect::PowerShell | ShellDialect::Cmd,
+        ) => {
             if segments.is_empty() {
                 Ok("\\".to_string())
             } else {
@@ -179,7 +194,10 @@ pub fn normalize_path_for_dialect(raw: &str, target: ShellDialect) -> Result<Str
                 Ok(format!("/{}", segments.join("/")))
             }
         }
-        (ParsedWinOrUnixPath::Relative { segments }, ShellDialect::PowerShell | ShellDialect::Cmd) => {
+        (
+            ParsedWinOrUnixPath::Relative { segments },
+            ShellDialect::PowerShell | ShellDialect::Cmd,
+        ) => {
             if segments.is_empty() {
                 Ok(".".to_string())
             } else {

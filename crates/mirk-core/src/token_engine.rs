@@ -100,7 +100,9 @@ pub fn skeletonize_source(path: &str, source: &str) -> String {
                 || indent == 0
             {
                 if skipped_lines > 0 {
-                    out.push(format!("    # ... ({skipped_lines} implementation lines omitted)"));
+                    out.push(format!(
+                        "    # ... ({skipped_lines} implementation lines omitted)"
+                    ));
                     skipped_lines = 0;
                 }
                 out.push(line.to_string());
@@ -109,7 +111,9 @@ pub fn skeletonize_source(path: &str, source: &str) -> String {
             }
         }
         if skipped_lines > 0 {
-            out.push(format!("    # ... ({skipped_lines} implementation lines omitted)"));
+            out.push(format!(
+                "    # ... ({skipped_lines} implementation lines omitted)"
+            ));
         }
         return out.join("\n");
     }
@@ -199,10 +203,7 @@ pub fn compact_git_diff(path: &str, diff: &str) -> String {
     let kept: Vec<&str> = diff
         .lines()
         .filter(|l| {
-            l.starts_with("@@")
-                || l.starts_with('+')
-                || l.starts_with('-')
-                || l.starts_with(' ')
+            l.starts_with("@@") || l.starts_with('+') || l.starts_with('-') || l.starts_with(' ')
         })
         .take(120)
         .collect();
@@ -236,9 +237,7 @@ impl StateCapsule {
             } else {
                 self.touched_files.join(", ")
             },
-            self.last_verification_note
-                .as_deref()
-                .unwrap_or("clean"),
+            self.last_verification_note.as_deref().unwrap_or("clean"),
         )
     }
 }

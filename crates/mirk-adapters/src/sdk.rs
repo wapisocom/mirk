@@ -245,8 +245,8 @@ impl MultiProviderSdkDispatcher {
     }
 
     async fn call_gemini(&self, req: &UnifiedSdkRequest) -> Result<UnifiedSdkResponse> {
-        let api_key = std::env::var("GEMINI_API_KEY")
-            .context("GEMINI_API_KEY is not configured")?;
+        let api_key =
+            std::env::var("GEMINI_API_KEY").context("GEMINI_API_KEY is not configured")?;
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={api_key}",
             req.model_id
@@ -354,8 +354,8 @@ impl MultiProviderSdkDispatcher {
     }
 
     async fn call_ollama_local(&self, req: &UnifiedSdkRequest) -> Result<UnifiedSdkResponse> {
-        let base = std::env::var("OLLAMA_HOST")
-            .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+        let base =
+            std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
         let url = format!("{}/api/chat", base.trim_end_matches('/'));
         let body = serde_json::json!({
             "model": req.model_id,
@@ -377,7 +377,10 @@ impl MultiProviderSdkDispatcher {
 
         Ok(UnifiedSdkResponse {
             model_id: req.model_id.clone(),
-            text: resp["message"]["content"].as_str().unwrap_or("").to_string(),
+            text: resp["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
             tool_calls: Vec::new(),
             usage: TokenUsageMetrics {
                 fresh_input_tokens: resp["prompt_eval_count"].as_u64().unwrap_or(0) as usize,
@@ -420,9 +423,6 @@ mod tests {
         );
 
         let oai = build_openai_compatible_payload(&req);
-        assert_eq!(
-            oai["tools"][0]["function"]["name"],
-            "devsly__http_headers"
-        );
+        assert_eq!(oai["tools"][0]["function"]["name"], "devsly__http_headers");
     }
 }

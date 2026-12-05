@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::benchlm::{
-    BenchLmModelProfile, RankedModelCandidate, compute_benchlm_capability_score,
-    embedded_benchlm_catalog,
+    compute_benchlm_capability_score, embedded_benchlm_catalog, BenchLmModelProfile,
+    RankedModelCandidate,
 };
 
 /// Candidate AI execution engine families $M$.
@@ -17,12 +17,7 @@ pub enum EngineId {
 }
 
 impl EngineId {
-    pub const ALL: [Self; 4] = [
-        Self::ClaudeCode,
-        Self::Gemini,
-        Self::Codex,
-        Self::LocalLlm,
-    ];
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Gemini, Self::Codex, Self::LocalLlm];
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -177,9 +172,27 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     let lower = prompt.to_lowercase();
 
     let requires_local_access = [
-        "edit", "modify", "refactor", "write file", "create file", "terminal", "cargo ", "npm ",
-        "pytest", "git ", "build", "compile", "run test", "düzenle", "dosya", "klasör", "çalıştır",
-        "patch", "fix bug in", "src/", "crates/",
+        "edit",
+        "modify",
+        "refactor",
+        "write file",
+        "create file",
+        "terminal",
+        "cargo ",
+        "npm ",
+        "pytest",
+        "git ",
+        "build",
+        "compile",
+        "run test",
+        "düzenle",
+        "dosya",
+        "klasör",
+        "çalıştır",
+        "patch",
+        "fix bug in",
+        "src/",
+        "crates/",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
@@ -197,34 +210,76 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     .iter()
     .any(|kw| lower.contains(kw));
 
-    let category = if ["mimari", "architecture", "state machine", "design system", "schema", "rfc"]
-        .iter()
-        .any(|k| lower.contains(k))
+    let category = if [
+        "mimari",
+        "architecture",
+        "state machine",
+        "design system",
+        "schema",
+        "rfc",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::Architecture
-    } else if ["security", "vulnerability", "ssrf", "xss", "sql injection", "auth", "güvenlik"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "security",
+        "vulnerability",
+        "ssrf",
+        "xss",
+        "sql injection",
+        "auth",
+        "güvenlik",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::SecurityAudit
-    } else if ["ui", "css", "landing", "component", "layout", "tasarım", "arayüz", "responsive"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "ui",
+        "css",
+        "landing",
+        "component",
+        "layout",
+        "tasarım",
+        "arayüz",
+        "responsive",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::FrontendUi
-    } else if ["dns", "whois", "webhook", "port", "docker", "nginx", "ssl", "header", "ip "]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "dns", "whois", "webhook", "port", "docker", "nginx", "ssl", "header", "ip ",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::DevOpsNetwork
-    } else if ["log", "stacktrace", "trace", "stdout", "stderr", "crash dump", "log analiz"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "log",
+        "stacktrace",
+        "trace",
+        "stdout",
+        "stderr",
+        "crash dump",
+        "log analiz",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::LogAnalysis
-    } else if ["bug", "panic", "error", "failing test", "hata", "fix", "debug"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "bug",
+        "panic",
+        "error",
+        "failing test",
+        "hata",
+        "fix",
+        "debug",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TaskCategory::Debugging
     } else if [
@@ -305,9 +360,9 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     };
 
     let estimated_cached_input_tokens = (estimated_repo_context_tokens as f64 * 0.75) as usize;
-    let estimated_fresh_input_tokens =
-        (estimated_repo_context_tokens.saturating_sub(estimated_cached_input_tokens))
-            + (prompt.len() / 4).max(32);
+    let estimated_fresh_input_tokens = (estimated_repo_context_tokens
+        .saturating_sub(estimated_cached_input_tokens))
+        + (prompt.len() / 4).max(32);
     let estimated_output_tokens = (220.0 + complexity * 1300.0) as usize;
 
     TaskProfile {
@@ -522,7 +577,9 @@ impl SmartRouter {
             .filter(|m| {
                 m.status_current
                     && !excluded.contains(&m.engine_family)
-                    && connected_slugs.map(|set| set.contains(&m.slug)).unwrap_or(true)
+                    && connected_slugs
+                        .map(|set| set.contains(&m.slug))
+                        .unwrap_or(true)
             })
             .collect();
 
@@ -554,8 +611,9 @@ impl SmartRouter {
                 + eff_out_tokens;
 
             let fits_ctx = (total_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
-            let local_ok =
-                !task.requires_local_access || !any_connected_has_bridge || model.supports_local_bridge;
+            let local_ok = !task.requires_local_access
+                || !any_connected_has_bridge
+                || model.supports_local_bridge;
 
             if fits_ctx && local_ok {
                 let s = compute_benchlm_capability_score(model, task, mode);
@@ -587,8 +645,9 @@ impl SmartRouter {
                 + eff_out_tokens;
 
             let fits_ctx = (total_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
-            let local_ok =
-                !task.requires_local_access || !any_connected_has_bridge || model.supports_local_bridge;
+            let local_ok = !task.requires_local_access
+                || !any_connected_has_bridge
+                || model.supports_local_bridge;
             let feasible = fits_ctx && local_ok;
 
             let bench_lcb = compute_benchlm_capability_score(model, task, mode);
@@ -629,7 +688,8 @@ impl SmartRouter {
 
             let cost_usd = (task.estimated_cached_input_tokens as f64 / 1_000_000.0)
                 * model.cached_input_price_per_m
-                + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0) * model.input_price_per_m
+                + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0)
+                    * model.input_price_per_m
                 + (eff_out_tokens as f64 / 1_000_000.0) * model.output_price_per_m;
 
             let c_rate_ratio = if max_feasible_step_cost > 1e-9 {
@@ -643,8 +703,9 @@ impl SmartRouter {
             let est_latency_ms = model.estimated_step_latency_ms(eff_out_tokens);
             let l_latency_norm = est_latency_ms / (est_latency_ms + 8_000.0);
 
-            let retains_90pct =
-                feasible && max_feasible_bench_score > 0.0 && bench_lcb >= 0.90 * max_feasible_bench_score;
+            let retains_90pct = feasible
+                && max_feasible_bench_score > 0.0
+                && bench_lcb >= 0.90 * max_feasible_bench_score;
 
             let pareto_bonus = if retains_90pct
                 && matches!(mode, RoutingMode::Balanced | RoutingMode::EconomyUltraToken)
@@ -716,7 +777,11 @@ impl SmartRouter {
                     .copied()
                     .unwrap_or(EffortLevel::Medium);
                 let f_ctx = if task.requires_local_access {
-                    if best_in_family.feasible { 1.0 } else { 0.0 }
+                    if best_in_family.feasible {
+                        1.0
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.5
                 };

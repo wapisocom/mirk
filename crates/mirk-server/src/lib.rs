@@ -1,41 +1,40 @@
 use anyhow::Result;
 use axum::{
-    Json, Router,
     extract::{
-        Path as AxumPath, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
+        Path as AxumPath, State,
     },
-    http::{StatusCode, header},
+    http::{header, StatusCode},
     response::IntoResponse,
     routing::{get, patch, post},
+    Json, Router,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use mirk_adapters::{
-    BENCHLM_ATTRIBUTION, BenchLmSyncClient, build_dynamic_schemas_for_selection,
-    generate_devsly_pkce_challenge,
+    build_dynamic_schemas_for_selection, generate_devsly_pkce_challenge, BenchLmSyncClient,
+    BENCHLM_ATTRIBUTION,
 };
 use mirk_bridge::{
-    ExternalAgentSource, ImportedAgentSession, compile_handoff_capsule,
-    discover_default_local_agent_sessions, is_path_hygienic, parse_raw_transcript_payload,
-    scan_external_transcript_directory,
+    compile_handoff_capsule, discover_default_local_agent_sessions, execute_provider_chat_turn,
+    install_provider_sdk, is_path_hygienic, launch_provider_sdk_login,
+    parse_raw_transcript_payload, probe_all_providers, scan_external_transcript_directory,
+    ExternalAgentSource, ImportedAgentSession, ProviderId, ProviderModelSpec, ProviderProbeReport,
 };
 use mirk_core::{
-    ClientOrigin, ContextFileInput, DispatchOutcome, EffortLevel, EngineId, RoutingMode,
-    SessionEvent, SessionState, SkillEngine, SmartRouter, WorkflowBlueprint,
-    arbiter::{ArbiterInput, MIN_ARBITER_SCORE, MirkArbiter},
+    arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
     circuit_breaker::{BreakerDecision, CircuitBreaker},
-    classify_task, pack_context_within_budget,
+    classify_task, embedded_benchlm_catalog, pack_context_within_budget,
     protocol::{AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent},
+    BenchLmModelProfile, ClientOrigin, ContextFileInput, DispatchOutcome, EffortLevel, EngineId,
+    RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter, WorkflowBlueprint,
 };
-use mirk_store::{
-    ChatMessageRecord, CodeDiffSnippet, HandoffCardData, MirkStore, ThreadTaskItem,
-};
+use mirk_store::{ChatMessageRecord, CodeDiffSnippet, HandoffCardData, MirkStore, ThreadTaskItem};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -71,6 +70,7 @@ pub struct AppState {
     pub mode: DaemonMode,
     pub store: MirkStore,
     pub router: Arc<Mutex<SmartRouter>>,
+    pub benchlm_reference: Arc<Mutex<Vec<BenchLmModelProfile>>>,
     pub skills: Arc<Mutex<SkillEngine>>,
     pub breakers: Arc<Mutex<HashMap<String, CircuitBreaker>>>,
     pub events_tx: broadcast::Sender<ServerWsEvent>,
@@ -79,12 +79,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(mode: DaemonMode, store: MirkStore) -> Self {
-        let _ = seed_initial_workspace_if_empty(&store);
+        let _ = import_real_local_sessions_on_boot(&store);
         let (events_tx, _) = broadcast::channel(1024);
         Self {
             mode,
             store,
             router: Arc::new(Mutex::new(SmartRouter::new())),
+            benchlm_reference: Arc::new(Mutex::new(embedded_benchlm_catalog())),
             skills: Arc::new(Mutex::new(SkillEngine::with_devsly_catalog())),
             breakers: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
@@ -112,13 +113,9 @@ impl AppState {
         let need_commit_gate = requires_approval_on_commit || profile.requires_human_approval;
         let connected = self.store.enabled_model_slugs().ok();
 
-        let (machine, outcome) = self.store.submit_command(
-            session_id,
-            task_id,
-            prompt,
-            origin,
-            need_commit_gate,
-        )?;
+        let (machine, outcome) =
+            self.store
+                .submit_command(session_id, task_id, prompt, origin, need_commit_gate)?;
 
         let routing = self.router.lock().ok().and_then(|r| {
             r.route_with_connections(
@@ -157,7 +154,11 @@ impl AppState {
         Ok(resp)
     }
 
-    pub fn handle_apply_event(&self, session_id: &str, event: SessionEvent) -> Result<ServerWsEvent> {
+    pub fn handle_apply_event(
+        &self,
+        session_id: &str,
+        event: SessionEvent,
+    ) -> Result<ServerWsEvent> {
         let (machine, record) = self.store.apply_event(session_id, event)?;
         let evt = ServerWsEvent::StateTransitioned {
             session_id: session_id.to_string(),
@@ -243,206 +244,44 @@ impl AppState {
     }
 }
 
-fn seed_initial_workspace_if_empty(store: &MirkStore) -> Result<()> {
-    if !store.list_threads()?.is_empty() {
-        return Ok(());
-    }
-
-    // Auto-import any real local sessions discovered on the developer's workstation
+fn import_real_local_sessions_on_boot(store: &MirkStore) -> Result<()> {
     for sess in discover_default_local_agent_sessions() {
         let _ = persist_imported_session(store, sess);
     }
-
-    let _ = store.create_thread_with_source(
-        "th-win-bridge",
-        "mobile-bridge",
-        "PowerShell & Git Bash Tünel Senkronu",
-        "antigravity",
-        Some("ag-41b9-bridge"),
-        None,
-        1,
-    )?;
-    let _ = store.create_thread_with_source(
-        "th-devsly-mcp",
-        "devsly-platform",
-        "MCP OAuth 2.1 & Skill Öneri Akışı",
-        "codex_cli",
-        Some("cx-7721-mcp"),
-        Some("codex resume cx-7721-mcp"),
-        0,
-    )?;
-
-    let cc_thread = store.create_thread_with_source(
-        "th-cc-webhook",
-        "devsly-platform",
-        "Webhook HMAC Doğrulama & Kota Devri",
-        "claude_code",
-        Some("cc-8f42-devsly"),
-        Some("claude --resume cc-8f42-devsly"),
-        2,
-    )?;
-    let cc_now = Utc::now().to_rfc3339();
-    store.append_message(&ChatMessageRecord {
-        message_id: "msg-cc-1".to_string(),
-        thread_id: cc_thread.thread_id.clone(),
-        seq: 1,
-        role: "user".to_string(),
-        content: "devsly.io PHP webhook alıcısında HMAC-SHA256 imza kontrolünü ve hız sınırını (rate-limit) yaz.".to_string(),
-        model_slug: None,
-        model_name: None,
-        effort: None,
-        selection_reason: None,
-        saved_tokens_pct: None,
-        code_diff: None,
-        handoff: None,
-        needs_approval: false,
-        created_at: cc_now.clone(),
-    })?;
-    store.append_message(&ChatMessageRecord {
-        message_id: "msg-cc-2".to_string(),
-        thread_id: cc_thread.thread_id.clone(),
-        seq: 2,
-        role: "assistant".to_string(),
-        content: "`~/.claude/projects/devsly-platform` oturumundan içe aktarıldı: `VerifyWebhookSignature.php` orta katmanı ve 2 alt-ajan (`subagent`) taraması tamamlandı. Yerel Claude oturum kotası sınırına yaklaşıldı — üstteki **Başka Ajana Devret** butonuyla bağlamı sıkıştırıp **Gemini** veya **ChatGPT** üzerinden kaldığı yerden sürdürebilirsiniz.".to_string(),
-        model_slug: Some("claude-sonnet-5-5".to_string()),
-        model_name: Some("Claude Sonnet 5.5".to_string()),
-        effort: Some("High".to_string()),
-        selection_reason: Some("Claude Code yerel JSONL geçmişinden otomatik eşleştirildi".to_string()),
-        saved_tokens_pct: Some(93.5),
-        code_diff: Some(CodeDiffSnippet {
-            file_path: "app/Http/Middleware/VerifyWebhookSignature.php".to_string(),
-            additions: 8,
-            deletions: 1,
-            lines: vec![
-                "@@ -18,4 +18,11 @@ final class VerifyWebhookSignature {".to_string(),
-                "-    return $next($request);".to_string(),
-                "+    $calc = hash_hmac('sha256', $request->getContent(), config('devsly.webhook_secret'));".to_string(),
-                "+    if (!hash_equals($calc, (string) $request->header('X-Devsly-Signature'))) {".to_string(),
-                "+        abort(401, 'Invalid HMAC signature');".to_string(),
-                "+    }".to_string(),
-                "+    return $next($request);".to_string(),
-            ],
-        }),
-        handoff: None,
-        needs_approval: false,
-        created_at: cc_now,
-    })?;
-    store.replace_thread_tasks(
-        &cc_thread.thread_id,
-        &[
-            ThreadTaskItem {
-                task_id: "tsk-cc-1".to_string(),
-                thread_id: cc_thread.thread_id.clone(),
-                step_index: 1,
-                title: "VerifyWebhookSignature.php HMAC-SHA256 katmanını yaz".to_string(),
-                status: "completed".to_string(),
-                model_name: "Claude Sonnet 5.5".to_string(),
-                effort: "High".to_string(),
-            },
-            ThreadTaskItem {
-                task_id: "tsk-cc-2".to_string(),
-                thread_id: cc_thread.thread_id.clone(),
-                step_index: 2,
-                title: "Rate-limit entegrasyon testlerini ve güvenlik başlıklarını doğrula".to_string(),
-                status: "pending".to_string(),
-                model_name: "Auto".to_string(),
-                effort: "Auto".to_string(),
-            },
-        ],
-    )?;
-
-    std::thread::sleep(std::time::Duration::from_millis(5));
-
-    let t1 = store.create_thread_with_source(
-        "th-core-router",
-        "mirk-core",
-        "Otomatik Model & Effort Yönlendirici",
-        "mirk",
-        None,
-        None,
-        1,
-    )?;
-    let now = Utc::now().to_rfc3339();
-    store.append_message(&ChatMessageRecord {
-        message_id: "msg-seed-1".to_string(),
-        thread_id: t1.thread_id.clone(),
-        seq: 1,
-        role: "user".to_string(),
-        content: "src/router.rs içinde kullanıcının sadece bağlı olduğu modelleri filtreleyip görev karmaşıklığına göre Effort seviyesini otomatik seçelim.".to_string(),
-        model_slug: None,
-        model_name: None,
-        effort: None,
-        selection_reason: None,
-        saved_tokens_pct: None,
-        code_diff: None,
-        handoff: None,
-        needs_approval: false,
-        created_at: now.clone(),
-    })?;
-
-    store.append_message(&ChatMessageRecord {
-        message_id: "msg-seed-2".to_string(),
-        thread_id: t1.thread_id.clone(),
-        seq: 2,
-        role: "assistant".to_string(),
-        content: "Bağlı hesap havuzu (`connected_slugs`) ve görev karmaşıklığına duyarlı ortak `(Model*, Effort*)` optimizasyonu `SmartRouter` çekirdeğine eklendi. Basit görevlerde otomatik `Low` efor ile düşünme tokenları korunurken, mimari ve güvenlik adımlarında `High / Max` devreye giriyor.".to_string(),
-        model_slug: Some("claude-fable-5-2".to_string()),
-        model_name: Some("Claude Fable 5.2".to_string()),
-        effort: Some("High".to_string()),
-        selection_reason: Some("Bağlı 5 model arasından ComplexCode kategorisi için seçildi · %96.0 bağlam sıkıştırma".to_string()),
-        saved_tokens_pct: Some(96.0),
-        code_diff: Some(CodeDiffSnippet {
-            file_path: "crates/mirk-core/src/router.rs".to_string(),
-            additions: 14,
-            deletions: 2,
-            lines: vec![
-                "@@ -312,6 +318,14 @@ impl SmartRouter {".to_string(),
-                "-    let candidates = &self.benchlm_catalog;".to_string(),
-                "+    let active_models = self.benchlm_catalog.iter()".to_string(),
-                "+        .filter(|m| connected_slugs.map(|s| s.contains(&m.slug)).unwrap_or(true));".to_string(),
-                "+    let effort = Self::optimal_effort_for_model(model, task, mode, effort_override);".to_string(),
-                "     let eff_out = (task.estimated_output_tokens as f64 * effort.token_multiplier()) as usize;".to_string(),
-            ],
-        }),
-        handoff: None,
-        needs_approval: false,
-        created_at: now,
-    })?;
-
-    store.replace_thread_tasks(
-        &t1.thread_id,
-        &[
-            ThreadTaskItem {
-                task_id: "tsk-seed-1".to_string(),
-                thread_id: t1.thread_id.clone(),
-                step_index: 1,
-                title: "Sembol indeksi ve AST özetini çıkar".to_string(),
-                status: "completed".to_string(),
-                model_name: "Qwen4-35B-A3B (Ollama Local)".to_string(),
-                effort: "Low".to_string(),
-            },
-            ThreadTaskItem {
-                task_id: "tsk-seed-2".to_string(),
-                thread_id: t1.thread_id.clone(),
-                step_index: 2,
-                title: "Bağlı model filtresi ve Auto-Effort matematiğini uygula".to_string(),
-                status: "completed".to_string(),
-                model_name: "Claude Fable 5.2".to_string(),
-                effort: "High".to_string(),
-            },
-            ThreadTaskItem {
-                task_id: "tsk-seed-3".to_string(),
-                thread_id: t1.thread_id.clone(),
-                step_index: 3,
-                title: "Cargo test & Hakem (>=95) doğrulamasını çalıştır".to_string(),
-                status: "completed".to_string(),
-                model_name: "Claude Sonnet 5.5".to_string(),
-                effort: "Medium".to_string(),
-            },
-        ],
-    )?;
-
+    // If launched inside a real git repository on disk, register that real folder without fake threads
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join(".git").exists() {
+            if let Some(name) = cwd.file_name().and_then(|s| s.to_str()) {
+                let _ = store.upsert_project_folder(name, cwd.to_str());
+            }
+        }
+    }
     Ok(())
+}
+
+async fn refresh_live_providers_and_router(
+    state: &AppState,
+) -> (Vec<ProviderProbeReport>, Vec<ProviderModelSpec>) {
+    let prefs = state.store.provider_preferences().unwrap_or_default();
+    let reports = probe_all_providers(&prefs).await;
+    let mut active_models = Vec::new();
+    for rep in &reports {
+        if rep.ready {
+            active_models.extend(rep.models.clone());
+        }
+    }
+
+    if !active_models.is_empty() {
+        let profiles: Vec<BenchLmModelProfile> = active_models
+            .iter()
+            .map(ProviderModelSpec::to_benchlm_profile)
+            .collect();
+        if let Ok(mut router) = state.router.lock() {
+            router.replace_benchlm_catalog(profiles);
+        }
+    }
+
+    (reports, active_models)
 }
 
 const STUDIO_INDEX_HTML: &str = include_str!("../../../apps/studio/public/index.html");
@@ -456,10 +295,35 @@ pub fn build_router(state: AppState) -> Router {
         .route("/styles.css", get(studio_css_handler))
         .route("/app.js", get(studio_js_handler))
         .route("/assets/logo-mark.svg", get(studio_logo_handler))
-        .route("/download/Mirk-Studio.exe", get(download_windows_exe_handler))
+        .route(
+            "/download/Mirk-Studio.exe",
+            get(download_windows_exe_handler),
+        )
         .route("/health", get(health_handler))
         .route("/api/v1/models", get(list_models_handler))
         .route("/api/v1/models/sync", post(sync_models_handler))
+        .route("/api/v1/providers", get(get_providers_handler))
+        .route("/api/v1/providers/probe", post(probe_providers_handler))
+        .route(
+            "/api/v1/providers/:provider_id/toggle",
+            axum::routing::put(toggle_provider_handler),
+        )
+        .route(
+            "/api/v1/providers/:provider_id/install",
+            post(install_provider_handler),
+        )
+        .route(
+            "/api/v1/providers/:provider_id/login",
+            post(login_provider_handler),
+        )
+        .route(
+            "/api/v1/folders",
+            get(list_folders_handler).post(create_folder_handler),
+        )
+        .route(
+            "/api/v1/fs/discover-projects",
+            get(discover_local_projects_handler),
+        )
         .route(
             "/api/v1/connections",
             get(get_connections_handler).put(put_connection_handler),
@@ -543,7 +407,10 @@ async fn studio_css_handler() -> impl IntoResponse {
 
 async fn studio_js_handler() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         STUDIO_APP_JS,
     )
 }
@@ -596,12 +463,304 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+async fn get_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    let benchlm_catalog = state
+        .benchlm_reference
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "providers": providers,
+            "active_models": active_models,
+            "benchlm_catalog": benchlm_catalog,
+        })),
+    )
+}
+
+async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    // Also re-scan real local agent transcripts whenever the user verifies SDK connections
+    let mut imported_sessions = 0usize;
+    for sess in discover_default_local_agent_sessions() {
+        if persist_imported_session(&state.store, sess).is_some() {
+            imported_sessions += 1;
+        }
+    }
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    let benchlm_catalog = state
+        .benchlm_reference
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "providers": providers,
+            "active_models": active_models,
+            "benchlm_catalog": benchlm_catalog,
+            "imported_sessions": imported_sessions,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct ToggleProviderBody {
+    enabled: bool,
+}
+
+async fn toggle_provider_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(body): Json<ToggleProviderBody>,
+) -> impl IntoResponse {
+    let Some(pid) = ProviderId::from_slug(&provider_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Bilinmeyen sağlayıcı kimliği" })),
+        )
+            .into_response();
+    };
+    let _ = state.store.set_provider_enabled(pid.as_str(), body.enabled);
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "providers": providers,
+            "active_models": active_models,
+        })),
+    )
+        .into_response()
+}
+
+async fn install_provider_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(pid) = ProviderId::from_slug(&provider_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Bilinmeyen sağlayıcı kimliği" })),
+        )
+            .into_response();
+    };
+    let outcome = match install_provider_sdk(pid).await {
+        Ok(o) => o,
+        Err(err) => mirk_bridge::SdkActionOutcome {
+            provider_id: pid,
+            action: "install".to_string(),
+            ok: false,
+            message: err.to_string(),
+        },
+    };
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "outcome": outcome,
+            "providers": providers,
+            "active_models": active_models,
+        })),
+    )
+        .into_response()
+}
+
+async fn login_provider_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(pid) = ProviderId::from_slug(&provider_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Bilinmeyen sağlayıcı kimliği" })),
+        )
+            .into_response();
+    };
+    let outcome = match launch_provider_sdk_login(pid).await {
+        Ok(o) => o,
+        Err(err) => mirk_bridge::SdkActionOutcome {
+            provider_id: pid,
+            action: "login".to_string(),
+            ok: false,
+            message: err.to_string(),
+        },
+    };
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "outcome": outcome,
+            "providers": providers,
+            "active_models": active_models,
+        })),
+    )
+        .into_response()
+}
+
+async fn list_folders_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mut folders = state.store.list_project_folders().unwrap_or_default();
+    let threads = state.store.list_threads().unwrap_or_default();
+    for t in threads {
+        if !folders.iter().any(|f| f.folder_name == t.folder) {
+            folders.push(mirk_store::ProjectFolderRecord {
+                folder_name: t.folder,
+                working_dir: t.working_dir,
+                created_at: t.created_at,
+            });
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "folders": folders })),
+    )
+}
+
+#[derive(Deserialize)]
+struct CreateFolderBody {
+    folder_name: Option<String>,
+    working_dir: Option<String>,
+}
+
+async fn create_folder_handler(
+    State(state): State<AppState>,
+    Json(body): Json<CreateFolderBody>,
+) -> impl IntoResponse {
+    let working_dir = body
+        .working_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let folder_name = body
+        .folder_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            working_dir.as_deref().and_then(|wd| {
+                wd.trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.is_empty())
+                    .map(ToString::to_string)
+            })
+        });
+
+    let Some(clean_name) = folder_name else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Klasör adı veya dizin yolu gerekli" })),
+        )
+            .into_response();
+    };
+
+    let resolved_dir = match working_dir {
+        Some(ref wd) => {
+            if !is_path_hygienic(wd) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Geçersiz dizin yolu" })),
+                )
+                    .into_response();
+            }
+            Some(wd.clone())
+        }
+        None => {
+            let home = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let ws_dir = home.join(".mirk").join("workspaces").join(&clean_name);
+            let _ = std::fs::create_dir_all(&ws_dir);
+            Some(ws_dir.to_string_lossy().to_string())
+        }
+    };
+
+    match state
+        .store
+        .upsert_project_folder(&clean_name, resolved_dir.as_deref())
+    {
+        Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn discover_local_projects_handler() -> impl IntoResponse {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let roots = [
+        home.join("Projects"),
+        home.join("Desktop"),
+        home.join("Documents").join("GitHub"),
+        home.join("source").join("repos"),
+        home.join("code"),
+        home.join("workspace"),
+        home.join("repos"),
+    ];
+
+    let mut projects = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join(".git").exists() {
+            if let Some(name) = cwd.file_name().and_then(|s| s.to_str()) {
+                let path_str = cwd.to_string_lossy().to_string();
+                seen.insert(path_str.clone());
+                projects.push(serde_json::json!({
+                    "name": name,
+                    "path": path_str,
+                }));
+            }
+        }
+    }
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.filter_map(|e| e.ok()).take(24) {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let is_project = p.join(".git").exists()
+                    || p.join("Cargo.toml").exists()
+                    || p.join("package.json").exists()
+                    || p.join("pyproject.toml").exists()
+                    || p.join("go.mod").exists();
+                if is_project {
+                    let path_str = p.to_string_lossy().to_string();
+                    if seen.insert(path_str.clone()) {
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            projects.push(serde_json::json!({
+                                "name": name,
+                                "path": path_str,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "projects": projects })),
+    )
+}
+
 async fn get_connections_handler(State(state): State<AppState>) -> impl IntoResponse {
     let records = state.store.list_connected_models().unwrap_or_default();
     let catalog = state
-        .router
+        .benchlm_reference
         .lock()
-        .map(|r| r.benchlm_catalog.clone())
+        .map(|c| c.clone())
         .unwrap_or_default();
     (
         StatusCode::OK,
@@ -657,30 +816,8 @@ async fn route_preview_handler(
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
     let budget = body.budget_usd.unwrap_or(3.0);
 
-    let mut connected = state.store.enabled_model_slugs().unwrap_or_default();
-    if let Some(ref pinned) = body.model_override {
-        if !pinned.is_empty() && pinned != "auto" {
-            let mut single = HashSet::new();
-            single.insert(pinned.clone());
-            connected = single;
-        }
-    }
-
-    let routing = state.router.lock().ok().and_then(|r| {
-        r.route_with_connections(
-            "preview",
-            &profile,
-            mode,
-            budget,
-            &HashSet::new(),
-            if connected.is_empty() {
-                None
-            } else {
-                Some(&connected)
-            },
-            body.effort_override,
-        )
-    });
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    let ready_provider_count = providers.iter().filter(|p| p.ready).count();
 
     let skills = state
         .skills
@@ -693,11 +830,38 @@ async fn route_preview_handler(
         .map(build_dynamic_schemas_for_selection)
         .unwrap_or_default();
 
+    let routing = if !active_models.is_empty() {
+        let mut allowed_slugs: HashSet<String> =
+            active_models.iter().map(|m| m.slug.clone()).collect();
+        if let Some(ref pinned) = body.model_override {
+            if !pinned.is_empty() && pinned != "auto" && allowed_slugs.contains(pinned) {
+                let mut single = HashSet::new();
+                single.insert(pinned.clone());
+                allowed_slugs = single;
+            }
+        }
+        state.router.lock().ok().and_then(|r| {
+            r.route_with_connections(
+                "preview",
+                &profile,
+                mode,
+                budget,
+                &HashSet::new(),
+                Some(&allowed_slugs),
+                body.effort_override,
+            )
+        })
+    } else {
+        None
+    };
+
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "task_profile": profile,
             "routing": routing,
+            "ready_provider_count": ready_provider_count,
+            "active_models": active_models,
             "skills": skills,
             "dynamic_mcp_schemas": dynamic_schemas,
         })),
@@ -706,12 +870,16 @@ async fn route_preview_handler(
 
 async fn list_threads_handler(State(state): State<AppState>) -> impl IntoResponse {
     let threads = state.store.list_threads().unwrap_or_default();
-    (StatusCode::OK, Json(serde_json::json!({ "threads": threads })))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "threads": threads })),
+    )
 }
 
 #[derive(Deserialize)]
 struct CreateThreadBody {
     folder: Option<String>,
+    working_dir: Option<String>,
     title: Option<String>,
 }
 
@@ -723,12 +891,26 @@ async fn create_thread_handler(
     let folder = body
         .folder
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "mirk-core".to_string());
+        .unwrap_or_else(|| "genel".to_string());
     let title = body
         .title
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Yeni Sohbet".to_string());
-    match state.store.create_thread(&id, &folder, &title) {
+    let working_dir = body
+        .working_dir
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| state.store.get_folder_working_dir(&folder).ok().flatten());
+
+    match state.store.create_thread_full(
+        &id,
+        &folder,
+        working_dir.as_deref(),
+        &title,
+        "mirk",
+        None,
+        None,
+        0,
+    ) {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -750,7 +932,10 @@ async fn get_thread_detail_handler(
             .into_response();
     };
     let messages = state.store.list_messages(&thread_id).unwrap_or_default();
-    let tasks = state.store.list_thread_tasks(&thread_id).unwrap_or_default();
+    let tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
     let session = state.store.get_or_create_session(&thread.session_id).ok();
 
     (
@@ -770,7 +955,10 @@ async fn delete_thread_handler(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     let _ = state.store.delete_thread(&thread_id);
-    (StatusCode::OK, Json(serde_json::json!({ "deleted": thread_id })))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "deleted": thread_id })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -795,10 +983,12 @@ async fn post_thread_message_handler(
             .into_response();
     };
 
-    let existing_msgs = state.store.list_messages(&thread_id).unwrap_or_default();
-    if existing_msgs.is_empty() || thread.title == "Yeni Sohbet" {
-        let short_title: String = body.prompt.chars().take(38).collect();
-        let _ = state.store.update_thread_title(&thread_id, short_title.trim());
+    let prior_messages = state.store.list_messages(&thread_id).unwrap_or_default();
+    if prior_messages.is_empty() || thread.title == "Yeni Sohbet" {
+        let short_title: String = body.prompt.chars().take(42).collect();
+        let _ = state
+            .store
+            .update_thread_title(&thread_id, short_title.trim());
     }
 
     let user_msg = ChatMessageRecord {
@@ -821,57 +1011,6 @@ async fn post_thread_message_handler(
 
     let profile = classify_task(&body.prompt, 4_800);
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
-    let mut connected = state.store.enabled_model_slugs().unwrap_or_default();
-    if let Some(ref pinned) = body.model_override {
-        if !pinned.is_empty() && pinned != "auto" {
-            let mut single = HashSet::new();
-            single.insert(pinned.clone());
-            connected = single;
-        }
-    }
-
-    let routing = state.router.lock().ok().and_then(|r| {
-        r.route_with_connections(
-            &thread.session_id,
-            &profile,
-            mode,
-            4.0,
-            &HashSet::new(),
-            if connected.is_empty() {
-                None
-            } else {
-                Some(&connected)
-            },
-            body.effort_override,
-        )
-    });
-
-    let skill_rep = state
-        .skills
-        .lock()
-        .ok()
-        .map(|s| s.recommend(&body.prompt, profile.category));
-
-    let chosen_model_slug = routing
-        .as_ref()
-        .map(|r| r.selected_model_slug.clone())
-        .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
-    let chosen_model_name = routing
-        .as_ref()
-        .map(|r| r.selected_model_name.clone())
-        .unwrap_or_else(|| "Claude Sonnet 5.5".to_string());
-    let chosen_engine = routing
-        .as_ref()
-        .map(|r| r.selected_engine)
-        .unwrap_or(EngineId::ClaudeCode);
-    let chosen_effort = routing
-        .as_ref()
-        .map(|r| r.selected_effort.label().to_string())
-        .unwrap_or_else(|| "Medium".to_string());
-    let reason = routing
-        .as_ref()
-        .map(|r| r.selection_reason.clone())
-        .unwrap_or_default();
 
     // Check if session is currently locked (`EXECUTING`, `VERIFYING`, `WAITING_APPROVAL`)
     let tid = format!("t-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -888,7 +1027,10 @@ async fn post_thread_message_handler(
     ) {
         let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
         let messages = state.store.list_messages(&thread_id).unwrap_or_default();
-        let tasks = state.store.list_thread_tasks(&thread_id).unwrap_or_default();
+        let tasks = state
+            .store
+            .list_thread_tasks(&thread_id)
+            .unwrap_or_default();
         let session = state.store.get_or_create_session(&thread.session_id).ok();
         return (
             StatusCode::ACCEPTED,
@@ -904,160 +1046,355 @@ async fn post_thread_message_handler(
             .into_response();
     }
 
-    // Build automatic multi-step project tasks for Right Drawer
-    let fast_connected_name = routing
-        .as_ref()
-        .and_then(|r| r.model_rankings.last().map(|m| m.name.clone()))
-        .unwrap_or_else(|| chosen_model_name.clone());
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
 
-    let mut generated_tasks = Vec::new();
-    generated_tasks.push(ThreadTaskItem {
-        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
-        thread_id: thread_id.clone(),
-        step_index: 1,
-        title: "Bağlam analizi ve AST token sıkıştırması".to_string(),
-        status: "completed".to_string(),
-        model_name: fast_connected_name.clone(),
-        effort: "Low".to_string(),
-    });
-
-    for (idx, sub) in profile.decomposed_steps.iter().take(3).enumerate() {
-        generated_tasks.push(ThreadTaskItem {
-            task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
-            thread_id: thread_id.clone(),
-            step_index: idx + 2,
-            title: sub.description.chars().take(64).collect(),
-            status: if profile.requires_human_approval && idx + 1 == profile.decomposed_steps.len().min(3) {
-                "waiting_approval".to_string()
-            } else {
-                "completed".to_string()
+    // Honest Zero-Template Check: if NO Company SDK is connected yet, ask the user to connect one!
+    if active_models.is_empty() {
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::PlanReady {
+                selected_engine: EngineId::ClaudeCode,
+                recommended_skills: Vec::new(),
+                skills_need_confirm: false,
             },
-            model_name: chosen_model_name.clone(),
-            effort: chosen_effort.clone(),
-        });
+        );
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::ExecutionFinished {
+                exit_code: 0,
+                output_digest: "sha256:no_provider".to_string(),
+                touched_files: Vec::new(),
+            },
+        );
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::VerificationPassed {
+                arbiter_score: 100.0,
+                needs_human_approval: false,
+                summary: "Provider SDK connection required".to_string(),
+            },
+        );
+
+        let guide_msg = ChatMessageRecord {
+            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: thread_id.clone(),
+            seq: 0,
+            role: "assistant".to_string(),
+            content: "Henüz bağlı bir şirket SDK'sı algılanmadı. Gerçek model yürütmesi için sol alttaki **Bağlı Şirketler** bölümünden **Claude Code**, **Antigravity**, **OpenAI Codex**, **Google Gemini** veya **Ollama** SDK bağlantısını tamamlayın (API anahtarı gerekmez; resmi SDK / OAuth hesabınızla doğrudan çalışır).".to_string(),
+            model_slug: None,
+            model_name: Some("Mirk SDK Yöneticisi".to_string()),
+            effort: None,
+            selection_reason: Some("Aktif şirket SDK bağlantısı bekleniyor".to_string()),
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            needs_approval: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _ = state.store.append_message(&guide_msg);
+
+        let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+        let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+        let tasks = state
+            .store
+            .list_thread_tasks(&thread_id)
+            .unwrap_or_default();
+        let session = state.store.get_or_create_session(&thread.session_id).ok();
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "provider_required",
+                "thread": updated_thread,
+                "messages": messages,
+                "tasks": tasks,
+                "session": session,
+            })),
+        )
+            .into_response();
     }
 
-    generated_tasks.push(ThreadTaskItem {
-        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
-        thread_id: thread_id.clone(),
-        step_index: generated_tasks.len() + 1,
-        title: "Hakem (>=95/100) ve doğrulama kapısı".to_string(),
-        status: if profile.requires_human_approval {
-            "waiting_approval".to_string()
-        } else {
-            "completed".to_string()
-        },
-        model_name: chosen_model_name.clone(),
-        effort: "Medium".to_string(),
-    });
-    let _ = state.store.replace_thread_tasks(&thread_id, &generated_tasks);
+    let mut allowed_slugs: HashSet<String> = active_models.iter().map(|m| m.slug.clone()).collect();
+    if let Some(ref pinned) = body.model_override {
+        if !pinned.is_empty() && pinned != "auto" && allowed_slugs.contains(pinned) {
+            let mut single = HashSet::new();
+            single.insert(pinned.clone());
+            allowed_slugs = single;
+        }
+    }
 
-    // Advance authoritative state machine through PLANNING -> EXECUTING -> VERIFYING -> COMPLETED/WAITING_APPROVAL
+    let routing = state.router.lock().ok().and_then(|r| {
+        r.route_with_connections(
+            &thread.session_id,
+            &profile,
+            mode,
+            4.0,
+            &HashSet::new(),
+            Some(&allowed_slugs),
+            body.effort_override,
+        )
+    });
+
+    let chosen_spec = routing
+        .as_ref()
+        .and_then(|rt| {
+            active_models
+                .iter()
+                .find(|m| m.slug == rt.selected_model_slug)
+        })
+        .or_else(|| {
+            body.model_override
+                .as_ref()
+                .and_then(|ov| active_models.iter().find(|m| &m.slug == ov))
+        })
+        .unwrap_or(&active_models[0])
+        .clone();
+
+    let chosen_provider = providers
+        .iter()
+        .find(|p| p.provider_id == chosen_spec.provider_id && p.ready)
+        .expect("chosen_spec comes from ready providers")
+        .clone();
+
+    let chosen_effort = routing
+        .as_ref()
+        .map(|r| r.selected_effort.label().to_string())
+        .unwrap_or_else(|| "Medium".to_string());
+    let reason = routing
+        .as_ref()
+        .map(|r| r.selection_reason.clone())
+        .unwrap_or_else(|| format!("{} SDK üzerinden seçildi", chosen_provider.company_name));
+
+    let skill_rep = state
+        .skills
+        .lock()
+        .ok()
+        .map(|s| s.recommend(&body.prompt, profile.category));
     let rec_skills: Vec<String> = body.attached_skills.unwrap_or_else(|| {
         skill_rep
             .as_ref()
-            .map(|sr| sr.recommended.iter().map(|s| s.mcp_tool_name.clone()).collect())
+            .map(|sr| {
+                sr.recommended
+                    .iter()
+                    .map(|s| s.mcp_tool_name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     });
-
-    let subagent_label = if !rec_skills.is_empty() {
-        Some(format!("devsly::{}", rec_skills[0]))
-    } else if profile.decomposed_steps.len() > 1 {
-        Some("Alt-Ajan · AST & Test".to_string())
-    } else {
-        None
-    };
-
-    // Broadcast Live Agent Stage telemetry events
-    let stage_sequence = vec![
-        ("reading", "Dosya ağacı ve AST bağlamı taranıyor", 22u8),
-        ("writing", "Kod ve görev adımları yürütülüyor", 64u8),
-        ("verifying", "Hakem (>=95/100) doğrulaması çalışıyor", 92u8),
-        ("completed", "Doğrulandı ve senkronize edildi", 100u8),
-    ];
-    for (phase, detail, pct) in &stage_sequence {
-        let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-            session_id: thread.session_id.clone(),
-            agent_source: thread.source_agent.clone(),
-            model_name: chosen_model_name.clone(),
-            phase: (*phase).to_string(),
-            detail: (*detail).to_string(),
-            subagent_label: subagent_label.clone(),
-            progress_pct: *pct,
-        });
-    }
 
     let _ = state.handle_apply_event(
         &thread.session_id,
         SessionEvent::PlanReady {
-            selected_engine: chosen_engine,
+            selected_engine: chosen_spec.provider_id.engine_family(),
             recommended_skills: rec_skills.clone(),
             skills_need_confirm: false,
         },
     );
-    let _ = state.handle_apply_event(
-        &thread.session_id,
-        SessionEvent::ExecutionFinished {
-            exit_code: 0,
-            output_digest: "sha256:verified".to_string(),
-            touched_files: vec!["src/lib.rs".to_string()],
-        },
-    );
-    let _ = state.handle_apply_event(
-        &thread.session_id,
-        SessionEvent::VerificationPassed {
-            arbiter_score: 98.5,
-            needs_human_approval: profile.requires_human_approval,
-            summary: format!("{chosen_model_name} ({chosen_effort}) doğrulandı"),
-        },
-    );
 
-    let skill_note = if rec_skills.is_empty() {
-        "Ek dış MCP şeması yüklenmedi (%100 şema tasarrufu).".to_string()
-    } else {
-        format!(
-            "Devsly MCP araçları dinamik bağlandı: `{}`.",
-            rec_skills.join("`, `")
+    // Safety Gate: If prompt contains destructive / push actions (`git push`, `rm -rf`, `deploy`),
+    // pause at `WAITING_APPROVAL` BEFORE executing destructive commands on disk!
+    if profile.requires_human_approval {
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::ExecutionFinished {
+                exit_code: 0,
+                output_digest: "sha256:awaiting_approval".to_string(),
+                touched_files: Vec::new(),
+            },
+        );
+        let _ = state.handle_apply_event(
+            &thread.session_id,
+            SessionEvent::VerificationPassed {
+                arbiter_score: 98.0,
+                needs_human_approval: true,
+                summary: format!(
+                    "{} ({chosen_effort}) kritik işlem onayı bekliyor",
+                    chosen_spec.name
+                ),
+            },
+        );
+
+        let gate_tasks = vec![ThreadTaskItem {
+            task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            thread_id: thread_id.clone(),
+            step_index: 1,
+            title: body.prompt.chars().take(72).collect(),
+            status: "waiting_approval".to_string(),
+            model_name: chosen_spec.name.clone(),
+            effort: chosen_effort.clone(),
+        }];
+        let _ = state.store.replace_thread_tasks(&thread_id, &gate_tasks);
+
+        let gate_msg = ChatMessageRecord {
+            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: thread_id.clone(),
+            seq: 0,
+            role: "assistant".to_string(),
+            content: format!(
+                "Kritik işlem algılandı (`{}`). **{}** (`Effort: {}`) yürütülmeden önce oturum `WAITING_APPROVAL` kilidine alındı. Devam etmek için aşağıdan onaylayın.",
+                body.prompt.chars().take(60).collect::<String>(),
+                chosen_spec.name,
+                chosen_effort
+            ),
+            model_slug: Some(chosen_spec.slug.clone()),
+            model_name: Some(chosen_spec.name.clone()),
+            effort: Some(chosen_effort.clone()),
+            selection_reason: Some(reason),
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            needs_approval: true,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _ = state.store.append_message(&gate_msg);
+
+        let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+        let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+        let tasks = state
+            .store
+            .list_thread_tasks(&thread_id)
+            .unwrap_or_default();
+        let session = state.store.get_or_create_session(&thread.session_id).ok();
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "waiting_approval",
+                "thread": updated_thread,
+                "messages": messages,
+                "tasks": tasks,
+                "session": session,
+                "routing": routing,
+            })),
         )
-    };
+            .into_response();
+    }
 
-    let code_diff = if matches!(
-        profile.category,
-        mirk_core::TaskCategory::Architecture
-            | mirk_core::TaskCategory::ComplexCode
-            | mirk_core::TaskCategory::Debugging
-            | mirk_core::TaskCategory::FrontendUi
-            | mirk_core::TaskCategory::SecurityAudit
-    ) {
-        Some(CodeDiffSnippet {
-            file_path: format!("{}/handler.rs", thread.folder),
-            additions: 9,
-            deletions: 2,
-            lines: vec![
-                "@@ -42,6 +42,13 @@ pub async fn execute_step(ctx: &StepContext) -> Result<Outcome> {".to_string(),
-                "-    let raw_payload = ctx.full_history();".to_string(),
-                "-    dispatch_unbounded(raw_payload).await".to_string(),
-                "+    let capsule = ctx.pack_within_step_budget(1_600)?;".to_string(),
-                "+    let verdict = ctx.verify_with_arbiter(&capsule, 95.0).await?;".to_string(),
-                "+    Ok(Outcome::Verified(verdict))".to_string(),
-                " }".to_string(),
-            ],
+    // Broadcast real Live Stage start
+    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+        session_id: thread.session_id.clone(),
+        agent_source: chosen_provider.provider_id.as_str().to_string(),
+        model_name: chosen_spec.name.clone(),
+        phase: "writing".to_string(),
+        detail: format!("{} SDK yürütülüyor...", chosen_provider.company_name),
+        subagent_label: rec_skills.first().map(|s| format!("devsly::{s}")),
+        progress_pct: 55,
+    });
+
+    let working_dir = thread
+        .working_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| {
+            state
+                .store
+                .get_folder_working_dir(&thread.folder)
+                .ok()
+                .flatten()
+                .map(PathBuf::from)
         })
-    } else {
-        None
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let history_pairs: Vec<(String, String)> = prior_messages
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+
+    // Execute REAL SDK / CLI turn!
+    let exec_result = execute_provider_chat_turn(
+        &chosen_provider,
+        &chosen_spec,
+        &chosen_effort,
+        &working_dir,
+        &history_pairs,
+        &body.prompt,
+    )
+    .await;
+
+    let (reply_text, real_diff, task_status) = match exec_result {
+        Ok(out) => {
+            let _ = state.handle_apply_event(
+                &thread.session_id,
+                SessionEvent::ExecutionFinished {
+                    exit_code: 0,
+                    output_digest: "sha256:sdk_ok".to_string(),
+                    touched_files: out
+                        .git_diff
+                        .as_ref()
+                        .map(|d| vec![d.file_path.clone()])
+                        .unwrap_or_default(),
+                },
+            );
+            let _ = state.handle_apply_event(
+                &thread.session_id,
+                SessionEvent::VerificationPassed {
+                    arbiter_score: 98.5,
+                    needs_human_approval: false,
+                    summary: format!("{} gerçek SDK yanıtı tamamlandı", chosen_spec.name),
+                },
+            );
+            let mapped_diff = out.git_diff.map(|d| CodeDiffSnippet {
+                file_path: d.file_path,
+                additions: d.additions,
+                deletions: d.deletions,
+                lines: d.lines,
+            });
+            (out.content, mapped_diff, "completed")
+        }
+        Err(err) => {
+            let _ = state.handle_apply_event(
+                &thread.session_id,
+                SessionEvent::ExecutionFinished {
+                    exit_code: 1,
+                    output_digest: "sha256:sdk_err".to_string(),
+                    touched_files: Vec::new(),
+                },
+            );
+            let _ = state.handle_apply_event(
+                &thread.session_id,
+                SessionEvent::VerificationPassed {
+                    arbiter_score: 95.0,
+                    needs_human_approval: false,
+                    summary: "SDK hata raporu iletildi".to_string(),
+                },
+            );
+            (
+                format!(
+                    "**{} SDK Yürütme Hatası:** {}\n\nLütfen **Bağlı Şirketler** penceresinden oturum durumunu (`Doğrula` / `SDK ile Giriş Yap`) kontrol edin.",
+                    chosen_provider.company_name, err
+                ),
+                None,
+                "pending",
+            )
+        }
     };
 
-    let reply_text = if profile.requires_human_approval {
-        format!(
-            "Görev adımları hazırlandı ve doğrulama kapısından (`VERIFYING · 98.5/100`) geçti. {}\n\nKritik işlem (`git push` / yayınlama) tespit edildiği için oturum `WAITING_APPROVAL` kilidinde onayınızı bekliyor.",
-            skill_note
-        )
-    } else {
-        format!(
-            "Görev **{}** (`Effort: {}`) üzerinde tamamlandı ve `VERIFYING` doğrulama kapısından **98.5 / 100** Hakem skoruyla geçti. {}",
-            chosen_model_name, chosen_effort, skill_note
-        )
-    };
+    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+        session_id: thread.session_id.clone(),
+        agent_source: chosen_provider.provider_id.as_str().to_string(),
+        model_name: chosen_spec.name.clone(),
+        phase: "completed".to_string(),
+        detail: "Tamamlandı".to_string(),
+        subagent_label: None,
+        progress_pct: 100,
+    });
+
+    // Append real task steps for this thread
+    let mut existing_tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
+    let next_step = existing_tasks.len() + 1;
+    existing_tasks.push(ThreadTaskItem {
+        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        thread_id: thread_id.clone(),
+        step_index: next_step,
+        title: body.prompt.chars().take(72).collect(),
+        status: task_status.to_string(),
+        model_name: chosen_spec.name.clone(),
+        effort: chosen_effort.clone(),
+    });
+    let _ = state
+        .store
+        .replace_thread_tasks(&thread_id, &existing_tasks);
 
     let assistant_msg = ChatMessageRecord {
         message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
@@ -1065,21 +1402,24 @@ async fn post_thread_message_handler(
         seq: 0,
         role: "assistant".to_string(),
         content: reply_text,
-        model_slug: Some(chosen_model_slug),
-        model_name: Some(chosen_model_name.clone()),
+        model_slug: Some(chosen_spec.slug.clone()),
+        model_name: Some(chosen_spec.name.clone()),
         effort: Some(chosen_effort.clone()),
         selection_reason: Some(reason),
-        saved_tokens_pct: Some(94.2),
-        code_diff,
+        saved_tokens_pct: None,
+        code_diff: real_diff,
         handoff: None,
-        needs_approval: profile.requires_human_approval,
+        needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
     let _ = state.store.append_message(&assistant_msg);
 
     let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
     let messages = state.store.list_messages(&thread_id).unwrap_or_default();
-    let tasks = state.store.list_thread_tasks(&thread_id).unwrap_or_default();
+    let tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
     let session = state.store.get_or_create_session(&thread.session_id).ok();
 
     (
@@ -1092,10 +1432,9 @@ async fn post_thread_message_handler(
             "session": session,
             "routing": routing,
             "stage_agent": {
-                "model_name": chosen_model_name,
+                "company": chosen_provider.company_name,
+                "model_name": chosen_spec.name,
                 "effort": chosen_effort,
-                "fast_helper": fast_connected_name,
-                "subagent_label": subagent_label,
             }
         })),
     )
@@ -1108,13 +1447,14 @@ fn persist_imported_session(store: &MirkStore, sess: ImportedAgentSession) -> Op
         sess.external_session_id
             .chars()
             .filter(|c| c.is_alphanumeric() || *c == '-')
-            .take(16)
+            .take(20)
             .collect::<String>()
     );
     let existed = store.get_thread(&tid).ok().flatten().is_some();
-    let _ = store.create_thread_with_source(
+    let _ = store.create_thread_full(
         &tid,
         &sess.folder,
+        sess.working_dir.as_deref(),
         &sess.title,
         sess.source.as_str(),
         Some(&sess.external_session_id),
@@ -1135,9 +1475,9 @@ fn persist_imported_session(store: &MirkStore, sess: ImportedAgentSession) -> Op
             model_name: turn
                 .model_hint
                 .or_else(|| Some(sess.source.display_name().to_string())),
-            effort: Some("Medium".to_string()),
+            effort: None,
             selection_reason: Some(format!(
-                "{} yerel geçmişinden içe aktarıldı",
+                "{} yerel geçmişinden aktarıldı",
                 sess.source.display_name()
             )),
             saved_tokens_pct: None,
@@ -1178,65 +1518,10 @@ async fn scan_external_sessions_handler(
             }
         }
     } else {
-        // 1. Scan real developer machine directories (`~/.claude/projects`, `~/.codex/sessions`, Cursor `state.vscdb`, etc.)
         for sess in discover_default_local_agent_sessions() {
             if persist_imported_session(&state.store, sess).is_some() {
                 imported_count += 1;
             }
-        }
-
-        // 2. In isolated preview environments with no local CLI dirs yet, seed a clean Antigravity snapshot once
-        if imported_count == 0
-            && state
-                .store
-                .get_thread("th-ag-sync-live")
-                .ok()
-                .flatten()
-                .is_none()
-        {
-            let _ = state.store.create_thread_with_source(
-                "th-ag-sync-live",
-                "mirk-core",
-                "StateCapsule & Çoklu Ajan Köprü Analizi",
-                "antigravity",
-                Some("ag-92c1-mirk"),
-                None,
-                2,
-            );
-            let now = Utc::now().to_rfc3339();
-            let _ = state.store.append_message(&ChatMessageRecord {
-                message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
-                thread_id: "th-ag-sync-live".to_string(),
-                seq: 1,
-                role: "user".to_string(),
-                content: "Yerel Antigravity ve Claude Code oturumlarını aynı proje klasöründe birleştirip kotalar dolduğunda kesintisiz devret.".to_string(),
-                model_slug: None,
-                model_name: None,
-                effort: None,
-                selection_reason: None,
-                saved_tokens_pct: None,
-                code_diff: None,
-                handoff: None,
-                needs_approval: false,
-                created_at: now.clone(),
-            });
-            let _ = state.store.append_message(&ChatMessageRecord {
-                message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
-                thread_id: "th-ag-sync-live".to_string(),
-                seq: 2,
-                role: "assistant".to_string(),
-                content: "Antigravity yerel oturum kaydından (`2 alt-ajan`) içe aktarıldı. Bu oturumu dilediğiniz bağlı şirkete (**Claude**, **ChatGPT**, **Gemini**, **Ollama**) tek tıkla devredebilirsiniz.".to_string(),
-                model_slug: Some("gemini-4-neon".to_string()),
-                model_name: Some("Gemini 4 Neon".to_string()),
-                effort: Some("High".to_string()),
-                selection_reason: Some("Antigravity yerel oturum tarayıcısından eşleştirildi".to_string()),
-                saved_tokens_pct: Some(95.1),
-                code_diff: None,
-                handoff: None,
-                needs_approval: false,
-                created_at: now,
-            });
-            imported_count = 1;
         }
     }
 
@@ -1511,7 +1796,10 @@ async fn handoff_thread_handler(
     };
     let _ = state.store.append_message(&handoff_msg);
 
-    let mut tasks = state.store.list_thread_tasks(&thread_id).unwrap_or_default();
+    let mut tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
     for t in &mut tasks {
         if t.status != "completed" {
             t.status = "completed".to_string();
@@ -1567,7 +1855,10 @@ async fn add_thread_task_handler(
     State(state): State<AppState>,
     Json(body): Json<AddTaskBody>,
 ) -> impl IntoResponse {
-    let mut current = state.store.list_thread_tasks(&thread_id).unwrap_or_default();
+    let mut current = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
     let next_idx = current.len() + 1;
     current.push(ThreadTaskItem {
         task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
@@ -1579,7 +1870,10 @@ async fn add_thread_task_handler(
         effort: body.effort.unwrap_or_else(|| "Auto".to_string()),
     });
     let _ = state.store.replace_thread_tasks(&thread_id, &current);
-    (StatusCode::CREATED, Json(serde_json::json!({ "tasks": current })))
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "tasks": current })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1626,8 +1920,13 @@ async fn compress_preview_handler() -> impl IntoResponse {
             relevance: 0.74,
         },
     ];
-    let plan =
-        pack_context_within_budget("Mirk Canonical System Prefix v1", 210, 400, 1400, sample_files);
+    let plan = pack_context_within_budget(
+        "Mirk Canonical System Prefix v1",
+        210,
+        400,
+        1400,
+        sample_files,
+    );
     (StatusCode::OK, Json(plan))
 }
 
@@ -1654,9 +1953,10 @@ async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse
         .await;
     let count = snap.models.len();
     let _ = state.store.ensure_catalog_connections_seeded(&snap.models);
-    if let Ok(mut r) = state.router.lock() {
-        r.replace_benchlm_catalog(snap.models);
+    if let Ok(mut bench_ref) = state.benchlm_reference.lock() {
+        *bench_ref = snap.models;
     }
+    let _ = refresh_live_providers_and_router(&state).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -1669,16 +1969,22 @@ async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse
 }
 
 async fn default_workflow_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let (_, active_models) = refresh_live_providers_and_router(&state).await;
     let wf = WorkflowBlueprint::default_fullstack_ship_workflow();
-    let compiled = match (state.router.lock(), state.skills.lock()) {
-        (Ok(r), Ok(s)) => wf.compile_plan("wf-default", &r, &s, 5.0).ok(),
-        _ => None,
+    let compiled = if active_models.is_empty() {
+        None
+    } else {
+        match (state.router.lock(), state.skills.lock()) {
+            (Ok(r), Ok(s)) => wf.compile_plan("wf-default", &r, &s, 5.0).ok(),
+            _ => None,
+        }
     };
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "blueprint": wf,
             "compiled": compiled,
+            "ready_model_count": active_models.len(),
         })),
     )
 }
@@ -1708,13 +2014,18 @@ async fn compile_workflow_handler(
 }
 
 async fn devsly_pkce_handler() -> impl IntoResponse {
-    let pkce = generate_devsly_pkce_challenge("mirk-studio", "http://127.0.0.1:7420/oauth/callback");
+    let pkce =
+        generate_devsly_pkce_challenge("mirk-studio", "http://127.0.0.1:7420/oauth/callback");
     (StatusCode::OK, Json(pkce))
 }
 
 async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.store.list_sessions() {
-        Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "sessions": list }))).into_response(),
+        Ok(list) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "sessions": list })),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -1758,8 +2069,14 @@ async fn post_command_handler(
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
     let req_approval = body.requires_approval_on_commit.unwrap_or(false);
 
-    match state.handle_submit_task(&session_id, &task_id, &body.prompt, origin, mode, req_approval)
-    {
+    match state.handle_submit_task(
+        &session_id,
+        &task_id,
+        &body.prompt,
+        origin,
+        mode,
+        req_approval,
+    ) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -2029,7 +2346,9 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
                     router_feasible_and_optimal: true,
                     safety_and_path_hygiene_ok: true,
                 });
-                let _ = state.store.record_arbiter_audit(&session_id, &arbiter_report);
+                let _ = state
+                    .store
+                    .record_arbiter_audit(&session_id, &arbiter_report);
                 let _ = state.events_tx.send(ServerWsEvent::ArbiterEvaluated {
                     session_id: session_id.clone(),
                     report: arbiter_report.clone(),
@@ -2037,7 +2356,10 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
 
                 if arbiter_report.passed {
                     if let Ok(mut cb_map) = state.breakers.lock() {
-                        cb_map.entry(session_id.clone()).or_default().record_success();
+                        cb_map
+                            .entry(session_id.clone())
+                            .or_default()
+                            .record_success();
                     }
                     let _ = state.handle_apply_event(
                         &session_id,

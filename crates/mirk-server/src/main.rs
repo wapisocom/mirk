@@ -13,7 +13,10 @@ enum ModeArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "mirkd", about = "Mirk Hybrid Session State & Smart Router Daemon")]
+#[command(
+    name = "mirkd",
+    about = "Mirk Hybrid Session State & Smart Router Daemon"
+)]
 struct Args {
     #[arg(long, value_enum, default_value = "local")]
     mode: ModeArg,
@@ -29,8 +32,7 @@ struct Args {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 

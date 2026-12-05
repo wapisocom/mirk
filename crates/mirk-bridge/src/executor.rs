@@ -104,7 +104,12 @@ pub async fn stream_process(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("Failed to spawn local process `{program}` in {:?}", working_dir))?;
+        .with_context(|| {
+            format!(
+                "Failed to spawn local process `{program}` in {:?}",
+                working_dir
+            )
+        })?;
 
     let stdout = child.stdout.take().context("Missing stdout pipe")?;
     let stderr = child.stderr.take().context("Missing stderr pipe")?;

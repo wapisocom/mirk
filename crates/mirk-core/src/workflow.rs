@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
-use crate::router::{RoutingDecision, RoutingMode, SmartRouter, classify_task};
+use crate::router::{classify_task, RoutingDecision, RoutingMode, SmartRouter};
 use crate::skills::{SkillEngine, SkillSelectionReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,9 +239,13 @@ mod tests {
 
         // Introduce cycle: discover -> verify_and_push
         let mut cyclic = wf;
-        cyclic.nodes[0].depends_on.push("verify_and_push".to_string());
+        cyclic.nodes[0]
+            .depends_on
+            .push("verify_and_push".to_string());
         assert_eq!(
-            cyclic.compile_plan("sess-wf", &router, &skills, 3.0).unwrap_err(),
+            cyclic
+                .compile_plan("sess-wf", &router, &skills, 3.0)
+                .unwrap_err(),
             WorkflowError::CycleDetected
         );
     }

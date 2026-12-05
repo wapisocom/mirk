@@ -1,5 +1,5 @@
 use anyhow::Result;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use mirk_core::skills::SkillSelectionReport;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,10 +19,7 @@ pub struct PkceAuthChallenge {
 
 /// Generates an RFC 7636 OAuth 2.1 + PKCE (`S256`) challenge pair for connecting
 /// Mirk CLI or Desktop Studio to a user's `devsly.io` account without client secrets.
-pub fn generate_devsly_pkce_challenge(
-    client_id: &str,
-    redirect_uri: &str,
-) -> PkceAuthChallenge {
+pub fn generate_devsly_pkce_challenge(client_id: &str, redirect_uri: &str) -> PkceAuthChallenge {
     let raw_entropy = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let code_verifier = URL_SAFE_NO_PAD.encode(raw_entropy.as_bytes());
 
@@ -253,7 +250,9 @@ mod tests {
         let pkce = generate_devsly_pkce_challenge("mirk-desktop", "http://127.0.0.1:7420/oauth/cb");
         assert!(pkce.code_verifier.len() >= 43);
         assert_eq!(pkce.code_challenge_s256.len(), 43);
-        assert!(pkce.authorization_url.contains("code_challenge_method=S256"));
+        assert!(pkce
+            .authorization_url
+            .contains("code_challenge_method=S256"));
 
         let engine = SkillEngine::with_devsly_catalog();
         let selection = engine.recommend(

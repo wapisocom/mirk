@@ -1,5 +1,6 @@
 pub mod executor;
 pub mod path_norm;
+pub mod providers;
 pub mod session_importer;
 pub mod tunnel;
 
@@ -9,6 +10,11 @@ pub use executor::{
 };
 pub use path_norm::{
     is_path_hygienic, normalize_path_for_dialect, quote_shell_arg, PathNormError, ShellDialect,
+};
+pub use providers::{
+    execute_provider_chat_turn, extract_real_git_diff, install_provider_sdk,
+    launch_provider_sdk_login, locate_sdk_binary, probe_all_providers, ProviderId,
+    ProviderModelSpec, ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_default_local_agent_sessions, parse_claude_code_jsonl_file,

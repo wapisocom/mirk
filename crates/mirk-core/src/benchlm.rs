@@ -124,10 +124,7 @@ pub struct BenchLmLeaderboardRow {
 
 /// Parses human-readable context strings (`"1M"`, `"1.05M"`, `"200K"`, `"128K"`) into exact token counts.
 pub fn parse_context_window(raw: &str) -> usize {
-    let s = raw
-        .trim()
-        .trim_end_matches('+')
-        .to_uppercase();
+    let s = raw.trim().trim_end_matches('+').to_uppercase();
     if let Some(num) = s.strip_suffix('M') {
         if let Ok(v) = num.trim().parse::<f64>() {
             return (v * 1_000_000.0) as usize;
@@ -242,9 +239,17 @@ pub fn project_task_to_benchlm_axes(task: &TaskProfile) -> [f64; 8] {
         w[5] += 0.10;
     }
     // Boost Math axis when mathematical/algorithmic keywords appear
-    if ["math", "formül", "algoritma", "bayesian", "matrix", "knapsack", "optimiz"]
-        .iter()
-        .any(|k| lower.contains(k))
+    if [
+        "math",
+        "formül",
+        "algoritma",
+        "bayesian",
+        "matrix",
+        "knapsack",
+        "optimiz",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         w[7] += 0.14;
     }
@@ -285,11 +290,7 @@ pub fn compute_benchlm_capability_score(
     }
 
     let raw_100 = if measured_weight > 0.15 {
-        let coverage_factor = if measured_axes_count >= 5 {
-            1.0
-        } else {
-            0.96
-        };
+        let coverage_factor = if measured_axes_count >= 5 { 1.0 } else { 0.96 };
         (weighted_sum / measured_weight) * coverage_factor
     } else {
         model.overall_score

@@ -1,14 +1,14 @@
 use anyhow::Result;
 use mirk_core::{
-    ArbiterInput, ArbiterReport, BreakerDecision, CircuitBreaker, ClientOrigin, ContextFileInput,
-    EngineId, MirkArbiter, RoutingDecision, RoutingMode, SessionEvent, SessionState, SkillEngine,
-    SmartRouter, StateCapsule, StepTokenPlan, classify_task, pack_context_within_budget,
+    classify_task, pack_context_within_budget, ArbiterInput, ArbiterReport, BreakerDecision,
+    CircuitBreaker, ClientOrigin, ContextFileInput, EngineId, MirkArbiter, RoutingDecision,
+    RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter, StateCapsule, StepTokenPlan,
 };
 use mirk_store::MirkStore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::devsly_mcp::{DynamicMcpToolSchema, build_dynamic_schemas_for_selection};
+use crate::devsly_mcp::{build_dynamic_schemas_for_selection, DynamicMcpToolSchema};
 
 #[derive(Debug, Clone)]
 pub struct ExecutionAttemptOutput {
@@ -223,7 +223,9 @@ impl StepOrchestrator {
                     arbiter.total_score,
                 );
                 for sid in &rec_ids {
-                    let _ = self.store.record_skill_telemetry(sid, profile.category, true);
+                    let _ = self
+                        .store
+                        .record_skill_telemetry(sid, profile.category, true);
                 }
 
                 let (done_machine, _) = self.store.apply_event(

@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mirk_core::{
-    ArbiterReport, ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionMachine,
-    TaskCategory, TransitionRecord, embedded_benchlm_catalog,
+    embedded_benchlm_catalog, ArbiterReport, ClientOrigin, DispatchOutcome, PendingCommand,
+    SessionEvent, SessionMachine, TaskCategory, TransitionRecord,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -20,9 +20,17 @@ pub struct ConnectedModelRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectFolderRecord {
+    pub folder_name: String,
+    pub working_dir: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatThreadSummary {
     pub thread_id: String,
     pub folder: String,
+    pub working_dir: Option<String>,
     pub title: String,
     pub session_id: String,
     pub source_agent: String,
@@ -115,30 +123,30 @@ impl MirkStore {
         )?;
         conn.execute_batch(SQLITE_SCHEMA)?;
 
-        // Seed default user-connected models on first launch if table is empty
+        // Seamless in-place column upgrade for pre-existing user SQLite DBs
+        let _ = conn.execute(
+            "ALTER TABLE chat_threads ADD COLUMN working_dir TEXT NULL",
+            [],
+        );
+
+        // Automatically purge legacy sample/seed threads from earlier builds if present
+        conn.execute_batch(
+            "DELETE FROM chat_threads WHERE thread_id IN (
+                'th-win-bridge', 'th-devsly-mcp', 'th-cc-webhook', 'th-core-router', 'th-ag-sync-live'
+             );
+             DELETE FROM sessions WHERE session_id IN (
+                'sess-th-win-bridge', 'sess-th-devsly-mcp', 'sess-th-cc-webhook', 'sess-th-core-router', 'sess-th-ag-sync-live'
+             );",
+        )?;
+
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM connected_models", [], |r| r.get(0))?;
         if count == 0 {
-            let defaults_enabled = [
-                "claude-fable-5-2",
-                "claude-sonnet-5-5",
-                "gemini-4-neon",
-                "gpt-6-2-sol",
-                "qwen4-35b-a3b-local",
-            ];
             let now = Utc::now().to_rfc3339();
             for m in embedded_benchlm_catalog() {
-                let is_on = defaults_enabled.contains(&m.slug.as_str());
-                let auth_src = if m.open_weight && m.input_price_per_m == 0.0 {
-                    "local_ollama"
-                } else if m.supports_local_bridge {
-                    "local_cli_or_sdk"
-                } else {
-                    "cloud_api_sdk"
-                };
                 conn.execute(
                     "INSERT INTO connected_models (slug, enabled, auth_source, updated_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![m.slug, i32::from(is_on), auth_src, now],
+                    params![m.slug, 1, "sdk_or_cli", now],
                 )?;
             }
         }
@@ -148,14 +156,104 @@ impl MirkStore {
         })
     }
 
-    pub fn list_connected_models(&self) -> Result<Vec<ConnectedModelRecord>> {
+    pub fn provider_preferences(&self) -> Result<HashMap<String, bool>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = guard.prepare("SELECT provider_id, enabled FROM connected_providers")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn set_provider_enabled(&self, provider_id: &str, enabled: bool) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "INSERT INTO connected_providers (provider_id, enabled, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+            params![provider_id, i32::from(enabled), Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_project_folder(
+        &self,
+        folder_name: &str,
+        working_dir: Option<&str>,
+    ) -> Result<ProjectFolderRecord> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        guard.execute(
+            "INSERT INTO project_folders (folder_name, working_dir, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(folder_name) DO UPDATE SET working_dir = COALESCE(excluded.working_dir, project_folders.working_dir)",
+            params![folder_name, working_dir, now],
+        )?;
+        Ok(ProjectFolderRecord {
+            folder_name: folder_name.to_string(),
+            working_dir: working_dir.map(ToString::to_string),
+            created_at: now,
+        })
+    }
+
+    pub fn list_project_folders(&self) -> Result<Vec<ProjectFolderRecord>> {
         let guard = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         let mut stmt = guard.prepare(
-            "SELECT slug, enabled, auth_source FROM connected_models ORDER BY slug ASC",
+            "SELECT folder_name, working_dir, created_at FROM project_folders ORDER BY created_at DESC",
         )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ProjectFolderRecord {
+                folder_name: row.get(0)?,
+                working_dir: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_folder_working_dir(&self, folder_name: &str) -> Result<Option<String>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let dir: Option<Option<String>> = guard
+            .query_row(
+                "SELECT working_dir FROM project_folders WHERE folder_name = ?1",
+                params![folder_name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(dir.flatten())
+    }
+
+    pub fn list_connected_models(&self) -> Result<Vec<ConnectedModelRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = guard
+            .prepare("SELECT slug, enabled, auth_source FROM connected_models ORDER BY slug ASC")?;
         let rows = stmt.query_map([], |row| {
             Ok(ConnectedModelRecord {
                 slug: row.get(0)?,
@@ -219,25 +317,26 @@ impl MirkStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         let mut stmt = guard.prepare(
-            "SELECT thread_id, folder, title, session_id, source_agent, external_session_id,
+            "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
                     resume_cmd, subagent_count, handoff_from, created_at, updated_at
              FROM chat_threads
              ORDER BY updated_at DESC
-             LIMIT 100",
+             LIMIT 200",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ChatThreadSummary {
                 thread_id: row.get(0)?,
                 folder: row.get(1)?,
-                title: row.get(2)?,
-                session_id: row.get(3)?,
-                source_agent: row.get(4)?,
-                external_session_id: row.get(5)?,
-                resume_cmd: row.get(6)?,
-                subagent_count: row.get::<_, i64>(7)?.max(0) as usize,
-                handoff_from: row.get(8)?,
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
+                working_dir: row.get(2)?,
+                title: row.get(3)?,
+                session_id: row.get(4)?,
+                source_agent: row.get(5)?,
+                external_session_id: row.get(6)?,
+                resume_cmd: row.get(7)?,
+                subagent_count: row.get::<_, i64>(8)?.max(0) as usize,
+                handoff_from: row.get(9)?,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -253,7 +352,17 @@ impl MirkStore {
         folder: &str,
         title: &str,
     ) -> Result<ChatThreadSummary> {
-        self.create_thread_with_source(thread_id, folder, title, "mirk", None, None, 0)
+        let known_dir = self.get_folder_working_dir(folder).ok().flatten();
+        self.create_thread_full(
+            thread_id,
+            folder,
+            known_dir.as_deref(),
+            title,
+            "mirk",
+            None,
+            None,
+            0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -267,8 +376,34 @@ impl MirkStore {
         resume_cmd: Option<&str>,
         subagent_count: usize,
     ) -> Result<ChatThreadSummary> {
+        let known_dir = self.get_folder_working_dir(folder).ok().flatten();
+        self.create_thread_full(
+            thread_id,
+            folder,
+            known_dir.as_deref(),
+            title,
+            source_agent,
+            external_session_id,
+            resume_cmd,
+            subagent_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_full(
+        &self,
+        thread_id: &str,
+        folder: &str,
+        working_dir: Option<&str>,
+        title: &str,
+        source_agent: &str,
+        external_session_id: Option<&str>,
+        resume_cmd: Option<&str>,
+        subagent_count: usize,
+    ) -> Result<ChatThreadSummary> {
         let session_id = format!("sess-{thread_id}");
         let _ = self.get_or_create_session(&session_id)?;
+        let _ = self.upsert_project_folder(folder, working_dir);
 
         let now = Utc::now().to_rfc3339();
         let guard = self
@@ -277,12 +412,13 @@ impl MirkStore {
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         guard.execute(
             "INSERT OR IGNORE INTO chat_threads (
-                thread_id, folder, title, session_id, source_agent,
+                thread_id, folder, working_dir, title, session_id, source_agent,
                 external_session_id, resume_cmd, subagent_count, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 thread_id,
                 folder,
+                working_dir,
                 title,
                 session_id,
                 source_agent,
@@ -297,6 +433,7 @@ impl MirkStore {
         Ok(ChatThreadSummary {
             thread_id: thread_id.to_string(),
             folder: folder.to_string(),
+            working_dir: working_dir.map(ToString::to_string),
             title: title.to_string(),
             session_id,
             source_agent: source_agent.to_string(),
@@ -328,7 +465,7 @@ impl MirkStore {
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
         guard
             .query_row(
-                "SELECT thread_id, folder, title, session_id, source_agent, external_session_id,
+                "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
                         resume_cmd, subagent_count, handoff_from, created_at, updated_at
                  FROM chat_threads WHERE thread_id = ?1",
                 params![thread_id],
@@ -336,15 +473,16 @@ impl MirkStore {
                     Ok(ChatThreadSummary {
                         thread_id: row.get(0)?,
                         folder: row.get(1)?,
-                        title: row.get(2)?,
-                        session_id: row.get(3)?,
-                        source_agent: row.get(4)?,
-                        external_session_id: row.get(5)?,
-                        resume_cmd: row.get(6)?,
-                        subagent_count: row.get::<_, i64>(7)?.max(0) as usize,
-                        handoff_from: row.get(8)?,
-                        created_at: row.get(9)?,
-                        updated_at: row.get(10)?,
+                        working_dir: row.get(2)?,
+                        title: row.get(3)?,
+                        session_id: row.get(4)?,
+                        source_agent: row.get(5)?,
+                        external_session_id: row.get(6)?,
+                        resume_cmd: row.get(7)?,
+                        subagent_count: row.get::<_, i64>(8)?.max(0) as usize,
+                        handoff_from: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
                     })
                 },
             )
@@ -576,8 +714,8 @@ impl MirkStore {
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let mut stmt =
-            guard.prepare("SELECT snapshot_json FROM sessions ORDER BY updated_at DESC LIMIT 100")?;
+        let mut stmt = guard
+            .prepare("SELECT snapshot_json FROM sessions ORDER BY updated_at DESC LIMIT 100")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
@@ -684,7 +822,11 @@ impl MirkStore {
             .as_str()
             .unwrap_or("complex_code")
             .to_string();
-        let (succ_inc, fail_inc) = if succeeded { (1i64, 0i64) } else { (0i64, 1i64) };
+        let (succ_inc, fail_inc) = if succeeded {
+            (1i64, 0i64)
+        } else {
+            (0i64, 1i64)
+        };
         guard.execute(
             "INSERT INTO skill_telemetry (skill_id, task_category, successes, failures, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -692,7 +834,13 @@ impl MirkStore {
                 successes = successes + excluded.successes,
                 failures = failures + excluded.failures,
                 updated_at = excluded.updated_at",
-            params![skill_id, cat_str, succ_inc, fail_inc, Utc::now().to_rfc3339()],
+            params![
+                skill_id,
+                cat_str,
+                succ_inc,
+                fail_inc,
+                Utc::now().to_rfc3339()
+            ],
         )?;
         Ok(())
     }
@@ -813,8 +961,13 @@ mod tests {
         let enabled = store.enabled_model_slugs().unwrap();
         assert!(enabled.contains("claude-sonnet-5-5"));
 
-        store.set_model_connection("claude-fable-5-2", false).unwrap();
-        assert!(!store.enabled_model_slugs().unwrap().contains("claude-fable-5-2"));
+        store
+            .set_model_connection("claude-fable-5-2", false)
+            .unwrap();
+        assert!(!store
+            .enabled_model_slugs()
+            .unwrap()
+            .contains("claude-fable-5-2"));
 
         let t = store
             .create_thread("th-1", "mirk-core", "Auth Refactor")
@@ -859,7 +1012,13 @@ mod tests {
             .unwrap();
 
         let (_, out2) = store
-            .submit_command("s-db", "t2", "Mobile follow-up", ClientOrigin::Mobile, false)
+            .submit_command(
+                "s-db",
+                "t2",
+                "Mobile follow-up",
+                ClientOrigin::Mobile,
+                false,
+            )
             .unwrap();
         assert!(matches!(out2, DispatchOutcome::Queued { .. }));
 

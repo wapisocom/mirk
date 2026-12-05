@@ -2,21 +2,21 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use mirk_adapters::{
-    BENCHLM_ATTRIBUTION, BenchLmSyncClient, build_dynamic_schemas_for_selection,
-    generate_devsly_pkce_challenge,
+    build_dynamic_schemas_for_selection, generate_devsly_pkce_challenge, BenchLmSyncClient,
+    BENCHLM_ATTRIBUTION,
 };
 use mirk_bridge::{
-    BridgeConfig, ShellDialect, discover_installed_clis, is_path_hygienic,
-    normalize_path_for_dialect, quote_shell_arg, run_persistent_tunnel,
+    discover_installed_clis, is_path_hygienic, normalize_path_for_dialect, quote_shell_arg,
+    run_persistent_tunnel, BridgeConfig, ShellDialect,
 };
 use mirk_core::{
-    ClientOrigin, ContextFileInput, RoutingMode, SessionEvent, SkillEngine, SmartRouter,
-    WorkflowBlueprint,
-    arbiter::{ArbiterInput, MIN_ARBITER_SCORE, MirkArbiter},
+    arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
     classify_task, pack_context_within_budget,
     protocol::{ClientWsRequest, ServerWsEvent},
+    ClientOrigin, ContextFileInput, RoutingMode, SessionEvent, SkillEngine, SmartRouter,
+    WorkflowBlueprint,
 };
-use mirk_server::{AppState, DaemonMode, spawn_server};
+use mirk_server::{spawn_server, AppState, DaemonMode};
 use mirk_store::MirkStore;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -102,7 +102,11 @@ enum Commands {
     },
     /// Connect this machine (Windows/macOS/Linux) to a Mirk Hub via outbound WebSocket tunnel
     Agent {
-        #[arg(long, default_value = "ws://127.0.0.1:7420/ws/agent", env = "MIRK_HUB_WS")]
+        #[arg(
+            long,
+            default_value = "ws://127.0.0.1:7420/ws/agent",
+            env = "MIRK_HUB_WS"
+        )]
         hub: String,
         #[arg(long, default_value = "workstation-local")]
         id: String,
@@ -153,7 +157,9 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum SessionAction {
-    Status { session_id: String },
+    Status {
+        session_id: String,
+    },
     Send {
         session_id: String,
         prompt: String,
@@ -167,7 +173,9 @@ enum SessionAction {
         #[arg(long, default_value = "operator")]
         approver: String,
     },
-    Watch { session_id: String },
+    Watch {
+        session_id: String,
+    },
 }
 
 fn default_user_db_path() -> PathBuf {
@@ -211,8 +219,7 @@ fn open_native_desktop_window(url: &str) {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .init();
 
@@ -409,10 +416,7 @@ async fn main() -> Result<()> {
             let skills = SkillEngine::with_devsly_catalog();
             let wf = WorkflowBlueprint::default_fullstack_ship_workflow();
             let compiled = wf.compile_plan("wf-cli", &router, &skills, 4.0)?;
-            println!(
-                "=== WORKFLOW DAG: {} (`{}`) ===",
-                wf.title, compiled.slug
-            );
+            println!("=== WORKFLOW DAG: {} (`{}`) ===", wf.title, compiled.slug);
             println!(
                 "Total Est. Cost: ${:.5} | Total Saved MCP Schema Tokens: {}",
                 compiled.total_estimated_cost_usd, compiled.total_saved_skill_tokens
@@ -432,10 +436,8 @@ async fn main() -> Result<()> {
         }
 
         Commands::DevslyAuth => {
-            let pkce = generate_devsly_pkce_challenge(
-                "mirk-cli",
-                "http://127.0.0.1:7420/oauth/callback",
-            );
+            let pkce =
+                generate_devsly_pkce_challenge("mirk-cli", "http://127.0.0.1:7420/oauth/callback");
             println!("=== DEVSLY MCP OAUTH 2.1 + PKCE (S256) ===");
             println!("Open URL : {}", pkce.authorization_url);
             println!("State    : {}", pkce.state);
@@ -461,7 +463,9 @@ async fn main() -> Result<()> {
             );
             println!(
                 "Raw Context    : {} tokens -> Packed: {} tokens ({:.1}% saved)",
-                plan.raw_uncompressed_context_tokens, plan.context_tokens, plan.compression_ratio_pct
+                plan.raw_uncompressed_context_tokens,
+                plan.context_tokens,
+                plan.compression_ratio_pct
             );
             println!("Prefix Hash    : {}", plan.prefix_cache_hash);
             for f in &plan.files {

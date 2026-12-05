@@ -388,8 +388,7 @@ impl SkillEngine {
                     .unwrap_or_default()
                     .rate();
                 let token_ratio = skill.schema_tokens as f64 / tau_max;
-                let score =
-                    self.alpha * cos + self.beta * r_hist - self.gamma * token_ratio;
+                let score = self.alpha * cos + self.beta * r_hist - self.gamma * token_ratio;
                 let requires_confirmation = !skill.safety.read_only || skill.safety.destructive;
 
                 ScoredSkill {
@@ -475,12 +474,10 @@ mod tests {
             "Delete webhook endpoint and cleanup captured webhook requests",
             TaskCategory::DevOpsNetwork,
         );
-        assert!(
-            report
-                .recommended
-                .iter()
-                .any(|s| s.mcp_tool_name == "webhook_delete")
-        );
+        assert!(report
+            .recommended
+            .iter()
+            .any(|s| s.mcp_tool_name == "webhook_delete"));
         assert!(report.requires_skill_confirm_state);
     }
 }
