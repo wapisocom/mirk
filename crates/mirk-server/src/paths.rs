@@ -32,6 +32,27 @@ pub fn check_path_lexically(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `canonicalize` on Windows yields `\\?\C:\...` (verbatim) paths, which the hygiene check
+/// deliberately refuses. Convert them back to the plain form so canonical paths can round-trip.
+pub(crate) fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let c = p.canonicalize()?;
+    #[cfg(windows)]
+    {
+        if let Some(s) = c.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{rest}")));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let b = rest.as_bytes();
+                if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                    return Ok(PathBuf::from(rest));
+                }
+            }
+        }
+    }
+    Ok(c)
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -54,7 +75,7 @@ pub fn default_allowed_roots() -> Vec<PathBuf> {
     }
     roots
         .into_iter()
-        .filter_map(|r| r.canonicalize().ok())
+        .filter_map(|r| canonical(&r).ok())
         .filter(|r| r.parent().is_some())
         .collect()
 }
@@ -64,7 +85,7 @@ fn is_sensitive(canon: &Path, home: Option<&Path>) -> bool {
     let Some(home) = home else {
         return false;
     };
-    let Ok(home) = home.canonicalize() else {
+    let Ok(home) = canonical(&home) else {
         return false;
     };
     // the daemon's own per-folder workspaces live under ~/.mirk/workspaces
@@ -97,9 +118,8 @@ pub fn validate_user_dir(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String
     if !p.is_absolute() {
         return Err("Path must be absolute".into());
     }
-    let canon = p
-        .canonicalize()
-        .map_err(|_| "Directory does not exist or is not accessible".to_string())?;
+    let canon =
+        canonical(p).map_err(|_| "Directory does not exist or is not accessible".to_string())?;
     if !canon.is_dir() {
         return Err("Path is not a directory".into());
     }
@@ -130,7 +150,7 @@ mod tests {
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("mirk-paths-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+        canonical(&d).unwrap()
     }
 
     #[test]

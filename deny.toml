@@ -27,6 +27,7 @@ allow = [
     "Unicode-DFS-2016",
     "Zlib",
     "CC0-1.0",
+    "CDLA-Permissive-2.0",
     "MPL-2.0",
     "OpenSSL",
     "GPL-3.0",
@@ -37,6 +38,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace path dependencies carry no version requirement.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
