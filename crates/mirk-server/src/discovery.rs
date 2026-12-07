@@ -14,9 +14,9 @@
 use super::{AppState, Duration, HashMap, HashSet, ProviderModelSpec, ProviderProbeReport};
 use chrono::{DateTime, Utc};
 use mirk_bridge::{
-    build_provider_routing_profiles, credentials_from_env, probe_all_providers_with_discovery,
-    DiscoveredModel, DiscoveryOutcome, DiscoveryService, ModelSource, ProviderCredentials,
-    ProviderId, RunnableVia,
+    build_provider_routing_profiles, credentials_from_env, discoverer_for,
+    probe_all_providers_detailed, DiscoveredModel, DiscoveryOutcome, DiscoveryService, ModelSource,
+    ProviderCredentials, ProviderId, ProviderProbeDetail, RunnableVia,
 };
 use mirk_store::DiscoveredModelInput;
 use std::path::PathBuf;
@@ -27,6 +27,9 @@ use tracing::{info, warn};
 
 /// Minimum spacing of background refresh attempts triggered by passive reads.
 const BG_REFRESH_SPACING: Duration = Duration::from_secs(20);
+/// Minimum spacing of forced refreshes that a person triggers (Verify / sync). System-driven
+/// forced refreshes (right after a sign-in finished) are not subject to it.
+const USER_FORCE_SPACING: Duration = Duration::from_secs(10);
 /// Rows not seen for this long are deleted.
 const PRUNE_AFTER_DAYS: i64 = 30;
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -43,11 +46,23 @@ pub(crate) struct DiscoveryRuntime {
     /// Last applied `(fetched_at, ready)` per provider: skips redundant store writes.
     applied: Mutex<HashMap<ProviderId, (DateTime<Utc>, bool)>>,
     seeded: AtomicBool,
+    /// Spacing for person-triggered forced refreshes (`ZERO` when a custom service is injected:
+    /// that service brings its own limiter).
+    user_force_spacing: Duration,
+    last_user_force: Mutex<Option<Instant>>,
 }
 
 impl DiscoveryRuntime {
     pub(crate) fn new() -> Self {
-        Self::with(DiscoveryService::new(), None, None)
+        // The bridge's own forced-run limiter is off: the server applies the 10 s spacing to
+        // person-triggered calls only, so the refresh after a finished sign-in is never dropped.
+        let mut rt = Self::with(
+            DiscoveryService::new().with_min_force_interval(Duration::ZERO),
+            None,
+            None,
+        );
+        rt.user_force_spacing = USER_FORCE_SPACING;
+        rt
     }
 
     pub(crate) fn with(
@@ -63,6 +78,8 @@ impl DiscoveryRuntime {
             last_bg: Mutex::new(None),
             applied: Mutex::new(HashMap::new()),
             seeded: AtomicBool::new(false),
+            user_force_spacing: Duration::ZERO,
+            last_user_force: Mutex::new(None),
         }
     }
 
@@ -85,6 +102,8 @@ impl DiscoveryRuntime {
 /// Result of a provider refresh.
 pub struct ProviderRefresh {
     pub reports: Vec<ProviderProbeReport>,
+    /// Same providers with the tri-state sign-in facts (`auth_state`, `needs_setup`, ...).
+    pub details: Vec<ProviderProbeDetail>,
     pub active_models: Vec<ProviderModelSpec>,
     pub outcomes: HashMap<ProviderId, DiscoveryOutcome>,
 }
@@ -192,8 +211,10 @@ impl AppState {
                 .discover_all(&creds, &home, false)
                 .await;
             let prefs = state.store.provider_preferences().unwrap_or_default();
-            let mut reports = probe_all_providers_with_discovery(&prefs, &outcomes).await;
-            state.mark_api_keys(&mut reports);
+            let mut details = probe_all_providers_detailed(&prefs, &outcomes).await;
+            state.mark_api_keys(&mut details);
+            let reports: Vec<ProviderProbeReport> =
+                details.iter().map(|d| d.report.clone()).collect();
             state.apply_provider_reports(&reports, &outcomes);
             state.discovery.bg_running.store(false, Ordering::SeqCst);
         });
@@ -205,34 +226,73 @@ impl AppState {
         self.seed_discovery_from_store();
         let outcomes = self.cached_outcomes();
         let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut reports = probe_all_providers_with_discovery(&prefs, &outcomes).await;
-        self.mark_api_keys(&mut reports);
+        let mut details = probe_all_providers_detailed(&prefs, &outcomes).await;
+        self.mark_api_keys(&mut details);
+        let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
         self.spawn_background_discovery();
         ProviderRefresh {
             reports,
+            details,
             active_models,
             outcomes,
         }
     }
 
-    /// Explicit refresh (`POST /providers/probe`, `POST /models/sync`): skips the TTL (the
-    /// bridge itself limits forced runs to one per 10 s and provider).
+    /// Explicit refresh (`POST /providers/probe`, `POST /models/sync`): skips the TTL. Forced
+    /// runs a person triggers are spaced 10 s apart (a faster repeat reads the cache).
     pub(crate) async fn refresh_providers_forced(&self) -> ProviderRefresh {
         self.seed_discovery_from_store();
+        let force = {
+            let mut last = self
+                .discovery
+                .last_user_force
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let allowed = last.is_none_or(|t| t.elapsed() >= self.discovery.user_force_spacing);
+            if allowed {
+                *last = Some(Instant::now());
+            }
+            allowed
+        };
         let creds = self.discovery.creds();
         let home = self.discovery.home();
         let outcomes = self
             .discovery
             .service
-            .discover_all(&creds, &home, true)
+            .discover_all(&creds, &home, force)
             .await;
+        self.finish_refresh(outcomes).await
+    }
+
+    /// System-driven forced discovery of one provider (a sign-in just finished): always runs,
+    /// the 10 s limit for person-triggered refreshes does not apply. The other providers are
+    /// read from the cache.
+    pub(crate) async fn refresh_provider_system_forced(&self, pid: ProviderId) -> ProviderRefresh {
+        self.seed_discovery_from_store();
+        let creds = self.discovery.creds();
+        let home = self.discovery.home();
+        let d = discoverer_for(pid, &creds);
+        self.discovery
+            .service
+            .discover(d.as_ref(), &home, true)
+            .await;
+        let outcomes = self.cached_outcomes();
+        self.finish_refresh(outcomes).await
+    }
+
+    async fn finish_refresh(
+        &self,
+        outcomes: HashMap<ProviderId, DiscoveryOutcome>,
+    ) -> ProviderRefresh {
         let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut reports = probe_all_providers_with_discovery(&prefs, &outcomes).await;
-        self.mark_api_keys(&mut reports);
+        let mut details = probe_all_providers_detailed(&prefs, &outcomes).await;
+        self.mark_api_keys(&mut details);
+        let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
         ProviderRefresh {
             reports,
+            details,
             active_models,
             outcomes,
         }
@@ -240,10 +300,10 @@ impl AppState {
 
     /// The bridge reads the process environment for `has_api_key`; align it with the
     /// credentials discovery really used (matters when they are injected).
-    fn mark_api_keys(&self, reports: &mut [ProviderProbeReport]) {
+    fn mark_api_keys(&self, details: &mut [ProviderProbeDetail]) {
         let creds = self.discovery.creds();
-        for r in reports {
-            r.has_api_key = creds.has_api_key(r.provider_id);
+        for d in details {
+            d.report.has_api_key = creds.has_api_key(d.report.provider_id);
         }
     }
 

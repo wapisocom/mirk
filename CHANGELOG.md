@@ -16,6 +16,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 - Accessibility improvements in the Studio UI: AA text contrast, global focus indicators, modal focus
   management, ARIA roles/labels and live regions, reduced-motion support, keyboard access for interactive rows.
 
+- One-click provider connection: `POST /api/v1/providers/:id/connect` runs install, sign-in and
+  verification as a background job (`GET /api/v1/providers/:id/job` with phases
+  `installing` / `signing_in` / `verifying` / `done` / `failed`, `DELETE` cancels it and ends the
+  sign-in process). Local mode only (hub: 403), one flow per provider (409). Finishing a sign-in
+  forces model discovery for that provider; the 10 s limit now applies only to refreshes a person triggers.
+- Provider listing carries the three-state sign-in (`auth_state`: authenticated / not_authenticated /
+  unknown), `needs_setup`, `model_hint`; install / sign-in answers carry `next_step`. No account
+  identity is ever returned.
+- Studio: Connect shows the real job phases (Installing…, Waiting for sign-in…, Verifying…,
+  Connected · N models) with cancel and retry; identity badges (Not installed / Needs sign-in /
+  Signed in / Status unknown — usable); Gemini models are marked "From Gemini CLI" and an old CLI
+  shows "Update Gemini CLI to list all models".
+
 ### Changed
 - Installers are pinned to a release tag, use `--locked`, verify SHA256 checksums of downloaded binaries,
   no longer install Rust without confirmation, and are in English.
@@ -29,6 +42,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   the daemon's policy, bundling disabled.
 
 ### Security
+- Provider install / sign-in no longer asks for a confirmation dialog or `X-Mirk-Confirm`; instead they are
+  local-mode only, locked per provider and audit-logged (see SECURITY.md). Disconnecting a provider no longer
+  deletes its imported chats.
 - Documented known limitations: unauthenticated hub/tunnel, unsigned approvals, best-effort redaction.
   Fixes for these are tracked in `MIRK_ANALIZ_RAPORU.md`.
 

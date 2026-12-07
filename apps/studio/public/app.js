@@ -704,12 +704,35 @@ function applyProvidersPayload(data) {
   syncStageStationStatuses();
 }
 
-function showSdkBanner(text) {
+function showSdkBanner(text, isError = false) {
   const el = document.getElementById("sdk-action-banner");
   if (!el) return;
   el.style.display = "block";
   el.textContent = text;
+  el.classList.toggle("is-error", !!isError);
 }
+
+/** Per-provider connect-flow status: { phase, text, error, cancel } keyed by provider id. */
+const connectFlows = {};
+
+/** Best human-readable message of a failed API response (the server's `error`/`message`). */
+async function responseErrorText(res, fallback) {
+  try {
+    const j = await res.clone().json();
+    const t = j.error || j.message || j.outcome?.message;
+    if (t) return String(t);
+  } catch (_) {
+    /* not JSON */
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+function setConnectFlow(pid, patch) {
+  connectFlows[pid] = Object.assign(connectFlows[pid] || {}, patch);
+  renderConnectionsModal();
+}
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* Small, unobtrusive status toast for actions outside the Companies panel */
 let toastTimer = null;
@@ -905,6 +928,7 @@ function renderModelPopover() {
 /* Model status helpers (source badges, availability, scores). */
 const MODEL_SOURCE_BADGES = {
   live: ["Live", "is-live", "Fetched live from the provider"],
+  cli_list: ["From CLI", "is-live", "The model list of your signed-in account, read from the provider's CLI"],
   cli_cache: ["CLI cache", "is-cache", "Read from the CLI's own local cache"],
   alias: ["Alias", "is-alias", "CLI alias that resolves to the newest version"],
   fallback: ["Built-in list", "is-static", "Built-in list: not fetched live"],
@@ -931,6 +955,10 @@ function isModelSelectable(m) {
 }
 
 function discoveryNotice(prov) {
+  // An older CLI that cannot list the account's models: the built-in list is shown instead.
+  if (prov.model_hint && prov.discovery?.source !== "cli_list") {
+    return { cls: "is-warn", text: `Update ${prov.company_name} CLI to list all models`, title: prov.model_hint };
+  }
   const d = prov.discovery;
   if (!d) return null;
   switch (d.error_kind) {
@@ -985,7 +1013,9 @@ function renderModelList() {
       prov.has_api_key ? ' <span class="model-tag is-key" title="API key found in the environment">API key</span>' : ""
     } <span class="model-group-count">${models.length}</span></div>`;
     if (notice) {
-      html += `<div class="popover-notice ${notice.cls}" role="status">${escapeHtml(notice.text)}</div>`;
+      html += `<div class="popover-notice ${notice.cls}" role="status"${
+        notice.title ? ` title="${escapeHtml(notice.title)}"` : ""
+      }>${escapeHtml(notice.text)}</div>`;
     }
     const limitLine = providerLimitLine(prov.provider_id);
     if (limitLine) html += `<div class="popover-limit-line">${limitLine}</div>`;
@@ -998,7 +1028,8 @@ function renderModelList() {
       const dim = m.deprecated || m.snapshot || avail !== "ok";
       const disabled = exhausted || avail !== "ok";
 
-      const src = MODEL_SOURCE_BADGES[m.source] || MODEL_SOURCE_BADGES.fallback;
+      const src = (MODEL_SOURCE_BADGES[m.source] || MODEL_SOURCE_BADGES.fallback).slice();
+      if (m.source === "cli_list") src[0] = `From ${prov.company_name} CLI`;
       let badges = `<span class="model-tag ${src[1]}" title="${escapeHtml(src[2])}">${escapeHtml(
         src[0]
       )}</span>`;
@@ -1121,44 +1152,73 @@ function renderConnectionsModal() {
     list.innerHTML = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
+        // Identity badge: from the tri-state `auth_state` (the server never sends who is signed in).
         let badgeHtml = `<span class="sdk-status-badge">Not installed</span>`;
+        if (p.installed) {
+          if (p.auth_state === "unknown") {
+            badgeHtml = `<span class="sdk-status-badge is-warn" title="${escapeHtml(
+              p.auth_detail
+            )}">Status unknown — usable</span>`;
+          } else if (p.authenticated) {
+            badgeHtml = `<span class="sdk-status-badge is-ok">Signed in</span>`;
+          } else if (p.needs_setup) {
+            badgeHtml = `<span class="sdk-status-badge is-warn">Needs one-time setup</span>`;
+          } else {
+            badgeHtml = `<span class="sdk-status-badge is-warn">Needs sign-in</span>`;
+          }
+        }
         if (p.ready) {
-          badgeHtml = `<span class="sdk-status-badge is-ok">● Connected · Ready</span>`;
+          badgeHtml = `<span class="sdk-status-badge is-ok">● Connected · Ready</span> ${badgeHtml}`;
         } else if (p.installed && p.authenticated && !p.enabled) {
-          badgeHtml = `<span class="sdk-status-badge">Disabled</span>`;
-        } else if (p.installed && !p.authenticated) {
-          badgeHtml = `<span class="sdk-status-badge is-warn">● Waiting for sign-in</span>`;
+          badgeHtml = `<span class="sdk-status-badge">Disabled</span> ${badgeHtml}`;
         }
 
+        const flow = connectFlows[p.provider_id];
+        const pidAttr = escapeHtml(p.provider_id);
         let controlsHtml = "";
-        if (!p.installed) {
-          controlsHtml = `
-            <button type="button" class="selector-pill" data-sdk-install="${escapeHtml(p.provider_id)}">
-              ${p.provider_id === "claude_code" ? "Install Claude Code" : "1. Install SDK"}
-            </button>`;
-        } else if (!p.authenticated) {
+        if (flow && flow.active) {
           controlsHtml = `
             <div style="display:flex;align-items:center;gap:6px;">
-              <button type="button" class="selector-pill" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;" data-sdk-login="${escapeHtml(
-                p.provider_id
-              )}">
-                Sign in with SDK (OAuth)
+              <button type="button" class="selector-pill is-busy" disabled>${escapeHtml(flow.phase)}</button>
+              <button type="button" class="selector-pill" data-sdk-cancel="${pidAttr}">Cancel</button>
+            </div>`;
+        } else if (!p.installed || !p.authenticated || p.needs_setup) {
+          const label = flow && flow.error ? "Try again" : "Connect";
+          controlsHtml = `
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button type="button" class="selector-pill" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;" data-sdk-connect="${pidAttr}">
+                ${label}
               </button>
-              <button type="button" class="selector-pill" data-sdk-verify="1">Verify</button>
+              ${p.installed ? '<button type="button" class="selector-pill" data-sdk-verify="1">Verify</button>' : ""}
             </div>`;
         } else {
           controlsHtml = `
             <div style="display:flex;align-items:center;gap:8px;">
-              <button type="button" class="mini-sync-pill" data-sdk-login="${escapeHtml(
-                p.provider_id
-              )}" title="Refresh or switch account">Reconnect</button>
+              <button type="button" class="mini-sync-pill" data-sdk-connect="${pidAttr}" data-sdk-relogin="1" title="Refresh or switch account">Reconnect</button>
               <button type="button" class="apple-switch ${
                 p.enabled ? "is-on" : ""
-              }" data-toggle-provider="${escapeHtml(p.provider_id)}" aria-label="${escapeHtml(
+              }" data-toggle-provider="${pidAttr}" aria-label="${escapeHtml(
             p.company_name
           )} — toggle connection"></button>
             </div>`;
         }
+        const flowLine = flow && flow.text
+          ? `<div class="sdk-flow-line ${flow.error ? "is-error" : ""}" role="status" style="font-size:11.5px;margin-top:6px;color:${
+              flow.error ? "var(--danger, #e5484d)" : "var(--text-muted)"
+            };">${escapeHtml(flow.text)}${
+              flow.manual ? ` <code class="sdk-flow-cmd">${escapeHtml(flow.manual)}</code>` : ""
+            }${
+              flow.loginUrl
+                ? ` <a href="${escapeHtml(flow.loginUrl)}" target="_blank" rel="noopener noreferrer">Open sign-in page</a>`
+                : ""
+            }</div>`
+          : "";
+        const historyHtml =
+          p.ready && !(flow && flow.active)
+            ? `<button type="button" class="mini-sync-pill" data-sdk-history="${pidAttr}" title="Delete the chats Mirk imported from ${escapeHtml(
+                p.company_name
+              )} (original files are not touched)">Remove imported chats…</button>`
+            : "";
 
         const modelsPreview =
           p.models && p.models.length > 0
@@ -1191,7 +1251,16 @@ function renderConnectionsModal() {
               </div>
               ${controlsHtml}
             </div>
+            ${flowLine}
+            ${
+              p.model_hint && p.installed
+                ? `<div class="sdk-flow-line is-warn" role="status" title="${escapeHtml(p.model_hint)}">Update ${escapeHtml(
+                    p.company_name
+                  )} CLI to list all models</div>`
+                : ""
+            }
             ${modelsPreview}
+            ${historyHtml ? `<div style="margin-top:6px;">${historyHtml}</div>` : ""}
             ${
               p.provider_id === "claude_code"
                 ? `<div class="claude-import-zone" data-claude-import-zone>
@@ -1235,15 +1304,6 @@ function renderConnectionsModal() {
         const cur = state.providers.find((x) => x.provider_id === pid);
         if (!cur) return;
         const turningOff = cur.enabled;
-        if (
-          turningOff &&
-          pid !== "ollama_local" &&
-          !window.confirm(
-            `${cur.company_name} will be disconnected and its chat history will be removed from Mirk.\n(Original files are not touched; reconnecting imports them again.)\n\nContinue?`
-          )
-        ) {
-          return;
-        }
         sw.classList.toggle("is-on", !turningOff);
         const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/toggle`, {
           method: "PUT",
@@ -1267,12 +1327,7 @@ function renderConnectionsModal() {
             renderFolderTree();
           }
           if (turningOff) {
-            const n = data.removed_threads || 0;
-            showSdkBanner(
-              n > 0
-                ? `${cur.company_name} disconnected · ${n} chat histories removed.`
-                : `${cur.company_name} disconnected.`
-            );
+            showSdkBanner(`${cur.company_name} disconnected. Your chats are kept; reconnect any time.`);
           } else {
             const n = data.imported_sessions || 0;
             showSdkBanner(
@@ -1285,78 +1340,46 @@ function renderConnectionsModal() {
           await updateLivePreview();
         } else {
           sw.classList.toggle("is-on", turningOff);
+          showSdkBanner(await responseErrorText(res, "Could not change the connection"), true);
         }
       });
     });
 
-    list.querySelectorAll("[data-sdk-install]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const pid = btn.getAttribute("data-sdk-install");
-        const label = btn.textContent;
-        btn.disabled = true;
-        btn.classList.add("is-busy");
-        btn.textContent = "Installing…";
-        showSdkBanner("Installing with the official installer… this can take a minute.");
-        try {
-          const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/install`, {
-            method: "POST",
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (data.outcome?.message) showSdkBanner(data.outcome.message);
-            applyProvidersPayload(data);
-          } else {
-            showSdkBanner("Installation failed. Please try again.");
-          }
-        } catch (_) {
-          showSdkBanner("Could not reach the Mirk service.");
-        } finally {
-          btn.disabled = false;
-          btn.classList.remove("is-busy");
-          btn.textContent = label;
-        }
+    list.querySelectorAll("[data-sdk-connect]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        connectProvider(btn.getAttribute("data-sdk-connect"), {
+          relogin: btn.hasAttribute("data-sdk-relogin"),
+        })
+      );
+    });
+
+    list.querySelectorAll("[data-sdk-cancel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-sdk-cancel");
+        connectFlows[pid]?.cancel?.();
       });
     });
 
-    list.querySelectorAll("[data-sdk-login]").forEach((btn) => {
+    list.querySelectorAll("[data-sdk-history]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const pid = btn.getAttribute("data-sdk-login");
+        const pid = btn.getAttribute("data-sdk-history");
         const prov = state.providers.find((x) => x.provider_id === pid);
-        const label = btn.textContent;
-        btn.disabled = true;
-        btn.classList.add("is-busy");
-        btn.textContent = "Connecting…";
-        showSdkBanner(`Refreshing ${prov?.company_name || "company"} connection…`);
-        try {
-          const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/login`, {
-            method: "POST",
-          });
-          if (res.ok) {
-            const data = await res.json();
-            applyProvidersPayload(data);
-            await loadFoldersAndThreads(false);
-            let msg = data.outcome?.message || "Connection refreshed.";
-            if (data.imported_sessions > 0) {
-              msg += ` · ${data.imported_sessions} chat histories imported.`;
-            }
-            showSdkBanner(msg);
-            // Login flows finish in another window: re-verify quietly a bit later
-            setTimeout(async () => {
-              const r = await fetch("/api/v1/providers/probe", { method: "POST" });
-              if (r.ok) {
-                applyProvidersPayload(await r.json());
-                await loadFoldersAndThreads(false);
-              }
-            }, 4000);
-          } else {
-            showSdkBanner("Could not refresh the connection. Please try again.");
-          }
-        } catch (_) {
-          showSdkBanner("Could not reach the Mirk service.");
-        } finally {
-          btn.disabled = false;
-          btn.classList.remove("is-busy");
-          btn.textContent = label;
+        if (
+          !window.confirm(
+            `Delete the chats Mirk imported from ${prov?.company_name || pid}?\n(Original files are not touched; reconnecting imports them again.)`
+          )
+        ) {
+          return;
+        }
+        const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/history`, {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          showSdkBanner(`${data.removed_threads || 0} imported chats removed.`);
+          await loadFoldersAndThreads(false);
+        } else {
+          showSdkBanner(await responseErrorText(res, "Could not remove the chats"), true);
         }
       });
     });
@@ -1391,29 +1414,266 @@ function renderConnectionsModal() {
   }
 }
 
+/**
+ * One-click "Connect": the server runs install (if missing) -> sign in (if needed) -> verify as
+ * one background job (`POST /connect`); this follows it with `GET /job` and shows each phase on
+ * the card. No confirmation dialog; every message is the server's own. Cancel = `DELETE /job`.
+ * "Reconnect" (already signed in, switch account) uses the plain sign-in call instead.
+ */
+const JOB_PHASE_LABEL = {
+  installing: "Installing…",
+  signing_in: "Waiting for sign-in…",
+  verifying: "Verifying…",
+};
+
+async function connectProvider(pid, opts = {}) {
+  if (connectFlows[pid]?.active) return;
+  if (opts.relogin) return reconnectProvider(pid);
+  const name = () => state.providers.find((x) => x.provider_id === pid)?.company_name || pid;
+  const base = `/api/v1/providers/${encodeURIComponent(pid)}`;
+  const flow = { stopped: false };
+  const fail = (text, extra = {}) => {
+    setConnectFlow(pid, Object.assign({ active: false, error: true, text, cancel: null, manual: null, loginUrl: null }, extra));
+    showSdkBanner(text, true);
+  };
+  connectFlows[pid] = { active: true, error: false, phase: "Starting…", text: "", cancel: null };
+  connectFlows[pid].cancel = async () => {
+    setConnectFlow(pid, { phase: "Cancelling…", text: `Cancelling ${name()}…` });
+    try {
+      await fetch(`${base}/job`, { method: "DELETE" });
+    } catch (_) {
+      /* the poll below keeps going and reports what the server says */
+    }
+  };
+
+  try {
+    const start = await fetch(`${base}/connect`, { method: "POST" });
+    // 409: a flow for this provider already runs (another tab / earlier click): just follow it.
+    if (!start.ok && start.status !== 409) {
+      return fail(await responseErrorText(start, "Could not start connecting"));
+    }
+    setConnectFlow(pid, { active: true, error: false, phase: "Starting…", text: `Connecting ${name()}…` });
+
+    let job = null;
+    let lastKey = "";
+    let misses = 0;
+    for (;;) {
+      await sleepMs(700);
+      let r;
+      try {
+        r = await fetch(`${base}/job`);
+      } catch (_) {
+        r = null;
+      }
+      if (!r || !r.ok) {
+        // a few hiccups are fine; a vanished job or a dead service is not
+        if (++misses >= 5 || (r && r.status === 404)) {
+          return fail(r ? await responseErrorText(r, "Lost track of the connection") : "Could not reach the Mirk service.");
+        }
+        continue;
+      }
+      misses = 0;
+      job = (await r.json()).job;
+      if (!job) return fail("Lost track of the connection.");
+      if (!job.active) break;
+      const key = `${job.phase}|${job.message}`;
+      setConnectFlow(pid, {
+        active: true,
+        error: false,
+        phase: JOB_PHASE_LABEL[job.phase] || "Working…",
+        text: job.message || "",
+        manual: job.manual_command || null,
+        loginUrl: /^https:\/\//.test(job.login_url || "") ? job.login_url : null,
+      });
+      if (key !== lastKey) {
+        lastKey = key;
+        showSdkBanner(job.message || `Connecting ${name()}…`);
+      }
+    }
+
+    // finished: pull the new provider / model state
+    try {
+      const g = await fetch("/api/v1/providers");
+      if (g.ok) applyProvidersPayload(await g.json());
+      await loadFoldersAndThreads(false);
+      await updateLivePreview();
+    } catch (_) {
+      /* the job result below is still shown */
+    }
+    if (job.phase === "done") {
+      const n = Number(job.models) || 0;
+      const msg = `Connected · ${n} model${n === 1 ? "" : "s"}`;
+      setConnectFlow(pid, { active: false, error: false, phase: "Connected", text: `${name()} — ${msg}`, cancel: null, manual: null, loginUrl: null });
+      showSdkBanner(`${name()}: ${msg}.`);
+    } else if (job.cancelled) {
+      setConnectFlow(pid, { active: false, error: false, phase: "Cancelled", text: "Cancelled.", cancel: null, manual: null, loginUrl: null });
+      showSdkBanner(`${name()}: cancelled.`);
+    } else {
+      fail(job.message || `Connecting ${name()} failed.`);
+    }
+  } catch (e) {
+    fail(`Connecting ${name()} failed: ${e?.message || e}`);
+  }
+}
+
+/** "Reconnect": restarts the provider's sign-in (switch / refresh account), then verifies. */
+async function reconnectProvider(pid) {
+  return legacyConnectProvider(pid, { relogin: true });
+}
+
+async function legacyConnectProvider(pid, opts = {}) {
+  if (connectFlows[pid]?.active) return;
+  const name = () => state.providers.find((x) => x.provider_id === pid)?.company_name || pid;
+  const prov = () => state.providers.find((x) => x.provider_id === pid);
+  const ctrl = { aborted: false, controller: null };
+  const fail = (text) => {
+    setConnectFlow(pid, { active: false, error: true, text, cancel: null });
+    showSdkBanner(text, true);
+  };
+  const step = (phase, text) => {
+    setConnectFlow(pid, { active: true, error: false, phase, text });
+    showSdkBanner(text);
+  };
+  connectFlows[pid] = { active: true, error: false, phase: "Starting…", text: "", cancel: null };
+  connectFlows[pid].cancel = () => {
+    ctrl.aborted = true;
+    ctrl.controller?.abort();
+  };
+
+  // POST that can be cancelled; returns { res } or { aborted } or { networkError }.
+  const call = async (path, method = "POST") => {
+    ctrl.controller = new AbortController();
+    try {
+      return { res: await fetch(path, { method, signal: ctrl.controller.signal }) };
+    } catch (e) {
+      if (ctrl.aborted) return { aborted: true };
+      return { networkError: true };
+    }
+  };
+  const cancelled = () => {
+    setConnectFlow(pid, { active: false, error: false, text: "Cancelled.", cancel: null });
+    showSdkBanner(`${name()}: cancelled.`);
+  };
+  const base = `/api/v1/providers/${encodeURIComponent(pid)}`;
+
+  try {
+    // 1. install
+    if (!opts.relogin && !prov()?.installed) {
+      step("Installing…", `Installing ${name()} with its official installer… this can take a few minutes.`);
+      const r = await call(`${base}/install`);
+      if (r.aborted) return cancelled();
+      if (r.networkError) return fail("Could not reach the Mirk service.");
+      if (!r.res.ok) return fail(await responseErrorText(r.res, "Installation failed"));
+      const data = await r.res.json();
+      applyProvidersPayload(data);
+      if (!data.outcome?.ok) return fail(data.outcome?.message || "Installation failed.");
+      if (!prov()?.installed) {
+        return fail(
+          data.outcome?.message ||
+            `Installed, but Mirk can't find ${name()} yet. Restart Mirk so it picks up the new PATH, then press Connect again.`
+        );
+      }
+    }
+
+    // 2. sign in
+    if (opts.relogin || !prov()?.authenticated) {
+      step("Waiting for sign-in…", `Finish signing in to ${name()} in the window that opens. This card updates automatically.`);
+      const r = await call(`${base}/login`);
+      if (r.aborted) return cancelled();
+      if (r.networkError) return fail("Could not reach the Mirk service.");
+      if (!r.res.ok) return fail(await responseErrorText(r.res, "Sign-in could not start"));
+      const data = await r.res.json();
+      applyProvidersPayload(data);
+      if (!data.outcome?.ok) return fail(data.outcome?.message || "Sign-in could not start.");
+      if (data.outcome?.message) step("Waiting for sign-in…", data.outcome.message);
+
+      // wait (up to 5 minutes) until the provider reports authenticated
+      const deadline = Date.now() + 5 * 60 * 1000;
+      let signedIn = false;
+      while (Date.now() < deadline && !ctrl.aborted) {
+        const g = await call("/api/v1/providers", "GET");
+        if (g.aborted) return cancelled();
+        if (g.res?.ok) {
+          applyProvidersPayload(await g.res.json());
+          if (prov()?.authenticated) {
+            signedIn = true;
+            break;
+          }
+        }
+        await sleepMs(3000);
+      }
+      if (ctrl.aborted) return cancelled();
+      if (!signedIn) {
+        return fail(
+          "Still waiting for sign-in. Press Verify after you finish, or Connect to start over."
+        );
+      }
+    }
+
+    // 3. verify (forced model discovery + history import)
+    step("Verifying…", `Verifying ${name()} and loading its models…`);
+    const v = await call("/api/v1/providers/probe");
+    if (v.aborted) return cancelled();
+    if (v.networkError) return fail("Could not reach the Mirk service.");
+    if (!v.res.ok) return fail(await responseErrorText(v.res, "Verification failed"));
+    const vdata = await v.res.json();
+    applyProvidersPayload(vdata);
+    await loadFoldersAndThreads(false);
+    await updateLivePreview();
+    const p = prov();
+    if (p?.ready) {
+      const n = (p.models || []).length;
+      const msg = `Connected · ${name()}${n ? ` · ${n} model${n === 1 ? "" : "s"}` : ""}.`;
+      setConnectFlow(pid, { active: false, error: false, phase: "Connected", text: msg, cancel: null });
+      showSdkBanner(msg);
+    } else {
+      fail(`${name()} is not ready yet${p?.auth_detail ? `: ${p.auth_detail}` : ""}. Press Verify after signing in.`);
+    }
+  } catch (e) {
+    fail(`Connecting ${name()} failed: ${e?.message || e}`);
+  }
+}
+
 async function probeAllSdksAndHistory() {
   const probeBtn = document.getElementById("probe-sdks-btn");
   if (probeBtn) probeBtn.textContent = "Verifying...";
-  const res = await fetch("/api/v1/providers/probe", { method: "POST" });
-  if (res.ok) {
+  showSdkBanner("Verifying providers…");
+  try {
+    const res = await fetch("/api/v1/providers/probe", { method: "POST" });
+    if (!res.ok) {
+      showSdkBanner(await responseErrorText(res, "Verification failed"), true);
+      return;
+    }
     const data = await res.json();
     applyProvidersPayload(data);
     await loadFoldersAndThreads(false);
     await loadWorkflowDrawer();
     await updateLivePreview();
+    const total = state.providers.length;
+    const ready = state.providers.filter((p) => p.ready);
+    const notes = state.providers
+      .filter((p) => !p.ready)
+      .map(
+        (p) =>
+          `${p.company_name}: ${
+            !p.installed ? "not installed" : p.needs_setup ? "needs one-time setup" : "needs sign-in"
+          }`
+      );
     const rejected = (data.discovery || []).filter((d) => d.error_kind === "unauthorized");
+    let msg = `${ready.length} of ${total} providers connected.${notes.length ? ` ${notes.join(". ")}.` : ""}`;
     if (rejected.length > 0) {
       const names = rejected
         .map((d) => state.providers.find((p) => p.provider_id === d.id)?.company_name || d.id)
         .join(", ");
-      showSdkBanner(`API key rejected by ${names} (401/403): showing the previous model list.`);
-    } else if (data.imported_sessions > 0) {
-      showSdkBanner(`SDK status updated · ${data.imported_sessions} new local chat histories imported.`);
-    } else {
-      showSdkBanner("All company SDKs and local sessions verified.");
+      msg += ` API key rejected by ${names} (401/403): showing the previous model list.`;
     }
+    if (data.imported_sessions > 0) msg += ` ${data.imported_sessions} new local chats imported.`;
+    showSdkBanner(msg, ready.length === 0 || rejected.length > 0);
+  } catch (_) {
+    showSdkBanner("Could not reach the Mirk service.", true);
+  } finally {
+    if (probeBtn) probeBtn.textContent = "↻ Verify SDKs & History";
   }
-  if (probeBtn) probeBtn.textContent = "↻ Verify SDKs & History";
 }
 
 /* ---------- Real Project Folders & Real Chat Histories ---------- */

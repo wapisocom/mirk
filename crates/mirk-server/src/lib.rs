@@ -2,6 +2,7 @@ pub mod auth;
 mod discovery;
 pub mod measure;
 pub mod paths;
+mod provider_jobs;
 
 use anyhow::Result;
 use axum::{
@@ -22,11 +23,10 @@ use mirk_adapters::{
 };
 use mirk_bridge::{
     compile_handoff_capsule, discover_default_local_agent_sessions_with_report,
-    execute_provider_chat_turn, install_provider_sdk, launch_provider_sdk_login,
-    normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
-    parse_raw_transcript_payload_all, probe_all_providers,
+    execute_provider_chat_turn, normalize_timestamp, open_claude_session_in_desktop,
+    parse_claude_export_bytes, parse_raw_transcript_payload_all, probe_all_providers,
     scan_external_transcript_directory_with_report, ExternalAgentSource, ImportedAgentSession,
-    ProviderId, ProviderModelSpec, ProviderProbeReport, ScanReport,
+    ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport, ScanReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
@@ -189,6 +189,40 @@ pub struct AppState {
     exhausted_models: Arc<Mutex<HashMap<String, (i64, String)>>>,
     /// Live model discovery (cache, background refresh, store/router sync).
     discovery: Arc<discovery::DiscoveryRuntime>,
+    /// Providers with an installer / sign-in flow running right now (one at a time each).
+    provider_ops: Arc<Mutex<HashSet<&'static str>>>,
+    /// Replaces the real installer / sign-in launcher (tests only).
+    provider_runner: Option<ProviderActionRunner>,
+    /// Latest "Connect" job per provider (see `provider_jobs`).
+    provider_jobs: Arc<Mutex<provider_jobs::JobMap>>,
+    /// How the Connect flow waits for a sign-in (tests shorten it).
+    login_poll: mirk_bridge::LoginPollOptions,
+}
+
+/// Boxed launcher for `install` / `login` (see [`AppState::with_provider_action_runner`]).
+pub type ProviderActionRunner = Arc<
+    dyn Fn(
+            ProviderId,
+            &'static str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<mirk_bridge::SdkActionOutcome>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Releases the per-provider setup lock when the request ends (also when the client
+/// disconnects and the handler future is dropped).
+struct ProviderOpGuard {
+    ops: Arc<Mutex<HashSet<&'static str>>>,
+    id: &'static str,
+}
+
+impl Drop for ProviderOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut ops) = self.ops.lock() {
+            ops.remove(self.id);
+        }
+    }
 }
 
 impl AppState {
@@ -234,7 +268,35 @@ impl AppState {
             usage_cache: Arc::new(Mutex::new(None)),
             exhausted_models: Arc::new(Mutex::new(HashMap::new())),
             discovery: Arc::new(discovery::DiscoveryRuntime::new()),
+            provider_ops: Arc::new(Mutex::new(HashSet::new())),
+            provider_runner: None,
+            provider_jobs: Arc::new(Mutex::new(HashMap::new())),
+            login_poll: mirk_bridge::LoginPollOptions::default(),
         }
+    }
+
+    /// Changes how long / how often the Connect flow checks for a finished sign-in (tests).
+    #[must_use]
+    pub fn with_login_poll(mut self, opts: mirk_bridge::LoginPollOptions) -> Self {
+        self.login_poll = opts;
+        self
+    }
+
+    /// Replaces the installer / sign-in launcher (tests: never run a real package manager).
+    #[must_use]
+    pub fn with_provider_action_runner(mut self, runner: ProviderActionRunner) -> Self {
+        self.provider_runner = Some(runner);
+        self
+    }
+
+    /// Takes the per-provider setup lock; `None` when a flow for it is already running.
+    fn try_lock_provider_op(&self, pid: ProviderId) -> Option<ProviderOpGuard> {
+        let id = pid.as_str();
+        let mut ops = self.provider_ops.lock().ok()?;
+        ops.insert(id).then(|| ProviderOpGuard {
+            ops: Arc::clone(&self.provider_ops),
+            id,
+        })
     }
 
     /// The bearer token clients must present. Treat it like a password.
@@ -1053,6 +1115,15 @@ async fn refresh_live_providers_and_router(
     (r.reports, r.active_models)
 }
 
+/// Like [`refresh_live_providers_and_router`], with the tri-state sign-in facts for the
+/// provider listing endpoints (flat superset of the report: no account identity).
+async fn refresh_live_provider_details(
+    state: &AppState,
+) -> (Vec<ProviderProbeDetail>, Vec<ProviderModelSpec>) {
+    let r = state.refresh_providers_cached().await;
+    (r.details, r.active_models)
+}
+
 const STUDIO_INDEX_HTML: &str = include_str!("../../../apps/studio/public/index.html");
 const STUDIO_STYLES_CSS: &str = include_str!("../../../apps/studio/public/styles.css");
 const STUDIO_APP_JS: &str = include_str!("../../../apps/studio/public/app.js");
@@ -1085,6 +1156,19 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/providers/:provider_id/login",
             post(login_provider_handler),
+        )
+        .route(
+            "/api/v1/providers/:provider_id/connect",
+            post(provider_jobs::connect_provider_handler),
+        )
+        .route(
+            "/api/v1/providers/:provider_id/job",
+            get(provider_jobs::get_provider_job_handler)
+                .delete(provider_jobs::cancel_provider_job_handler),
+        )
+        .route(
+            "/api/v1/providers/:provider_id/history",
+            axum::routing::delete(delete_provider_history_handler),
         )
         .route(
             "/api/v1/folders",
@@ -1506,8 +1590,8 @@ async fn studio_css_handler() -> impl IntoResponse {
 /// Client-side glue injected in front of the studio script. It is the "same origin" token
 /// flow: the page that the daemon itself serves receives the daemon token (local mode only;
 /// a hub never embeds it and asks the operator for it instead) and attaches it to same-origin
-/// `fetch`/`WebSocket` traffic. It also asks the person for consent before provider
-/// installers run, and supplies the single-use approval nonce for approve clicks.
+/// `fetch`/`WebSocket` traffic. It also supplies the single-use approval nonce for approve clicks.
+/// (Provider install / sign-in never asks for confirmation: it is a feature of the local app.)
 const STUDIO_AUTH_SHIM: &str = r##"(function () {
   "use strict";
   var EMBEDDED_TOKEN = __MIRK_TOKEN__;
@@ -1543,17 +1627,7 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
     var method = String(opts.method || "GET").toUpperCase();
     var t = token();
     if (t) headers.set("Authorization", "Bearer " + t);
-    var m = url.pathname.match(/^\/api\/v1\/providers\/([^/]+)\/(install|login)$/);
-    if (method === "POST" && m) {
-      var what = m[2] === "install"
-        ? "download and run the official installer for"
-        : "open the official sign-in flow of";
-      if (!window.confirm("Mirk is about to " + what + " \u201c" + decodeURIComponent(m[1]) + "\u201d on this computer. Continue?")) {
-        return new Response(JSON.stringify({ error: "Cancelled by the user" }),
-          { status: 499, headers: { "Content-Type": "application/json" } });
-      }
-      headers.set("X-Mirk-Confirm", "yes");
-    }
+    var m;
     m = url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/events$/);
     if (method === "POST" && m && typeof opts.body === "string") {
       try {
@@ -1669,7 +1743,7 @@ async fn health_handler(State(state): State<AppState>, headers: HeaderMap) -> Js
 }
 
 async fn get_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    let (providers, active_models) = refresh_live_provider_details(&state).await;
     let benchlm_catalog = state
         .benchlm_reference
         .lock()
@@ -1692,7 +1766,7 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
     // Explicit user action: force live discovery (the bridge rate-limits it to 1 per 10 s).
     let refreshed = state.refresh_providers_forced().await;
     let discovery = discovery_summary(&refreshed.reports);
-    let (providers, active_models) = (refreshed.reports, refreshed.active_models);
+    let (providers, active_models) = (refreshed.details, refreshed.active_models);
     let benchlm_catalog = state
         .benchlm_reference
         .lock()
@@ -1756,45 +1830,99 @@ async fn toggle_provider_handler(
     if let Err(err) = state.store.set_provider_enabled(pid.as_str(), body.enabled) {
         return internal_error("Updating the provider setting", &err);
     }
-    let mut removed_threads = 0usize;
-    let mut imported_sessions = 0usize;
-    if body.enabled {
-        imported_sessions = import_allowed_local_sessions(&state.store, Some(pid));
+    // Disconnecting never touches chat history: only the enabled flag changes (the models
+    // become unavailable on the next refresh). Deleting history is a separate, explicit call.
+    let imported_sessions = if body.enabled {
+        import_allowed_local_sessions(&state.store, Some(pid))
     } else {
-        removed_threads = state
-            .store
-            .delete_threads_by_sources(pid.history_sources())
-            .unwrap_or(0);
-    }
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+        0
+    };
+    let (providers, active_models) = refresh_live_provider_details(&state).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "providers": providers,
             "active_models": active_models,
-            "removed_threads": removed_threads,
             "imported_sessions": imported_sessions,
         })),
     )
         .into_response()
 }
 
-/// Installers and sign-in flows start external processes: they only run when the request
-/// carries `X-Mirk-Confirm: yes` (the studio sets it after the person confirmed a dialog;
-/// scripts must opt in explicitly).
-fn consent_given(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-mirk-confirm")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().eq_ignore_ascii_case("yes"))
-        .unwrap_or(false)
+/// Explicit, separate "also delete the imported chat history" action. The studio asks the
+/// person to confirm before calling it; disconnecting a provider never does this.
+async fn delete_provider_history_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(pid) = ProviderId::from_slug(&provider_id) else {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown provider id");
+    };
+    match state.store.delete_threads_by_sources(pid.history_sources()) {
+        Ok(n) => {
+            info!(
+                target: "mirk::audit",
+                "provider history deleted: provider={} threads={n}",
+                pid.as_str()
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "removed_threads": n })),
+            )
+                .into_response()
+        }
+        Err(err) => internal_error("Deleting the imported history", &err),
+    }
 }
 
-fn consent_required() -> axum::response::Response {
-    json_error(
-        StatusCode::PRECONDITION_REQUIRED,
-        "This action starts an installer or sign-in flow and needs explicit confirmation (header `X-Mirk-Confirm: yes`)",
-    )
+/// Shared gate of the install / sign-in endpoints. The one-click "Connect" flow is a feature
+/// of the local app, so there is no confirmation dialog; instead these endpoints only run in
+/// local mode, take a per-provider lock (a second request gets 409) and are audit-logged.
+/// The package list is fixed in the bridge (a `ProviderId` maps to an official package), so
+/// nothing a client sends ever reaches a command line.
+async fn run_provider_setup(
+    state: &AppState,
+    headers: &HeaderMap,
+    provider_id: &str,
+    action: &'static str,
+) -> Result<mirk_bridge::SdkActionDetail, axum::response::Response> {
+    if state.mode != DaemonMode::Local {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Installing provider tools and signing in is only available in the local Mirk app.",
+        ));
+    }
+    let Some(pid) = ProviderId::from_slug(provider_id) else {
+        return Err(json_error(StatusCode::BAD_REQUEST, "Unknown provider id"));
+    };
+    let Some(_guard) = state.try_lock_provider_op(pid) else {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "Already working on {}: wait for it to finish.",
+                pid.as_str()
+            ),
+        ));
+    };
+    let origin = origin_from_headers(headers);
+    info!(
+        target: "mirk::audit",
+        "provider {action} started: provider={} origin={origin:?} at={}",
+        pid.as_str(),
+        Utc::now().to_rfc3339()
+    );
+    let outcome = if action == "install" {
+        state.run_install(pid).await
+    } else {
+        state.run_login(pid).await
+    };
+    info!(
+        target: "mirk::audit",
+        "provider {action} finished: provider={} ok={}",
+        pid.as_str(),
+        outcome.outcome.ok
+    );
+    Ok(outcome)
 }
 
 async fn install_provider_handler(
@@ -1802,30 +1930,19 @@ async fn install_provider_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !consent_given(&headers) {
-        return consent_required();
-    }
-    let Some(pid) = ProviderId::from_slug(&provider_id) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Unknown provider id" })),
-        )
-            .into_response();
-    };
-    let outcome = match install_provider_sdk(pid).await {
+    let detail = match run_provider_setup(&state, &headers, &provider_id, "install").await {
         Ok(o) => o,
-        Err(err) => mirk_bridge::SdkActionOutcome {
-            provider_id: pid,
-            action: "install".to_string(),
-            ok: false,
-            message: err.to_string(),
-        },
+        Err(resp) => return resp,
     };
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    let (providers, active_models) = refresh_live_provider_details(&state).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "outcome": outcome,
+            "outcome": detail.outcome,
+            "next_step": detail.next_step,
+            "awaiting_user": detail.awaiting_user,
+            "manual_command": detail.manual_command,
+            "login_url": detail.login_url,
             "providers": providers,
             "active_models": active_models,
         })),
@@ -1838,36 +1955,29 @@ async fn login_provider_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !consent_given(&headers) {
-        return consent_required();
-    }
-    let Some(pid) = ProviderId::from_slug(&provider_id) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Unknown provider id" })),
-        )
-            .into_response();
-    };
-    let outcome = match launch_provider_sdk_login(pid).await {
+    let detail = match run_provider_setup(&state, &headers, &provider_id, "login").await {
         Ok(o) => o,
-        Err(err) => mirk_bridge::SdkActionOutcome {
-            provider_id: pid,
-            action: "login".to_string(),
-            ok: false,
-            message: err.to_string(),
-        },
+        Err(resp) => return resp,
     };
-    // "Reconnect" re-enables the company and re-imports its local chat histories
+    let outcome = &detail.outcome;
+    // A started sign-in is not a finished one: only record the choice to use the provider
+    // here; `ready` still requires the provider to actually report as authenticated.
     let mut imported_sessions = 0usize;
     if outcome.ok {
-        let _ = state.store.set_provider_enabled(pid.as_str(), true);
-        imported_sessions = import_allowed_local_sessions(&state.store, Some(pid));
+        if let Some(pid) = ProviderId::from_slug(&provider_id) {
+            let _ = state.store.set_provider_enabled(pid.as_str(), true);
+            imported_sessions = import_allowed_local_sessions(&state.store, Some(pid));
+        }
     }
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    let (providers, active_models) = refresh_live_provider_details(&state).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "outcome": outcome,
+            "next_step": detail.next_step,
+            "awaiting_user": detail.awaiting_user,
+            "manual_command": detail.manual_command,
+            "login_url": detail.login_url,
             "providers": providers,
             "active_models": active_models,
             "imported_sessions": imported_sessions,
@@ -4555,16 +4665,6 @@ mod hardening_tests {
         let a = st.issue_approval_nonce("s-n").unwrap();
         assert_eq!(a, st.issue_approval_nonce("s-n").unwrap());
         assert!(auth::is_valid_token_format(&a));
-    }
-
-    #[test]
-    fn consent_header_parsing() {
-        let mut h = HeaderMap::new();
-        assert!(!consent_given(&h));
-        h.insert("x-mirk-confirm", "no".parse().unwrap());
-        assert!(!consent_given(&h));
-        h.insert("x-mirk-confirm", "Yes".parse().unwrap());
-        assert!(consent_given(&h));
     }
 
     #[test]

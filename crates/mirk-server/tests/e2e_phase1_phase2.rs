@@ -371,6 +371,23 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
 
     std::env::set_var("MIRK_GEMINI_BIN", &mock_gemini);
 
+    // A real sign-in, found by the real detection code: a Gemini CLI home with OAuth
+    // credentials and a selected sign-in method (nothing is forced to "authenticated").
+    let gemini_home = temp_dir.join("gemini-cli-home");
+    let gemini_dir = gemini_home.join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+    std::fs::write(
+        gemini_dir.join("oauth_creds.json"),
+        r#"{"access_token":"test-access","refresh_token":"test-refresh"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        gemini_dir.join("settings.json"),
+        r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
+    )
+    .unwrap();
+    std::env::set_var("GEMINI_CLI_HOME", &gemini_home);
+
     let store = MirkStore::open_in_memory().unwrap();
     let app_state = AppState::new(DaemonMode::Local, store.clone()).with_allowed_root(&temp_dir);
     let token = app_state.auth_token().to_string();
@@ -424,6 +441,11 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .find(|p| p["provider_id"] == "google_gemini")
         .unwrap();
     assert_eq!(gemini_prov["ready"], true);
+    assert_eq!(gemini_prov["authenticated"], true);
+    assert_eq!(gemini_prov["auth_state"], "authenticated");
+    // no account identity or token ever leaves the daemon
+    assert!(!gemini_prov["auth_detail"].as_str().unwrap().contains('@'));
+    assert!(!gemini_prov.to_string().contains("test-refresh"));
     assert!(!prov_json["active_models"].as_array().unwrap().is_empty());
 
     // 3. Attach a real project folder & create a real thread
@@ -578,6 +600,7 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .any(|m| m["provider_id"] == "google_gemini"));
 
     std::env::remove_var("MIRK_GEMINI_BIN");
+    std::env::remove_var("GEMINI_CLI_HOME");
     let _ = std::fs::remove_dir_all(&temp_dir);
     let _ = studio_ws.close(None).await;
     server_handle.abort();

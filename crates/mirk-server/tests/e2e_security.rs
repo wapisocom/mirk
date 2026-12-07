@@ -861,14 +861,12 @@ async fn input_validation_limits_and_consent() {
         .unwrap();
     assert_eq!(r.status(), 413);
 
-    // installers / sign-in need explicit consent
-    for action in ["install", "login"] {
-        let r = auth(http.post(format!("{base}/api/v1/providers/google_gemini/{action}")))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 428, "{action} must require confirmation");
-    }
+    // installers / sign-in: unknown providers are refused before anything runs
+    let r = auth(http.post(format!("{base}/api/v1/providers/nope/install")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
     handle.abort();
 }
 
@@ -1034,5 +1032,131 @@ async fn threads_may_reuse_their_folders_stored_directory() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
+    handle.abort();
+}
+
+fn fake_runner(
+    delay: Duration,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> mirk_server::ProviderActionRunner {
+    std::sync::Arc::new(move |pid, action| {
+        let calls = calls.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            Ok(mirk_bridge::SdkActionOutcome {
+                provider_id: pid,
+                action: action.to_string(),
+                ok: true,
+                message: "fake".to_string(),
+            })
+        })
+    })
+}
+
+#[tokio::test]
+async fn provider_setup_needs_no_confirmation_locally_is_403_on_hub_and_locks_per_provider() {
+    use std::sync::{atomic::AtomicUsize, atomic::Ordering, Arc};
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // Local: no X-Mirk-Confirm header needed; the flow runs
+    let state = AppState::new(DaemonMode::Local, MirkStore::open_in_memory().unwrap())
+        .with_provider_action_runner(fake_runner(Duration::from_millis(600), calls.clone()));
+    let token = state.auth_token().to_string();
+    let (addr, handle) = spawn_server("127.0.0.1:0".parse().unwrap(), state)
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let url = |action: &str, p: &str| format!("http://{addr}/api/v1/providers/{p}/{action}");
+    let post = |u: String| http.post(u).header("authorization", bearer(&token));
+
+    let r = post(url("install", "google_gemini")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["outcome"]["ok"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // concurrent second request for the same provider -> 409; another provider is fine
+    let first = {
+        let req = post(url("install", "google_gemini"));
+        tokio::spawn(async move { req.send().await.unwrap().status().as_u16() })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let second = post(url("login", "google_gemini")).send().await.unwrap();
+    assert_eq!(second.status(), 409);
+    let other = post(url("install", "openai_codex")).send().await.unwrap();
+    assert_eq!(other.status(), 200);
+    assert_eq!(first.await.unwrap(), 200);
+    // the lock is released afterwards
+    let again = post(url("login", "google_gemini")).send().await.unwrap();
+    assert_eq!(again.status(), 200);
+
+    // token / Origin protections still apply
+    let r = http
+        .post(url("install", "google_gemini"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = post(url("install", "google_gemini"))
+        .header("origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    handle.abort();
+
+    // Hub: 403, the launcher never runs
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hub = AppState::with_token(
+        DaemonMode::Hub,
+        MirkStore::open_in_memory().unwrap(),
+        "h".repeat(40),
+    )
+    .unwrap()
+    .with_provider_action_runner(fake_runner(Duration::ZERO, calls.clone()));
+    let (addr, handle) = spawn_server("127.0.0.1:0".parse().unwrap(), hub)
+        .await
+        .unwrap();
+    for action in ["install", "login"] {
+        let r = http
+            .post(format!(
+                "http://{addr}/api/v1/providers/google_gemini/{action}"
+            ))
+            .header("authorization", bearer(&"h".repeat(40)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{action} on a hub");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn disconnecting_a_provider_keeps_chat_history() {
+    let (state, addr, handle) = start(DaemonMode::Local).await;
+    let token = state.auth_token().to_string();
+    let http = reqwest::Client::new();
+    let r = http
+        .put(format!("http://{addr}/api/v1/providers/claude_code/toggle"))
+        .header("authorization", bearer(&token))
+        .json(&json!({"enabled": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert!(body.get("removed_threads").is_none());
+    // the explicit delete action is separate
+    let r = http
+        .delete(format!(
+            "http://{addr}/api/v1/providers/claude_code/history"
+        ))
+        .header("authorization", bearer(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
     handle.abort();
 }

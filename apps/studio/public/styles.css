@@ -2083,6 +2083,11 @@ body.is-desktop-app .app-titlebar {
   color: var(--text-primary);
 }
 
+.sdk-action-banner.is-error {
+  border-color: var(--danger, #e5484d);
+  color: var(--danger, #e5484d);
+}
+
 .company-sdk-card {
   display: flex;
   flex-direction: column;
@@ -2136,6 +2141,24 @@ body.is-desktop-app .app-titlebar {
 
 .sdk-status-badge.is-warn {
   color: var(--status-warn);
+}
+
+.sdk-flow-line {
+  font-size: 11.5px;
+  margin-top: 6px;
+  color: var(--text-muted);
+}
+
+.sdk-flow-line.is-warn {
+  color: var(--status-warn);
+}
+
+.sdk-flow-cmd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
 }
 
 /* iOS / macOS Switch */

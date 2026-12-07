@@ -17,8 +17,17 @@ the code; where a protection is planned but not implemented it says so.
 | WebView data (Windows) | `%LOCALAPPDATA%\MirkStudio\WebView2` | Theme and UI preferences only. |
 | Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads or logs these tokens. It reads them only to check sign-in status and limits. |
 
-- **Disconnecting a provider** removes every chat history imported from it from the Mirk
-  database. The original files of that tool are not touched.
+- **Disconnecting a provider** keeps its imported chat history; only the connection is
+  switched off. Deleting the imported history is a separate, explicit action ("Remove imported
+  chats…"). The original files of that tool are never touched.
+- **One-click Connect** (`POST /api/v1/providers/:id/connect`, followed with `GET` and cancelled
+  with `DELETE …/job`) runs install, sign-in and verification as one server-side job. It has no
+  confirmation dialog: it only works in local mode (a hub answers 403), needs the daemon token
+  and a same-origin request like every other call, allows one flow per provider at a time (a
+  second request gets 409), installs only the fixed official package of that provider (nothing
+  a client sends reaches a command line) and is audit-logged. The job status contains no
+  account identity: sign-in is reported as signed in / not signed in / unknown, never as an
+  e-mail address or account id.
 - **A best-effort redactor runs on imported transcripts and provider replies before they
   are stored.** It targets common API keys and tokens (OpenAI/Anthropic `sk-…`, GitHub,
   GitLab, Slack, npm, Hugging Face, PyPI, Stripe, AWS key ids, Google OAuth tokens, JWTs),
@@ -51,7 +60,7 @@ third-party fonts, scripts or images. The outbound connections made by the code 
   URL and opens it in your browser; the OAuth flow is not completed and no tokens are
   stored. No Devsly MCP/API traffic is sent by the app.
 - **The official Claude Code installer** (`https://claude.ai/install.ps1` / `install.sh`),
-  only when you click *Install Claude Code*. It runs without Mirk verifying a checksum or
+  only when you click *Connect* (one click, no confirmation dialog; local mode only, one flow per provider at a time, audit-logged). It runs without Mirk verifying a checksum or
   signature; review it before use.
 - **Ollama** on `127.0.0.1:11434`, if installed.
 - Pointers to vendor download pages (Ollama, Node.js, Antigravity) are links shown or
