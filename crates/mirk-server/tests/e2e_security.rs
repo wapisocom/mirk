@@ -857,9 +857,16 @@ async fn input_validation_limits_and_consent() {
     let r = auth(http.post(format!("{base}/api/v1/threads")))
         .json(&json!({"title": big}))
         .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 413);
+        .await;
+    match r {
+        Ok(r) => assert_eq!(r.status(), 413),
+        // Windows may reset the socket while the client is still uploading the refused body;
+        // the request was rejected all the same.
+        Err(e) => assert!(
+            cfg!(windows) && (e.is_request() || e.is_connect() || e.is_body()),
+            "unexpected transport error: {e}"
+        ),
+    }
 
     // installers / sign-in: unknown providers are refused before anything runs
     let r = auth(http.post(format!("{base}/api/v1/providers/nope/install")))
