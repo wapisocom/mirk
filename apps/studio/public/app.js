@@ -929,7 +929,7 @@ function renderModelPopover() {
 const MODEL_SOURCE_BADGES = {
   live: ["Live", "is-live", "Fetched live from the provider"],
   cli_list: ["From CLI", "is-live", "The model list of your signed-in account, read from the provider's CLI"],
-  cli_cache: ["CLI cache", "is-cache", "Read from the CLI's own local cache"],
+  cli_cache: ["From CLI", "is-cache", "Listed by the installed CLI itself (its own model menu or cache)"],
   alias: ["Alias", "is-alias", "CLI alias that resolves to the newest version"],
   fallback: ["Built-in list", "is-static", "Built-in list: not fetched live"],
   last_good: ["Last good", "is-stale", "Last successful live list (the latest refresh failed)"],
@@ -1053,6 +1053,8 @@ function renderModelList() {
       } else if (st && typeof st.remaining_pct === "number") {
         const pct = Math.round(st.remaining_pct);
         limit = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">${pct}% left</span>`;
+      } else if (prov.provider_id !== "ollama_local") {
+        limit = '<span class="limit-badge is-none" title="No usage limit was reported for this model">No limit info</span>';
       }
       const tip = exhausted
         ? `${st.reason || "Limit reached"}${st.resets_at ? ` · resets ${formatResetTime(st.resets_at)}` : ""}`
@@ -1133,7 +1135,9 @@ function formatResetTime(unixSecs) {
 
 function providerLimitLine(providerId) {
   const u = state.usage.find((x) => x.provider_id === providerId);
-  if (!u) return "";
+  const none = (why) =>
+    `<span class="is-none" title="${escapeHtml(why || "This provider did not report a usage limit")}">Usage limit: none reported</span>`;
+  if (!u) return none();
   if (u.unlimited) return "Local · no limit";
   const parts = (u.windows || [])
     .filter((w) => !w.scope)
@@ -1144,7 +1148,7 @@ function providerLimitLine(providerId) {
       return `<span class="${cls}">${escapeHtml(w.label)}: ${left}% left${reset}</span>`;
     });
   if (parts.length > 0) return parts.join(" &nbsp;·&nbsp; ");
-  return u.note ? escapeHtml(u.note) : "";
+  return none(u.note);
 }
 
 function renderConnectionsModal() {

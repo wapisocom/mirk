@@ -2167,6 +2167,13 @@ body.is-desktop-app .app-titlebar {
   color: var(--status-err, #e5484d);
 }
 
+.limit-badge.is-none {
+  font-weight: 500;
+  background-color: transparent;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
 .popover-limit-line {
   padding: 0 10px 4px;
   font-size: 10.5px;
