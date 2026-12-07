@@ -7,7 +7,7 @@ use crate::model_discovery::{
 use anyhow::{Context, Result};
 use mirk_core::{
     build_routing_profile, build_routing_profiles, embedded_benchlm_catalog, match_live_model,
-    BenchLmModelProfile, EngineId, LiveModelSpec, UNRATED_PRIOR,
+    BenchLmModelProfile, EffortLevel, EngineId, LiveModelSpec, UNRATED_PRIOR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -150,6 +150,36 @@ pub struct ProviderModelSpec {
 }
 
 impl ProviderModelSpec {
+    /// The effort that this chat transport can actually request from the model.
+    /// An unsupported automatic suggestion leaves the provider's own setting intact.
+    pub fn chat_effort(
+        &self,
+        requested: Option<EffortLevel>,
+        suggested: Option<EffortLevel>,
+    ) -> Result<Option<EffortLevel>> {
+        let Some(level) = requested.or(suggested) else {
+            return Ok(None);
+        };
+        let supported = self.supports_effort
+            && match self.provider_id {
+                ProviderId::OpenAiCodex => true,
+                ProviderId::ClaudeCode => {
+                    level != EffortLevel::Max || self.api_model_id.contains("opus")
+                }
+                ProviderId::OllamaLocal => {
+                    is_gpt_oss(&self.api_model_id) && level != EffortLevel::Max
+                }
+                ProviderId::GoogleGemini | ProviderId::Antigravity => false,
+            };
+        if !supported && requested.is_some() {
+            anyhow::bail!(
+                "{} does not support requesting {} effort through its {} chat connection. Select Auto to use the provider default.",
+                self.name, level.label(), self.provider_id.sdk_label()
+            );
+        }
+        Ok(supported.then_some(level))
+    }
+
     /// `true` when the entry comes from a live listing; fallbacks/aliases are "not live".
     pub fn is_live(&self) -> bool {
         self.source.is_live()
@@ -188,6 +218,11 @@ impl ProviderModelSpec {
             (3.0, 15.0),
         )
     }
+}
+
+fn is_gpt_oss(model_id: &str) -> bool {
+    let name = model_id.rsplit('/').next().unwrap_or(model_id);
+    name.split(':').next() == Some("gpt-oss")
 }
 
 /// Routing profiles for `models` against `catalog`, with per-provider priors for unrated models.
@@ -281,7 +316,15 @@ pub fn specs_from_discovered(
             coding_score: None,
             reasoning_score: None,
             context_window_tokens: m.context_window_tokens.unwrap_or(default_ctx),
-            supports_effort: m.supports_thinking.unwrap_or(false),
+            supports_effort: match provider {
+                ProviderId::ClaudeCode | ProviderId::OpenAiCodex => {
+                    m.supports_thinking == Some(true)
+                }
+                ProviderId::OllamaLocal => is_gpt_oss(&m.api_model_id),
+                // Gemini's headless CLI exposes no per-turn effort option. Model-level
+                // thinking support alone does not make it controllable from this CLI.
+                ProviderId::GoogleGemini | ProviderId::Antigravity => false,
+            },
             source: m.source,
             runnable_via: m.runnable_via,
             benchlm_match: None,
@@ -585,6 +628,62 @@ async fn quick_version_async(bin: Option<PathBuf>) -> Option<String> {
         .await
         .ok()
         .flatten()
+}
+
+/// Older CLI builds may run chats while lacking the per-turn setting. Cache their
+/// advertised command-line interface by executable and version to keep previews cheap.
+async fn detect_effort_flag(
+    provider: ProviderId,
+    bin: Option<&Path>,
+    version: Option<&str>,
+    models: &mut [ProviderModelSpec],
+) {
+    let Some(bin) = bin.filter(|_| models.iter().any(|m| m.supports_effort)) else {
+        return;
+    };
+    type EffortFlagCache = HashMap<ProviderId, (PathBuf, String, bool)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<EffortFlagCache>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(std::sync::Mutex::default);
+    let cached = cache.lock().ok().and_then(|map| {
+        map.get(&provider)
+            .filter(|(path, release, _)| path == bin && Some(release.as_str()) == version)
+            .map(|(_, _, supported)| *supported)
+    });
+    let supported = if let Some(supported) = cached {
+        supported
+    } else {
+        let path = bin.to_owned();
+        let detected = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(path);
+            let flag = if provider == ProviderId::ClaudeCode {
+                "--effort"
+            } else {
+                cmd.arg("exec");
+                "--config"
+            };
+            cmd.arg("--help");
+            apply_no_window_std(&mut cmd);
+            let output = probe_output_with_timeout(cmd, Duration::from_secs(4))?;
+            output.status.success().then(|| {
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .any(|word| word.trim_end_matches(',') == flag)
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        if let (Some(value), Some(release), Ok(mut map)) = (detected, version, cache.lock()) {
+            map.insert(provider, (bin.to_owned(), release.to_string(), value));
+        }
+        detected.unwrap_or(false)
+    };
+    if !supported {
+        for model in models {
+            model.supports_effort = false;
+        }
+    }
 }
 
 /// Reads the top-level `model = "..."` key of a Codex `config.toml`. Only an exact `model` key
@@ -981,12 +1080,22 @@ pub async fn probe_all_providers_detailed(
         } else {
             not_signed_in("Claude Code is not installed yet · click 'Install Claude Code' (official installer, no Node.js needed)")
         };
-        let (models, info) = models_for(ProviderId::ClaudeCode, discovered, &creds, &home);
+        let (mut models, info) = models_for(ProviderId::ClaudeCode, discovered, &creds, &home);
+        let version = quick_version_async(bin.clone()).await;
+        if installed && auth.state.usable() {
+            detect_effort_flag(
+                ProviderId::ClaudeCode,
+                bin.as_deref(),
+                version.as_deref(),
+                &mut models,
+            )
+            .await;
+        }
         ProbeParts {
             provider: ProviderId::ClaudeCode,
             installed,
             auth,
-            version: quick_version_async(bin.clone()).await,
+            version,
             bin,
             desktop_app,
             install_hint: "Official installer: claude.ai/install (no Node.js needed)",
@@ -1012,12 +1121,22 @@ pub async fn probe_all_providers_detailed(
         } else {
             not_signed_in("OpenAI Codex SDK is not installed yet (`npm i -g @openai/codex`)")
         };
-        let (models, info) = models_for(ProviderId::OpenAiCodex, discovered, &creds, &home);
+        let (mut models, info) = models_for(ProviderId::OpenAiCodex, discovered, &creds, &home);
+        let version = quick_version_async(bin.clone()).await;
+        if installed && auth.state.usable() {
+            detect_effort_flag(
+                ProviderId::OpenAiCodex,
+                bin.as_deref(),
+                version.as_deref(),
+                &mut models,
+            )
+            .await;
+        }
         ProbeParts {
             provider: ProviderId::OpenAiCodex,
             installed,
             auth,
-            version: quick_version_async(bin.clone()).await,
+            version,
             bin,
             desktop_app,
             install_hint: "npm install -g @openai/codex",
@@ -1207,10 +1326,11 @@ pub async fn open_claude_session_in_desktop(
             "This chat has no valid Claude session id.".to_string(),
         );
     }
-    let dir = working_dir
-        .filter(|d| d.is_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(user_home_dir);
+    let dir = match working_dir {
+        Some(path) if path.is_absolute() && path.is_dir() => path.to_path_buf(),
+        Some(_) => return outcome(false, "The project directory is unavailable.".into()),
+        None => user_home_dir(),
+    };
 
     if let Some(bin) = locate_sdk_binary(&["claude"], &[]) {
         let Ok(mut cmd) = cli_command(&bin, &["--desktop", "--resume", session_id]) else {
@@ -1330,9 +1450,13 @@ async fn run_claude_print(
     model_id: &str,
     prompt: &str,
     resume_id: Option<&str>,
+    effort: Option<&str>,
 ) -> Result<(String, Option<String>, bool, String)> {
     ensure_safe_model_id(model_id)?;
     let mut args: Vec<&str> = vec!["-p", "--model", model_id, "--output-format", "json"];
+    if let Some(level) = effort {
+        args.extend(["--effort", level]);
+    }
     if let Some(id) = resume_id.filter(|id| is_safe_session_id(id)) {
         args.extend(["--resume", id]);
     }
@@ -1342,9 +1466,14 @@ async fn run_claude_print(
         run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Claude Code SDK").await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let session_id = claude_session_id_from_output(&stdout);
-    let parsed = parse_claude_cli_output(&stdout);
-    Ok((parsed, session_id, out.status.success(), stderr))
+    match parse_claude_cli_output(&stdout) {
+        Ok((reply, session_id)) => {
+            let ok = out.status.success() && !(reply.is_empty() && missing_claude_session(&stderr));
+            Ok((reply, session_id, ok, stderr))
+        }
+        Err(ClaudeOutputError::MissingSession(detail)) => Ok((String::new(), None, false, detail)),
+        Err(ClaudeOutputError::Failed(detail)) => Ok((detail, None, false, stderr)),
+    }
 }
 
 /// One non-interactive Gemini CLI turn. The prompt goes through **stdin** (never argv): a
@@ -1371,24 +1500,6 @@ async fn run_gemini_print(bin: &Path, dir: &Path, model_id: &str, prompt: &str) 
         );
     }
     Ok(stdout)
-}
-
-fn claude_session_id_from_output(stdout: &str) -> Option<String> {
-    let trimmed = stdout.trim();
-    let from_val = |v: &Value| {
-        v.get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| is_safe_session_id(s))
-            .map(ToString::to_string)
-    };
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        return from_val(&val);
-    }
-    trimmed
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find_map(|v| from_val(&v))
 }
 
 /// Compiles multi-turn thread history so multiple connected company SDKs can work together seamlessly
@@ -1499,43 +1610,124 @@ fn parse_git_diff_output(raw: &str) -> Option<RealGitDiff> {
     })
 }
 
-fn parse_claude_cli_output(stdout: &str) -> String {
+fn missing_claude_session(detail: &str) -> bool {
+    let detail = detail.trim().to_ascii_lowercase();
+    let detail = detail.strip_prefix("error: ").unwrap_or(&detail);
+    detail.starts_with("no conversation found with session id")
+        || detail.starts_with("no session found with id")
+        || ["session not found", "conversation not found"]
+            .iter()
+            .any(|prefix| {
+                detail
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest == "." || rest.starts_with(':'))
+            })
+}
+
+enum ClaudeOutputError {
+    MissingSession(String),
+    Failed(String),
+}
+
+/// Claude's JSON and stream-JSON formats end a turn with a result record. Earlier
+/// assistant text may be followed by a tool call, interruption or terminal error.
+fn parse_claude_cli_output(stdout: &str) -> Result<(String, Option<String>), ClaudeOutputError> {
     let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    let is_record_array = trimmed.strip_prefix('[').is_some_and(|rest| {
+        rest.trim_start().starts_with('{') || rest.trim_start().starts_with(']')
+    });
+    if !trimmed.starts_with('{') && !is_record_array {
+        // Local CLI wrappers can return an ordinary text response.
+        return Ok((trimmed.to_owned(), None));
     }
-    // Single JSON object (`--output-format json`)
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(res) = val.get("result").and_then(Value::as_str) {
-            if !res.trim().is_empty() {
-                return res.trim().to_string();
-            }
-        }
-    }
-    // Stream-JSON lines fallback
-    let mut collected = Vec::new();
-    for line in trimmed.lines() {
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            if let Some(res) = val.get("result").and_then(Value::as_str) {
-                return res.trim().to_string();
-            }
-            if let Some(txt) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
+
+    let mut session_id = None;
+    let mut reply = None;
+    let mut saw_work = false;
+    for value in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
+        let value = value.map_err(|_| {
+            ClaudeOutputError::Failed("Claude Code returned malformed JSON output".to_owned())
+        })?;
+        let records = value
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&value));
+        for record in records {
+            if let Some(id) = record["session_id"]
+                .as_str()
+                .filter(|s| is_safe_session_id(s))
             {
-                for part in txt {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        collected.push(t.to_string());
-                    }
-                }
+                session_id = Some(id.to_owned());
+            }
+            let kind = record["type"].as_str();
+            let subtype = record["subtype"].as_str();
+            let is_result =
+                kind == Some("result") || (kind.is_none() && record.get("result").is_some());
+            if record["is_error"].as_bool() == Some(true)
+                || kind == Some("error")
+                || (is_result && subtype.is_some_and(|s| s != "success"))
+            {
+                let detail = record["result"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| record["errors"].as_array()?.iter().find_map(Value::as_str))
+                    .or_else(|| record["error"]["message"].as_str())
+                    .or_else(|| record["error"].as_str())
+                    .or(subtype)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Claude Code reported an unsuccessful turn");
+                // Only a rejected resume may be retried from scratch. A later error
+                // must not replay any work the provider has already attempted.
+                return Err(
+                    if !saw_work
+                        && (is_result || kind == Some("error"))
+                        && missing_claude_session(detail)
+                    {
+                        ClaudeOutputError::MissingSession(detail.to_owned())
+                    } else {
+                        ClaudeOutputError::Failed(detail.to_owned())
+                    },
+                );
+            }
+            if is_result {
+                reply = record["result"].as_str().map(|s| s.trim().to_owned());
+            }
+            if !(kind == Some("system") && subtype == Some("init")) {
+                saw_work = true;
             }
         }
     }
-    if !collected.is_empty() {
-        return collected.join("\n").trim().to_string();
+    let reply = reply.filter(|s| !s.is_empty()).ok_or_else(|| {
+        ClaudeOutputError::Failed("Claude Code returned no completed reply".to_owned())
+    })?;
+    Ok((reply, session_id))
+}
+
+fn checked_cli_reply(provider: &str, success: bool, reply: String, stderr: &str) -> Result<String> {
+    if provider == "Claude Code"
+        && reply
+            .trim()
+            .strip_prefix("Claude AI usage limit reached|")
+            .is_some_and(|timestamp| timestamp.parse::<u64>().is_ok())
+    {
+        anyhow::bail!("{}", reply.trim());
     }
-    trimmed.to_string()
+    if !success {
+        let detail = if stderr.trim().is_empty() {
+            reply.as_str()
+        } else {
+            stderr
+        };
+        let detail: String = redact_sensitive_text(detail.trim())
+            .chars()
+            .take(400)
+            .collect();
+        anyhow::bail!("{provider} returned an error: {detail}");
+    }
+    if reply.trim().is_empty() {
+        anyhow::bail!("{provider} returned an empty reply");
+    }
+    Ok(reply)
 }
 
 /// Executes a 100% REAL turn against the selected Company SDK / CLI in `working_dir`.
@@ -1549,11 +1741,30 @@ pub async fn execute_provider_chat_turn(
     user_prompt: &str,
     claude_resume: Option<(&str, &[(String, String)])>,
 ) -> Result<ProviderTurnOutput> {
-    let safe_dir = if working_dir.is_dir() {
-        working_dir.to_path_buf()
-    } else {
-        user_home_dir()
-    };
+    if !working_dir.is_absolute() || !working_dir.is_dir() {
+        anyhow::bail!(
+            "The project directory is unavailable: {}",
+            working_dir.display()
+        );
+    }
+    let safe_dir = working_dir.to_path_buf();
+    let level =
+        if effort.eq_ignore_ascii_case("Provider default") || effort.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            let requested = EffortLevel::ALL
+                .into_iter()
+                .find(|level| level.label().eq_ignore_ascii_case(effort))
+                .context("Unrecognized chat effort")?;
+            model.chat_effort(Some(requested), None)?
+        };
+    let native_effort = level.map(|level| match level {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Max if report.provider_id == ProviderId::OpenAiCodex => "xhigh",
+        EffortLevel::Max => "max",
+    });
 
     let contextual_prompt = build_contextual_prompt(history, user_prompt);
     let mut provider_session_id: Option<String> = None;
@@ -1575,16 +1786,18 @@ pub async fn execute_provider_chat_turn(
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(180))
                 .build()?;
+            let mut payload = serde_json::json!({
+                "model": model.api_model_id, "messages": msgs, "stream": false,
+            });
+            if let Some(level) = native_effort {
+                payload["think"] = Value::from(level);
+            }
             let resp = client
                 .post(format!(
                     "{}/api/chat",
                     ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref())
                 ))
-                .json(&serde_json::json!({
-                    "model": model.api_model_id,
-                    "messages": msgs,
-                    "stream": false,
-                }))
+                .json(&payload)
                 .send()
                 .await
                 .context("Could not connect to the local Ollama service (127.0.0.1:11434)")?
@@ -1623,12 +1836,10 @@ pub async fn execute_provider_chat_turn(
                     &model.api_model_id,
                     &resume_prompt,
                     Some(sid),
+                    native_effort,
                 )
                 .await?;
-                let lost_session = !ok && text.is_empty() && {
-                    let e = stderr.to_ascii_lowercase();
-                    e.contains("conversation") || e.contains("session")
-                };
+                let lost_session = !ok && text.is_empty() && missing_claude_session(&stderr);
                 if !lost_session {
                     result = Some((text, new_sid.or_else(|| Some(sid.to_string())), ok, stderr));
                 }
@@ -1642,18 +1853,13 @@ pub async fn execute_provider_chat_turn(
                         &model.api_model_id,
                         &contextual_prompt,
                         None,
+                        native_effort,
                     )
                     .await?
                 }
             };
-            if !ok && text.is_empty() {
-                anyhow::bail!(
-                    "Claude Code SDK error: {}",
-                    stderr.chars().take(400).collect::<String>()
-                );
-            }
             provider_session_id = sid;
-            text
+            checked_cli_reply("Claude Code", ok, text, &stderr)?
         }
         ProviderId::OpenAiCodex => {
             let mut extra = Vec::new();
@@ -1670,18 +1876,17 @@ pub async fn execute_provider_chat_turn(
             ensure_safe_model_id(&model.api_model_id)?;
             // `-` makes `codex exec` read the prompt from stdin: it stays out of the process
             // list and can never be parsed as a flag.
-            let mut cmd = cli_command(
-                &bin,
-                &[
-                    "exec",
-                    "--skip-git-repo-check",
-                    "-m",
-                    &model.api_model_id,
-                    "-",
-                ],
-            )?;
+            let mut args: Vec<String> =
+                ["exec", "--skip-git-repo-check", "-m", &model.api_model_id]
+                    .map(String::from)
+                    .into();
+            if let Some(level) = native_effort {
+                args.extend(["-c".into(), format!(r#"model_reasoning_effort="{level}""#)]);
+            }
+            args.push("-".into());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut cmd = cli_command(&bin, &args)?;
             cmd.current_dir(&safe_dir);
-            let _ = effort;
 
             let out = run_cli_with_timeout(
                 cmd,
@@ -1692,13 +1897,7 @@ pub async fn execute_provider_chat_turn(
             .await?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if !out.status.success() && stdout.is_empty() {
-                anyhow::bail!(
-                    "Codex SDK error: {}",
-                    stderr.chars().take(400).collect::<String>()
-                );
-            }
-            stdout
+            checked_cli_reply("Codex", out.status.success(), stdout, &stderr)?
         }
         ProviderId::GoogleGemini => {
             let mut extra = Vec::new();
@@ -1716,57 +1915,41 @@ pub async fn execute_provider_chat_turn(
         }
         ProviderId::Antigravity => {
             // Route Antigravity models through the locally authenticated Claude or Gemini SDK runtime on the host
-            let wants_claude = model.api_model_id.contains("claude");
-            if wants_claude {
-                if let Some(claude_bin) = locate_sdk_binary(&["claude"], &[]) {
-                    let (parsed, _, _, _) = run_claude_print(
-                        &claude_bin,
-                        &safe_dir,
-                        &model.api_model_id,
-                        &contextual_prompt,
-                        None,
-                    )
-                    .await?;
-                    if !parsed.is_empty() {
-                        let git_diff = extract_real_git_diff(&safe_dir).await;
-                        return Ok(ProviderTurnOutput {
-                            content: redact_sensitive_text(&parsed),
-                            provider_id: report.provider_id,
-                            model_slug: model.slug.clone(),
-                            model_name: model.name.clone(),
-                            git_diff,
-                            provider_session_id: None,
-                        });
-                    }
-                }
-            }
-            if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
-                let stdout = run_gemini_print(
+            let claude = if model.api_model_id.contains("claude") {
+                locate_sdk_binary(&["claude"], &[])
+            } else {
+                None
+            };
+            if let Some(bin) = claude {
+                let (text, _, ok, stderr) = run_claude_print(
+                    &bin,
+                    &safe_dir,
+                    &model.api_model_id,
+                    &contextual_prompt,
+                    None,
+                    None,
+                )
+                .await?;
+                checked_cli_reply("Claude Code", ok, text, &stderr)?
+            } else if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
+                run_gemini_print(
                     &gemini_bin,
                     &safe_dir,
                     &model.api_model_id,
                     &contextual_prompt,
                 )
-                .await
-                .unwrap_or_default();
-                if !stdout.is_empty() {
-                    let git_diff = extract_real_git_diff(&safe_dir).await;
-                    return Ok(ProviderTurnOutput {
-                        content: redact_sensitive_text(&stdout),
-                        provider_id: report.provider_id,
-                        model_slug: model.slug.clone(),
-                        model_name: model.name.clone(),
-                        git_diff,
-                        provider_session_id: None,
-                    });
-                }
+                .await?
+            } else {
+                anyhow::bail!(
+                    "To run Antigravity models, verify a local Gemini CLI or Claude Code SDK session in Connected Providers."
+                );
             }
-            anyhow::bail!(
-                "To run Antigravity models, verify a local Gemini CLI or Claude Code SDK session in Connected Providers."
-            );
         }
     };
 
+    if reply_text.trim().is_empty() {
+        anyhow::bail!("The provider returned an empty reply");
+    }
     let git_diff = extract_real_git_diff(&safe_dir).await;
 
     Ok(ProviderTurnOutput {
@@ -1791,6 +1974,7 @@ mod claude_turn_tests {
         std::fs::write(
             &path,
             r#"#!/bin/sh
+printf '%s\n' "$@" > claude-args.txt
 prompt=$(cat)
 resume=""
 while [ $# -gt 0 ]; do
@@ -1822,7 +2006,7 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             coding_score: None,
             reasoning_score: None,
             context_window_tokens: 200_000,
-            supports_effort: false,
+            supports_effort: true,
             source: ModelSource::Alias,
             runnable_via: RunnableVia::Cli,
             benchlm_match: None,
@@ -1858,14 +2042,36 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
     }
 
     #[tokio::test]
+    async fn cli_without_per_turn_effort_keeps_auto_and_rejects_an_override() {
+        let dir = temp_dir("no-effort");
+        let bin = mock_claude(&dir);
+        std::fs::write(&bin, "#!/bin/sh\necho 'Usage: claude --model MODEL'\n").unwrap();
+        let (_, mut model) = report(&bin);
+        detect_effort_flag(
+            ProviderId::ClaudeCode,
+            Some(&bin),
+            Some("old-fixture"),
+            std::slice::from_mut(&mut model),
+        )
+        .await;
+        assert_eq!(
+            model.chat_effort(None, Some(EffortLevel::High)).unwrap(),
+            None
+        );
+        assert!(model.chat_effort(Some(EffortLevel::High), None).is_err());
+    }
+
+    #[tokio::test]
     async fn new_turn_sends_prompt_via_stdin_and_returns_session() {
         let dir = temp_dir("new");
         let (rep, model) = report(&mock_claude(&dir));
-        let out =
-            execute_provider_chat_turn(&rep, &model, "medium", &dir, &[], "hello there", None)
-                .await
-                .unwrap();
+        let out = execute_provider_chat_turn(&rep, &model, "low", &dir, &[], "hello there", None)
+            .await
+            .unwrap();
         assert_eq!(out.content, "echo: hello there");
+        assert!(std::fs::read_to_string(dir.join("claude-args.txt"))
+            .unwrap()
+            .contains("--effort\nlow\n"));
         assert_eq!(out.provider_session_id.as_deref(), Some("fresh-session"));
     }
 
@@ -1881,7 +2087,7 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
         let out = execute_provider_chat_turn(
             &rep,
             &model,
-            "medium",
+            "high",
             &dir,
             &history,
             "next step",
@@ -1890,6 +2096,9 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
         .await
         .unwrap();
         assert_eq!(out.provider_session_id.as_deref(), Some("live-session"));
+        assert!(std::fs::read_to_string(dir.join("claude-args.txt"))
+            .unwrap()
+            .contains("--effort\nhigh\n"));
         assert!(out.content.contains("codex wrote tests"));
         assert!(out.content.contains("next step"));
         assert!(!out.content.contains("old question"));
@@ -1915,6 +2124,124 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
         assert!(out.content.contains("old question"));
     }
 
+    #[tokio::test]
+    async fn retries_only_an_explicitly_missing_resume_before_any_work() {
+        let dir = temp_dir("resume-outcomes");
+        let cli = dir.join("claude");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+cat >/dev/null
+echo call >>calls
+for arg do
+    if [ "$arg" = "--resume" ]; then
+        cat resume-output
+        cat resume-error >&2
+        exit 1
+    fi
+done
+echo '{"type":"result","result":"fresh reply"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (rep, model) = report(&cli);
+        let missing = "No conversation found with session ID: old";
+        let missing_json = r#"{"type":"result","subtype":"error_during_execution","errors":["No conversation found with session ID: old"]}"#;
+        let after_work = format!(
+            "{}\n{missing_json}",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}"#
+        );
+        for (stdout, stderr, should_retry) in [
+            ("", missing, true),
+            (missing_json, "", true),
+            ("", "Failed to write the session file", false),
+            ("partial output", missing, false),
+            (after_work.as_str(), missing, false),
+        ] {
+            std::fs::write(dir.join("calls"), "").unwrap();
+            std::fs::write(dir.join("resume-output"), stdout).unwrap();
+            std::fs::write(dir.join("resume-error"), stderr).unwrap();
+            let outcome = execute_provider_chat_turn(
+                &rep,
+                &model,
+                "medium",
+                &dir,
+                &[],
+                "hello",
+                Some(("old", &[])),
+            )
+            .await;
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+            if should_retry {
+                assert_eq!(outcome.unwrap().content, "fresh reply");
+                assert_eq!(calls.lines().count(), 2);
+            } else {
+                assert!(outcome.is_err());
+                assert_eq!(calls.lines().count(), 1);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_process_requires_a_completed_reply_and_successful_exit() {
+        let dir = temp_dir("outcome");
+        let cli = dir.join("claude");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\ncat >/dev/null\ncat output\nexit \"$(cat status)\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (rep, model) = report(&cli);
+        let intermediate = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"partial reply"}]}}"#;
+        let failure = format!(
+            "{intermediate}\n{}",
+            r#"{"type":"result","is_error":true,"result":"fixture failure"}"#
+        );
+        let success = format!(
+            "{intermediate}\n{}",
+            r#"{"type":"result","subtype":"success","result":"final reply"}"#
+        );
+        let cases = [
+            (
+                r#"{"type":"result","subtype":"success","is_error":false,"session_id":"fixture"}"#,
+                0,
+                Err("no completed reply"),
+            ),
+            (failure.as_str(), 0, Err("fixture failure")),
+            (
+                r#"{"type":"result","subtype":"error_max_turns","is_error":false,"errors":["turn limit"]}"#,
+                0,
+                Err("turn limit"),
+            ),
+            (intermediate, 0, Err("no completed reply")),
+            (success.as_str(), 0, Ok("final reply")),
+            (success.as_str(), 1, Err("Claude Code returned an error")),
+            ("   \n", 0, Err("empty reply")),
+            (
+                "plain text from a local wrapper",
+                0,
+                Ok("plain text from a local wrapper"),
+            ),
+        ];
+        for (stdout, status, expected) in cases {
+            std::fs::write(dir.join("output"), stdout).unwrap();
+            std::fs::write(dir.join("status"), status.to_string()).unwrap();
+            let outcome =
+                execute_provider_chat_turn(&rep, &model, "medium", &dir, &[], "hello", None).await;
+            match expected {
+                Ok(text) => assert_eq!(outcome.unwrap().content, text),
+                Err(detail) => {
+                    let error = outcome.unwrap_err().to_string();
+                    assert!(error.contains(detail), "expected {detail:?}, got {error:?}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rejects_unsafe_session_ids() {
         assert!(is_safe_session_id("4f1c-aa_09"));
@@ -1928,6 +2255,18 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn partial_output_and_limit_notices_do_not_complete_a_failed_turn() {
+        let partial =
+            checked_cli_reply("Gemini", false, "partial answer".into(), "connection lost");
+        assert!(partial.is_err());
+        assert!(checked_cli_reply("Codex", true, "  ".into(), "").is_err());
+        let notice = "Claude AI usage limit reached|1900007200";
+        assert!(checked_cli_reply("Claude Code", true, notice.into(), "").is_err());
+        let explanation = "HTTP 429 means too many requests";
+        assert!(checked_cli_reply("Claude Code", true, explanation.into(), "").is_ok());
+    }
 
     #[test]
     fn codex_config_only_yields_the_top_level_model_key() {
@@ -2062,17 +2401,10 @@ model = "gpt-mini"
             ("user".to_string(), "first\nsecond".to_string()),
             ("assistant".to_string(), "answer".to_string()),
         ];
-        let out = execute_provider_chat_turn(
-            &rep,
-            &model,
-            "medium",
-            &dir,
-            &history,
-            "new\nquestion",
-            None,
-        )
-        .await
-        .unwrap();
+        let out =
+            execute_provider_chat_turn(&rep, &model, "auto", &dir, &history, "new\nquestion", None)
+                .await
+                .unwrap();
         // No line break ever reaches argv (a Windows .cmd launcher would refuse it) ...
         assert!(
             out.content.contains("args=--prompt=  -m gemini-2.5-pro"),

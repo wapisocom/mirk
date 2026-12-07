@@ -1,14 +1,15 @@
 #![cfg(unix)] // the mock CLIs are POSIX shell scripts
 
 use futures_util::{SinkExt, StreamExt};
-use mirk_bridge::{run_bridge_connection_with_token, BridgeConfig};
+use mirk_bridge::{
+    run_bridge_connection_with_token, BridgeConfig, DiscoveryService, ProviderCredentials,
+};
 use mirk_core::{
     protocol::{ClientWsRequest, ServerWsEvent},
     ClientOrigin, EngineId, RoutingMode, SessionEvent, SessionState,
 };
 use mirk_server::{spawn_server, AppState, DaemonMode};
 use mirk_store::MirkStore;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 use tokio_tungstenite::{
     connect_async,
@@ -205,15 +206,31 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
     std::fs::create_dir_all(&temp_dir).unwrap();
 
     // Create deterministic mock `claude` CLI binary emitting stream-json lines
-    let mock_claude = temp_dir.join("mock-claude.sh");
-    std::fs::write(
-        &mock_claude,
-        "#!/bin/sh\necho '{\"type\":\"assistant\",\"chunk\":\"Analyzing workspace...\"}'\necho '{\"type\":\"result\",\"status\":\"ok\"}'\nexit 0\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&mock_claude).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&mock_claude, perms).unwrap();
+    #[cfg(unix)]
+    let (mock_claude, verify) = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir.join("mock-claude.sh");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\necho '{\"type\":\"assistant\",\"chunk\":\"Analyzing workspace...\"}'\necho '{\"type\":\"result\",\"status\":\"ok\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (path, "test -f mock-claude.sh")
+    };
+    #[cfg(windows)]
+    let (mock_claude, verify) = {
+        let path = temp_dir.join("mock-claude.cmd");
+        std::fs::write(
+            &path,
+            "@echo off\r\necho {\"type\":\"assistant\",\"chunk\":\"Analyzing workspace...\"}\r\necho {\"type\":\"result\",\"status\":\"ok\"}\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        (
+            path,
+            "if (!(Test-Path -LiteralPath mock-claude.cmd)) { exit 1 }",
+        )
+    };
 
     std::env::set_var("MIRK_CLAUDE_BIN", &mock_claude);
 
@@ -234,9 +251,13 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
         let _ = run_bridge_connection_with_token(&bridge_cfg, Some(&bridge_token)).await;
     });
 
-    // Wait briefly for agent registration
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(app_state.connected_agents().len(), 1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app_state.connected_agents().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the mock bridge should register with the hub");
 
     // Connect watcher client on `/ws/client`
     let mut client_ws = ws_connect(&format!("ws://{addr}/ws/client"), &token).await;
@@ -250,6 +271,16 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
         ))
         .await
         .unwrap();
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+        .await
+        .expect("the hub should acknowledge the subscription")
+        .expect("the client websocket should remain open")
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerWsEvent>(snapshot.to_text().unwrap()).unwrap(),
+        ServerWsEvent::SessionSnapshot { session_id, .. } if session_id == "sess-bridge"
+    ));
 
     // Submit task and dispatch to local `claude` CLI bridge with shell verification gate
     app_state
@@ -270,7 +301,7 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
             EngineId::ClaudeCode,
             temp_dir.to_str().unwrap(),
             "Refactor state handler",
-            Some("test -f mock-claude.sh".to_string()),
+            Some(verify.to_string()),
         )
         .unwrap();
 
@@ -352,7 +383,16 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         let p = temp_dir.join("gemini");
         std::fs::write(
             &p,
-            "#!/bin/sh\necho \"Gerçek Gemini SDK çıktısı doğrulandı\"\n",
+            concat!(
+                "#!/bin/sh\n",
+                // The prompt arrives on stdin (never argv).
+                "prompt=$(cat)\n",
+                "case \"$prompt\" in *'MIRK CROSS-AGENT STATE CAPSULE'*)\n",
+                "  printf '%s' \"$prompt\" > handoff-argument.txt\n",
+                "  echo 'Gemini SDK: received handoff context'; exit 0 ;;\n",
+                "esac\n",
+                "echo 'Gerçek Gemini SDK çıktısı doğrulandı'\n",
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&p).unwrap().permissions();
@@ -372,6 +412,31 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
     };
 
     std::env::set_var("MIRK_GEMINI_BIN", &mock_gemini);
+    #[cfg(unix)]
+    let mock_codex = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir.join("codex");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+case "$1" in --version) echo fixture-codex; exit 0;; esac
+case "$2" in --help) echo '-c, --config <key=value>'; exit 0;; esac
+printf '%s\n' "$@" > codex-args.txt
+cat >/dev/null
+echo 'Codex SDK: queued reply'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let mock_codex = {
+        let path = temp_dir.join("codex.cmd");
+        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo fixture-codex & exit /b 0)\r\nif \"%~2\"==\"--help\" (echo -c, --config & exit /b 0)\r\necho Codex SDK: queued reply\r\n").unwrap();
+        path
+    };
+    std::env::set_var("MIRK_CODEX_BIN", &mock_codex);
 
     // A real sign-in, found by the real detection code: a Gemini CLI home with OAuth
     // credentials and a selected sign-in method (nothing is forced to "authenticated").
@@ -391,7 +456,13 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
     std::env::set_var("GEMINI_CLI_HOME", &gemini_home);
 
     let store = MirkStore::open_in_memory().unwrap();
-    let app_state = AppState::new(DaemonMode::Local, store.clone()).with_allowed_root(&temp_dir);
+    let app_state = AppState::new(DaemonMode::Local, store.clone())
+        .with_allowed_root(&temp_dir)
+        .with_discovery(
+            DiscoveryService::default(),
+            Some(ProviderCredentials::default()),
+            Some(temp_dir.clone()),
+        );
     let token = app_state.auth_token().to_string();
     let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
         .await
@@ -480,6 +551,117 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .unwrap();
     let tid = created_thread["thread_id"].as_str().unwrap().to_string();
 
+    // Exercise the full importer. The correction is still unanswered and the file
+    // name occurs only in a tool call, never in a text turn.
+    let transcript = [
+        serde_json::json!({"type":"user", "sessionId":"review", "cwd":proj_dir,
+            "message":{"content":"Publish the report in English"}}),
+        serde_json::json!({"type":"assistant", "sessionId":"review", "message":{"content":[
+            {"type":"text","text":"I prepared the draft."},
+            {"type":"tool_use","name":"Edit","input":{"file_path":"src/review_probe.rs"}}
+        ]}}),
+        serde_json::json!({"type":"user", "sessionId":"review",
+            "message":{"content":"Son düzeltme: raporu Türkçe yayımla."}}),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    let import: serde_json::Value = http
+        .post(format!("{base}/api/v1/external-sessions/import-raw"))
+        .json(
+            &serde_json::json!({"source":"claude_code","folder":"real-app",
+            "filename":"review.jsonl","content":transcript}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let imported = import["thread_id"].as_str().unwrap();
+    let handoff_url = format!("{base}/api/v1/threads/{imported}/handoff");
+    http.post(format!("{base}/api/v1/threads/{imported}/tasks"))
+        .json(&serde_json::json!({"title": "Review release notes"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let unavailable = http
+        .post(&handoff_url)
+        .json(&serde_json::json!({"target_model_slug": "missing-handoff-model"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), 503);
+    assert!(store
+        .get_thread(imported)
+        .unwrap()
+        .unwrap()
+        .handoff_from
+        .is_none());
+    let target = gemini_prov["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["runnable_via"] != "api")
+        .unwrap()["slug"]
+        .as_str()
+        .unwrap();
+    let handed: serde_json::Value = http
+        .post(&handoff_url)
+        .json(&serde_json::json!({
+            "target_model_slug": target,
+            "continuation_prompt": "Review the notes"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(handed["status"], "handed_off");
+    let reply = handed["messages"].as_array().unwrap().last().unwrap();
+    assert!(reply["content"].as_str().unwrap().contains("Gemini SDK"));
+    let capsule = &handed["capsule"];
+    assert_eq!(capsule["objective"], "Son düzeltme: raporu Türkçe yayımla.");
+    assert_eq!(
+        capsule["touched_files"],
+        serde_json::json!(["src/review_probe.rs"])
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(reply["content"], "Gemini SDK: received handoff context");
+        let arg = std::fs::read_to_string(proj_dir.join("handoff-argument.txt")).unwrap();
+        for required in [
+            "Publish the report in English",
+            "I prepared the draft.",
+            "Son düzeltme: raporu Türkçe yayımla.",
+            "src/review_probe.rs",
+            "Review the notes",
+        ] {
+            assert!(
+                arg.contains(required),
+                "missing {required:?} in the actual provider prompt"
+            );
+        }
+    }
+    assert_eq!(reply["model_slug"], target);
+    assert_eq!(reply["handoff"]["from_source"], "Claude Code");
+    assert_eq!(handed["thread"]["handoff_from"], "Claude Code");
+    let tasks = store.list_thread_tasks(imported).unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|t| t.title == "Review release notes")
+            .unwrap()
+            .status,
+        "pending"
+    );
+
     // 4. Preview Devsly design + security prompt -> auto-recommends Devsly MCP skills
     let preview: serde_json::Value = http
         .post(format!("{base}/api/v1/route/preview"))
@@ -505,7 +687,7 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .post(format!("{base}/api/v1/threads/{tid}/messages"))
         .json(&serde_json::json!({
             "prompt": "Modül yapısını analiz et",
-            "model_override": "gemini-2-5-pro",
+            "model_override": target,
             "effort_override": null,
             "attached_skills": ["http_headers"]
         }))
@@ -522,12 +704,14 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
     assert_eq!(msgs.len(), 2);
     assert!(msgs[1]["content"].as_str().unwrap().contains("Gemini SDK"));
     assert_eq!(msg_resp["session"]["state"], "COMPLETED");
+    assert_eq!(msgs[1]["effort"], "Provider default");
 
     // 6. Send `git push` task -> locks thread session in WAITING_APPROVAL, queues concurrent follow-up
     let approval_resp: serde_json::Value = http
         .post(format!("{base}/api/v1/threads/{tid}/messages"))
         .json(&serde_json::json!({
-            "prompt": "Cargo test çalıştır ve değişiklikleri git push origin main ile gönder"
+            "prompt": "Cargo test çalıştır ve değişiklikleri git push origin main ile gönder",
+            "model_override": target
         }))
         .send()
         .await
@@ -538,11 +722,32 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .await
         .unwrap();
     assert_eq!(approval_resp["session"]["state"], "WAITING_APPROVAL");
+    let gate_tasks = approval_resp["tasks"].as_array().unwrap();
+    assert_eq!(
+        gate_tasks.len(),
+        2,
+        "requesting approval must keep earlier tasks"
+    );
+    assert_eq!(gate_tasks[0]["status"], "completed");
+    assert_eq!(gate_tasks[1]["status"], "waiting_approval");
+    let gated_task_id = gate_tasks[1]["task_id"].clone();
 
+    let codex = providers
+        .iter()
+        .find(|p| p["provider_id"] == "open_ai_codex")
+        .unwrap();
+    let queued_model = codex["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["supports_effort"] == true && m["runnable_via"] != "api")
+        .unwrap();
     let queued_http = http
         .post(format!("{base}/api/v1/threads/{tid}/messages"))
         .json(&serde_json::json!({
-            "prompt": "Ardından sürüm notlarını oluştur"
+            "prompt": "Ardından sürüm notlarını oluştur",
+            "model_override": queued_model["slug"],
+            "effort_override": "high"
         }))
         .send()
         .await
@@ -558,7 +763,7 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         1
     );
 
-    // Approve inline -> unlocks WAITING_APPROVAL -> COMPLETED and drains queued command into PLANNING.
+    // Approval starts the waiting provider turn, then automatically runs the FIFO head.
     // The approval needs the single-use nonce the daemon issues for this very approval.
     let sess_id = format!("sess-{tid}");
     let sess_json: serde_json::Value = http
@@ -583,6 +788,54 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         .error_for_status()
         .unwrap();
 
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let tasks = store.list_thread_tasks(&tid).unwrap();
+            let session = store.get_or_create_session(&sess_id).unwrap();
+            if session.state == mirk_core::SessionState::Completed && tasks.len() == 3 {
+                assert!(session.pending_queue.is_empty());
+                assert!(tasks.iter().all(|task| task.status == "completed"));
+                assert_eq!(tasks[1].task_id, gated_task_id.as_str().unwrap());
+                assert!(tasks[2].title.contains("sürüm notlarını"));
+                assert_eq!(tasks[2].effort, "High");
+                let messages = store.list_messages(&tid).unwrap();
+                assert_eq!(messages.iter().filter(|m| m.role == "user").count(), 3);
+                let replies = messages.iter().filter(|m| {
+                    m.role == "assistant"
+                        && m.content.contains("Gemini SDK")
+                        && !m.content.contains("Critical action")
+                });
+                assert_eq!(replies.count(), 2);
+                let last = messages.last().unwrap();
+                assert_eq!(last.model_slug.as_deref(), queued_model["slug"].as_str());
+                assert!(last.content.contains("Codex SDK: queued reply"));
+                #[cfg(unix)]
+                {
+                    let args = std::fs::read_to_string(proj_dir.join("codex-args.txt")).unwrap();
+                    assert!(args
+                        .lines()
+                        .any(|arg| arg == r#"model_reasoning_effort="high""#));
+                }
+                assert!(!messages.iter().any(|m| m.needs_approval));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the approved turn and queued turn must both finish");
+
+    for level in ["low", "high"] {
+        let rejected = http.post(format!("{base}/api/v1/threads/{tid}/messages"))
+            .json(&serde_json::json!({
+                "prompt": "Describe the project", "model_override": target, "effort_override": level,
+            }))
+            .send().await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let messages = store.list_messages(&tid).unwrap();
+        assert!(messages.last().unwrap().content.contains("Select Auto"));
+    }
+
     // 7. Toggle off Gemini company SDK -> verify Gemini models leave active_models
     let toggled: serde_json::Value = http
         .put(format!("{base}/api/v1/providers/google_gemini/toggle"))
@@ -603,6 +856,7 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
 
     std::env::remove_var("MIRK_GEMINI_BIN");
     std::env::remove_var("GEMINI_CLI_HOME");
+    std::env::remove_var("MIRK_CODEX_BIN");
     let _ = std::fs::remove_dir_all(&temp_dir);
     let _ = studio_ws.close(None).await;
     server_handle.abort();
@@ -638,12 +892,11 @@ async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
     let http = http_client(&token);
 
     // 1. Scan temporary Claude Code JSONL directory -> imports `billing-service` thread with real `working_dir`
+    let scan_url = format!("{base}/api/v1/external-sessions/scan");
+    let scan_request = serde_json::json!({ "path": temp_dir, "source": "claude_code" });
     let scan_resp: serde_json::Value = http
-        .post(format!("{base}/api/v1/external-sessions/scan"))
-        .json(&serde_json::json!({
-            "path": temp_dir.to_str().unwrap(),
-            "source": "claude_code"
-        }))
+        .post(&scan_url)
+        .json(&scan_request)
         .send()
         .await
         .unwrap()
@@ -662,6 +915,40 @@ async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
     assert_eq!(imported["source_agent"], "claude_code");
     assert_eq!(imported["working_dir"], "/Users/dev/billing-service");
     assert_eq!(imported["resume_cmd"], "claude --resume cc-bill-77");
+
+    // The original transcript still records the old cwd after a local reattachment.
+    let relocated = temp_dir.join("relocated");
+    std::fs::create_dir(&relocated).unwrap();
+    http.post(format!("{base}/api/v1/folders"))
+        .json(&serde_json::json!({ "folder_name": "billing-service", "working_dir": relocated }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    http.post(&scan_url)
+        .json(&scan_request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let tid = imported["thread_id"].as_str().unwrap();
+    let detail: serde_json::Value = http
+        .get(format!("{base}/api/v1/threads/{tid}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stored = std::path::Path::new(detail["thread"]["working_dir"].as_str().unwrap());
+    assert_eq!(
+        stored.canonicalize().unwrap(),
+        relocated.canonicalize().unwrap()
+    );
 
     // 2. Direct `.jsonl` file upload import (`POST /api/v1/external-sessions/import-raw`)
     let raw_upload: serde_json::Value = http
