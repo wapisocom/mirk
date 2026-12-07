@@ -939,7 +939,10 @@ impl AppState {
                 return false;
             }
             let p = Path::new(f);
-            !p.is_absolute() || p.starts_with(work)
+            // `has_root` also catches drive-less rooted paths such as `/etc/passwd` or `\\x`,
+            // which Windows does not consider absolute but which still escape the job directory.
+            let escapes_relative = p.is_absolute() || p.has_root();
+            !escapes_relative || p.starts_with(work)
         });
 
         let exec_applied = self
