@@ -1397,6 +1397,24 @@ pub struct ScanReport {
     pub bad_lines: usize,
     /// Files left out because of the per-root limit (the OLDEST ones, by modification time).
     pub truncated_by_limit: usize,
+    /// Where each history source was looked for and what was found there.
+    #[serde(default)]
+    pub sources: Vec<SourceScan>,
+}
+
+/// One history location checked during a scan (shown in the Sync panel).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceScan {
+    /// `claude_code`, `codex_cli`, ...
+    pub source: String,
+    /// Human name ("Claude Code").
+    pub label: String,
+    /// The folder that was checked.
+    pub path: String,
+    /// The folder exists.
+    pub found: bool,
+    /// Conversations read from it in this scan.
+    pub sessions: usize,
 }
 
 impl ScanReport {
@@ -1406,6 +1424,34 @@ impl ScanReport {
         self.unreadable_or_empty_files += other.unreadable_or_empty_files;
         self.bad_lines += other.bad_lines;
         self.truncated_by_limit += other.truncated_by_limit;
+        self.sources.extend(other.sources.iter().cloned());
+    }
+
+    /// Records one checked location; repeated locations of a source are summed.
+    pub fn note_source(
+        &mut self,
+        src: ExternalAgentSource,
+        path: &Path,
+        found: bool,
+        sessions: usize,
+    ) {
+        let path = path.to_string_lossy().to_string();
+        if let Some(e) = self
+            .sources
+            .iter_mut()
+            .find(|e| e.source == src.as_str() && e.path == path)
+        {
+            e.found |= found;
+            e.sessions += sessions;
+            return;
+        }
+        self.sources.push(SourceScan {
+            source: src.as_str().to_string(),
+            label: src.display_name().to_string(),
+            path,
+            found,
+            sessions,
+        });
     }
 }
 
@@ -1598,9 +1644,10 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
     let Some(home_dir) = home else {
         return (discovered, report);
     };
-    let mut scan = |dir: &Path, src: ExternalAgentSource| {
+    let mut scan = |dir: &Path, src: ExternalAgentSource, report: &mut ScanReport| {
         let (sessions, rep) = scan_external_transcript_directory_with_report(dir, src, max_files);
         report.merge(&rep);
+        report.note_source(src, dir, true, sessions.len());
         discovered.extend(sessions);
     };
 
@@ -1609,26 +1656,45 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
         .map(|d| PathBuf::from(d).join("projects"))
         .unwrap_or_else(|| home_dir.join(".claude").join("projects"));
     if claude_projects.is_dir() {
-        scan(&claude_projects, ExternalAgentSource::ClaudeCode);
+        scan(
+            &claude_projects,
+            ExternalAgentSource::ClaudeCode,
+            &mut report,
+        );
+    } else {
+        report.note_source(ExternalAgentSource::ClaudeCode, &claude_projects, false, 0);
     }
 
     // 2. OpenAI Codex CLI (`$CODEX_HOME/sessions` + `archived_sessions`)
     let codex_base = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir.join(".codex"));
+    let mut codex_seen = false;
     for sub in ["sessions", "archived_sessions"] {
         let dir = codex_base.join(sub);
         if dir.is_dir() {
-            scan(&dir, ExternalAgentSource::CodexCli);
+            codex_seen = true;
+            scan(&dir, ExternalAgentSource::CodexCli, &mut report);
         }
+    }
+    if !codex_seen {
+        report.note_source(
+            ExternalAgentSource::CodexCli,
+            &codex_base.join("sessions"),
+            false,
+            0,
+        );
     }
 
     // 3. Gemini CLI & Local Antigravity (skip cloud sandbox's own active runtime folder)
     let mut gemini_json: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     if !Path::new("/opt/antigravity/tokens").exists() {
         let gemini_tmp = home_dir.join(".gemini").join("tmp");
+        if !gemini_tmp.is_dir() {
+            report.note_source(ExternalAgentSource::GeminiCli, &gemini_tmp, false, 0);
+        }
         if gemini_tmp.is_dir() {
-            scan(&gemini_tmp, ExternalAgentSource::GeminiCli);
+            scan(&gemini_tmp, ExternalAgentSource::GeminiCli, &mut report);
             let mut json_chats = Vec::new();
             collect_json_chat_files(&gemini_tmp, 0, 4, &mut json_chats);
             gemini_json = json_chats
@@ -1644,7 +1710,7 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
             home_dir.join(".gemini").join("jetski").join("brain"),
         ] {
             if ag_dir.is_dir() {
-                scan(&ag_dir, ExternalAgentSource::Antigravity);
+                scan(&ag_dir, ExternalAgentSource::Antigravity, &mut report);
             }
         }
     }
@@ -1653,12 +1719,14 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
         report.truncated_by_limit += gemini_json.len() - max_files;
         gemini_json.truncate(max_files);
     }
+    let gemini_tmp_dir = home_dir.join(".gemini").join("tmp");
     for (jf, mtime) in gemini_json {
         report.scanned_files += 1;
         match parse_gemini_cli_json_file(&jf) {
             Some(mut sess) => {
                 sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
                 discovered.push(sess);
+                report.note_source(ExternalAgentSource::GeminiCli, &gemini_tmp_dir, true, 1);
             }
             None => report.unreadable_or_empty_files += 1,
         }
@@ -1699,10 +1767,12 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
         ),
     ];
 
+    let mut ide_seen: Vec<ExternalAgentSource> = Vec::new();
     for (ws_root, src) in ide_roots {
         if ws_root.as_os_str().is_empty() || !ws_root.is_dir() {
             continue;
         }
+        ide_seen.push(src);
         let Ok(entries) = std::fs::read_dir(&ws_root) else {
             continue;
         };
@@ -1726,10 +1796,24 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
             if found.is_empty() {
                 report.unreadable_or_empty_files += 1;
             }
+            report.note_source(src, &ws_root, true, found.len());
             for mut sess in found {
                 sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
                 discovered.push(sess);
             }
+        }
+        report.note_source(src, &ws_root, true, 0);
+    }
+    for src in [
+        ExternalAgentSource::Antigravity,
+        ExternalAgentSource::CursorIde,
+    ] {
+        if !ide_seen.contains(&src) && !report.sources.iter().any(|e| e.source == src.as_str()) {
+            let hint = match src {
+                ExternalAgentSource::Antigravity => "Antigravity/User/workspaceStorage",
+                _ => "Cursor/User/workspaceStorage",
+            };
+            report.note_source(src, Path::new(hint), false, 0);
         }
     }
 

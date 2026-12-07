@@ -1795,25 +1795,49 @@ function renderEmptyOrHeader() {
   }
 }
 
+/* Short relative time for the sidebar ("now", "5m", "3h", "2d", "Dec 3"). */
+function relTime(iso) {
+  const t = Date.parse(iso || "");
+  if (!Number.isFinite(t)) return "";
+  const sec = Math.max(0, (Date.now() - t) / 1000);
+  if (sec < 60) return "now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  if (sec < 7 * 86400) return `${Math.floor(sec / 86400)}d`;
+  const d = new Date(t);
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleDateString("en-US", sameYear ? { month: "short", day: "numeric" } : { month: "short", year: "numeric" });
+}
+
 function renderFolderTree() {
   const container = document.getElementById("folder-tree-container");
   if (!container) return;
   const q = state.searchQuery.toLowerCase();
+  const countEl = document.getElementById("history-count");
+  if (countEl) {
+    const total = state.threadsTotal || state.threads.length;
+    countEl.textContent = total ? String(total) : "";
+    countEl.hidden = !total;
+  }
 
   if (state.folders.length === 0 && state.threads.length === 0) {
     container.innerHTML = `
-      <div style="padding:14px 10px;font-size:12px;color:var(--text-muted);line-height:1.55;">
-        No project folder or local agent history yet.<br/>
-        Use <strong>↻ Sync</strong> above to scan your computer for chat history, or <strong>+</strong> to add a real project folder.
+      <div class="history-empty">
+        <div class="history-empty-title">No chats yet</div>
+        <div class="history-empty-body">Sync brings in your Claude Code, Codex, Gemini, Antigravity and Cursor chats from this computer. You can also import a chat file.</div>
+        <button type="button" class="history-empty-btn" data-empty-sync>Sync chat history</button>
       </div>`;
+    container
+      .querySelector("[data-empty-sync]")
+      ?.addEventListener("click", () => document.getElementById("sync-external-btn")?.click());
     return;
   }
 
   const html = state.folders
     .map((fObj) => {
       const folder = fObj.folder_name;
-      const folderThreads = state.threads.filter((t) => {
-        if (t.folder !== folder) return false;
+      const allInFolder = state.threads.filter((t) => t.folder === folder);
+      const folderThreads = allInFolder.filter((t) => {
         if (!q) return true;
         const srcName = sourceAgentMeta(t.source_agent).label.toLowerCase();
         return (
@@ -1825,30 +1849,29 @@ function renderFolderTree() {
       if (q && folderThreads.length === 0 && !folder.toLowerCase().includes(q)) {
         return "";
       }
-      const isCollapsed = state.collapsedFolders.has(folder);
+      const isCollapsed = state.collapsedFolders.has(folder) && !q;
 
       const threadsMarkup = folderThreads
         .map((t) => {
           const src = sourceAgentMeta(t.source_agent);
-          const tagHtml =
-            t.source_agent && t.source_agent !== "mirk"
-              ? `<span class="thread-source-tag" title="${escapeHtml(src.label)} history">${escapeHtml(
-                  src.badge
-                )}</span>`
-              : "";
+          const when = relTime(t.updated_at || t.created_at);
+          const whenFull = t.updated_at ? new Date(t.updated_at).toLocaleString() : "";
           return `
             <div class="thread-row ${
               t.thread_id === state.activeThreadId ? "is-active" : ""
             }" data-thread-id="${escapeHtml(t.thread_id)}">
               <button type="button" class="thread-select-btn" data-open-thread="${escapeHtml(
                 t.thread_id
-              )}">
-                ${tagHtml}
+              )}" title="${escapeHtml(`${t.title} · ${src.label}${whenFull ? ` · ${whenFull}` : ""}`)}">
+                <span class="thread-icon" aria-label="${escapeHtml(src.label)}">${src.brand.svg}</span>
                 <span class="thread-title-text">${escapeHtml(t.title)}</span>
+                ${when ? `<span class="thread-time">${escapeHtml(when)}</span>` : ""}
               </button>
               <button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(
                 t.thread_id
-              )}" aria-label="Delete chat" title="Delete chat">✕</button>
+              )}" aria-label="Delete chat ${escapeHtml(t.title)}" title="Delete chat">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+              </button>
             </div>`;
         })
         .join("");
@@ -1861,35 +1884,141 @@ function renderFolderTree() {
         fObj.working_dir || folder
       )}">
             <div class="folder-left" role="button" tabindex="0" data-kbd-click aria-expanded="${isCollapsed ? "false" : "true"}">
-              <svg class="folder-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(
-                folder
-              )}</span>
+              <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span class="folder-name">${escapeHtml(folder)}</span>
+              ${allInFolder.length ? `<span class="folder-count">${allInFolder.length}</span>` : ""}
             </div>
-            <button type="button" class="tb-icon-btn" style="width:22px;height:22px;" data-new-in-folder="${escapeHtml(
+            <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
               folder
-            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">+</button>
+            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
           </div>
           <div class="folder-threads">
-            ${
-              threadsMarkup ||
-              '<div style="font-size:11.5px;color:var(--text-muted);padding:4px 8px;">No chats yet</div>'
-            }
+            ${threadsMarkup || '<div class="folder-empty">No chats yet</div>'}
           </div>
         </div>`;
     })
     .join("");
 
   const moreHtml = state.threadsNextCursor
-    ? `<button type="button" class="mini-sync-pill" data-load-more-threads style="margin:8px 10px;" ${
+    ? `<button type="button" class="history-more-btn" data-load-more-threads ${
         state.threadsLoadingMore ? "disabled" : ""
-      }>${state.threadsLoadingMore ? "Loading…" : `Load older chats (${state.threads.length} of ${state.threadsTotal})`}</button>`
+      }>${state.threadsLoadingMore ? "Loading…" : `Show older chats · ${state.threads.length} of ${state.threadsTotal}`}</button>`
     : "";
-  container.innerHTML = html + moreHtml;
+  container.innerHTML =
+    (html || `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`) +
+    moreHtml;
   container
     .querySelector("[data-load-more-threads]")
     ?.addEventListener("click", () => loadMoreThreads());
+}
+
+/* ---------- History sync status + sources panel ---------- */
+const SYNC_STORE_KEY = "mirk.historySync";
+
+function loadSyncSnapshot() {
+  try {
+    return JSON.parse(localStorage.getItem(SYNC_STORE_KEY) || "null");
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveSyncSnapshot(snap) {
+  try {
+    localStorage.setItem(SYNC_STORE_KEY, JSON.stringify(snap));
+  } catch (_) {}
+}
+
+function renderSyncStatus(mode) {
+  const dot = document.getElementById("sync-status-dot");
+  const text = document.getElementById("sync-status-text");
+  if (!dot || !text) return;
+  const snap = loadSyncSnapshot();
+  dot.className = "sync-dot";
+  if (mode === "busy") {
+    dot.classList.add("is-busy");
+    text.textContent = "Syncing chat history…";
+    return;
+  }
+  if (mode === "error" || snap?.error) {
+    dot.classList.add("is-err");
+    text.textContent = snap?.error || "Sync failed";
+    return;
+  }
+  if (!snap) {
+    dot.classList.add("is-idle");
+    text.textContent = "Chat history not synced yet";
+    return;
+  }
+  const found = (snap.sources || []).filter((x) => x.found).length;
+  const chats = (snap.sources || []).reduce((n, x) => n + (Number(x.sessions) || 0), 0);
+  dot.classList.add(found ? "is-ok" : "is-warn");
+  const when = relTime(snap.at);
+  text.textContent = found
+    ? `Synced ${when === "now" ? "just now" : `${when} ago`} · ${chats} chat${chats === 1 ? "" : "s"} found`
+    : "No chat history folders found";
+}
+
+/* "C:\\Users\\me\\.claude\\projects" -> "~\\.claude\\projects" (the home part adds nothing). */
+function shortHomePath(p) {
+  const path = String(p || "");
+  const m = path.match(/^(.*?)([\\/])(\.(?:claude|codex|gemini)(?:[\\/].*)?)$/);
+  return m ? `~${m[2]}${m[3]}` : path;
+}
+
+function renderSourcesPanel() {
+  const panel = document.getElementById("history-sources-panel");
+  if (!panel) return;
+  const snap = loadSyncSnapshot();
+  const sources = snap?.sources || [];
+  const found = sources.filter((x) => x.found);
+  const missing = sources.filter((x) => !x.found);
+  const rows = found
+    .map((x) => {
+      const meta = sourceAgentMeta(x.source);
+      const n = Number(x.sessions) || 0;
+      return `
+        <div class="src-row" title="${escapeHtml(x.path || "")}">
+          <span class="src-icon">${meta.brand.svg}</span>
+          <span class="src-label">${escapeHtml(x.label || meta.label)}</span>
+          <span class="src-path">${escapeHtml(shortHomePath(x.path))}</span>
+          <span class="src-count">${n}</span>
+        </div>`;
+    })
+    .join("");
+  const missingLine = missing.length
+    ? `<div class="src-missing" title="${escapeHtml(
+        missing.map((x) => `${x.label}: ${x.path}`).join("\n")
+      )}">Not on this computer: ${escapeHtml(missing.map((x) => x.label).join(", "))}</div>`
+    : "";
+  const empty = sources.length ? "" : '<div class="src-missing">Not synced yet.</div>';
+  panel.innerHTML = `
+    ${rows}${missingLine}${empty}
+    <div class="src-actions">
+      <button type="button" class="src-link" data-src-sync>Sync now</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" class="src-link" data-src-import title="Claude.ai chats live in the cloud: export them from Claude (Settings → Privacy → Export data) and import the .zip here.">Import file…</button>
+    </div>`;
+  panel.querySelector("[data-src-sync]")?.addEventListener("click", () =>
+    document.getElementById("sync-external-btn")?.click()
+  );
+  panel.querySelector("[data-src-import]")?.addEventListener("click", () =>
+    document.getElementById("upload-transcript-btn")?.click()
+  );
+}
+
+function toggleSourcesPanel(force) {
+  const panel = document.getElementById("history-sources-panel");
+  const line = document.getElementById("sync-status-line");
+  if (!panel || !line) return;
+  const open = typeof force === "boolean" ? force : panel.hidden;
+  panel.hidden = !open;
+  line.setAttribute("aria-expanded", open ? "true" : "false");
+  line.classList.toggle("is-open", open);
+  if (open) renderSourcesPanel();
 }
 
 function applyThreadPayload(data) {
@@ -2996,17 +3125,32 @@ function bindEvents() {
     }
   });
 
-  // Auto-Scan Real Local OS Agent Histories
+  // Sync: scan this computer's agent histories
+  document.getElementById("sync-status-line")?.addEventListener("click", () => toggleSourcesPanel());
+  renderSyncStatus();
+  // Pull chats that grew or appeared since the last visit (the service also imports at start).
+  setTimeout(() => {
+    const b = document.getElementById("sync-external-btn");
+    if (b && !b.disabled) {
+      b.dataset.quiet = "1";
+      b.click();
+    }
+  }, 1200);
   document.getElementById("sync-external-btn")?.addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    if (btn.disabled) return;
+    const btn = document.getElementById("sync-external-btn");
+    if (!btn || btn.disabled) return;
+    // The automatic sync on startup only speaks up when something changed or failed.
+    const quiet = btn.dataset.quiet === "1";
+    delete btn.dataset.quiet;
     btn.disabled = true;
-    btn.textContent = "Scanning...";
-    const reset = (label, ms = 1800) =>
-      setTimeout(() => {
-        btn.textContent = "↻ Sync";
-        btn.disabled = false;
-      }, ms);
+    btn.classList.add("is-busy");
+    btn.setAttribute("aria-busy", "true");
+    renderSyncStatus("busy");
+    const done = () => {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      btn.removeAttribute("aria-busy");
+    };
     try {
       const res = await fetch("/api/v1/external-sessions/scan", {
         method: "POST",
@@ -3015,9 +3159,11 @@ function bindEvents() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(data.error || `Sync failed (HTTP ${res.status}).`, true);
-        btn.textContent = "Sync failed";
-        reset();
+        const msg = data.error || `Sync failed (HTTP ${res.status}).`;
+        saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: msg });
+        renderSyncStatus("error");
+        showToast(msg, true);
+        done();
         return;
       }
       await loadFoldersAndThreads(false);
@@ -3031,24 +3177,36 @@ function bindEvents() {
         // The open chat may have grown in the terminal: show its new messages.
         await openThread(state.activeThreadId);
       }
-      const parts = [];
-      if (added) parts.push(`${added} new`);
-      if (updated) parts.push(`${updated} updated`);
-      btn.textContent = parts.length ? `✓ ${parts.join(", ")}` : "✓ Up to date";
       const scan = data.scan || {};
-      const notes = [];
-      if (data.messages_added) notes.push(`${data.messages_added} messages added`);
-      if (skipped) notes.push(`${skipped} skipped (deleted or disconnected)`);
-      if (scan.truncated_by_limit) {
-        notes.push(`${scan.truncated_by_limit} oldest transcripts over the scan limit were left out`);
+      const parts = [];
+      if (added) parts.push(`${added} new chat${added === 1 ? "" : "s"}`);
+      if (updated) parts.push(`${updated} updated`);
+      if (data.messages_added) parts.push(`${data.messages_added} messages added`);
+      if (skipped) parts.push(`${skipped} skipped (deleted or disconnected)`);
+      if (scan.truncated_by_limit) parts.push(`${scan.truncated_by_limit} oldest left out (scan limit)`);
+      if (scan.bad_lines) parts.push(`${scan.bad_lines} unreadable lines ignored`);
+      const summary = parts.length ? `Last sync: ${parts.join(" · ")}.` : "Last sync: everything was already up to date.";
+      saveSyncSnapshot({ at: new Date().toISOString(), sources: scan.sources || [], summary });
+      renderSyncStatus();
+      const panel = document.getElementById("history-sources-panel");
+      if (panel && !panel.hidden) renderSourcesPanel();
+      const foundAny = (scan.sources || []).some((x) => x.found);
+      if (!foundAny) {
+        if (!quiet) {
+          toggleSourcesPanel(true);
+          showToast("No chat history folders were found on this computer. See History sources.", true);
+        }
+      } else if (added || updated) {
+        showToast(summary.replace("Last sync: ", "Synced: "));
+      } else if (!quiet) {
+        showToast("Chat history is up to date.");
       }
-      if (scan.bad_lines) notes.push(`${scan.bad_lines} unreadable lines ignored`);
-      if (notes.length) showToast(`History sync: ${notes.join(" · ")}.`);
     } catch (_) {
+      saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: "Could not reach the Mirk service." });
+      renderSyncStatus("error");
       showToast("Could not reach the Mirk service.", true);
-      btn.textContent = "Sync failed";
     }
-    reset();
+    done();
   });
 
   // Upload .jsonl / .json Chat Transcript Export directly from disk
