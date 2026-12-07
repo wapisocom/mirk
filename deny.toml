@@ -6,6 +6,9 @@ all-features = true
 # RustSec advisories. Unmaintained crates only warn for direct dependencies.
 unmaintained = "workspace"
 yanked = "deny"
+# chrono is flagged "unmaintained" (informational only, no vulnerability); it is still the
+# standard time crate here. Revisit when a maintained replacement is chosen.
+ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
 # GPL-3.0 workspace: only permissive / GPL-compatible dependency licenses.

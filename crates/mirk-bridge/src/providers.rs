@@ -2085,6 +2085,7 @@ model = "gpt-mini"
             .lines()
             .find_map(|l| l.strip_prefix("stdin_lines="))
             .unwrap()
+            .trim()
             .parse()
             .unwrap();
         assert!(lines >= 6, "{}", out.content);

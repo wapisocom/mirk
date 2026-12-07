@@ -1,3 +1,5 @@
+#![cfg(unix)] // the mock CLIs are POSIX shell scripts
+
 use futures_util::{SinkExt, StreamExt};
 use mirk_bridge::{run_bridge_connection_with_token, BridgeConfig};
 use mirk_core::{

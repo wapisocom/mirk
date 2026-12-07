@@ -104,8 +104,9 @@ fn read_conversations_json_from_zip(bytes: &[u8]) -> Result<String> {
         .find(|&i| {
             archive
                 .name_for_index(i)
+                .and_then(|r| r.ok())
                 .map(|n| {
-                    let base = n.rsplit(['/', '\\']).next().unwrap_or(n);
+                    let base = n.rsplit(['/', '\\']).next().unwrap_or(&n);
                     base.eq_ignore_ascii_case("conversations.json")
                 })
                 .unwrap_or(false)
