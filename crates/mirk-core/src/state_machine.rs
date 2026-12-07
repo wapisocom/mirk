@@ -103,6 +103,32 @@ pub struct ActiveTask {
     pub approved_skills: Vec<String>,
     pub requires_approval_on_commit: bool,
     pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatTurn>,
+}
+
+/// Durable input for a Studio turn. Other session commands have their own executors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub thread_id: String,
+    pub request: serde_json::Value,
+    #[serde(default)]
+    pub approval: ExecutionApproval,
+    /// An interrupted provider invocation must never be automatically replayed.
+    #[serde(default)]
+    pub claimed: bool,
+    /// Older releases saved queued chat prompts without the original model or options.
+    #[serde(default)]
+    pub needs_resubmission: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionApproval {
+    #[default]
+    NotRequested,
+    Awaiting,
+    Granted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,11 +141,14 @@ pub struct PendingCommand {
     pub origin: ClientOrigin,
     pub requires_approval_on_commit: bool,
     pub enqueued_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatTurn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
+    RequestExecutionApproval,
     SubmitTask {
         task_id: String,
         prompt: String,
@@ -135,6 +164,9 @@ pub enum SessionEvent {
         approved_skills: Vec<String>,
     },
     RejectSkills,
+    TaskFailed {
+        reason: String,
+    },
     ExecutionFinished {
         exit_code: i32,
         output_digest: String,
@@ -260,6 +292,17 @@ impl SessionMachine {
         origin: ClientOrigin,
         requires_approval_on_commit: bool,
     ) -> Result<DispatchOutcome, StateMachineError> {
+        self.submit_with_chat(task_id, prompt, origin, requires_approval_on_commit, None)
+    }
+
+    pub fn submit_with_chat(
+        &mut self,
+        task_id: impl Into<String>,
+        prompt: impl Into<String>,
+        origin: ClientOrigin,
+        requires_approval_on_commit: bool,
+        chat: Option<ChatTurn>,
+    ) -> Result<DispatchOutcome, StateMachineError> {
         let task_id = task_id.into();
         let prompt = prompt.into();
 
@@ -283,6 +326,7 @@ impl SessionMachine {
                 origin,
                 requires_approval_on_commit,
                 enqueued_at: Utc::now(),
+                chat,
             };
             self.pending_queue.push_back(cmd.clone());
             // The session is idle but had a backlog (e.g. after FAILED): start the oldest item now.
@@ -308,6 +352,9 @@ impl SessionMachine {
             origin,
             requires_approval_on_commit,
         })?;
+        if let Some(task) = &mut self.active_task {
+            task.chat = chat;
+        }
 
         Ok(DispatchOutcome::Transitioned {
             record,
@@ -326,6 +373,11 @@ impl SessionMachine {
             (SessionState::Executing, SessionEvent::AttemptDirectComplete) => {
                 return Err(StateMachineError::ForbiddenDirectCompletion);
             }
+
+            (
+                SessionState::Planning | SessionState::Executing | SessionState::Verifying,
+                SessionEvent::TaskFailed { reason },
+            ) => (SessionState::Failed, "TaskFailed", reason),
 
             (
                 SessionState::Idle,
@@ -348,6 +400,7 @@ impl SessionMachine {
                     approved_skills: Vec::new(),
                     requires_approval_on_commit,
                     started_at: Utc::now(),
+                    chat: None,
                 });
                 (
                     SessionState::Planning,
@@ -527,6 +580,49 @@ impl SessionMachine {
                 }
             }
 
+            (SessionState::Planning, SessionEvent::RequestExecutionApproval)
+                if self.active_task.as_ref().and_then(|t| t.chat.as_ref()).is_some() =>
+            {
+                if let Some(chat) = self.active_task.as_mut().and_then(|t| t.chat.as_mut()) {
+                    chat.approval = ExecutionApproval::Awaiting;
+                }
+                (
+                    SessionState::WaitingApproval,
+                    "RequestExecutionApproval",
+                    "Awaiting operator approval before starting the provider".to_string(),
+                )
+            }
+            (SessionState::WaitingApproval, SessionEvent::ApproveAction { approver, origin })
+                if self.active_task.as_ref().and_then(|t| t.chat.as_ref())
+                    .is_some_and(|chat| chat.approval == ExecutionApproval::Awaiting) =>
+            {
+                if let Some(task) = self.active_task.as_mut() {
+                    task.requires_approval_on_commit = false;
+                    if let Some(chat) = &mut task.chat {
+                        chat.approval = ExecutionApproval::Granted;
+                        chat.claimed = false;
+                    }
+                }
+                (
+                    SessionState::Planning,
+                    "ApproveExecution",
+                    format!("Execution authorised by {approver} via {origin:?}"),
+                )
+            }
+            (SessionState::WaitingApproval, SessionEvent::ApproveAction { .. })
+                if self.active_task.as_ref().is_some_and(|task| task.chat.is_none())
+                    && self.history.iter().rev().nth(1).is_some_and(|rec| {
+                        rec.event_name == "ExecutionFinished"
+                            && rec.note.contains("digest=sha256:awaiting_approval;")
+                    }) =>
+            {
+                self.last_arbiter_score = None;
+                (
+                    SessionState::Failed,
+                    "LegacyChatNeedsResubmission",
+                    "This approval was saved by an older version without its execution settings. Send the request again to run it.".to_string(),
+                )
+            }
             (SessionState::WaitingApproval, SessionEvent::ApproveAction { approver, origin }) => {
                 if self.unverified_escalation {
                     // Verification never passed: approval is an explicit, auditable override.
@@ -556,6 +652,14 @@ impl SessionMachine {
                 format!("Rejected via {origin:?}: {reason}; workspace rolled back"),
             ),
 
+            (
+                SessionState::Planning | SessionState::Verifying,
+                SessionEvent::TriggerRollback { reason },
+            ) if self.active_task.as_ref().is_some_and(|task| task.chat.is_some()) => (
+                SessionState::RolledBack,
+                "TriggerRollback",
+                format!("Interrupted chat turn cancelled: {reason}"),
+            ),
             (
                 SessionState::Failed | SessionState::WaitingApproval | SessionState::Executing,
                 SessionEvent::TriggerRollback { reason },
@@ -633,6 +737,9 @@ impl SessionMachine {
             origin: next_cmd.origin,
             requires_approval_on_commit: next_cmd.requires_approval_on_commit,
         })?;
+        if let Some(task) = &mut self.active_task {
+            task.chat = next_cmd.chat.clone();
+        }
         Ok(Some((next_cmd, record)))
     }
 }
@@ -640,6 +747,40 @@ impl SessionMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_pre_execution_gate_requires_the_request_to_be_resubmitted() {
+        let mut sm = SessionMachine::new("legacy-chat");
+        sm.submit_command("t-old", "publish", ClientOrigin::DesktopStudio, true)
+            .unwrap();
+        sm.apply_event(SessionEvent::PlanReady {
+            selected_engine: EngineId::Gemini,
+            recommended_skills: vec![],
+            skills_need_confirm: false,
+        })
+        .unwrap();
+        sm.apply_event(SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: "sha256:awaiting_approval".into(),
+            touched_files: vec![],
+        })
+        .unwrap();
+        sm.apply_event(SessionEvent::VerificationPassed {
+            arbiter_score: 98.0,
+            needs_human_approval: true,
+            summary: "waiting".into(),
+        })
+        .unwrap();
+        let rec = sm
+            .apply_event(SessionEvent::ApproveAction {
+                approver: "operator".into(),
+                origin: ClientOrigin::Cli,
+            })
+            .unwrap();
+        assert_eq!(rec.to, SessionState::Failed);
+        assert_eq!(rec.event_name, "LegacyChatNeedsResubmission");
+        assert_eq!(sm.last_arbiter_score, None);
+    }
 
     #[test]
     fn forbids_direct_executing_to_completed_transition() {
