@@ -85,7 +85,7 @@ fn is_sensitive(canon: &Path, home: Option<&Path>) -> bool {
     let Some(home) = home else {
         return false;
     };
-    let Ok(home) = canonical(&home) else {
+    let Ok(home) = canonical(home) else {
         return false;
     };
     // the daemon's own per-folder workspaces live under ~/.mirk/workspaces
