@@ -406,11 +406,7 @@ impl SkillEngine {
             .filter(|s| s.score >= self.theta_threshold && s.cosine_sim >= 0.12)
             .collect();
 
-        scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_by(|a, b| crate::router::cmp_desc(a.score, b.score));
         scored.truncate(self.top_k);
 
         let selected_schema_tokens: usize = scored.iter().map(|s| s.schema_tokens).sum();

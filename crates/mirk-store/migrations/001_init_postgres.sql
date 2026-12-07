@@ -71,7 +71,17 @@ CREATE TABLE IF NOT EXISTS connected_models (
     slug VARCHAR(128) PRIMARY KEY,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     auth_source VARCHAR(64) NOT NULL DEFAULT 'sdk_or_cli',
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- schema v4: provider-discovered models (NULL provider_id = BenchLM-seeded row)
+    provider_id VARCHAR(64) NULL,
+    api_model_id VARCHAR(256) NULL,
+    display_name VARCHAR(256) NULL,
+    context_window BIGINT NULL,
+    source VARCHAR(32) NULL,
+    runnable_via VARCHAR(16) NULL,
+    available BOOLEAN NOT NULL DEFAULT TRUE,
+    discovered_at TIMESTAMPTZ NULL,
+    benchlm_match VARCHAR(128) NULL
 );
 
 CREATE TABLE IF NOT EXISTS chat_threads (

@@ -1,40 +1,95 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Safety margin applied on top of the raw heuristic estimate. The estimator is not a real
+/// tokenizer, so `budget_satisfied` is only meaningful with headroom for under-counting.
+pub const TOKEN_ESTIMATE_SAFETY_MARGIN: f64 = 1.10;
+
+/// Characters that real BPE vocabularies split into (at least) one token per character:
+/// CJK ideographs, kana, hangul and fullwidth forms.
+fn is_wide_script(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1100..=0x11FF      // Hangul Jamo
+        | 0x2E80..=0x303F    // CJK radicals, punctuation
+        | 0x3040..=0x30FF    // Hiragana, Katakana
+        | 0x3100..=0x312F    // Bopomofo
+        | 0x3130..=0x318F    // Hangul compatibility Jamo
+        | 0x31F0..=0x31FF    // Katakana extensions
+        | 0x3400..=0x4DBF    // CJK extension A
+        | 0x4E00..=0x9FFF    // CJK unified ideographs
+        | 0xAC00..=0xD7AF    // Hangul syllables
+        | 0xF900..=0xFAFF    // CJK compatibility ideographs
+        | 0xFF00..=0xFFEF    // Halfwidth / fullwidth forms
+        | 0x20000..=0x2FA1F  // CJK extensions B-F, compatibility supplement
+    )
+}
+
+fn word_token_cost(chars: usize, has_non_ascii: bool) -> usize {
+    if chars >= 24 && !has_non_ascii {
+        // Long unbroken runs (hex digests, base64, minified blobs) tokenize at ~3 chars/token.
+        chars.div_ceil(3)
+    } else if has_non_ascii {
+        // Non-Latin / accented words (Cyrillic, Arabic, Turkish...) cost ~1 token per 2 chars.
+        1 + chars.saturating_sub(1) / 2
+    } else {
+        // Long identifiers split into ~1 token per 4-5 chars in cl100k/o200k
+        1 + chars.saturating_sub(1) / 5
+    }
+}
+
 /// Deterministic BPE-calibrated token estimator for source code and natural language.
 /// Avoids external network calls and executes in $O(n)$ single pass.
+///
+/// This is a conservative *heuristic*: CJK characters are counted individually (1.5 tokens each),
+/// non-Latin words at ~2 chars/token, emoji/symbols at 2 tokens, and a
+/// [`TOKEN_ESTIMATE_SAFETY_MARGIN`] is applied. Validate against the provider tokenizer when an
+/// exact budget matters.
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
     let mut word_tokens = 0usize;
     let mut punct_count = 0usize;
+    let mut symbol_tokens = 0usize;
+    let mut wide_chars = 0usize;
     let mut in_word = false;
     let mut word_chars = 0usize;
+    let mut word_non_ascii = false;
 
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
+        let wide = is_wide_script(ch);
+        if !wide && (ch.is_alphanumeric() || ch == '_') {
             in_word = true;
             word_chars += 1;
+            word_non_ascii |= !ch.is_ascii();
         } else {
             if in_word {
-                // Long identifiers split into ~1 token per 4-5 chars in cl100k/o200k
-                word_tokens += 1 + (word_chars.saturating_sub(1) / 5);
+                word_tokens += word_token_cost(word_chars, word_non_ascii);
                 in_word = false;
                 word_chars = 0;
+                word_non_ascii = false;
             }
-            if !ch.is_whitespace() {
-                punct_count += 1;
+            if wide {
+                wide_chars += 1;
+            } else if !ch.is_whitespace() {
+                if ch.is_ascii() {
+                    punct_count += 1;
+                } else {
+                    // Emoji, typographic symbols, etc. are multi-byte: ~2 tokens each.
+                    symbol_tokens += 2;
+                }
             }
         }
     }
     if in_word {
-        word_tokens += 1 + (word_chars.saturating_sub(1) / 5);
+        word_tokens += word_token_cost(word_chars, word_non_ascii);
     }
 
     // Operators and braces frequently merge in pairs (e.g. `->`, `::`, `{}`)
     let punct_tokens = punct_count.div_ceil(2);
-    (word_tokens + punct_tokens).max(1)
+    let wide_tokens = (wide_chars * 3).div_ceil(2);
+    let raw = word_tokens + punct_tokens + symbol_tokens + wide_tokens;
+    (((raw as f64) * TOKEN_ESTIMATE_SAFETY_MARGIN).ceil() as usize).max(1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -80,79 +135,291 @@ pub struct StepTokenPlan {
     pub budget_satisfied: bool,
 }
 
-/// Collapses implementation bodies into structural signature skeletons (Rust, TS/JS, Go, PHP, C/Java, Python).
-/// Preserves type signatures, structs, traits, interfaces, imports, and public contracts at ~12-18% token cost.
-pub fn skeletonize_source(path: &str, source: &str) -> String {
-    let mut out = Vec::new();
-    let mut brace_depth = 0i32;
-    let mut skipped_lines = 0usize;
+/// Words that make a `{ ... }` block a *container* whose members are part of the public contract.
+const CONTAINER_KEYWORDS: [&str; 14] = [
+    "struct",
+    "enum",
+    "trait",
+    "impl",
+    "class",
+    "interface",
+    "mod",
+    "namespace",
+    "union",
+    "extern",
+    "module",
+    "object",
+    "record",
+    "type",
+];
 
-    let is_python = path.ends_with(".py");
-    if is_python {
-        for line in source.lines() {
-            let trimmed = line.trim_start();
-            let indent = line.len() - trimmed.len();
-            if trimmed.starts_with("def ")
-                || trimmed.starts_with("async def ")
-                || trimmed.starts_with("class ")
-                || trimmed.starts_with("import ")
-                || trimmed.starts_with("from ")
-                || indent == 0
-            {
-                if skipped_lines > 0 {
-                    out.push(format!(
-                        "    # ... ({skipped_lines} implementation lines omitted)"
-                    ));
-                    skipped_lines = 0;
-                }
-                out.push(line.to_string());
-            } else {
-                skipped_lines += 1;
+const FUNCTION_KEYWORDS: [&str; 5] = ["fn", "function", "func", "def", "fun"];
+
+const CONTROL_KEYWORDS: [&str; 10] = [
+    "if", "else", "for", "while", "loop", "match", "switch", "try", "catch", "finally",
+];
+
+/// Decides whether the block opened after `header` is an implementation body that must collapse.
+fn header_is_function_like(header: &str) -> bool {
+    // Attributes, decorators and comment lines that precede the declaration are not part of it.
+    let cleaned: String = header
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !(t.starts_with("#[")
+                || t.starts_with("#![")
+                || t.starts_with('@')
+                || t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*'))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let before_paren = cleaned.split('(').next().unwrap_or("");
+    let words: Vec<&str> = before_paren
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| FUNCTION_KEYWORDS.contains(w)) {
+        return true;
+    }
+    if words.iter().any(|w| CONTAINER_KEYWORDS.contains(w)) {
+        return false;
+    }
+    cleaned.contains('(')
+        || cleaned.contains("=>")
+        || words.first().is_some_and(|w| CONTROL_KEYWORDS.contains(w))
+}
+
+/// Collapses implementation bodies into structural signature skeletons (Rust, TS/JS, Go, PHP, C/Java, Python).
+/// Preserves type signatures, structs, enums, traits, interfaces, imports, and public contracts.
+///
+/// Function-like bodies become `{ /* ... */ }`; containers (`impl`, `class`, `trait`, `struct`,
+/// `enum`, `mod`, ...) keep their members. Braces inside strings, char literals and comments are
+/// ignored, so the output stays brace-balanced and syntactically plausible.
+pub fn skeletonize_source(path: &str, source: &str) -> String {
+    if path.ends_with(".py") {
+        return skeletonize_python(source);
+    }
+    let is_rust = path.ends_with(".rs");
+    let chars: Vec<char> = source.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(source.len() / 2);
+    let mut i = 0usize;
+    let mut hdr_start = 0usize; // byte offset into `out` where the current declaration header starts
+    let mut stack_depth = 0usize;
+    let mut collapse_base: Option<usize> = None; // stack depth (after push) of the collapsed block
+    let mut paren_depth = 0i32;
+
+    // Emits chars[from..to] to `out` unless a collapsed block is being skipped.
+    macro_rules! emit {
+        ($from:expr, $to:expr) => {
+            if collapse_base.is_none() {
+                out.extend(&chars[$from..$to]);
             }
-        }
-        if skipped_lines > 0 {
-            out.push(format!(
-                "    # ... ({skipped_lines} implementation lines omitted)"
-            ));
-        }
-        return out.join("\n");
+        };
     }
 
+    while i < n {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        // ---- comments
+        if c == '/' && next == Some('/') {
+            let start = i;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            emit!(start, i);
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else if is_rust && chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            emit!(start, i.min(n));
+            continue;
+        }
+
+        // ---- rust raw strings: r"..", r#".."#, br#".."#
+        if is_rust
+            && (c == 'r' || (c == 'b' && next == Some('r')))
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+        {
+            let mut j = i + if c == 'b' { 2 } else { 1 };
+            let mut hashes = 0usize;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                let start = i;
+                j += 1;
+                'raw: while j < n {
+                    if chars[j] == '"' {
+                        let mut k = 0usize;
+                        while k < hashes && chars.get(j + 1 + k) == Some(&'#') {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j += 1 + hashes;
+                            break 'raw;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j.min(n);
+                emit!(start, i);
+                continue;
+            }
+        }
+
+        // ---- strings and char literals
+        if c == '"' || c == '`' || c == '\'' {
+            let start = i;
+            if c == '\'' && is_rust {
+                // Char literal ('x', '\n', '\u{..}') vs lifetime ('a).
+                let end = if next == Some('\\') {
+                    (i + 2..(i + 12).min(n)).find(|&k| chars[k] == '\'')
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                match end {
+                    Some(e) => i = e + 1,
+                    None => i += 1, // lifetime tick
+                }
+                emit!(start, i);
+                continue;
+            }
+            if c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+                // Triple-quoted text block (Java/Kotlin/Scala).
+                i += 3;
+                while i < n
+                    && !(chars[i] == '"'
+                        && chars.get(i + 1) == Some(&'"')
+                        && chars.get(i + 2) == Some(&'"'))
+                {
+                    i += 1;
+                }
+                i = (i + 3).min(n);
+                emit!(start, i);
+                continue;
+            }
+            i += 1;
+            let multiline = c == '`' || (c == '"' && is_rust);
+            while i < n {
+                if chars[i] == '\\' && c != '`' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == c {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' && !multiline {
+                    break;
+                }
+                i += 1;
+            }
+            i = i.min(n);
+            emit!(start, i);
+            continue;
+        }
+
+        // ---- structure
+        match c {
+            '(' | '[' => paren_depth += 1,
+            ')' | ']' => paren_depth = (paren_depth - 1).max(0),
+            ';' if collapse_base.is_none() && paren_depth == 0 => {
+                out.push(c);
+                i += 1;
+                hdr_start = out.len();
+                continue;
+            }
+            '{' => {
+                if collapse_base.is_none() {
+                    if header_is_function_like(&out[hdr_start.min(out.len())..]) {
+                        out.push_str("{ /* ... */ }");
+                        stack_depth += 1;
+                        collapse_base = Some(stack_depth);
+                    } else {
+                        out.push('{');
+                        stack_depth += 1;
+                        hdr_start = out.len();
+                    }
+                } else {
+                    stack_depth += 1;
+                }
+                i += 1;
+                continue;
+            }
+            '}' => {
+                if let Some(base) = collapse_base {
+                    if stack_depth == base {
+                        collapse_base = None;
+                        hdr_start = out.len();
+                    }
+                    stack_depth = stack_depth.saturating_sub(1);
+                } else {
+                    stack_depth = stack_depth.saturating_sub(1);
+                    out.push('}');
+                    hdr_start = out.len();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        emit!(i, i + 1);
+        i += 1;
+    }
+
+    out
+}
+
+fn skeletonize_python(source: &str) -> String {
+    let mut out = Vec::new();
+    let mut skipped_lines = 0usize;
     for line in source.lines() {
-        let trimmed = line.trim();
-        let opens = line.chars().filter(|&c| c == '{').count() as i32;
-        let closes = line.chars().filter(|&c| c == '}').count() as i32;
-
-        // Keep top-level declarations and type/trait/impl/class/interface headers (depth <= 1)
-        let is_signature_line = brace_depth == 0
-            || (brace_depth == 1
-                && (trimmed.starts_with("pub ")
-                    || trimmed.starts_with("fn ")
-                    || trimmed.starts_with("async fn ")
-                    || trimmed.starts_with("function ")
-                    || trimmed.starts_with("export ")
-                    || trimmed.starts_with("public ")
-                    || trimmed.starts_with("protected ")
-                    || trimmed.starts_with("def ")
-                    || trimmed.ends_with(';')
-                    || trimmed == "}"));
-
-        let is_closing_outer_block =
-            brace_depth >= 1 && closes > 0 && (brace_depth + opens - closes) <= 1;
-
-        if is_signature_line || is_closing_outer_block {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("def ")
+            || trimmed.starts_with("async def ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("import ")
+            || trimmed.starts_with("from ")
+            || trimmed.starts_with('@')
+            || indent == 0
+        {
             if skipped_lines > 0 {
-                out.push(format!("    /* ... {skipped_lines} lines omitted ... */"));
+                out.push(format!(
+                    "    # ... ({skipped_lines} implementation lines omitted)"
+                ));
                 skipped_lines = 0;
             }
             out.push(line.to_string());
         } else {
             skipped_lines += 1;
         }
-
-        brace_depth = (brace_depth + opens - closes).max(0);
     }
-
+    if skipped_lines > 0 {
+        out.push(format!(
+            "    # ... ({skipped_lines} implementation lines omitted)"
+        ));
+    }
     out.join("\n")
 }
 
@@ -256,11 +523,7 @@ pub fn pack_context_within_budget(
     let available_ctx_budget = step_budget_limit.saturating_sub(fixed_overhead);
 
     // Sort highest relevance first so critical edited files get upgraded tiers first
-    inputs.sort_by(|a, b| {
-        b.relevance
-            .partial_cmp(&a.relevance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    inputs.sort_by(|a, b| crate::router::cmp_desc(a.relevance, b.relevance));
 
     struct CandidateVariants {
         path: String,
@@ -418,5 +681,103 @@ mod tests {
         assert_eq!(plan.files.len(), 1);
         assert_ne!(plan.files[0].selected_tier, ContextTier::FullSlice);
         assert!(plan.compression_ratio_pct > 65.0);
+    }
+
+    #[test]
+    fn estimate_tokens_counts_cjk_per_character_with_margin() {
+        let cjk: String = "漢".repeat(100);
+        // >= 1 token per CJK char (was 20 before the fix).
+        assert!(
+            estimate_tokens(&cjk) >= 100,
+            "got {}",
+            estimate_tokens(&cjk)
+        );
+        let jp = "これはテストです".repeat(10);
+        assert!(estimate_tokens(&jp) >= jp.chars().count());
+        assert!(estimate_tokens("😀😀😀😀") >= 8);
+        // Long hex/base64 blobs are not 1 token per 5 chars.
+        let blob = "a1b2c3d4".repeat(16);
+        assert!(estimate_tokens(&blob) >= blob.len() / 3);
+        assert_eq!(estimate_tokens(""), 0);
+        assert!(estimate_tokens("x") >= 1);
+    }
+
+    #[test]
+    fn skeleton_collapses_function_bodies_but_keeps_signatures_and_types() {
+        let src = r#"use std::fmt;
+
+#[derive(Debug, Clone)]
+pub enum Mode {
+    Idle,
+    Busy(u8),
+}
+
+pub struct Router {
+    mode: u8,
+    name: String,
+}
+
+impl Router {
+    pub(crate) fn new() -> Self {
+        let a = 1;
+        let b = a + 1;
+        Self { mode: b, name: "}{".into() }
+    }
+
+    const fn mode(&self) -> u8 {
+        if self.mode > 1 { 1 } else { 0 }
+    }
+}
+
+pub fn free(x: u8) -> u8 {
+    let s = "unbalanced { in string";
+    let c = '}';
+    // comment with { brace
+    x + 1
+}
+"#;
+        let sk = skeletonize_source("src/lib.rs", src);
+        // Types and signatures survive.
+        for must in [
+            "use std::fmt;",
+            "#[derive(Debug, Clone)]",
+            "Idle,",
+            "Busy(u8),",
+            "mode: u8,",
+            "name: String,",
+            "impl Router {",
+            "pub(crate) fn new() -> Self { /* ... */ }",
+            "const fn mode(&self) -> u8 { /* ... */ }",
+            "pub fn free(x: u8) -> u8 { /* ... */ }",
+        ] {
+            assert!(sk.contains(must), "missing `{must}` in:\n{sk}");
+        }
+        // Bodies are gone.
+        for gone in ["let a = 1", "a + 1", "unbalanced", "x + 1", "comment with"] {
+            assert!(!sk.contains(gone), "leaked `{gone}` in:\n{sk}");
+        }
+        // Output stays brace-balanced.
+        assert_eq!(sk.matches('{').count(), sk.matches('}').count(), "{sk}");
+    }
+
+    #[test]
+    fn skeleton_handles_typescript_classes_and_arrow_functions() {
+        let src = "export class A {\n  private x = 1;\n  run(a: string): void {\n    const t = `}{`;\n    this.x++;\n  }\n}\nexport const f = (a: number) => {\n  return a + 1;\n};\n";
+        let sk = skeletonize_source("a.ts", src);
+        assert!(sk.contains("export class A {"));
+        assert!(sk.contains("private x = 1;"));
+        assert!(sk.contains("run(a: string): void { /* ... */ }"));
+        assert!(sk.contains("=> { /* ... */ };"));
+        assert!(!sk.contains("this.x++"));
+        assert_eq!(sk.matches('{').count(), sk.matches('}').count());
+    }
+
+    #[test]
+    fn skeleton_python_keeps_decorators_and_defs() {
+        let src = "import os\n\nclass A:\n    @property\n    def x(self):\n        return 1\n";
+        let sk = skeletonize_source("a.py", src);
+        assert!(sk.contains("@property"));
+        assert!(sk.contains("def x(self):"));
+        assert!(!sk.contains("return 1"));
     }
 }

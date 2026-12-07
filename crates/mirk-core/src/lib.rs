@@ -10,9 +10,11 @@ pub mod workflow;
 
 pub use arbiter::{ArbiterInput, ArbiterReport, MirkArbiter, MIN_ARBITER_SCORE};
 pub use benchlm::{
-    compute_benchlm_capability_score, embedded_benchlm_catalog, parse_context_window,
+    build_routing_profile, build_routing_profiles, compute_benchlm_capability_score,
+    embedded_benchlm_catalog, match_live_model, normalize_model_id, parse_context_window,
     project_task_to_benchlm_axes, BenchLmLeaderboardPayload, BenchLmLeaderboardRow,
-    BenchLmModelProfile, CapabilityScores, EvidenceConfidence, RankedModelCandidate,
+    BenchLmModelProfile, CapabilityScores, EvidenceConfidence, LiveModelSpec, RankedModelCandidate,
+    UNRATED_PRIOR, UNRATED_PRIOR_DISCOUNT,
 };
 pub use circuit_breaker::{BreakerDecision, CircuitBreaker};
 pub use router::{

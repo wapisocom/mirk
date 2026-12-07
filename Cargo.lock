@@ -1780,6 +1780,7 @@ name = "mirk-bridge"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "futures-util",
  "hex",
@@ -1793,6 +1794,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "uuid",
  "zip",
 ]
 
@@ -1825,6 +1827,7 @@ dependencies = [
  "chrono",
  "hex",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
 ]

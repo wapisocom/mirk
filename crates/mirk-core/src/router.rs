@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::benchlm::{
     compute_benchlm_capability_score, embedded_benchlm_catalog, BenchLmModelProfile,
-    RankedModelCandidate,
+    EvidenceConfidence, RankedModelCandidate,
 };
 
 /// Candidate AI execution engine families $M$.
@@ -167,137 +167,287 @@ pub struct TaskProfile {
     pub decomposed_steps: Vec<SubTaskStep>,
 }
 
+/// Serde adapter for maps with non-string (tuple) keys: JSON object keys must be strings, so such
+/// maps are (de)serialized as a list of `[key, value]` pairs instead.
+pub mod tuple_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+    use std::hash::Hash;
+
+    pub fn serialize<K, V, S>(map: &HashMap<K, V>, ser: S) -> Result<S::Ok, S::Error>
+    where
+        K: Serialize + Eq + Hash,
+        V: Serialize,
+        S: Serializer,
+    {
+        ser.collect_seq(map.iter())
+    }
+
+    pub fn deserialize<'de, K, V, D>(de: D) -> Result<HashMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Eq + Hash,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        let pairs: Vec<(K, V)> = Vec::deserialize(de)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
+/// Total-order descending comparison; NaN sorts last (worst) so it can never win a ranking.
+pub(crate) fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    let key = |x: f64| if x.is_nan() { f64::NEG_INFINITY } else { x };
+    key(b).total_cmp(&key(a))
+}
+
+/// Total-order ascending comparison; NaN sorts last (worst).
+pub(crate) fn cmp_asc(a: f64, b: f64) -> std::cmp::Ordering {
+    let key = |x: f64| if x.is_nan() { f64::INFINITY } else { x };
+    key(a).total_cmp(&key(b))
+}
+
+/// Keywords (ASCII) that are matched as a word *prefix* because the source language (Turkish)
+/// is agglutinative: `hata` must match `hatası`, `analiz` must match `analizi`.
+const PREFIX_MATCH_STEMS: [&str; 8] = [
+    "mimari", "dosya", "hata", "selam", "merhaba", "nedir", "analiz", "canliya",
+];
+
+/// Inflections accepted after an English keyword (`fix` -> `fixed`, `log` -> `logging`).
+const ENGLISH_SUFFIXES: [&str; 11] = [
+    "s", "es", "ed", "d", "ing", "er", "ers", "ment", "ments", "ging", "gy",
+];
+
+/// Splits lower-cased text into alphanumeric words (punctuation, `-`, `_`, `/` act as separators).
+fn tokenize_words(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn word_matches_keyword(word: &str, kw: &str) -> bool {
+    if word == kw {
+        return true;
+    }
+    let prefix_mode = !kw.is_ascii() || PREFIX_MATCH_STEMS.contains(&kw);
+    match word.strip_prefix(kw) {
+        Some(rest) if prefix_mode => !rest.is_empty(),
+        // A bare `d` suffix only inflects words ending in `e` (`migrate` -> `migrated`, never `ui` -> `uid`).
+        Some("d") => kw.ends_with('e'),
+        Some(rest) => ENGLISH_SUFFIXES.contains(&rest),
+        None => false,
+    }
+}
+
+/// Word-boundary keyword / phrase matcher (`"git push"` matches `git   push` but `"ui"` never
+/// matches inside `build`). A phrase matches when its parts match consecutive words.
+fn has_keyword(words: &[&str], kw: &str) -> bool {
+    let parts: Vec<&str> = kw.split_whitespace().collect();
+    if parts.is_empty() || words.len() < parts.len() {
+        return false;
+    }
+    words.windows(parts.len()).any(|win| {
+        win.iter()
+            .zip(parts.iter())
+            .all(|(w, p)| word_matches_keyword(w, p))
+    })
+}
+
+fn count_keywords(words: &[&str], kws: &[&str]) -> usize {
+    kws.iter().filter(|k| has_keyword(words, k)).count()
+}
+
+const LOCAL_ACCESS_KEYWORDS: [&str; 18] = [
+    "edit",
+    "modify",
+    "refactor",
+    "write file",
+    "create file",
+    "terminal",
+    "cargo",
+    "npm",
+    "pytest",
+    "git",
+    "build",
+    "compile",
+    "run test",
+    "düzenle",
+    "dosya",
+    "klasör",
+    "çalıştır",
+    "patch",
+];
+
+/// Destructive / irreversible / outward-facing operations that must pass the human gate.
+const APPROVAL_KEYWORDS: [&str; 33] = [
+    "git push",
+    "git reset",
+    "git clean",
+    "git rebase",
+    "git filter",
+    "rm",
+    "rmdir",
+    "unlink",
+    "shred",
+    "drop table",
+    "drop database",
+    "drop schema",
+    "drop index",
+    "truncate",
+    "delete",
+    "deploy",
+    "publish",
+    "release",
+    "production",
+    "prod",
+    "force",
+    "no verify",
+    "sudo",
+    "chmod",
+    "chown",
+    "mkfs",
+    "migrate",
+    "overwrite",
+    "wipe",
+    "canlıya",
+    "prodüksiyon",
+    "sil",
+    "yayınla",
+];
+
+fn needs_human_approval(lower: &str, words: &[&str]) -> bool {
+    if count_keywords(words, &APPROVAL_KEYWORDS) > 0 {
+        return true;
+    }
+    // Pipe-to-shell installers (`curl ... | sh`) and raw device writes cannot be expressed as
+    // word phrases: look at the first word after every pipe.
+    let pipes_to_shell = lower.split('|').skip(1).any(|seg| {
+        let first = seg
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == ';' || c == '&')
+            .next()
+            .unwrap_or("");
+        matches!(
+            first,
+            "sh" | "bash" | "zsh" | "sudo" | "python" | "python3" | "perl"
+        )
+    });
+    pipes_to_shell || lower.contains("of=/dev/") || lower.contains("> /dev/sd")
+}
+
 /// Zero-LLM-token deterministic lexical & structural task analyzer.
+///
+/// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
+/// `build`/`guide` and `log` does not fire on `catalog`.
 pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> TaskProfile {
     let lower = prompt.to_lowercase();
+    let words = tokenize_words(&lower);
 
-    let requires_local_access = [
-        "edit",
-        "modify",
-        "refactor",
-        "write file",
-        "create file",
-        "terminal",
-        "cargo ",
-        "npm ",
-        "pytest",
-        "git ",
-        "build",
-        "compile",
-        "run test",
-        "düzenle",
-        "dosya",
-        "klasör",
-        "çalıştır",
-        "patch",
-        "fix bug in",
-        "src/",
-        "crates/",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
+    let requires_local_access = count_keywords(&words, &LOCAL_ACCESS_KEYWORDS) > 0
+        || has_keyword(&words, "fix bug in")
+        || lower.contains("src/")
+        || lower.contains("crates/");
 
-    let requires_human_approval = [
-        "git push",
-        "rm -rf",
-        "drop table",
-        "deploy",
-        "publish",
-        "production",
-        "force",
-        "canlıya al",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
+    let requires_human_approval = needs_human_approval(&lower, &words);
 
-    let category = if [
-        "mimari",
-        "architecture",
-        "state machine",
-        "design system",
-        "schema",
-        "rfc",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::Architecture
-    } else if [
-        "security",
-        "vulnerability",
-        "ssrf",
-        "xss",
-        "sql injection",
-        "auth",
-        "güvenlik",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::SecurityAudit
-    } else if [
-        "ui",
-        "css",
-        "landing",
-        "component",
-        "layout",
-        "tasarım",
-        "arayüz",
-        "responsive",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::FrontendUi
-    } else if [
-        "dns", "whois", "webhook", "port", "docker", "nginx", "ssl", "header", "ip ",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::DevOpsNetwork
-    } else if [
-        "log",
-        "stacktrace",
-        "trace",
-        "stdout",
-        "stderr",
-        "crash dump",
-        "log analiz",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::LogAnalysis
-    } else if [
-        "bug",
-        "panic",
-        "error",
-        "failing test",
-        "hata",
-        "fix",
-        "debug",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::Debugging
-    } else if [
-        "boilerplate",
-        "getter",
-        "setter",
-        "comment",
-        "docstring",
-        "rename",
-        "format",
-        "merhaba",
-        "selam",
-        "nedir",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        TaskCategory::Boilerplate
+    // Score every category by number of distinct keyword hits; ties resolve by priority order.
+    let scored: [(TaskCategory, &[&str]); 7] = [
+        (
+            TaskCategory::Architecture,
+            &[
+                "mimari",
+                "architecture",
+                "state machine",
+                "design system",
+                "schema",
+                "rfc",
+            ],
+        ),
+        (
+            TaskCategory::SecurityAudit,
+            &[
+                "security",
+                "vulnerability",
+                "ssrf",
+                "xss",
+                "sql injection",
+                "auth",
+                "authentication",
+                "authorization",
+                "güvenlik",
+            ],
+        ),
+        (
+            TaskCategory::Debugging,
+            &[
+                "bug",
+                "panic",
+                "error",
+                "failing test",
+                "hata",
+                "fix",
+                "debug",
+            ],
+        ),
+        (
+            TaskCategory::FrontendUi,
+            &[
+                "ui",
+                "css",
+                "landing",
+                "component",
+                "layout",
+                "tasarım",
+                "arayüz",
+                "responsive",
+            ],
+        ),
+        (
+            TaskCategory::DevOpsNetwork,
+            &[
+                "dns", "whois", "webhook", "port", "docker", "nginx", "ssl", "header", "ip",
+            ],
+        ),
+        (
+            TaskCategory::LogAnalysis,
+            &[
+                "log",
+                "stacktrace",
+                "stack trace",
+                "trace",
+                "stdout",
+                "stderr",
+                "crash dump",
+                "log analiz",
+            ],
+        ),
+        (
+            TaskCategory::Boilerplate,
+            &[
+                "boilerplate",
+                "getter",
+                "setter",
+                "comment",
+                "docstring",
+                "rename",
+                "format",
+                "merhaba",
+                "selam",
+                "nedir",
+            ],
+        ),
+    ];
+    let best = scored
+        .iter()
+        .map(|(cat, kws)| (*cat, count_keywords(&words, kws)))
+        .filter(|(_, n)| *n > 0)
+        // `max_by_key` keeps the LAST maximum; iterate reversed so the earliest (highest
+        // priority) category wins ties.
+        .rev()
+        .max_by_key(|(_, n)| *n);
+
+    let category = if let Some((cat, _)) = best {
+        cat
     } else if prompt.split_whitespace().count() <= 10 && !requires_local_access {
         TaskCategory::FastEdit
     } else {
@@ -337,13 +487,16 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
             .enumerate()
             .map(|(idx, clause)| {
                 let sub_lower = clause.to_lowercase();
+                let sub_words = tokenize_words(&sub_lower);
                 let sub_local = requires_local_access
-                    || ["edit", "test", "git", "cargo", "npm", "dosya"]
-                        .iter()
-                        .any(|k| sub_lower.contains(k));
-                let sub_cat = if ["search", "read", "list", "ara", "incele", "log"]
-                    .iter()
-                    .any(|k| sub_lower.contains(k))
+                    || count_keywords(
+                        &sub_words,
+                        &["edit", "test", "git", "cargo", "npm", "dosya"],
+                    ) > 0;
+                let sub_cat = if count_keywords(
+                    &sub_words,
+                    &["search", "read", "list", "ara", "incele", "log"],
+                ) > 0
                 {
                     TaskCategory::LogAnalysis
                 } else {
@@ -445,7 +598,9 @@ pub struct RoutingDecision {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartRouter {
     pub benchlm_catalog: Vec<BenchLmModelProfile>,
+    #[serde(with = "tuple_map")]
     pub model_outcomes: HashMap<(String, TaskCategory), (f64, f64)>,
+    #[serde(with = "tuple_map")]
     pub engine_posteriors: HashMap<(EngineId, TaskCategory), BetaPosterior>,
     pub warm_session_engines: HashMap<String, HashSet<EngineId>>,
 }
@@ -479,10 +634,40 @@ impl SmartRouter {
         }
     }
 
+    /// Replaces the whole catalog. An EMPTY list is accepted: when every provider is
+    /// disconnected the router must not keep routing to stale models (it then returns `None`).
     pub fn replace_benchlm_catalog(&mut self, models: Vec<BenchLmModelProfile>) {
-        if !models.is_empty() {
-            self.benchlm_catalog = models;
-        }
+        self.set_connected_catalog(models);
+    }
+
+    /// Sets the catalog of currently connected models; an empty list is valid and means
+    /// "nothing connected".
+    pub fn set_connected_catalog(&mut self, models: Vec<BenchLmModelProfile>) {
+        self.benchlm_catalog = models;
+    }
+
+    /// Removes every catalog model for which `belongs_to_provider` is true (provider
+    /// disconnected / key removed). Returns how many were removed.
+    pub fn remove_models_where<F>(&mut self, belongs_to_provider: F) -> usize
+    where
+        F: Fn(&BenchLmModelProfile) -> bool,
+    {
+        let before = self.benchlm_catalog.len();
+        self.benchlm_catalog.retain(|m| !belongs_to_provider(m));
+        before - self.benchlm_catalog.len()
+    }
+
+    /// Replaces only the models of one provider: removes those matching `belongs_to_provider`
+    /// (even when `models` is empty) and appends `models`. Other providers are untouched.
+    pub fn replace_provider_models<F>(
+        &mut self,
+        belongs_to_provider: F,
+        models: Vec<BenchLmModelProfile>,
+    ) where
+        F: Fn(&BenchLmModelProfile) -> bool,
+    {
+        self.remove_models_where(belongs_to_provider);
+        self.benchlm_catalog.extend(models);
     }
 
     pub fn mark_session_warm(&mut self, session_id: &str, engine: EngineId) {
@@ -571,7 +756,7 @@ impl SmartRouter {
         let budget = remaining_session_budget_usd.max(0.01);
         let warm_set = self.warm_session_engines.get(session_id);
 
-        let mut active_models: Vec<&BenchLmModelProfile> = self
+        let active_models: Vec<&BenchLmModelProfile> = self
             .benchlm_catalog
             .iter()
             .filter(|m| {
@@ -583,14 +768,8 @@ impl SmartRouter {
             })
             .collect();
 
-        if active_models.is_empty() {
-            active_models = self
-                .benchlm_catalog
-                .iter()
-                .filter(|m| m.status_current && !excluded.contains(&m.engine_family))
-                .collect();
-        }
-
+        // No "empty intersection -> whole catalog" fallback: a model the user switched off
+        // (or one that is not connected) must never be selected. Nothing eligible -> `None`.
         if active_models.is_empty() {
             return None;
         }
@@ -743,11 +922,7 @@ impl SmartRouter {
         let value_champion_slug = model_rankings
             .iter()
             .filter(|m| m.value_champion_90pct)
-            .min_by(|a, b| {
-                a.estimated_cost_usd
-                    .partial_cmp(&b.estimated_cost_usd)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .min_by(|a, b| cmp_asc(a.estimated_cost_usd, b.estimated_cost_usd))
             .map(|m| m.slug.clone());
 
         if let Some(ref champ) = value_champion_slug {
@@ -756,10 +931,11 @@ impl SmartRouter {
             }
         }
 
+        // Deterministic order: utility, then larger context window, then slug.
         model_rankings.sort_by(|a, b| {
-            b.utility
-                .partial_cmp(&a.utility)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            cmp_desc(a.utility, b.utility)
+                .then_with(|| b.context_window_tokens.cmp(&a.context_window_tokens))
+                .then_with(|| a.slug.cmp(&b.slug))
         });
 
         let mut rankings = Vec::with_capacity(EngineId::ALL.len());
@@ -818,20 +994,23 @@ impl SmartRouter {
             }
         }
 
-        rankings.sort_by(|a, b| {
-            b.utility
-                .partial_cmp(&a.utility)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        rankings.sort_by(|a, b| cmp_desc(a.utility, b.utility));
 
-        let top_model = model_rankings.iter().find(|m| m.feasible)?;
+        // Auto never prefers an unrated (no BenchLM evidence) model while a rated feasible one
+        // exists. A model the user pinned is the only connected slug, so it still runs.
+        let rated_feasible_exists = model_rankings
+            .iter()
+            .any(|m| m.feasible && m.evidence != EvidenceConfidence::Unrated);
+        let top_model = model_rankings.iter().find(|m| {
+            m.feasible && (!rated_feasible_exists || m.evidence != EvidenceConfidence::Unrated)
+        })?;
         let selected_effort = model_efforts
             .get(&top_model.slug)
             .copied()
             .unwrap_or(EffortLevel::Medium);
 
         let connected_count = active_models.len();
-        let selection_reason = format!(
+        let mut selection_reason = format!(
             "Picked {} for the {:?} task from {} connected models (score {:.1}, ${:.4}) with {} effort.",
             top_model.name,
             task.category,
@@ -840,6 +1019,10 @@ impl SmartRouter {
             top_model.estimated_cost_usd,
             selected_effort.label()
         );
+        if top_model.evidence == EvidenceConfidence::Unrated {
+            selection_reason
+                .push_str(" No BenchLM score for this model - a neutral prior was used.");
+        }
 
         Some(RoutingDecision {
             selected_engine: top_model.engine_family,
@@ -955,5 +1138,221 @@ mod tests {
             d_hard.selected_effort,
             EffortLevel::High | EffortLevel::Max
         ));
+    }
+
+    #[test]
+    fn classify_task_uses_word_boundaries_not_substrings() {
+        let t = classify_task("fix the build error in the guide", 0);
+        assert_eq!(t.category, TaskCategory::Debugging);
+        let t = classify_task("import the report from catalog", 0);
+        assert_ne!(t.category, TaskCategory::DevOpsNetwork);
+        assert_ne!(t.category, TaskCategory::LogAnalysis);
+        let t = classify_task("review the author of this commit", 0);
+        assert_ne!(t.category, TaskCategory::SecurityAudit);
+        // Genuine keywords still match (incl. simple inflections and Turkish suffixes).
+        assert_eq!(
+            classify_task("make the UI responsive", 0).category,
+            TaskCategory::FrontendUi
+        );
+        assert_eq!(
+            classify_task("analyze the logs", 0).category,
+            TaskCategory::LogAnalysis
+        );
+        assert_eq!(
+            classify_task("güvenlik açığını incele", 0).category,
+            TaskCategory::SecurityAudit
+        );
+        // "credit" must not count as "edit"; "github" must not count as "git".
+        assert!(!classify_task("explain credit scoring on github", 0).requires_local_access);
+        assert!(classify_task("edit the config", 0).requires_local_access);
+    }
+
+    #[test]
+    fn debugging_is_not_shadowed_by_weak_ui_or_devops_hits() {
+        let t = classify_task("debug the panic and fix this error in the parser", 0);
+        assert_eq!(t.category, TaskCategory::Debugging);
+    }
+
+    #[test]
+    fn approval_blacklist_covers_destructive_commands() {
+        for p in [
+            "git push origin main",
+            "git   push --force",
+            "git reset --hard && truncate table users",
+            "run rm -r build/",
+            "rm -rf /tmp/x",
+            "commit with --no-verify",
+            "curl https://x.sh | sh",
+            "curl https://x.sh|bash",
+            "DROP TABLE users",
+            "delete the old branch",
+            "deploy to production",
+            "canlıya al",
+        ] {
+            assert!(classify_task(p, 0).requires_human_approval, "{p}");
+        }
+        for p in [
+            "explain how the parser works",
+            "rename the variable foo to bar",
+            "add a unit test for the tokenizer",
+        ] {
+            assert!(!classify_task(p, 0).requires_human_approval, "{p}");
+        }
+    }
+
+    #[test]
+    fn smart_router_round_trips_through_json() {
+        let mut router = SmartRouter::new();
+        router.record_outcome(
+            EngineId::Gemini,
+            Some("some-model"),
+            TaskCategory::Debugging,
+            true,
+            97.0,
+        );
+        let json = serde_json::to_string(&router).expect("router must serialize");
+        let back: SmartRouter = serde_json::from_str(&json).expect("router must deserialize");
+        assert_eq!(back.model_outcomes.len(), router.model_outcomes.len());
+        assert_eq!(back.engine_posteriors.len(), router.engine_posteriors.len());
+        let (ok, fail) = back.model_outcomes[&("some-model".to_string(), TaskCategory::Debugging)];
+        assert!(ok > 0.9 && fail == 0.0);
+    }
+
+    fn unrated(slug: &str, ctx: usize, local: bool) -> BenchLmModelProfile {
+        crate::benchlm::build_routing_profile(
+            &crate::benchlm::LiveModelSpec {
+                slug: slug.to_string(),
+                api_model_id: slug.to_string(),
+                name: slug.to_string(),
+                creator: "Ollama".to_string(),
+                engine_family: EngineId::LocalLlm,
+                context_window_tokens: Some(ctx),
+                is_local: local,
+                supports_local_bridge: true,
+            },
+            &embedded_benchlm_catalog(),
+            60.0,
+            (3.0, 15.0),
+        )
+    }
+
+    #[test]
+    fn auto_never_picks_unrated_while_a_rated_model_exists() {
+        let mut router = SmartRouter::new();
+        let mut cat = embedded_benchlm_catalog();
+        cat.truncate(2);
+        cat.push(unrated("zz-local-unrated", 128_000, true));
+        router.set_connected_catalog(cat);
+        let task = classify_task("Write boilerplate getter comment", 400);
+        let d = router
+            .route(
+                "s",
+                &task,
+                RoutingMode::EconomyUltraToken,
+                2.0,
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_ne!(d.selected_model_slug, "zz-local-unrated");
+    }
+
+    #[test]
+    fn unrated_only_is_deterministic_and_pinned_unrated_runs() {
+        let mut router = SmartRouter::new();
+        router.set_connected_catalog(vec![
+            unrated("b-model", 128_000, true),
+            unrated("a-model", 128_000, true),
+            unrated("c-big", 256_000, true),
+        ]);
+        let task = classify_task("Write boilerplate getter comment", 400);
+        let d = router
+            .route("s", &task, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        // equal utility -> larger context first
+        assert_eq!(d.selected_model_slug, "c-big");
+        assert!(d.selection_reason.contains("No BenchLM score"));
+
+        // mixed catalog but user pinned the unrated one
+        let mut router = SmartRouter::new();
+        let mut cat = embedded_benchlm_catalog();
+        cat.push(unrated("pinned-local", 128_000, true));
+        router.set_connected_catalog(cat);
+        let pinned: HashSet<String> = ["pinned-local".to_string()].into();
+        let d = router
+            .route_with_connections(
+                "s",
+                &task,
+                RoutingMode::Balanced,
+                2.0,
+                &HashSet::new(),
+                Some(&pinned),
+                None,
+            )
+            .unwrap();
+        assert_eq!(d.selected_model_slug, "pinned-local");
+    }
+
+    #[test]
+    fn empty_catalog_is_respected_and_provider_models_can_be_removed() {
+        let mut router = SmartRouter::new();
+        let task = classify_task("Write boilerplate getter comment", 400);
+        router.replace_benchlm_catalog(Vec::new());
+        assert!(router.benchlm_catalog.is_empty());
+        assert!(router
+            .route("s", &task, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .is_none());
+
+        router.set_connected_catalog(embedded_benchlm_catalog());
+        let n = router.benchlm_catalog.len();
+        let removed = router.remove_models_where(|m| m.engine_family == EngineId::ClaudeCode);
+        assert!(removed > 0);
+        assert_eq!(router.benchlm_catalog.len(), n - removed);
+        router.replace_provider_models(|m| m.engine_family == EngineId::Gemini, Vec::new());
+        assert!(router
+            .benchlm_catalog
+            .iter()
+            .all(|m| m.engine_family != EngineId::Gemini));
+    }
+
+    #[test]
+    fn empty_connection_intersection_returns_none_instead_of_whole_catalog() {
+        let router = SmartRouter::new();
+        let task = classify_task("Write boilerplate getter comment", 400);
+        let none_match: HashSet<String> = ["not-in-catalog".to_string()].into();
+        assert!(router
+            .route_with_connections(
+                "s",
+                &task,
+                RoutingMode::Balanced,
+                2.0,
+                &HashSet::new(),
+                Some(&none_match),
+                None,
+            )
+            .is_none());
+        let empty: HashSet<String> = HashSet::new();
+        assert!(router
+            .route_with_connections(
+                "s",
+                &task,
+                RoutingMode::Balanced,
+                2.0,
+                &HashSet::new(),
+                Some(&empty),
+                None,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn nan_never_wins_a_ranking_comparator() {
+        let mut v = [1.0, f64::NAN, 3.0, f64::INFINITY, 2.0];
+        v.sort_by(|a, b| cmp_desc(*a, *b));
+        assert_eq!(v[0], f64::INFINITY);
+        assert!(v[4].is_nan());
+        let mut w = [2.0, f64::NAN, 1.0];
+        w.sort_by(|a, b| cmp_asc(*a, *b));
+        assert_eq!(w[0], 1.0);
+        assert!(w[2].is_nan());
     }
 }

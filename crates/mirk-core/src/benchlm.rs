@@ -38,7 +38,16 @@ pub enum EvidenceConfidence {
     Supported,
     /// Estimated from partial signals/lineage with wider uncertainty (`Estimated` on BenchLM).
     Estimated,
+    /// No BenchLM entry matched this live-discovered model. Its `overall_score` is only a
+    /// neutral, deliberately penalised prior (see [`UNRATED_PRIOR`]), never a measurement.
+    Unrated,
 }
+
+/// Neutral prior `overall_score` for a model without any BenchLM evidence when no matched model
+/// of the same provider exists to derive a median from.
+pub const UNRATED_PRIOR: f64 = 60.0;
+/// Points subtracted from the provider's matched-model median to form the prior of an unrated model.
+pub const UNRATED_PRIOR_DISCOUNT: f64 = 8.0;
 
 /// Complete model profile combining BenchLM capability scores, 90% confidence intervals,
 /// API token pricing, context window, Arena Elo, and runtime throughput (`tok/s`).
@@ -68,10 +77,14 @@ pub struct BenchLmModelProfile {
 impl BenchLmModelProfile {
     /// Implied standard error $\sigma_{90} = \frac{U_{90} - L_{90}}{2 \times 1.645}$ from BenchLM's 90% interval.
     pub fn uncertainty_sigma(&self) -> f64 {
+        if self.evidence == EvidenceConfidence::Unrated {
+            return 12.0;
+        }
         match (self.interval_90, self.evidence) {
             (Some((low, high)), _) => (high - low).abs() / 3.29,
             (None, EvidenceConfidence::Supported) => 2.6,
             (None, EvidenceConfidence::Estimated) => 5.4,
+            (None, EvidenceConfidence::Unrated) => 12.0,
         }
     }
 
@@ -80,6 +93,7 @@ impl BenchLmModelProfile {
         match self.evidence {
             EvidenceConfidence::Supported => 12.0,
             EvidenceConfidence::Estimated => 5.0,
+            EvidenceConfidence::Unrated => 2.0,
         }
     }
 
@@ -300,8 +314,10 @@ pub fn compute_benchlm_capability_score(
     let eta_uncertainty = match (mode, model.evidence) {
         (RoutingMode::CriticalCode, EvidenceConfidence::Supported) => 0.45,
         (RoutingMode::CriticalCode, EvidenceConfidence::Estimated) => 1.00,
+        (RoutingMode::CriticalCode, EvidenceConfidence::Unrated) => 1.50,
         (_, EvidenceConfidence::Supported) => 0.15,
         (_, EvidenceConfidence::Estimated) => 0.45,
+        (_, EvidenceConfidence::Unrated) => 1.00,
     };
 
     let lcb_100 = (raw_100 - eta_uncertainty * model.uncertainty_sigma()).clamp(1.0, 100.0);
@@ -323,6 +339,217 @@ pub struct RankedModelCandidate {
     pub context_window_tokens: usize,
     pub value_champion_90pct: bool,
     pub evidence: EvidenceConfidence,
+}
+
+/// Provider-independent description of a live-discovered model (the bridge converts its own
+/// `ProviderModelSpec` into this). Carries no score: scores only ever come from a BenchLM match.
+#[derive(Debug, Clone)]
+pub struct LiveModelSpec {
+    pub slug: String,
+    pub api_model_id: String,
+    pub name: String,
+    pub creator: String,
+    pub engine_family: EngineId,
+    /// `None` when neither the provider nor BenchLM knows the window.
+    pub context_window_tokens: Option<usize>,
+    /// Local (Ollama) models cost nothing; cloud prices of unmatched models are unknown.
+    pub is_local: bool,
+    pub supports_local_bridge: bool,
+}
+
+/// Normalises a model id for exact comparison with BenchLM slugs: lower-case, `models/` prefix
+/// removed, trailing date stamps (`-YYYYMMDD`, `-YYYY-MM-DD`) and `-latest` / `-preview` /
+/// `-exp[-N]` suffixes removed, and `.` `_` `:` and spaces turned into `-`.
+/// Deliberately conservative: an Ollama `:tag` stays part of the id (`llama3:70b` -> `llama3-70b`)
+/// so that different sizes never collapse into one BenchLM entry.
+pub fn normalize_model_id(id: &str) -> String {
+    let mut s = id.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("models/") {
+        s = rest.to_string();
+    }
+    loop {
+        let before = s.len();
+        for suffix in ["-latest", "-preview", "-exp"] {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                s = rest.to_string();
+            }
+        }
+        // `-exp-0827` style
+        if let Some(pos) = s.rfind("-exp-") {
+            if s[pos + 5..].chars().all(|c| c.is_ascii_digit()) && s.len() > pos + 5 {
+                s.truncate(pos);
+            }
+        }
+        // `-YYYYMMDD`
+        if let Some(pos) = s.rfind('-') {
+            let tail = &s[pos + 1..];
+            if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) {
+                s.truncate(pos);
+            }
+        }
+        // `-YYYY-MM-DD`
+        let b = s.as_bytes();
+        if b.len() > 11 {
+            let t = &s[s.len() - 11..];
+            let tb = t.as_bytes();
+            let digits = |r: std::ops::Range<usize>| tb[r].iter().all(u8::is_ascii_digit);
+            if tb[0] == b'-'
+                && digits(1..5)
+                && tb[5] == b'-'
+                && digits(6..8)
+                && tb[8] == b'-'
+                && digits(9..11)
+            {
+                let keep = s.len() - 11;
+                s.truncate(keep);
+            }
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+    s.chars()
+        .map(|c| {
+            if matches!(c, '.' | '_' | ':' | ' ') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Finds the BenchLM entry for a live model by EXACT normalised identity only (no fuzzy matching:
+/// a false positive would give a model somebody else's score, which is worse than no score):
+/// 1. `norm(api_id) == norm(slug)`  2. `norm(api_id) == slugify(name)`
+/// 3. `slugify(display_name) == slugify(name)`.
+pub fn match_live_model<'a>(
+    api_id: &str,
+    display_name: &str,
+    catalog: &'a [BenchLmModelProfile],
+) -> Option<&'a BenchLmModelProfile> {
+    let id = normalize_model_id(api_id);
+    let disp = slugify_model_name(display_name);
+    if id.is_empty() {
+        return None;
+    }
+    catalog
+        .iter()
+        .find(|m| normalize_model_id(&m.slug) == id)
+        .or_else(|| catalog.iter().find(|m| slugify_model_name(&m.name) == id))
+        .or_else(|| {
+            if disp.is_empty() {
+                None
+            } else {
+                catalog.iter().find(|m| slugify_model_name(&m.name) == disp)
+            }
+        })
+}
+
+/// Builds the routing profile for one live model. A BenchLM match copies scores, interval,
+/// prices, Elo, tok/s and evidence from the catalog entry; `slug`, `api_model_id`, name,
+/// engine and (when known) context window come from the live model. Without a match nothing is
+/// invented: categories are empty, evidence is `Unrated`, `overall_score` is `unrated_prior`
+/// (a penalised neutral prior, see [`UNRATED_PRIOR`]) and prices are the supplied estimates.
+pub fn build_routing_profile(
+    spec: &LiveModelSpec,
+    catalog: &[BenchLmModelProfile],
+    unrated_prior: f64,
+    unrated_prices: (f64, f64),
+) -> BenchLmModelProfile {
+    if let Some(m) = match_live_model(&spec.api_model_id, &spec.name, catalog) {
+        let mut p = m.clone();
+        p.slug = spec.slug.clone();
+        p.api_model_id = spec.api_model_id.clone();
+        p.name = spec.name.clone();
+        p.engine_family = spec.engine_family;
+        if let Some(ctx) = spec.context_window_tokens {
+            p.context_window_tokens = ctx;
+        }
+        p.supports_local_bridge = spec.supports_local_bridge;
+        p.status_current = true;
+        return p;
+    }
+    let (inp, out) = if spec.is_local {
+        (0.0, 0.0)
+    } else {
+        unrated_prices
+    };
+    BenchLmModelProfile {
+        slug: spec.slug.clone(),
+        name: spec.name.clone(),
+        creator: spec.creator.clone(),
+        engine_family: spec.engine_family,
+        api_model_id: spec.api_model_id.clone(),
+        overall_score: unrated_prior,
+        interval_90: None,
+        evidence: EvidenceConfidence::Unrated,
+        categories: CapabilityScores::default(),
+        context_window_tokens: spec.context_window_tokens.unwrap_or(128_000),
+        input_price_per_m: inp,
+        cached_input_price_per_m: inp * 0.1,
+        output_price_per_m: out,
+        elo: None,
+        tokens_per_sec: None,
+        benchmark_latency_sec: None,
+        open_weight: spec.is_local,
+        supports_local_bridge: spec.supports_local_bridge,
+        status_current: true,
+    }
+}
+
+/// Builds profiles for all `specs`, deriving the prior of unrated models per engine family:
+/// median `overall_score` of the matched models of that family minus
+/// [`UNRATED_PRIOR_DISCOUNT`] (or [`UNRATED_PRIOR`] if none matched), and the median matched
+/// prices (or 3.0 / 15.0). Returns the profile and the matched BenchLM slug, if any.
+pub fn build_routing_profiles(
+    specs: &[LiveModelSpec],
+    catalog: &[BenchLmModelProfile],
+) -> Vec<(BenchLmModelProfile, Option<String>)> {
+    fn median(mut v: Vec<f64>) -> Option<f64> {
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        Some(v[v.len() / 2])
+    }
+    let matched: Vec<Option<&BenchLmModelProfile>> = specs
+        .iter()
+        .map(|s| match_live_model(&s.api_model_id, &s.name, catalog))
+        .collect();
+    specs
+        .iter()
+        .zip(matched.iter())
+        .map(|(spec, m)| {
+            let same_family = |i: usize| specs[i].engine_family == spec.engine_family;
+            let scores: Vec<f64> = matched
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| same_family(*i))
+                .filter_map(|(_, x)| x.map(|p| p.overall_score))
+                .collect();
+            let prior = median(scores)
+                .map(|v| (v - UNRATED_PRIOR_DISCOUNT).max(1.0))
+                .unwrap_or(UNRATED_PRIOR);
+            let ins: Vec<f64> = matched
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| same_family(*i))
+                .filter_map(|(_, x)| x.map(|p| p.input_price_per_m))
+                .collect();
+            let outs: Vec<f64> = matched
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| same_family(*i))
+                .filter_map(|(_, x)| x.map(|p| p.output_price_per_m))
+                .collect();
+            let prices = (median(ins).unwrap_or(3.0), median(outs).unwrap_or(15.0));
+            (
+                build_routing_profile(spec, catalog, prior, prices),
+                m.map(|p| p.slug.clone()),
+            )
+        })
+        .collect()
 }
 
 /// Verified December 2026 BenchLM Leaderboard Catalog (`BenchAlign v6.0`, attributed to BenchLM.ai).
@@ -651,5 +878,84 @@ mod tests {
         );
         let lcb = compute_benchlm_capability_score(fable, &task, RoutingMode::CriticalCode);
         assert!(lcb > 0.85 && lcb < 0.96);
+    }
+
+    #[test]
+    fn normalize_model_id_cases() {
+        assert_eq!(
+            normalize_model_id("claude-haiku-4-5-20251001"),
+            "claude-haiku-4-5"
+        );
+        assert_eq!(normalize_model_id("gpt-5-2025-08-07"), "gpt-5");
+        assert_eq!(normalize_model_id("models/Gemini-X-Preview"), "gemini-x");
+        assert_eq!(normalize_model_id("gemini-2.5-pro"), "gemini-2-5-pro");
+        assert_eq!(normalize_model_id("gemini-exp-1206"), "gemini");
+        assert_eq!(normalize_model_id("Qwen2.5-Coder:7b"), "qwen2-5-coder-7b");
+    }
+
+    #[test]
+    fn live_models_match_only_exactly() {
+        let cat = embedded_benchlm_catalog();
+        let first = &cat[0];
+        let m = match_live_model(&format!("models/{}-preview", first.slug), "", &cat).unwrap();
+        assert_eq!(m.slug, first.slug);
+        let m = match_live_model("whatever", &first.name, &cat).unwrap();
+        assert_eq!(m.slug, first.slug);
+        // no fuzzy matching: a longer / different id must not match
+        assert!(match_live_model(&format!("{}-mini", first.slug), "", &cat).is_none());
+        assert!(match_live_model("", "", &cat).is_none());
+    }
+
+    #[test]
+    fn unmatched_model_is_unrated_with_penalised_prior_and_no_invented_data() {
+        let cat = embedded_benchlm_catalog();
+        let matched = LiveModelSpec {
+            slug: "live-a".into(),
+            api_model_id: cat[0].slug.clone(),
+            name: "x".into(),
+            creator: "c".into(),
+            engine_family: cat[0].engine_family,
+            context_window_tokens: Some(123_000),
+            is_local: false,
+            supports_local_bridge: true,
+        };
+        let other = LiveModelSpec {
+            slug: "live-b".into(),
+            api_model_id: "totally-unknown".into(),
+            name: "totally-unknown".into(),
+            creator: "c".into(),
+            engine_family: cat[0].engine_family,
+            context_window_tokens: None,
+            is_local: false,
+            supports_local_bridge: true,
+        };
+        let out = build_routing_profiles(&[matched, other], &cat);
+        assert_eq!(out[0].1.as_deref(), Some(cat[0].slug.as_str()));
+        assert_eq!(out[0].0.slug, "live-a");
+        assert_eq!(out[0].0.context_window_tokens, 123_000);
+        assert_eq!(out[0].0.overall_score, cat[0].overall_score);
+        let u = &out[1].0;
+        assert_eq!(u.evidence, EvidenceConfidence::Unrated);
+        assert!((u.overall_score - (cat[0].overall_score - UNRATED_PRIOR_DISCOUNT)).abs() < 1e-9);
+        assert!(u.elo.is_none() && u.tokens_per_sec.is_none() && u.interval_90.is_none());
+        assert!(u.categories.as_array().iter().all(Option::is_none));
+        assert_eq!(u.prior_strength(), 2.0);
+        assert_eq!(u.uncertainty_sigma(), 12.0);
+        // unrated with no matched peers -> constant prior
+        let lone = build_routing_profiles(&[out_spec()], &cat);
+        assert_eq!(lone[0].0.overall_score, UNRATED_PRIOR);
+    }
+
+    fn out_spec() -> LiveModelSpec {
+        LiveModelSpec {
+            slug: "ollama-x".into(),
+            api_model_id: "x:1b".into(),
+            name: "x:1b".into(),
+            creator: "Ollama".into(),
+            engine_family: EngineId::LocalLlm,
+            context_window_tokens: Some(8192),
+            is_local: true,
+            supports_local_bridge: true,
+        }
     }
 }

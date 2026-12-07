@@ -6,6 +6,10 @@ use thiserror::Error;
 use crate::arbiter::MIN_ARBITER_SCORE;
 use crate::router::EngineId;
 
+/// Number of consecutive sub-threshold Arbiter verdicts after which the machine itself trips
+/// the circuit breaker and escalates to `WAITING_APPROVAL` instead of looping forever.
+pub const MAX_ARBITER_RETRIES: u32 = 2;
+
 /// Authoritative states of a Mirk session state machine $S_i$.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -200,6 +204,9 @@ pub enum StateMachineError {
 
     #[error("Unknown session state string: {0}")]
     UnknownState(String),
+
+    #[error("Invalid arbiter score {score}: must be a finite number within 0.0..=100.0")]
+    InvalidArbiterScore { score: f64 },
 }
 
 /// Authoritative in-memory state machine $S_{t+1} = \delta(S_t, E_t)$ for a single `session_id`.
@@ -213,6 +220,17 @@ pub struct SessionMachine {
     pub pending_queue: VecDeque<PendingCommand>,
     pub last_arbiter_score: Option<f64>,
     pub history: Vec<TransitionRecord>,
+    /// Consecutive sub-threshold Arbiter verdicts for the active task.
+    #[serde(default)]
+    pub verification_attempts: u32,
+    /// `true` while the session sits in `WAITING_APPROVAL` because verification did NOT pass
+    /// (circuit breaker escalation), as opposed to a normal post-verification approval gate.
+    #[serde(default)]
+    pub unverified_escalation: bool,
+    /// `true` when a human approved a task whose verification never passed.
+    /// Such a task ends `COMPLETED` but is explicitly marked as an override.
+    #[serde(default)]
+    pub verification_overridden: bool,
 }
 
 impl SessionMachine {
@@ -226,6 +244,9 @@ impl SessionMachine {
             pending_queue: VecDeque::new(),
             last_arbiter_score: None,
             history: Vec::new(),
+            verification_attempts: 0,
+            unverified_escalation: false,
+            verification_overridden: false,
         }
     }
 
@@ -242,12 +263,15 @@ impl SessionMachine {
         let task_id = task_id.into();
         let prompt = prompt.into();
 
-        // Auto-reset completed/rolled-back terminal states if no lock is active.
+        // Auto-reset completed/failed/rolled-back terminal states if no lock is active.
         if self.state.is_terminal_cycle_end() {
             let _ = self.apply_event(SessionEvent::ResetToIdle)?;
         }
 
-        if self.state.is_locked() {
+        // Strict FIFO: a fresh command must never overtake commands that are already queued.
+        let must_queue = self.state.is_locked()
+            || (self.state == SessionState::Idle && !self.pending_queue.is_empty());
+        if must_queue {
             let seq_no = self.next_queue_seq;
             self.next_queue_seq += 1;
             let cmd = PendingCommand {
@@ -261,10 +285,20 @@ impl SessionMachine {
                 enqueued_at: Utc::now(),
             };
             self.pending_queue.push_back(cmd.clone());
+            // The session is idle but had a backlog (e.g. after FAILED): start the oldest item now.
+            if self.state == SessionState::Idle {
+                self.drain_next_queued_if_ready()?;
+            }
+            let queue_position = self
+                .pending_queue
+                .iter()
+                .position(|c| c.queue_id == cmd.queue_id)
+                .map_or(self.pending_queue.len(), |i| i + 1);
+            let locked_by_state = self.state;
             return Ok(DispatchOutcome::Queued {
                 command: cmd,
-                queue_position: self.pending_queue.len(),
-                locked_by_state: self.state,
+                queue_position,
+                locked_by_state,
             });
         }
 
@@ -302,6 +336,10 @@ impl SessionMachine {
                     requires_approval_on_commit,
                 },
             ) => {
+                self.verification_attempts = 0;
+                self.unverified_escalation = false;
+                self.verification_overridden = false;
+                self.last_arbiter_score = None;
                 self.active_task = Some(ActiveTask {
                     task_id: task_id.clone(),
                     prompt,
@@ -399,23 +437,46 @@ impl SessionMachine {
                     summary,
                 },
             ) => {
+                // Reject NaN / infinities / out-of-range scores outright: they are not verdicts.
+                // (`NaN < 95.0` is false, so without this guard NaN would pass the hard gate.)
+                if !arbiter_score.is_finite() || !(0.0..=100.0).contains(&arbiter_score) {
+                    return Err(StateMachineError::InvalidArbiterScore { score: arbiter_score });
+                }
                 self.last_arbiter_score = Some(arbiter_score);
                 // Arbiter hard gate: anything below 95.0/100 CANNOT pass VERIFYING!
                 if arbiter_score < MIN_ARBITER_SCORE {
-                    (
-                        SessionState::Executing,
-                        "ArbiterRejectedBelow95",
-                        format!(
-                            "Arbiter score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1}; returning to EXECUTING for remediation"
-                        ),
-                    )
+                    // Sub-threshold verdict == failed verification: it feeds the circuit breaker
+                    // so that remediation can never loop forever.
+                    self.verification_attempts += 1;
+                    if self.verification_attempts >= MAX_ARBITER_RETRIES {
+                        self.unverified_escalation = true;
+                        (
+                            SessionState::WaitingApproval,
+                            "CircuitBreakerEscalated",
+                            format!(
+                                "Arbiter score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1} for {} consecutive attempts; circuit breaker tripped, awaiting user decision",
+                                self.verification_attempts
+                            ),
+                        )
+                    } else {
+                        (
+                            SessionState::Executing,
+                            "ArbiterRejectedBelow95",
+                            format!(
+                                "Arbiter score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1}; returning to EXECUTING for remediation (attempt {}/{})",
+                                self.verification_attempts, MAX_ARBITER_RETRIES
+                            ),
+                        )
+                    }
                 } else {
+                    self.verification_attempts = 0;
                     let task_needs_approval = self
                         .active_task
                         .as_ref()
                         .map(|t| t.requires_approval_on_commit)
                         .unwrap_or(false);
                     if needs_human_approval || task_needs_approval {
+                        self.unverified_escalation = false;
                         (
                             SessionState::WaitingApproval,
                             "VerificationPassedNeedsApproval",
@@ -449,6 +510,7 @@ impl SessionMachine {
                         format!("Verification failed ({error_code}: {error_message}); retrying"),
                     )
                 } else if escalate_to_approval {
+                    self.unverified_escalation = true;
                     (
                         SessionState::WaitingApproval,
                         "CircuitBreakerEscalated",
@@ -465,11 +527,28 @@ impl SessionMachine {
                 }
             }
 
-            (SessionState::WaitingApproval, SessionEvent::ApproveAction { approver, origin }) => (
-                SessionState::Completed,
-                "ApproveAction",
-                format!("Approved by {approver} via {origin:?}"),
-            ),
+            (SessionState::WaitingApproval, SessionEvent::ApproveAction { approver, origin }) => {
+                if self.unverified_escalation {
+                    // Verification never passed: approval is an explicit, auditable override.
+                    self.verification_overridden = true;
+                    self.unverified_escalation = false;
+                    (
+                        SessionState::Completed,
+                        "ApproveActionOverride",
+                        format!(
+                            "VERIFICATION OVERRIDDEN: approved by {approver} via {origin:?} although verification did not pass (last arbiter score: {})",
+                            self.last_arbiter_score
+                                .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"))
+                        ),
+                    )
+                } else {
+                    (
+                        SessionState::Completed,
+                        "ApproveAction",
+                        format!("Approved by {approver} via {origin:?}"),
+                    )
+                }
+            }
 
             (SessionState::WaitingApproval, SessionEvent::RejectAction { reason, origin }) => (
                 SessionState::RolledBack,
@@ -523,6 +602,14 @@ impl SessionMachine {
         };
         self.history.push(record.clone());
         Ok(record)
+    }
+
+    /// Atomic settle: terminal state -> `IDLE` -> pop oldest queued command -> `PLANNING`.
+    /// Alias of [`Self::drain_next_queued_if_ready`] that is safe to call after every terminal state.
+    pub fn settle(
+        &mut self,
+    ) -> Result<Option<(PendingCommand, TransitionRecord)>, StateMachineError> {
+        self.drain_next_queued_if_ready()
     }
 
     /// If the session has finished a run (`COMPLETED`, `FAILED`, or `ROLLED_BACK`)
@@ -673,5 +760,143 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sm.state, SessionState::Executing);
+    }
+
+    fn machine_in_verifying(id: &str, approval: bool) -> SessionMachine {
+        let mut sm = SessionMachine::new(id);
+        sm.submit_command("t-1", "work", ClientOrigin::Cli, approval)
+            .unwrap();
+        sm.apply_event(SessionEvent::PlanReady {
+            selected_engine: EngineId::ClaudeCode,
+            recommended_skills: vec![],
+            skills_need_confirm: false,
+        })
+        .unwrap();
+        sm.apply_event(SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: "d".into(),
+            touched_files: vec![],
+        })
+        .unwrap();
+        sm
+    }
+
+    fn verdict(score: f64) -> SessionEvent {
+        SessionEvent::VerificationPassed {
+            arbiter_score: score,
+            needs_human_approval: false,
+            summary: "s".into(),
+        }
+    }
+
+    #[test]
+    fn rejects_nan_and_out_of_range_arbiter_scores() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 100.5, 1e9] {
+            let mut sm = machine_in_verifying("s-bad", false);
+            let err = sm.apply_event(verdict(bad)).expect_err("must reject");
+            assert!(matches!(err, StateMachineError::InvalidArbiterScore { .. }));
+            assert_eq!(sm.state, SessionState::Verifying);
+            assert!(sm.last_arbiter_score.is_none());
+        }
+        let mut ok = machine_in_verifying("s-ok", false);
+        ok.apply_event(verdict(100.0)).unwrap();
+        assert_eq!(ok.state, SessionState::Completed);
+    }
+
+    #[test]
+    fn sub_threshold_scores_trip_circuit_breaker_instead_of_looping() {
+        let mut sm = machine_in_verifying("s-loop", false);
+        sm.apply_event(verdict(80.0)).unwrap();
+        assert_eq!(sm.state, SessionState::Executing);
+        sm.apply_event(SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: "d".into(),
+            touched_files: vec![],
+        })
+        .unwrap();
+        let rec = sm.apply_event(verdict(80.0)).unwrap();
+        assert_eq!(sm.state, SessionState::WaitingApproval);
+        assert_eq!(rec.event_name, "CircuitBreakerEscalated");
+        assert!(sm.unverified_escalation);
+    }
+
+    #[test]
+    fn approving_unverified_work_is_marked_as_override() {
+        let mut sm = machine_in_verifying("s-ovr", false);
+        sm.apply_event(SessionEvent::VerificationFailed {
+            error_code: "E1".into(),
+            error_message: "boom".into(),
+            circuit_tripped: true,
+            escalate_to_approval: true,
+        })
+        .unwrap();
+        assert_eq!(sm.state, SessionState::WaitingApproval);
+        let rec = sm
+            .apply_event(SessionEvent::ApproveAction {
+                approver: "me".into(),
+                origin: ClientOrigin::Cli,
+            })
+            .unwrap();
+        assert_eq!(sm.state, SessionState::Completed);
+        assert_eq!(rec.event_name, "ApproveActionOverride");
+        assert!(rec.note.contains("OVERRIDDEN"));
+        assert!(sm.verification_overridden);
+    }
+
+    #[test]
+    fn approving_verified_work_is_not_an_override() {
+        let mut sm = machine_in_verifying("s-nov", true);
+        sm.apply_event(verdict(99.0)).unwrap();
+        assert_eq!(sm.state, SessionState::WaitingApproval);
+        let rec = sm
+            .apply_event(SessionEvent::ApproveAction {
+                approver: "me".into(),
+                origin: ClientOrigin::Cli,
+            })
+            .unwrap();
+        assert_eq!(rec.event_name, "ApproveAction");
+        assert!(!sm.verification_overridden);
+    }
+
+    #[test]
+    fn new_command_after_failed_does_not_jump_the_queue() {
+        let mut sm = machine_in_verifying("s-q", false);
+        sm.submit_command("t-2", "second", ClientOrigin::Cli, false)
+            .unwrap();
+        sm.apply_event(SessionEvent::VerificationFailed {
+            error_code: "E".into(),
+            error_message: "m".into(),
+            circuit_tripped: true,
+            escalate_to_approval: false,
+        })
+        .unwrap();
+        assert_eq!(sm.state, SessionState::Failed);
+
+        let out = sm
+            .submit_command("t-3", "third", ClientOrigin::Cli, false)
+            .unwrap();
+        assert!(matches!(out, DispatchOutcome::Queued { .. }));
+        // Oldest queued command (t-2) is the one now planning; t-3 waits behind it.
+        assert_eq!(sm.active_task.as_ref().unwrap().task_id, "t-2");
+        assert_eq!(sm.state, SessionState::Planning);
+        assert_eq!(sm.pending_queue.len(), 1);
+        assert_eq!(sm.pending_queue.front().unwrap().task_id, "t-3");
+    }
+
+    #[test]
+    fn settle_drains_after_failed() {
+        let mut sm = machine_in_verifying("s-settle", false);
+        sm.submit_command("t-2", "second", ClientOrigin::Cli, false)
+            .unwrap();
+        sm.apply_event(SessionEvent::VerificationFailed {
+            error_code: "E".into(),
+            error_message: "m".into(),
+            circuit_tripped: true,
+            escalate_to_approval: false,
+        })
+        .unwrap();
+        let (cmd, _) = sm.settle().unwrap().unwrap();
+        assert_eq!(cmd.task_id, "t-2");
+        assert_eq!(sm.state, SessionState::Planning);
     }
 }

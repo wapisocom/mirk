@@ -4,19 +4,59 @@ use mirk_core::{
     embedded_benchlm_catalog, ArbiterReport, ClientOrigin, DispatchOutcome, PendingCommand,
     SessionEvent, SessionMachine, TaskCategory, TransitionRecord,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
+
+/// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectedModelRecord {
     pub slug: String,
     pub enabled: bool,
     pub auth_source: String,
+}
+
+/// A provider-discovered model as stored in `connected_models` (schema v4 columns).
+/// `slug` lives in the router's slug space (the live provider profile slug), unlike the
+/// BenchLM-seeded rows which have `provider_id = NULL`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModelRecord {
+    pub slug: String,
+    pub provider_id: String,
+    pub api_model_id: String,
+    pub display_name: String,
+    pub context_window: Option<i64>,
+    /// `live` / `cli_cache` / `static` / `last_good` (free text, owned by the caller).
+    pub source: String,
+    /// `cli` / `api` / `both`.
+    pub runnable_via: String,
+    pub benchlm_match: Option<String>,
+    /// The user's on/off choice (preserved across re-discovery).
+    pub enabled: bool,
+    /// `false` once the provider disconnected or the model vanished from the listing.
+    pub available: bool,
+    /// Last time a discovery run saw this model (RFC 3339).
+    pub discovered_at: String,
+}
+
+/// Input for [`MirkStore::upsert_discovered_models`].
+#[derive(Debug, Clone)]
+pub struct DiscoveredModelInput {
+    pub slug: String,
+    pub api_model_id: String,
+    pub display_name: String,
+    pub context_window: Option<i64>,
+    pub source: String,
+    pub runnable_via: String,
+    pub benchlm_match: Option<String>,
+    /// Initial `enabled` value for a row seen for the first time; ignored for existing rows.
+    pub default_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +80,66 @@ pub struct ChatThreadSummary {
     pub handoff_from: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One page of the thread list (newest `updated_at` first).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadPage {
+    pub threads: Vec<ChatThreadSummary>,
+    /// Number of threads matching the filter (independent of paging).
+    pub total: usize,
+    /// Pass back as the cursor to fetch the next page; `None` on the last page.
+    pub next_cursor: Option<ThreadCursor>,
+}
+
+/// Keyset cursor for [`MirkStore::list_threads_page`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadCursor {
+    pub updated_at: String,
+    pub thread_id: String,
+}
+
+/// A message to import into a thread.
+#[derive(Debug, Clone)]
+pub struct ImportedMessageInput {
+    pub message_id: String,
+    /// Stable per-source key (e.g. a transcript line uuid); the dedupe identity of the message.
+    pub key: String,
+    pub role: String,
+    pub content: String,
+    pub model_name: Option<String>,
+    /// RFC 3339; `None` when the source had no (parsable) timestamp.
+    pub created_at: Option<String>,
+}
+
+/// A whole imported conversation, applied atomically by [`MirkStore::upsert_imported_session`].
+#[derive(Debug, Clone)]
+pub struct ImportedThreadInput {
+    /// Thread id used when no thread exists yet for `external_session_id`.
+    pub thread_id: String,
+    pub folder: String,
+    pub working_dir: Option<String>,
+    pub title: String,
+    pub source_agent: String,
+    pub external_session_id: String,
+    pub resume_cmd: Option<String>,
+    pub subagent_count: usize,
+    pub selection_reason: String,
+    pub default_model_name: String,
+    pub messages: Vec<ImportedMessageInput>,
+    /// Explicit user import (file upload): ignore tombstones and Mirk-link checks of tombstones.
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImportOutcome {
+    /// Thread holding the session after the call (`None` when the import was skipped).
+    pub thread_id: Option<String>,
+    pub created: bool,
+    pub appended: usize,
+    pub updated: usize,
+    /// `deleted` (tombstoned), `linked` (the session belongs to a Mirk thread).
+    pub skipped_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,8 +199,188 @@ pub struct MirkStore {
 /// After deleting chat history, make sure the removed content does not linger on
 /// disk: `secure_delete` zeroes freed pages, the checkpoint flushes and truncates
 /// the WAL file (which may still hold old copies of the pages).
-fn purge_freed_pages(conn: &Connection) {
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+///
+/// Failure is reported to the caller: a privacy-motivated delete must not claim success when the
+/// old pages could not be purged.
+fn purge_freed_pages(conn: &Connection) -> Result<()> {
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .context("WAL checkpoint after delete failed; deleted content may remain on disk")?;
+    if busy != 0 {
+        anyhow::bail!(
+            "WAL checkpoint could not complete (database busy); deleted content may remain in the WAL file until the next checkpoint"
+        );
+    }
+    Ok(())
+}
+
+/// Applies a single schema migration. Each step runs inside its own IMMEDIATE transaction and
+/// bumps `PRAGMA user_version` atomically with the schema change.
+fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match version {
+        1 => {
+            tx.execute_batch(SQLITE_SCHEMA)?;
+            // Provider-side sessions (e.g. Claude Code session ids) created from Mirk threads,
+            // so local-history discovery doesn't import them a second time.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS linked_external_sessions (
+                    external_session_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL
+                 );",
+            )?;
+            // Pre-existing user DBs created before `working_dir` existed. Only a genuinely
+            // missing column is added; any other error is surfaced instead of swallowed.
+            if !column_exists(&tx, "chat_threads", "working_dir")? {
+                tx.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN working_dir TEXT NULL",
+                    [],
+                )?;
+            }
+            // One-time purge of legacy sample/seed threads from earlier builds.
+            tx.execute_batch(
+                "DELETE FROM chat_threads WHERE thread_id IN (
+                    'th-win-bridge', 'th-devsly-mcp', 'th-cc-webhook', 'th-core-router', 'th-ag-sync-live'
+                 );
+                 DELETE FROM sessions WHERE session_id IN (
+                    'sess-th-win-bridge', 'sess-th-devsly-mcp', 'sess-th-cc-webhook', 'sess-th-core-router', 'sess-th-ag-sync-live'
+                 );",
+            )?;
+            let count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM connected_models", [], |r| r.get(0))?;
+            if count == 0 {
+                let now = Utc::now().to_rfc3339();
+                for m in embedded_benchlm_catalog() {
+                    tx.execute(
+                        "INSERT INTO connected_models (slug, enabled, auth_source, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![m.slug, 1, "sdk_or_cli", now],
+                    )?;
+                }
+            }
+        }
+        2 => {
+            // Concurrent writers could historically produce duplicate `(thread_id, seq)`;
+            // renumber each thread contiguously (stable by seq, then rowid) before enforcing it.
+            tx.execute_batch(
+                "UPDATE chat_messages SET seq = (
+                    SELECT COUNT(*) FROM chat_messages m2
+                    WHERE m2.thread_id = chat_messages.thread_id
+                      AND (m2.seq < chat_messages.seq
+                           OR (m2.seq = chat_messages.seq AND m2.rowid <= chat_messages.rowid))
+                 )
+                 WHERE thread_id IN (
+                    SELECT thread_id FROM chat_messages GROUP BY thread_id HAVING COUNT(*) <> COUNT(DISTINCT seq)
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_thread_seq_unique
+                    ON chat_messages(thread_id, seq);",
+            )?;
+        }
+        3 => {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_arbiter_audits_session ON arbiter_audits(session_id);",
+            )?;
+        }
+        4 => {
+            // Provider-discovered models share `connected_models` with the user's on/off
+            // choice. Rows seeded from BenchLM keep provider_id NULL. Each column is added only
+            // if missing so a half-applied or hand-patched database still migrates.
+            for (col, ddl) in [
+                ("provider_id", "provider_id TEXT NULL"),
+                ("api_model_id", "api_model_id TEXT NULL"),
+                ("display_name", "display_name TEXT NULL"),
+                ("context_window", "context_window INTEGER NULL"),
+                ("source", "source TEXT NULL"),
+                ("runnable_via", "runnable_via TEXT NULL"),
+                ("available", "available INTEGER NOT NULL DEFAULT 1"),
+                ("discovered_at", "discovered_at TEXT NULL"),
+                ("benchlm_match", "benchlm_match TEXT NULL"),
+            ] {
+                if !column_exists(&tx, "connected_models", col)? {
+                    tx.execute(
+                        &format!("ALTER TABLE connected_models ADD COLUMN {ddl}"),
+                        [],
+                    )?;
+                }
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_connected_models_provider ON connected_models(provider_id);",
+            )?;
+        }
+        5 => {
+            // Idempotent chat-history import: a stable per-message key (so re-importing a grown
+            // transcript appends only the new turns), a bookkeeping row per imported source
+            // session, and tombstones so deleted history does not come back on the next Sync.
+            if !column_exists(&tx, "chat_messages", "external_message_key")? {
+                tx.execute(
+                    "ALTER TABLE chat_messages ADD COLUMN external_message_key TEXT NULL",
+                    [],
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_ext_key
+                    ON chat_messages(thread_id, external_message_key)
+                    WHERE external_message_key IS NOT NULL;
+                 CREATE TABLE IF NOT EXISTS imported_sources (
+                    external_session_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                    source_agent TEXT NOT NULL,
+                    imported_title TEXT NOT NULL,
+                    last_imported_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS deleted_external_sessions (
+                    external_session_id TEXT PRIMARY KEY,
+                    deleted_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(updated_at DESC, thread_id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_chat_threads_external ON chat_threads(external_session_id);",
+            )?;
+        }
+        other => anyhow::bail!("unknown schema migration {other}"),
+    }
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for n in names {
+        if n? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Brings the database up to [`LATEST_SCHEMA_VERSION`], refusing databases from newer builds.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current > LATEST_SCHEMA_VERSION {
+        anyhow::bail!(
+            "database schema version {current} is newer than this build supports ({LATEST_SCHEMA_VERSION}); upgrade Mirk"
+        );
+    }
+    for version in (current + 1)..=LATEST_SCHEMA_VERSION {
+        apply_migration(conn, version)
+            .with_context(|| format!("schema migration to version {version} failed"))?;
+    }
+    Ok(())
+}
+
+/// Surfaces a corrupt JSON column as a SQL conversion error instead of silently dropping it.
+fn json_column_error(idx: usize, err: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(err))
+}
+
+/// Serializes a unit-variant enum (e.g. `TaskCategory`, `ClientOrigin`) to its serde string,
+/// failing loudly rather than falling back to a wrong default.
+fn enum_to_string<T: Serialize>(value: &T) -> Result<String> {
+    match serde_json::to_value(value).context("failed to serialize enum value")? {
+        serde_json::Value::String(s) => Ok(s),
+        other => anyhow::bail!("expected a string-valued enum, got {other}"),
+    }
 }
 
 /// The database holds private chat history: keep it readable by the current user only.
@@ -122,6 +402,34 @@ fn restrict_db_permissions(path: &Path, created_parent: bool) {
     }
 }
 
+/// Creates the (empty) database file with 0600 permissions up front so there is no window in which
+/// it exists with umask-derived (possibly world-readable) permissions. SQLite creates the `-wal`
+/// and `-shm` side files with the main file's permissions.
+#[cfg(unix)]
+fn create_private_db_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.exists() {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to create DB file {:?}", path))
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_db_file(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 /// On Windows the database lives in the user's profile, which is already
 /// protected by per-user ACLs.
 #[cfg(not(unix))]
@@ -137,6 +445,7 @@ impl MirkStore {
                     .with_context(|| format!("Failed to create DB directory {:?}", parent))?;
             }
         }
+        create_private_db_file(path.as_ref())?;
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("Failed to open SQLite database {:?}", path.as_ref()))?;
         let store = Self::init_conn(conn)?;
@@ -149,7 +458,7 @@ impl MirkStore {
         Self::init_conn(conn)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self> {
+    fn init_conn(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -157,55 +466,26 @@ impl MirkStore {
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(SQLITE_SCHEMA)?;
-        // Provider-side sessions (e.g. Claude Code session ids) created from Mirk threads,
-        // so local-history discovery doesn't import them a second time.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS linked_external_sessions (
-                external_session_id TEXT PRIMARY KEY,
-                thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
-                created_at TEXT NOT NULL
-             );",
-        )?;
-
-        // Seamless in-place column upgrade for pre-existing user SQLite DBs
-        let _ = conn.execute(
-            "ALTER TABLE chat_threads ADD COLUMN working_dir TEXT NULL",
-            [],
-        );
-
-        // Automatically purge legacy sample/seed threads from earlier builds if present
-        conn.execute_batch(
-            "DELETE FROM chat_threads WHERE thread_id IN (
-                'th-win-bridge', 'th-devsly-mcp', 'th-cc-webhook', 'th-core-router', 'th-ag-sync-live'
-             );
-             DELETE FROM sessions WHERE session_id IN (
-                'sess-th-win-bridge', 'sess-th-devsly-mcp', 'sess-th-cc-webhook', 'sess-th-core-router', 'sess-th-ag-sync-live'
-             );",
-        )?;
-
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM connected_models", [], |r| r.get(0))?;
-        if count == 0 {
-            let now = Utc::now().to_rfc3339();
-            for m in embedded_benchlm_catalog() {
-                conn.execute(
-                    "INSERT INTO connected_models (slug, enabled, auth_source, updated_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![m.slug, 1, "sdk_or_cli", now],
-                )?;
-            }
-        }
-
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
+    /// Schema version currently recorded in the database (`PRAGMA user_version`).
+    pub fn schema_version(&self) -> Result<i64> {
+        let guard = self.lock();
+        Ok(guard.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    /// Locks the connection. A poisoned mutex is recovered: every multi-statement write runs in a
+    /// transaction that rolls back when its guard unwinds, so the connection is still consistent.
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn provider_preferences(&self) -> Result<HashMap<String, bool>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let mut stmt = guard.prepare("SELECT provider_id, enabled FROM connected_providers")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
@@ -219,10 +499,7 @@ impl MirkStore {
     }
 
     pub fn set_provider_enabled(&self, provider_id: &str, enabled: bool) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         guard.execute(
             "INSERT INTO connected_providers (provider_id, enabled, updated_at)
              VALUES (?1, ?2, ?3)
@@ -238,10 +515,7 @@ impl MirkStore {
         working_dir: Option<&str>,
     ) -> Result<ProjectFolderRecord> {
         let now = Utc::now().to_rfc3339();
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         guard.execute(
             "INSERT INTO project_folders (folder_name, working_dir, created_at)
              VALUES (?1, ?2, ?3)
@@ -256,10 +530,7 @@ impl MirkStore {
     }
 
     pub fn list_project_folders(&self) -> Result<Vec<ProjectFolderRecord>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let mut stmt = guard.prepare(
             "SELECT folder_name, working_dir, created_at FROM project_folders ORDER BY created_at DESC",
         )?;
@@ -278,10 +549,7 @@ impl MirkStore {
     }
 
     pub fn get_folder_working_dir(&self, folder_name: &str) -> Result<Option<String>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let dir: Option<Option<String>> = guard
             .query_row(
                 "SELECT working_dir FROM project_folders WHERE folder_name = ?1",
@@ -293,10 +561,7 @@ impl MirkStore {
     }
 
     pub fn list_connected_models(&self) -> Result<Vec<ConnectedModelRecord>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let mut stmt = guard
             .prepare("SELECT slug, enabled, auth_source FROM connected_models ORDER BY slug ASC")?;
         let rows = stmt.query_map([], |row| {
@@ -323,10 +588,7 @@ impl MirkStore {
     }
 
     pub fn set_model_connection(&self, slug: &str, enabled: bool) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         guard.execute(
             "INSERT INTO connected_models (slug, enabled, auth_source, updated_at)
              VALUES (?1, ?2, 'sdk_or_cli', ?3)
@@ -336,14 +598,156 @@ impl MirkStore {
         Ok(())
     }
 
+    /// Records the result of a discovery run for `provider`: every model in `models` becomes
+    /// (or stays) `available`, refreshing its metadata and `discovered_at`, while the user's
+    /// `enabled` choice of existing rows is never touched. Rows of this provider that are NOT in
+    /// `models` are marked unavailable (not deleted, so a later reconnect restores the choice).
+    /// Callers must not pass a fallback/failed result here unless they want it to supersede the
+    /// previous list; on a failed discovery simply do not call this.
+    pub fn upsert_discovered_models(
+        &self,
+        provider: &str,
+        models: &[DiscoveredModelInput],
+    ) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for m in models {
+            seen.insert(m.slug.as_str());
+            tx.execute(
+                "INSERT INTO connected_models
+                    (slug, enabled, auth_source, updated_at, provider_id, api_model_id, display_name,
+                     context_window, source, runnable_via, available, discovered_at, benchlm_match)
+                 VALUES (?1, ?2, 'provider_discovery', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?3, ?10)
+                 ON CONFLICT(slug) DO UPDATE SET
+                    auth_source = 'provider_discovery',
+                    provider_id = excluded.provider_id,
+                    api_model_id = excluded.api_model_id,
+                    display_name = excluded.display_name,
+                    context_window = excluded.context_window,
+                    source = excluded.source,
+                    runnable_via = excluded.runnable_via,
+                    benchlm_match = excluded.benchlm_match,
+                    available = 1,
+                    discovered_at = excluded.discovered_at",
+                params![
+                    m.slug,
+                    i32::from(m.default_enabled),
+                    now,
+                    provider,
+                    m.api_model_id,
+                    m.display_name,
+                    m.context_window,
+                    m.source,
+                    m.runnable_via,
+                    m.benchlm_match,
+                ],
+            )?;
+        }
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT slug FROM connected_models WHERE provider_id = ?1 AND available = 1",
+            )?;
+            let rows = stmt.query_map(params![provider], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for slug in existing {
+            if !seen.contains(slug.as_str()) {
+                tx.execute(
+                    "UPDATE connected_models SET available = 0, updated_at = ?2 WHERE slug = ?1",
+                    params![slug, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks every discovered model of `provider` unavailable (provider disconnected, CLI gone,
+    /// API key removed). The user's `enabled` choice is kept for when it reconnects.
+    pub fn mark_provider_models_unavailable(&self, provider: &str) -> Result<usize> {
+        let guard = self.lock();
+        let n = guard.execute(
+            "UPDATE connected_models SET available = 0, updated_at = ?2
+             WHERE provider_id = ?1 AND available = 1",
+            params![provider, Utc::now().to_rfc3339()],
+        )?;
+        Ok(n)
+    }
+
+    /// Deletes discovered models not seen since `older_than` (RFC 3339). BenchLM-seeded rows
+    /// (`provider_id IS NULL`) are never pruned. Returns the number of deleted rows.
+    pub fn prune_stale_models(&self, older_than: &str) -> Result<usize> {
+        let guard = self.lock();
+        let n = guard.execute(
+            "DELETE FROM connected_models
+             WHERE provider_id IS NOT NULL AND available = 0
+               AND COALESCE(discovered_at, updated_at) < ?1",
+            params![older_than],
+        )?;
+        Ok(n)
+    }
+
+    /// Last stored discovery rows (optionally for one provider), e.g. to show a list at startup
+    /// before any network call.
+    pub fn list_discovered_models(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<Vec<DiscoveredModelRecord>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare(
+            "SELECT slug, provider_id, COALESCE(api_model_id, slug), COALESCE(display_name, slug),
+                    context_window, COALESCE(source, 'static'), COALESCE(runnable_via, 'cli'),
+                    benchlm_match, enabled, available, COALESCE(discovered_at, updated_at)
+             FROM connected_models
+             WHERE provider_id IS NOT NULL AND (?1 IS NULL OR provider_id = ?1)
+             ORDER BY provider_id ASC, slug ASC",
+        )?;
+        let rows = stmt.query_map(params![provider], |row| {
+            Ok(DiscoveredModelRecord {
+                slug: row.get(0)?,
+                provider_id: row.get(1)?,
+                api_model_id: row.get(2)?,
+                display_name: row.get(3)?,
+                context_window: row.get(4)?,
+                source: row.get(5)?,
+                runnable_via: row.get(6)?,
+                benchlm_match: row.get(7)?,
+                enabled: row.get::<_, i32>(8)? != 0,
+                available: row.get::<_, i32>(9)? != 0,
+                discovered_at: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Slugs of provider-discovered models the user enabled and that are currently available.
+    /// Unlike [`Self::enabled_model_slugs`] this excludes BenchLM-seeded rows, so it lives in
+    /// the same slug space as the router's live catalog.
+    pub fn enabled_available_provider_model_slugs(&self) -> Result<HashSet<String>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare(
+            "SELECT slug FROM connected_models
+             WHERE provider_id IS NOT NULL AND enabled = 1 AND available = 1",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
+    }
+
     pub fn ensure_catalog_connections_seeded(
         &self,
         models: &[mirk_core::BenchLmModelProfile],
     ) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let now = Utc::now().to_rfc3339();
         for (idx, m) in models.iter().enumerate() {
             let default_on = idx < 6 || (m.open_weight && m.input_price_per_m == 0.0);
@@ -356,39 +760,84 @@ impl MirkStore {
         Ok(())
     }
 
+    /// First page (200 newest) of the thread list.
     pub fn list_threads(&self) -> Result<Vec<ChatThreadSummary>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        Ok(self.list_threads_page(200, None, None)?.threads)
+    }
+
+    /// Keyset-paginated thread list, newest `updated_at` first. `query` filters by a
+    /// case-insensitive title / folder substring.
+    pub fn list_threads_page(
+        &self,
+        limit: usize,
+        after: Option<&ThreadCursor>,
+        query: Option<&str>,
+    ) -> Result<ThreadPage> {
+        let limit = limit.clamp(1, 1000);
+        let pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| {
+            let esc = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{esc}%")
+        });
+        let guard = self.lock();
+        let total: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM chat_threads
+             WHERE (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\')",
+            params![pattern],
+            |r| r.get(0),
+        )?;
+        let (cur_updated, cur_id) = match after {
+            Some(c) => (Some(c.updated_at.clone()), Some(c.thread_id.clone())),
+            None => (None, None),
+        };
         let mut stmt = guard.prepare(
             "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
                     resume_cmd, subagent_count, handoff_from, created_at, updated_at
              FROM chat_threads
-             ORDER BY updated_at DESC
-             LIMIT 200",
+             WHERE (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\')
+               AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND thread_id < ?3))
+             ORDER BY updated_at DESC, thread_id DESC
+             LIMIT ?4",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ChatThreadSummary {
-                thread_id: row.get(0)?,
-                folder: row.get(1)?,
-                working_dir: row.get(2)?,
-                title: row.get(3)?,
-                session_id: row.get(4)?,
-                source_agent: row.get(5)?,
-                external_session_id: row.get(6)?,
-                resume_cmd: row.get(7)?,
-                subagent_count: row.get::<_, i64>(8)?.max(0) as usize,
-                handoff_from: row.get(9)?,
-                created_at: row.get(10)?,
-                updated_at: row.get(11)?,
-            })
-        })?;
-        let mut out = Vec::new();
+        let rows = stmt.query_map(
+            params![pattern, cur_updated, cur_id, (limit + 1) as i64],
+            |row| {
+                Ok(ChatThreadSummary {
+                    thread_id: row.get(0)?,
+                    folder: row.get(1)?,
+                    working_dir: row.get(2)?,
+                    title: row.get(3)?,
+                    session_id: row.get(4)?,
+                    source_agent: row.get(5)?,
+                    external_session_id: row.get(6)?,
+                    resume_cmd: row.get(7)?,
+                    subagent_count: row.get::<_, i64>(8)?.max(0) as usize,
+                    handoff_from: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            },
+        )?;
+        let mut threads = Vec::new();
         for r in rows {
-            out.push(r?);
+            threads.push(r?);
         }
-        Ok(out)
+        let next_cursor = if threads.len() > limit {
+            threads.truncate(limit);
+            threads.last().map(|t| ThreadCursor {
+                updated_at: t.updated_at.clone(),
+                thread_id: t.thread_id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(ThreadPage {
+            threads,
+            total: total.max(0) as usize,
+            next_cursor,
+        })
     }
 
     pub fn create_thread(
@@ -397,7 +846,7 @@ impl MirkStore {
         folder: &str,
         title: &str,
     ) -> Result<ChatThreadSummary> {
-        let known_dir = self.get_folder_working_dir(folder).ok().flatten();
+        let known_dir = self.get_folder_working_dir(folder)?;
         self.create_thread_full(
             thread_id,
             folder,
@@ -421,7 +870,7 @@ impl MirkStore {
         resume_cmd: Option<&str>,
         subagent_count: usize,
     ) -> Result<ChatThreadSummary> {
-        let known_dir = self.get_folder_working_dir(folder).ok().flatten();
+        let known_dir = self.get_folder_working_dir(folder)?;
         self.create_thread_full(
             thread_id,
             folder,
@@ -447,15 +896,13 @@ impl MirkStore {
         subagent_count: usize,
     ) -> Result<ChatThreadSummary> {
         let session_id = format!("sess-{thread_id}");
-        let _ = self.get_or_create_session(&session_id)?;
-        let _ = self.upsert_project_folder(folder, working_dir);
-
         let now = Utc::now().to_rfc3339();
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        guard.execute(
+        let mut guard = self.lock();
+        // Session row, project folder and thread row are created atomically.
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::load_or_init_in_tx(&tx, &session_id)?;
+        Self::upsert_project_folder_in_tx(&tx, folder, working_dir, &now)?;
+        tx.execute(
             "INSERT OR IGNORE INTO chat_threads (
                 thread_id, folder, working_dir, title, session_id, source_agent,
                 external_session_id, resume_cmd, subagent_count, created_at, updated_at
@@ -474,28 +921,58 @@ impl MirkStore {
                 now
             ],
         )?;
+        // Return what is actually stored: for an already existing thread this is the existing
+        // row, not the (possibly different) values the caller passed in.
+        let stored = Self::get_thread_in(&tx, thread_id)?
+            .context("thread row missing right after insert")?;
+        tx.commit()?;
+        Ok(stored)
+    }
 
-        Ok(ChatThreadSummary {
-            thread_id: thread_id.to_string(),
-            folder: folder.to_string(),
-            working_dir: working_dir.map(ToString::to_string),
-            title: title.to_string(),
-            session_id,
-            source_agent: source_agent.to_string(),
-            external_session_id: external_session_id.map(ToString::to_string),
-            resume_cmd: resume_cmd.map(ToString::to_string),
-            subagent_count,
-            handoff_from: None,
-            created_at: now.clone(),
-            updated_at: now,
-        })
+    fn upsert_project_folder_in_tx(
+        tx: &Transaction<'_>,
+        folder_name: &str,
+        working_dir: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO project_folders (folder_name, working_dir, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(folder_name) DO UPDATE SET working_dir = COALESCE(excluded.working_dir, project_folders.working_dir)",
+            params![folder_name, working_dir, now],
+        )?;
+        Ok(())
+    }
+
+    fn get_thread_in(conn: &Connection, thread_id: &str) -> Result<Option<ChatThreadSummary>> {
+        conn.query_row(
+            "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
+                    resume_cmd, subagent_count, handoff_from, created_at, updated_at
+             FROM chat_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| {
+                Ok(ChatThreadSummary {
+                    thread_id: row.get(0)?,
+                    folder: row.get(1)?,
+                    working_dir: row.get(2)?,
+                    title: row.get(3)?,
+                    session_id: row.get(4)?,
+                    source_agent: row.get(5)?,
+                    external_session_id: row.get(6)?,
+                    resume_cmd: row.get(7)?,
+                    subagent_count: row.get::<_, i64>(8)?.max(0) as usize,
+                    handoff_from: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn mark_thread_handoff(&self, thread_id: &str, from_agent: &str) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         guard.execute(
             "UPDATE chat_threads SET handoff_from = ?2, updated_at = ?3 WHERE thread_id = ?1",
             params![thread_id, from_agent, Utc::now().to_rfc3339()],
@@ -504,42 +981,12 @@ impl MirkStore {
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ChatThreadSummary>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        guard
-            .query_row(
-                "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
-                        resume_cmd, subagent_count, handoff_from, created_at, updated_at
-                 FROM chat_threads WHERE thread_id = ?1",
-                params![thread_id],
-                |row| {
-                    Ok(ChatThreadSummary {
-                        thread_id: row.get(0)?,
-                        folder: row.get(1)?,
-                        working_dir: row.get(2)?,
-                        title: row.get(3)?,
-                        session_id: row.get(4)?,
-                        source_agent: row.get(5)?,
-                        external_session_id: row.get(6)?,
-                        resume_cmd: row.get(7)?,
-                        subagent_count: row.get::<_, i64>(8)?.max(0) as usize,
-                        handoff_from: row.get(9)?,
-                        created_at: row.get(10)?,
-                        updated_at: row.get(11)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        let guard = self.lock();
+        Self::get_thread_in(&guard, thread_id)
     }
 
     pub fn update_thread_title(&self, thread_id: &str, title: &str) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         guard.execute(
             "UPDATE chat_threads SET title = ?2, updated_at = ?3 WHERE thread_id = ?1",
             params![thread_id, title, Utc::now().to_rfc3339()],
@@ -554,28 +1001,35 @@ impl MirkStore {
         external_session_id: &str,
         resume_cmd: &str,
     ) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        guard.execute(
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A provider session belongs to exactly one thread: the latest link wins and the previous
+        // owner (if any) forgets it, so thread rows and the link table never disagree.
+        tx.execute(
+            "UPDATE chat_threads SET external_session_id = NULL, resume_cmd = NULL
+             WHERE external_session_id = ?1 AND thread_id <> ?2",
+            params![external_session_id, thread_id],
+        )?;
+        let updated = tx.execute(
             "UPDATE chat_threads SET external_session_id = ?2, resume_cmd = ?3 WHERE thread_id = ?1",
             params![thread_id, external_session_id, resume_cmd],
         )?;
-        guard.execute(
-            "INSERT OR IGNORE INTO linked_external_sessions (external_session_id, thread_id, created_at)
-             VALUES (?1, ?2, ?3)",
+        if updated == 0 {
+            anyhow::bail!("cannot link external session: thread {thread_id} does not exist");
+        }
+        tx.execute(
+            "INSERT INTO linked_external_sessions (external_session_id, thread_id, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
             params![external_session_id, thread_id, Utc::now().to_rfc3339()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// True when a provider session already belongs to a Mirk thread.
     pub fn is_external_session_linked(&self, external_session_id: &str) -> Result<bool> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let n: i64 = guard.query_row(
             "SELECT (SELECT COUNT(*) FROM linked_external_sessions WHERE external_session_id = ?1)",
             params![external_session_id],
@@ -584,58 +1038,435 @@ impl MirkStore {
         Ok(n > 0)
     }
 
+    /// True when the user deleted the thread that held this provider session.
+    pub fn is_external_session_tombstoned(&self, external_session_id: &str) -> Result<bool> {
+        let guard = self.lock();
+        Self::is_tombstoned_in(&guard, external_session_id)
+    }
+
+    fn is_tombstoned_in(conn: &Connection, external_session_id: &str) -> Result<bool> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM deleted_external_sessions WHERE external_session_id = ?1",
+            params![external_session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Creates or updates the thread of an imported provider session in ONE transaction.
+    ///
+    /// * Idempotent: messages are matched by their stable key, so re-importing a transcript that
+    ///   grew appends only the new turns (existing rows keep their `seq`); a changed turn
+    ///   (e.g. an assistant reply that gained text) is updated in place.
+    /// * `updated_at` follows the session's real last message time, not the import time.
+    /// * Threads imported by an older build (no keys) are rebuilt when they hold only imported
+    ///   messages, otherwise their identical turns are matched by role and content.
+    /// * Deleted (tombstoned) and Mirk-linked sessions are skipped unless `force` is set.
+    pub fn upsert_imported_session(&self, input: &ImportedThreadInput) -> Result<ImportOutcome> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ext = input.external_session_id.as_str();
+        let now = Utc::now().to_rfc3339();
+
+        if input.force {
+            tx.execute(
+                "DELETE FROM deleted_external_sessions WHERE external_session_id = ?1",
+                params![ext],
+            )?;
+        } else {
+            if Self::is_tombstoned_in(&tx, ext)? {
+                return Ok(ImportOutcome {
+                    skipped_reason: Some("deleted".to_string()),
+                    ..Default::default()
+                });
+            }
+            let linked: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM linked_external_sessions WHERE external_session_id = ?1",
+                params![ext],
+                |r| r.get(0),
+            )?;
+            if linked > 0 {
+                return Ok(ImportOutcome {
+                    skipped_reason: Some("linked".to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Existing thread for this provider session (also finds threads created by older
+        // builds, whose ids were a truncated form of the session id).
+        let existing_tid: Option<String> = tx
+            .query_row(
+                "SELECT thread_id FROM chat_threads
+                  WHERE external_session_id = ?1 AND source_agent = ?2
+                  ORDER BY created_at ASC LIMIT 1",
+                params![ext, input.source_agent],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let created = existing_tid.is_none();
+        let tid = match existing_tid {
+            Some(t) => t,
+            None => {
+                // Never adopt a foreign thread that happens to own the candidate id.
+                let mut candidate = input.thread_id.clone();
+                let mut n = 2;
+                while Self::get_thread_in(&tx, &candidate)?.is_some() {
+                    candidate = format!("{}-{n}", input.thread_id);
+                    n += 1;
+                }
+                candidate
+            }
+        };
+
+        let valid_ts: Vec<&str> = input
+            .messages
+            .iter()
+            .filter_map(|m| m.created_at.as_deref())
+            .collect();
+        let newest_ts = valid_ts.iter().max().map(|s| s.to_string());
+        let oldest_ts = valid_ts.iter().min().map(|s| s.to_string());
+
+        let mut outcome = ImportOutcome {
+            thread_id: Some(tid.clone()),
+            created,
+            ..Default::default()
+        };
+
+        let mut legacy_rebuilt = false;
+        if created {
+            let session_id = format!("sess-{tid}");
+            Self::load_or_init_in_tx(&tx, &session_id)?;
+            Self::upsert_project_folder_in_tx(
+                &tx,
+                &input.folder,
+                input.working_dir.as_deref(),
+                &now,
+            )?;
+            tx.execute(
+                "INSERT INTO chat_threads (
+                    thread_id, folder, working_dir, title, session_id, source_agent,
+                    external_session_id, resume_cmd, subagent_count, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    tid,
+                    input.folder,
+                    input.working_dir,
+                    input.title,
+                    session_id,
+                    input.source_agent,
+                    ext,
+                    input.resume_cmd,
+                    input.subagent_count as i64,
+                    oldest_ts.clone().unwrap_or_else(|| now.clone()),
+                    newest_ts.clone().unwrap_or_else(|| now.clone()),
+                ],
+            )?;
+        } else {
+            // Legacy (pre-key) imported rows.
+            let legacy_total: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM chat_messages
+                  WHERE thread_id = ?1 AND external_message_key IS NULL
+                    AND selection_reason LIKE 'Imported from %'",
+                params![tid],
+                |r| r.get(0),
+            )?;
+            let total: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM chat_messages WHERE thread_id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )?;
+            if legacy_total > 0 && legacy_total == total {
+                tx.execute(
+                    "DELETE FROM chat_messages WHERE thread_id = ?1",
+                    params![tid],
+                )?;
+                legacy_rebuilt = true;
+            }
+        }
+
+        // Existing keyed messages: key -> (message_id, content).
+        let mut known: HashMap<String, (String, String)> = HashMap::new();
+        // Unclaimed legacy imported messages: (role, content) -> message ids.
+        let mut legacy: HashMap<(String, String), Vec<String>> = HashMap::new();
+        if !created {
+            let mut stmt = tx.prepare(
+                "SELECT message_id, external_message_key, role, content, selection_reason
+                   FROM chat_messages WHERE thread_id = ?1 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![tid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (mid, key, role, content, reason) = row?;
+                match key {
+                    Some(k) => {
+                        known.insert(k, (mid, content));
+                    }
+                    None if reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("Imported from ")) =>
+                    {
+                        legacy.entry((role, content)).or_default().push(mid);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        let mut next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )?;
+        for m in &input.messages {
+            if let Some((mid, content)) = known.get(&m.key) {
+                if *content != m.content {
+                    tx.execute(
+                        "UPDATE chat_messages SET content = ?2 WHERE message_id = ?1",
+                        params![mid, m.content],
+                    )?;
+                    outcome.updated += 1;
+                }
+                continue;
+            }
+            if let Some(ids) = legacy.get_mut(&(m.role.clone(), m.content.clone())) {
+                if let Some(mid) = ids.pop() {
+                    tx.execute(
+                        "UPDATE chat_messages SET external_message_key = ?2 WHERE message_id = ?1",
+                        params![mid, m.key],
+                    )?;
+                    known.insert(m.key.clone(), (mid, m.content.clone()));
+                    continue;
+                }
+            }
+            tx.execute(
+                "INSERT INTO chat_messages (
+                    message_id, thread_id, seq, role, content, model_slug, model_name, effort,
+                    selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
+                    needs_approval, created_at, external_message_key
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, NULL, NULL, NULL, 0, ?8, ?9)",
+                params![
+                    m.message_id,
+                    tid,
+                    next_seq,
+                    m.role,
+                    m.content,
+                    m.model_name
+                        .clone()
+                        .unwrap_or_else(|| input.default_model_name.clone()),
+                    input.selection_reason,
+                    m.created_at.clone().unwrap_or_else(|| now.clone()),
+                    m.key,
+                ],
+            )?;
+            known.insert(m.key.clone(), (m.message_id.clone(), m.content.clone()));
+            next_seq += 1;
+            outcome.appended += 1;
+        }
+
+        if !created {
+            let (cur_title, cur_updated, cur_folder): (String, String, String) = tx.query_row(
+                "SELECT title, updated_at, folder FROM chat_threads WHERE thread_id = ?1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            // The title follows the source (e.g. a later `ai-title`) unless the user renamed it.
+            let imported_title: Option<String> = tx
+                .query_row(
+                    "SELECT imported_title FROM imported_sources WHERE external_session_id = ?1",
+                    params![ext],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let title = match imported_title {
+                Some(t) if t == cur_title => input.title.clone(),
+                None if legacy_rebuilt => input.title.clone(),
+                _ => cur_title.clone(),
+            };
+            let authored: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM chat_messages
+                  WHERE thread_id = ?1 AND external_message_key IS NULL
+                    AND (selection_reason IS NULL OR selection_reason NOT LIKE 'Imported from %')",
+                params![tid],
+                |r| r.get(0),
+            )?;
+            let new_updated = match (&newest_ts, authored > 0) {
+                (Some(ts), true) => ts.max(&cur_updated).clone(),
+                (Some(ts), false) => ts.clone(),
+                (None, _) if outcome.appended + outcome.updated > 0 && authored == 0 => now.clone(),
+                (None, _) => cur_updated.clone(),
+            };
+            Self::upsert_project_folder_in_tx(
+                &tx,
+                &input.folder,
+                input.working_dir.as_deref(),
+                &now,
+            )?;
+            let folder = if authored == 0 {
+                input.folder.clone()
+            } else {
+                cur_folder
+            };
+            tx.execute(
+                "UPDATE chat_threads
+                    SET title = ?2, updated_at = ?3, resume_cmd = COALESCE(?4, resume_cmd),
+                        subagent_count = ?5, working_dir = COALESCE(?6, working_dir), folder = ?7
+                  WHERE thread_id = ?1",
+                params![
+                    tid,
+                    title,
+                    new_updated,
+                    input.resume_cmd,
+                    input.subagent_count as i64,
+                    input.working_dir,
+                    folder,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO imported_sources (external_session_id, thread_id, source_agent, imported_title, last_imported_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(external_session_id) DO UPDATE SET
+                    thread_id = excluded.thread_id, imported_title = excluded.imported_title,
+                    last_imported_at = excluded.last_imported_at",
+                params![ext, tid, input.source_agent, input.title, now],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO imported_sources (external_session_id, thread_id, source_agent, imported_title, last_imported_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(external_session_id) DO UPDATE SET
+                    thread_id = excluded.thread_id, imported_title = excluded.imported_title,
+                    last_imported_at = excluded.last_imported_at",
+                params![ext, tid, input.source_agent, input.title, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Deletes a thread and EVERYTHING derived from it: messages, tasks and external links
+    /// (via `ON DELETE CASCADE`) plus the thread's session snapshot (which embeds prompts),
+    /// its FIFO queue, its state transitions and its Arbiter audits. All in one transaction.
     pub fn delete_thread(&self, thread_id: &str) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        guard.execute(
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::delete_thread_in_tx(&tx, thread_id, true)?;
+        tx.commit()?;
+        purge_freed_pages(&guard)
+    }
+
+    /// `tombstone`: remember the provider-side session ids behind the thread so the next history
+    /// scan does not import them again (a user deletion). Disconnecting a provider passes `false`
+    /// (the scan is gated by the provider connection instead).
+    fn delete_thread_in_tx(tx: &Transaction<'_>, thread_id: &str, tombstone: bool) -> Result<()> {
+        if tombstone {
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_external_sessions (external_session_id, deleted_at)
+                 SELECT external_session_id, ?2 FROM chat_threads
+                  WHERE thread_id = ?1 AND external_session_id IS NOT NULL
+                 UNION
+                 SELECT external_session_id, ?2 FROM linked_external_sessions WHERE thread_id = ?1",
+                params![thread_id, now],
+            )?;
+        }
+        let session_id: Option<String> = tx
+            .query_row(
+                "SELECT session_id FROM chat_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
             "DELETE FROM chat_threads WHERE thread_id = ?1",
             params![thread_id],
         )?;
-        purge_freed_pages(&guard);
+        if let Some(session_id) = session_id {
+            // Never drop a session another thread still points at.
+            let shared: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM chat_threads WHERE session_id = ?1",
+                params![&session_id],
+                |r| r.get(0),
+            )?;
+            if shared == 0 {
+                tx.execute(
+                    "DELETE FROM pending_queue WHERE session_id = ?1",
+                    params![&session_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM state_transitions WHERE session_id = ?1",
+                    params![&session_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM arbiter_audits WHERE session_id = ?1",
+                    params![&session_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM sessions WHERE session_id = ?1",
+                    params![&session_id],
+                )?;
+            }
+        }
         Ok(())
     }
 
-    /// Deletes every thread imported from the given source agents (e.g. `claude_code`).
-    /// Messages and tasks are removed via `ON DELETE CASCADE`. Returns the number of threads removed.
+    /// Deletes every thread imported from the given source agents (e.g. `claude_code`),
+    /// including all derived session data (see [`Self::delete_thread`]).
+    /// Returns the number of threads removed.
     pub fn delete_threads_by_sources(&self, sources: &[&str]) -> Result<usize> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = 0usize;
         for src in sources {
-            removed += guard.execute(
-                "DELETE FROM chat_threads WHERE source_agent = ?1",
-                params![src],
-            )?;
+            let ids: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT thread_id FROM chat_threads WHERE source_agent = ?1")?;
+                let rows = stmt.query_map(params![src], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for id in ids {
+                Self::delete_thread_in_tx(&tx, &id, false)?;
+                removed += 1;
+            }
         }
+        tx.commit()?;
         if removed > 0 {
-            purge_freed_pages(&guard);
+            purge_freed_pages(&guard)?;
         }
         Ok(removed)
     }
 
     pub fn append_message(&self, msg: &ChatMessageRecord) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let next_seq: i64 = guard.query_row(
+        // Serialize first: a JSON failure must abort the write, not silently store NULL.
+        let diff_json = msg
+            .code_diff
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to serialize code_diff")?;
+        let handoff_json = msg
+            .handoff
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to serialize handoff")?;
+
+        let mut guard = self.lock();
+        // IMMEDIATE + UNIQUE(thread_id, seq): `MAX(seq)+1` cannot race with another writer.
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
             params![msg.thread_id],
             |r| r.get(0),
         )?;
-        let diff_json = msg
-            .code_diff
-            .as_ref()
-            .and_then(|d| serde_json::to_string(d).ok());
-        let handoff_json = msg
-            .handoff
-            .as_ref()
-            .and_then(|h| serde_json::to_string(h).ok());
-        guard.execute(
+        tx.execute(
             "INSERT INTO chat_messages (
                 message_id, thread_id, seq, role, content, model_slug, model_name,
                 effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json, needs_approval, created_at
@@ -657,18 +1488,16 @@ impl MirkStore {
                 msg.created_at,
             ],
         )?;
-        guard.execute(
+        tx.execute(
             "UPDATE chat_threads SET updated_at = ?2 WHERE thread_id = ?1",
             params![msg.thread_id, Utc::now().to_rfc3339()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ChatMessageRecord>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let mut stmt = guard.prepare(
             "SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
                     effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json, needs_approval, created_at
@@ -678,9 +1507,15 @@ impl MirkStore {
         )?;
         let rows = stmt.query_map(params![thread_id], |row| {
             let diff_str: Option<String> = row.get(10)?;
-            let code_diff = diff_str.and_then(|s| serde_json::from_str(&s).ok());
+            let code_diff = diff_str
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| json_column_error(10, e))?;
             let handoff_str: Option<String> = row.get(11)?;
-            let handoff = handoff_str.and_then(|s| serde_json::from_str(&s).ok());
+            let handoff = handoff_str
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| json_column_error(11, e))?;
             Ok(ChatMessageRecord {
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -706,11 +1541,8 @@ impl MirkStore {
     }
 
     pub fn replace_thread_tasks(&self, thread_id: &str, tasks: &[ThreadTaskItem]) -> Result<()> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let tx = guard.transaction()?;
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM thread_tasks WHERE thread_id = ?1",
             params![thread_id],
@@ -735,10 +1567,7 @@ impl MirkStore {
     }
 
     pub fn update_task_status(&self, task_id: &str, status: &str) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         guard.execute(
             "UPDATE thread_tasks SET status = ?2 WHERE task_id = ?1",
             params![task_id, status],
@@ -747,10 +1576,7 @@ impl MirkStore {
     }
 
     pub fn list_thread_tasks(&self, thread_id: &str) -> Result<Vec<ThreadTaskItem>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let mut stmt = guard.prepare(
             "SELECT task_id, thread_id, step_index, title, status, model_name, effort
              FROM thread_tasks
@@ -776,11 +1602,7 @@ impl MirkStore {
     }
 
     pub fn get_or_create_session(&self, session_id: &str) -> Result<SessionMachine> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-
+        let mut guard = self.lock();
         let existing: Option<String> = guard
             .query_row(
                 "SELECT snapshot_json FROM sessions WHERE session_id = ?1",
@@ -788,42 +1610,33 @@ impl MirkStore {
                 |row| row.get(0),
             )
             .optional()?;
-
         if let Some(json) = existing {
-            let machine: SessionMachine = serde_json::from_str(&json)?;
-            return Ok(machine);
+            return serde_json::from_str(&json)
+                .with_context(|| format!("corrupt snapshot for session {session_id}"));
         }
-
-        let machine = SessionMachine::new(session_id);
-        let json = serde_json::to_string(&machine)?;
-        guard.execute(
-            "INSERT INTO sessions (session_id, state, transition_seq, next_queue_seq, last_arbiter_score, snapshot_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                machine.session_id,
-                machine.state.as_str(),
-                machine.transition_seq as i64,
-                machine.next_queue_seq as i64,
-                machine.last_arbiter_score,
-                json,
-                Utc::now().to_rfc3339(),
-            ],
-        )?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        tx.commit()?;
         Ok(machine)
     }
 
+    /// Lists the most recent sessions. A corrupt snapshot is skipped (and reported on stderr)
+    /// instead of making the whole listing fail.
     pub fn list_sessions(&self) -> Result<Vec<SessionMachine>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let mut stmt = guard
-            .prepare("SELECT snapshot_json FROM sessions ORDER BY updated_at DESC LIMIT 100")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let guard = self.lock();
+        let mut stmt = guard.prepare(
+            "SELECT session_id, snapshot_json FROM sessions ORDER BY updated_at DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut out = Vec::new();
         for r in rows {
-            let json = r?;
-            out.push(serde_json::from_str(&json)?);
+            let (id, json) = r?;
+            match serde_json::from_str(&json) {
+                Ok(machine) => out.push(machine),
+                Err(e) => eprintln!("mirk-store: skipping corrupt snapshot for session {id}: {e}"),
+            }
         }
         Ok(out)
     }
@@ -836,11 +1649,8 @@ impl MirkStore {
         origin: ClientOrigin,
         requires_approval_on_commit: bool,
     ) -> Result<(SessionMachine, DispatchOutcome)> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let tx = guard.transaction()?;
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let prev_hist_len = machine.history.len();
@@ -857,11 +1667,8 @@ impl MirkStore {
         session_id: &str,
         event: SessionEvent,
     ) -> Result<(SessionMachine, TransitionRecord)> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let tx = guard.transaction()?;
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let prev_hist_len = machine.history.len();
@@ -876,11 +1683,8 @@ impl MirkStore {
         &self,
         session_id: &str,
     ) -> Result<(SessionMachine, Option<(PendingCommand, TransitionRecord)>)> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let tx = guard.transaction()?;
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let prev_hist_len = machine.history.len();
@@ -892,10 +1696,7 @@ impl MirkStore {
     }
 
     pub fn record_arbiter_audit(&self, session_id: &str, report: &ArbiterReport) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let guard = self.lock();
         let json = serde_json::to_string(report)?;
         guard.execute(
             "INSERT INTO arbiter_audits (session_id, total_score, passed, report_json, created_at)
@@ -917,14 +1718,8 @@ impl MirkStore {
         category: TaskCategory,
         succeeded: bool,
     ) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
-        let cat_str = serde_json::to_value(category)?
-            .as_str()
-            .unwrap_or("complex_code")
-            .to_string();
+        let guard = self.lock();
+        let cat_str = enum_to_string(&category)?;
         let (succ_inc, fail_inc) = if succeeded {
             (1i64, 0i64)
         } else {
@@ -948,10 +1743,7 @@ impl MirkStore {
         Ok(())
     }
 
-    fn load_or_init_in_tx(
-        tx: &rusqlite::Transaction<'_>,
-        session_id: &str,
-    ) -> Result<SessionMachine> {
+    fn load_or_init_in_tx(tx: &Transaction<'_>, session_id: &str) -> Result<SessionMachine> {
         let existing: Option<String> = tx
             .query_row(
                 "SELECT snapshot_json FROM sessions WHERE session_id = ?1",
@@ -961,7 +1753,8 @@ impl MirkStore {
             .optional()?;
 
         if let Some(json) = existing {
-            Ok(serde_json::from_str(&json)?)
+            serde_json::from_str(&json)
+                .with_context(|| format!("corrupt snapshot for session {session_id}"))
         } else {
             let machine = SessionMachine::new(session_id);
             let json = serde_json::to_string(&machine)?;
@@ -983,7 +1776,7 @@ impl MirkStore {
     }
 
     fn persist_machine_and_deltas(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Transaction<'_>,
         machine: &SessionMachine,
         prev_hist_len: usize,
     ) -> Result<()> {
@@ -1029,10 +1822,7 @@ impl MirkStore {
             params![machine.session_id],
         )?;
         for cmd in &machine.pending_queue {
-            let origin_str = serde_json::to_value(cmd.origin)?
-                .as_str()
-                .unwrap_or("cli")
-                .to_string();
+            let origin_str = enum_to_string(&cmd.origin)?;
             tx.execute(
                 "INSERT INTO pending_queue (queue_id, session_id, seq_no, task_id, prompt, origin, requires_approval_on_commit, enqueued_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1056,6 +1846,222 @@ impl MirkStore {
 mod tests {
     use super::*;
     use mirk_core::{EngineId, SessionState};
+
+    fn imp_input(
+        tid: &str,
+        ext: &str,
+        turns: &[(&str, &str, &str, Option<&str>)],
+    ) -> ImportedThreadInput {
+        ImportedThreadInput {
+            thread_id: tid.to_string(),
+            folder: "proj".to_string(),
+            working_dir: Some("/w/proj".to_string()),
+            title: "Imported title".to_string(),
+            source_agent: "claude_code".to_string(),
+            external_session_id: ext.to_string(),
+            resume_cmd: Some(format!("claude --resume {ext}")),
+            subagent_count: 0,
+            selection_reason: "Imported from Claude Code local history".to_string(),
+            default_model_name: "Claude Code".to_string(),
+            messages: turns
+                .iter()
+                .map(|(key, role, content, ts)| ImportedMessageInput {
+                    message_id: format!("m-{tid}-{key}"),
+                    key: key.to_string(),
+                    role: role.to_string(),
+                    content: content.to_string(),
+                    model_name: None,
+                    created_at: ts.map(ToString::to_string),
+                })
+                .collect(),
+            force: false,
+        }
+    }
+
+    // Repro R10: a session that kept growing in the terminal is re-imported.
+    #[test]
+    fn reimport_appends_only_new_turns_and_updates_updated_at() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let first = imp_input(
+            "th-ext-1",
+            "sess-1",
+            &[
+                ("u1", "user", "hello", Some("2024-01-01T10:00:00+00:00")),
+                ("a1", "assistant", "hi", Some("2024-01-01T10:00:05+00:00")),
+            ],
+        );
+        let out = store.upsert_imported_session(&first).unwrap();
+        assert!(out.created);
+        assert_eq!(out.appended, 2);
+        let t = store.get_thread("th-ext-1").unwrap().unwrap();
+        assert_eq!(t.updated_at, "2024-01-01T10:00:05+00:00");
+
+        // Idempotent: nothing changes the second time.
+        let out = store.upsert_imported_session(&first).unwrap();
+        assert!(!out.created);
+        assert_eq!((out.appended, out.updated), (0, 0));
+        assert_eq!(store.list_messages("th-ext-1").unwrap().len(), 2);
+
+        let grown = imp_input(
+            "th-ext-1",
+            "sess-1",
+            &[
+                ("u1", "user", "hello", Some("2024-01-01T10:00:00+00:00")),
+                (
+                    "a1",
+                    "assistant",
+                    "hi there",
+                    Some("2024-01-01T10:00:05+00:00"),
+                ),
+                ("u2", "user", "more", Some("2024-01-02T09:00:00+00:00")),
+                ("a2", "assistant", "done", Some("2024-01-02T09:00:30+00:00")),
+            ],
+        );
+        let out = store.upsert_imported_session(&grown).unwrap();
+        assert_eq!((out.appended, out.updated), (2, 1));
+        let msgs = store.list_messages("th-ext-1").unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(
+            msgs.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(msgs[1].content, "hi there");
+        let t = store.get_thread("th-ext-1").unwrap().unwrap();
+        assert_eq!(t.updated_at, "2024-01-02T09:00:30+00:00");
+    }
+
+    #[test]
+    fn user_rename_survives_reimport_but_source_title_changes_follow() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let mut a = imp_input("th-ext-t", "s-t", &[("u1", "user", "x", None)]);
+        store.upsert_imported_session(&a).unwrap();
+        a.title = "AI title".to_string();
+        store.upsert_imported_session(&a).unwrap();
+        assert_eq!(
+            store.get_thread("th-ext-t").unwrap().unwrap().title,
+            "AI title"
+        );
+        store
+            .update_thread_title("th-ext-t", "My own name")
+            .unwrap();
+        a.title = "Another AI title".to_string();
+        store.upsert_imported_session(&a).unwrap();
+        assert_eq!(
+            store.get_thread("th-ext-t").unwrap().unwrap().title,
+            "My own name"
+        );
+    }
+
+    #[test]
+    fn deleted_sessions_are_tombstoned_and_force_restores_them() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let a = imp_input("th-ext-d", "s-d", &[("u1", "user", "x", None)]);
+        store.upsert_imported_session(&a).unwrap();
+        store.delete_thread("th-ext-d").unwrap();
+        let out = store.upsert_imported_session(&a).unwrap();
+        assert_eq!(out.skipped_reason.as_deref(), Some("deleted"));
+        assert!(store.get_thread("th-ext-d").unwrap().is_none());
+        let mut forced = a.clone();
+        forced.force = true;
+        let out = store.upsert_imported_session(&forced).unwrap();
+        assert!(out.created);
+        // Disconnecting a provider deletes history without tombstones.
+        store.delete_threads_by_sources(&["claude_code"]).unwrap();
+        assert!(store.upsert_imported_session(&a).unwrap().created);
+    }
+
+    #[test]
+    fn legacy_threads_without_keys_are_rebuilt_or_matched() {
+        let store = MirkStore::open_in_memory().unwrap();
+        // Created the way the old importer did: truncated tid, no message keys.
+        store
+            .create_thread_full(
+                "th-ext-old",
+                "proj",
+                None,
+                "Caveat: junk",
+                "claude_code",
+                Some("sess-old"),
+                None,
+                0,
+            )
+            .unwrap();
+        for (i, (role, c)) in [("user", "Caveat: junk"), ("user", "real question")]
+            .iter()
+            .enumerate()
+        {
+            store
+                .append_message(&ChatMessageRecord {
+                    message_id: format!("m-old-{i}"),
+                    thread_id: "th-ext-old".into(),
+                    seq: 0,
+                    role: role.to_string(),
+                    content: c.to_string(),
+                    model_slug: None,
+                    model_name: None,
+                    effort: None,
+                    selection_reason: Some("Imported from Claude Code local history".into()),
+                    saved_tokens_pct: None,
+                    code_diff: None,
+                    handoff: None,
+                    needs_approval: false,
+                    created_at: "2024-01-01T00:00:00+00:00".into(),
+                })
+                .unwrap();
+        }
+        let a = imp_input(
+            "th-ext-NEWHASH",
+            "sess-old",
+            &[(
+                "u2",
+                "user",
+                "real question",
+                Some("2024-01-03T00:00:00+00:00"),
+            )],
+        );
+        let out = store.upsert_imported_session(&a).unwrap();
+        // The legacy thread is reused (not a second thread) and rebuilt from the new parse.
+        assert_eq!(out.thread_id.as_deref(), Some("th-ext-old"));
+        let msgs = store.list_messages("th-ext-old").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "real question");
+        assert_eq!(
+            store.get_thread("th-ext-old").unwrap().unwrap().title,
+            "Imported title"
+        );
+        assert!(store.get_thread("th-ext-NEWHASH").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_threads_paginates_past_200() {
+        let store = MirkStore::open_in_memory().unwrap();
+        for i in 0..231 {
+            let a = imp_input(
+                &format!("th-ext-{i:03}"),
+                &format!("s-{i:03}"),
+                &[(
+                    "u1",
+                    "user",
+                    "x",
+                    Some(&format!("2024-01-01T00:{:02}:{:02}+00:00", i / 60, i % 60)),
+                )],
+            );
+            store.upsert_imported_session(&a).unwrap();
+        }
+        assert_eq!(store.list_threads().unwrap().len(), 200);
+        let p1 = store.list_threads_page(200, None, None).unwrap();
+        assert_eq!(p1.total, 231);
+        assert_eq!(p1.threads[0].thread_id, "th-ext-230");
+        let cur = p1.next_cursor.clone().expect("more pages");
+        let p2 = store.list_threads_page(200, Some(&cur), None).unwrap();
+        assert_eq!(p2.threads.len(), 31);
+        assert!(p2.next_cursor.is_none());
+        assert_eq!(p2.threads.last().unwrap().thread_id, "th-ext-000");
+        let q = store.list_threads_page(10, None, Some("proj")).unwrap();
+        assert_eq!(q.total, 231);
+        let none = store.list_threads_page(10, None, Some("zzz%")).unwrap();
+        assert_eq!(none.total, 0);
+    }
 
     #[test]
     fn deletes_only_threads_of_disconnected_sources() {
@@ -1183,5 +2189,637 @@ mod tests {
         let reloaded = store.get_or_create_session("s-db").unwrap();
         assert_eq!(reloaded.state, SessionState::Executing);
         assert_eq!(reloaded.pending_queue.len(), 1);
+    }
+
+    // ----- helpers for the audit-fix tests -----
+
+    fn msg(id: &str, thread: &str, content: &str) -> ChatMessageRecord {
+        ChatMessageRecord {
+            message_id: id.to_string(),
+            thread_id: thread.to_string(),
+            seq: 0,
+            role: "user".to_string(),
+            content: content.to_string(),
+            model_slug: None,
+            model_name: None,
+            effort: None,
+            selection_reason: None,
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            needs_approval: false,
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mirk-store-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    fn count(store: &MirkStore, sql: &str) -> i64 {
+        store.lock().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn drive_to_verifying(store: &MirkStore, sid: &str) {
+        store
+            .submit_command(sid, "t1", "secret prompt text", ClientOrigin::Cli, false)
+            .unwrap();
+        store
+            .apply_event(
+                sid,
+                SessionEvent::PlanReady {
+                    selected_engine: EngineId::ClaudeCode,
+                    recommended_skills: vec![],
+                    skills_need_confirm: false,
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(
+                sid,
+                SessionEvent::ExecutionFinished {
+                    exit_code: 0,
+                    output_digest: "d".to_string(),
+                    touched_files: vec![],
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn migrations_set_user_version_and_are_idempotent() {
+        let path = temp_db_path("ver");
+        {
+            let store = MirkStore::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+            store.create_thread("th-keep", "proj", "Keep").unwrap();
+        }
+        {
+            // Re-opening must not re-run migrations / reseed / lose data.
+            let store = MirkStore::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+            assert!(store.get_thread("th-keep").unwrap().is_some());
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    fn input(slug: &str, default_enabled: bool) -> DiscoveredModelInput {
+        DiscoveredModelInput {
+            slug: slug.to_string(),
+            api_model_id: format!("api-{slug}"),
+            display_name: format!("Name {slug}"),
+            context_window: Some(200_000),
+            source: "live".to_string(),
+            runnable_via: "api".to_string(),
+            benchlm_match: None,
+            default_enabled,
+        }
+    }
+
+    #[test]
+    fn discovered_models_keep_user_choice_and_track_availability() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .upsert_discovered_models("claude_code", &[input("m1", true), input("m2", false)])
+            .unwrap();
+        let list = store.list_discovered_models(Some("claude_code")).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|m| m.available));
+        let enabled = store.enabled_available_provider_model_slugs().unwrap();
+        assert!(enabled.contains("m1") && !enabled.contains("m2"));
+        // BenchLM seeded rows stay out of the provider slug space.
+        assert!(!enabled.contains("claude-sonnet-5-5"));
+
+        // user turns m1 off
+        store.set_model_connection("m1", false).unwrap();
+        // disconnect -> unavailable, preference kept
+        assert_eq!(
+            store
+                .mark_provider_models_unavailable("claude_code")
+                .unwrap(),
+            2
+        );
+        assert!(store
+            .enabled_available_provider_model_slugs()
+            .unwrap()
+            .is_empty());
+        // reconnect: m1 stays disabled even though the new default says enabled
+        store
+            .upsert_discovered_models("claude_code", &[input("m1", true)])
+            .unwrap();
+        let list = store.list_discovered_models(None).unwrap();
+        let m1 = list.iter().find(|m| m.slug == "m1").unwrap();
+        assert!(m1.available && !m1.enabled);
+        // m2 vanished from the listing -> unavailable
+        let m2 = list.iter().find(|m| m.slug == "m2").unwrap();
+        assert!(!m2.available);
+        // another provider is untouched by this provider's runs
+        store
+            .upsert_discovered_models("openai_codex", &[input("o1", true)])
+            .unwrap();
+        store.upsert_discovered_models("claude_code", &[]).unwrap();
+        assert!(store
+            .enabled_available_provider_model_slugs()
+            .unwrap()
+            .contains("o1"));
+
+        // prune only removes stale unavailable provider rows
+        let future = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let n = store.prune_stale_models(&future).unwrap();
+        assert_eq!(n, 2); // m1 + m2
+        assert!(store
+            .enabled_model_slugs()
+            .unwrap()
+            .contains("claude-sonnet-5-5"));
+        assert_eq!(store.list_discovered_models(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_keeping_rows() {
+        let path = temp_db_path("v3to4");
+        {
+            let store = MirkStore::open(&path).unwrap();
+            store.set_model_connection("legacy-slug", false).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("DROP INDEX IF EXISTS idx_connected_models_provider", [])
+                .unwrap();
+            for c in [
+                "provider_id",
+                "api_model_id",
+                "display_name",
+                "context_window",
+                "source",
+                "runnable_via",
+                "available",
+                "discovered_at",
+                "benchlm_match",
+            ] {
+                conn.execute(&format!("ALTER TABLE connected_models DROP COLUMN {c}"), [])
+                    .unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let store = MirkStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let all = store.list_connected_models().unwrap();
+        let legacy = all.iter().find(|m| m.slug == "legacy-slug").unwrap();
+        assert!(!legacy.enabled);
+        assert!(store.list_discovered_models(None).unwrap().is_empty());
+        // legacy rows still count for the old accessor
+        assert!(store
+            .enabled_model_slugs()
+            .unwrap()
+            .contains("claude-sonnet-5-5"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn refuses_database_from_newer_build() {
+        let path = temp_db_path("newer");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 5)
+                .unwrap();
+        }
+        let err = MirkStore::open(&path).err().expect("must refuse");
+        assert!(err.to_string().contains("newer"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_legacy_unversioned_db_and_dedupes_message_seq() {
+        let path = temp_db_path("legacy");
+        {
+            // A pre-versioning database: base schema, no user_version, duplicate seq values.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SQLITE_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO chat_threads (thread_id, title, session_id, created_at, updated_at)
+                 VALUES ('t', 'T', 'sess-t', 'now', 'now')",
+                [],
+            )
+            .unwrap();
+            for (id, seq) in [("a", 1), ("b", 1), ("c", 2)] {
+                conn.execute(
+                    "INSERT INTO chat_messages (message_id, thread_id, seq, role, content, created_at)
+                     VALUES (?1, 't', ?2, 'user', ?1, 'now')",
+                    params![id, seq],
+                )
+                .unwrap();
+            }
+        }
+        let store = MirkStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let msgs = store.list_messages("t").unwrap();
+        let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        assert_eq!(
+            msgs.iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn chat_messages_enforce_unique_thread_seq() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t", "proj", "T").unwrap();
+        store.append_message(&msg("m1", "t", "one")).unwrap();
+        store.append_message(&msg("m2", "t", "two")).unwrap();
+        let dup = store.lock().execute(
+            "INSERT INTO chat_messages (message_id, thread_id, seq, role, content, created_at)
+             VALUES ('x', 't', 1, 'user', 'dup', 'now')",
+            [],
+        );
+        assert!(dup.is_err(), "duplicate (thread_id, seq) must be rejected");
+        let seqs: Vec<u64> = store
+            .list_messages("t")
+            .unwrap()
+            .iter()
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 2]);
+    }
+
+    #[test]
+    fn concurrent_writers_on_two_connections_do_not_hit_busy_or_duplicate_seq() {
+        let path = temp_db_path("conc");
+        let a = MirkStore::open(&path).unwrap();
+        let b = MirkStore::open(&path).unwrap();
+        a.create_thread("t", "proj", "T").unwrap();
+        let mut handles = Vec::new();
+        for (n, store) in [a.clone(), b.clone(), a.clone(), b.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..15 {
+                    store
+                        .append_message(&msg(&format!("m-{n}-{i}"), "t", "x"))
+                        .unwrap();
+                    store
+                        .submit_command("s", &format!("t-{n}-{i}"), "p", ClientOrigin::Cli, false)
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let seqs: Vec<u64> = a
+            .list_messages("t")
+            .unwrap()
+            .iter()
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(seqs, (1..=60).collect::<Vec<u64>>());
+        drop((a, b));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn delete_thread_removes_session_queue_transitions_and_audits() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("th-x", "proj", "X").unwrap();
+        store.create_thread("th-keep", "proj", "Keep").unwrap();
+        store.append_message(&msg("m1", "th-x", "hi")).unwrap();
+        store
+            .replace_thread_tasks(
+                "th-x",
+                &[ThreadTaskItem {
+                    task_id: "task-1".into(),
+                    thread_id: "th-x".into(),
+                    step_index: 0,
+                    title: "T".into(),
+                    status: "pending".into(),
+                    model_name: "m".into(),
+                    effort: "low".into(),
+                }],
+            )
+            .unwrap();
+        store
+            .link_thread_external_session("th-x", "ext-1", "claude --resume ext-1")
+            .unwrap();
+        // Put prompts into the snapshot, the queue and the transition log of the thread's session.
+        drive_to_verifying(&store, "sess-th-x");
+        store
+            .submit_command("sess-th-x", "t2", "queued secret", ClientOrigin::Cli, false)
+            .unwrap();
+        store
+            .record_arbiter_audit(
+                "sess-th-x",
+                &ArbiterReport {
+                    total_score: 96.0,
+                    min_required: 95.0,
+                    passed: true,
+                    dimensions: vec![],
+                    findings: vec![],
+                },
+            )
+            .unwrap();
+        drive_to_verifying(&store, "sess-th-keep");
+        assert!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM pending_queue WHERE session_id='sess-th-x'"
+            ) > 0
+        );
+
+        store.delete_thread("th-x").unwrap();
+
+        for table in [
+            "sessions",
+            "pending_queue",
+            "state_transitions",
+            "arbiter_audits",
+        ] {
+            assert_eq!(
+                count(
+                    &store,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE session_id='sess-th-x'")
+                ),
+                0,
+                "{table} still holds data of the deleted thread"
+            );
+        }
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM chat_messages WHERE thread_id='th-x'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM thread_tasks WHERE thread_id='th-x'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) FROM linked_external_sessions"),
+            0
+        );
+        // Other threads' data is untouched.
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM sessions WHERE session_id='sess-th-keep'"
+            ),
+            1
+        );
+        assert!(store.get_thread("th-keep").unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_by_sources_also_removes_session_data() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .create_thread_full("th-e", "p", None, "E", "claude_code", Some("e"), None, 0)
+            .unwrap();
+        drive_to_verifying(&store, "sess-th-e");
+        assert_eq!(
+            store.delete_threads_by_sources(&["claude_code"]).unwrap(),
+            1
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM sessions WHERE session_id='sess-th-e'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM state_transitions WHERE session_id='sess-th-e'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn corrupt_json_columns_are_reported_not_swallowed() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t", "p", "T").unwrap();
+        store.append_message(&msg("m1", "t", "ok")).unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE chat_messages SET code_diff_json = '{not json' WHERE message_id='m1'",
+                [],
+            )
+            .unwrap();
+        assert!(store.list_messages("t").is_err());
+
+        // A corrupt session snapshot errors on direct load but does not break the listing.
+        store.get_or_create_session("good").unwrap();
+        store.get_or_create_session("bad").unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET snapshot_json='garbage' WHERE session_id='bad'",
+                [],
+            )
+            .unwrap();
+        assert!(store.get_or_create_session("bad").is_err());
+        let listed = store.list_sessions().unwrap();
+        assert!(listed.iter().any(|m| m.session_id == "good"));
+        assert!(listed.iter().all(|m| m.session_id != "bad"));
+    }
+
+    #[test]
+    fn append_message_persists_diff_and_handoff_json() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t", "p", "T").unwrap();
+        let mut m = msg("m1", "t", "with diff");
+        m.code_diff = Some(CodeDiffSnippet {
+            file_path: "a.rs".into(),
+            additions: 1,
+            deletions: 2,
+            lines: vec!["+x".into()],
+        });
+        store.append_message(&m).unwrap();
+        let back = store.list_messages("t").unwrap();
+        assert_eq!(back[0].code_diff.as_ref().unwrap().file_path, "a.rs");
+    }
+
+    #[test]
+    fn create_thread_full_returns_existing_row_and_is_atomic() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .create_thread_full(
+                "t",
+                "folder-a",
+                None,
+                "Original",
+                "claude_code",
+                Some("e1"),
+                None,
+                3,
+            )
+            .unwrap();
+        let again = store
+            .create_thread_full("t", "folder-b", None, "Different", "mirk", None, None, 0)
+            .unwrap();
+        assert_eq!(again.title, "Original");
+        assert_eq!(again.folder, "folder-a");
+        assert_eq!(again.source_agent, "claude_code");
+        assert_eq!(again.subagent_count, 3);
+        assert!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM sessions WHERE session_id='sess-t'"
+            ) == 1
+        );
+    }
+
+    #[test]
+    fn external_session_belongs_to_a_single_thread() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t1", "p", "1").unwrap();
+        store.create_thread("t2", "p", "2").unwrap();
+        store
+            .link_thread_external_session("t1", "ext", "resume 1")
+            .unwrap();
+        store
+            .link_thread_external_session("t2", "ext", "resume 2")
+            .unwrap();
+        assert_eq!(
+            store.get_thread("t1").unwrap().unwrap().external_session_id,
+            None
+        );
+        assert_eq!(
+            store
+                .get_thread("t2")
+                .unwrap()
+                .unwrap()
+                .external_session_id
+                .as_deref(),
+            Some("ext")
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM linked_external_sessions WHERE thread_id='t2'"
+            ),
+            1
+        );
+        assert!(store.is_external_session_linked("ext").unwrap());
+        assert!(store
+            .link_thread_external_session("nope", "x", "r")
+            .is_err());
+    }
+
+    #[test]
+    fn store_rejects_invalid_arbiter_score_without_state_change() {
+        let store = MirkStore::open_in_memory().unwrap();
+        drive_to_verifying(&store, "s");
+        for bad in [f64::NAN, 250.0, -3.0] {
+            let res = store.apply_event(
+                "s",
+                SessionEvent::VerificationPassed {
+                    arbiter_score: bad,
+                    needs_human_approval: false,
+                    summary: "x".into(),
+                },
+            );
+            assert!(res.is_err());
+        }
+        assert_eq!(
+            store.get_or_create_session("s").unwrap().state,
+            SessionState::Verifying
+        );
+    }
+
+    #[test]
+    fn unverified_approval_override_is_audited_in_transition_log() {
+        let store = MirkStore::open_in_memory().unwrap();
+        drive_to_verifying(&store, "s");
+        store
+            .apply_event(
+                "s",
+                SessionEvent::VerificationFailed {
+                    error_code: "E".into(),
+                    error_message: "m".into(),
+                    circuit_tripped: true,
+                    escalate_to_approval: true,
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(
+                "s",
+                SessionEvent::ApproveAction {
+                    approver: "me".into(),
+                    origin: ClientOrigin::Cli,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM state_transitions WHERE event_name='ApproveActionOverride'"
+            ),
+            1
+        );
+        assert!(
+            store
+                .get_or_create_session("s")
+                .unwrap()
+                .verification_overridden
+        );
+    }
+
+    #[test]
+    fn legacy_snapshot_without_new_fields_still_loads() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let machine = SessionMachine::new("old");
+        let mut v = serde_json::to_value(&machine).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("verification_attempts");
+        obj.remove("unverified_escalation");
+        obj.remove("verification_overridden");
+        store
+            .lock()
+            .execute(
+                "INSERT INTO sessions (session_id, state, transition_seq, next_queue_seq, snapshot_json, updated_at)
+                 VALUES ('old', 'IDLE', 0, 1, ?1, 'now')",
+                params![v.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_or_create_session("old").unwrap().state,
+            SessionState::Idle
+        );
+    }
+
+    #[test]
+    fn poisoned_mutex_is_recovered() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let s2 = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = s2.lock();
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(store.list_threads().is_ok());
     }
 }
