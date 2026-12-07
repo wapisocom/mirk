@@ -64,7 +64,7 @@ pub(crate) struct ProviderJob {
     pub cancel: CancelHandle,
 }
 
-fn provider_name(pid: ProviderId) -> &'static str {
+pub(crate) fn provider_name(pid: ProviderId) -> &'static str {
     match pid {
         ProviderId::ClaudeCode => "Claude Code",
         ProviderId::OpenAiCodex => "Codex",

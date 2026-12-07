@@ -1463,6 +1463,7 @@ async fn run_claude_print(
     prompt: &str,
     resume_id: Option<&str>,
     effort: Option<&str>,
+    fork: bool,
 ) -> Result<(String, Option<String>, bool, String)> {
     ensure_safe_model_id(model_id)?;
     let mut args: Vec<&str> = vec!["-p", "--model", model_id, "--output-format", "json"];
@@ -1471,6 +1472,9 @@ async fn run_claude_print(
     }
     if let Some(id) = resume_id.filter(|id| is_safe_session_id(id)) {
         args.extend(["--resume", id]);
+        if fork {
+            args.push("--fork-session");
+        }
     }
     let mut cmd = cli_command(bin, &args)?;
     cmd.current_dir(dir);
@@ -1744,6 +1748,17 @@ fn checked_cli_reply(provider: &str, success: bool, reply: String, stderr: &str)
 
 /// Executes a 100% REAL turn against the selected Company SDK / CLI in `working_dir`.
 /// Never fabricates template responses.
+/// Continuing an existing Claude Code session from Mirk.
+#[derive(Debug, Clone, Copy)]
+pub struct ClaudeResume<'a> {
+    pub session_id: &'a str,
+    /// Turns other agents produced since Claude last answered.
+    pub catch_up: &'a [(String, String)],
+    /// The session was started outside Mirk (e.g. in a terminal): continue in a forked copy so
+    /// the original transcript, possibly still open in that terminal, is never written to.
+    pub fork: bool,
+}
+
 pub async fn execute_provider_chat_turn(
     report: &ProviderProbeReport,
     model: &ProviderModelSpec,
@@ -1751,7 +1766,7 @@ pub async fn execute_provider_chat_turn(
     working_dir: &Path,
     history: &[(String, String)],
     user_prompt: &str,
-    claude_resume: Option<(&str, &[(String, String)])>,
+    claude_resume: Option<ClaudeResume<'_>>,
 ) -> Result<ProviderTurnOutput> {
     if !working_dir.is_absolute() || !working_dir.is_dir() {
         anyhow::bail!(
@@ -1839,9 +1854,9 @@ pub async fn execute_provider_chat_turn(
             // the full context, Mirk only sends the new request (plus turns other agents
             // produced since Claude last answered).
             let mut result = None;
-            if let Some((sid, catch_up)) = claude_resume.filter(|(sid, _)| is_safe_session_id(sid))
-            {
-                let resume_prompt = build_contextual_prompt(catch_up, user_prompt);
+            if let Some(r) = claude_resume.filter(|r| is_safe_session_id(r.session_id)) {
+                let sid = r.session_id;
+                let resume_prompt = build_contextual_prompt(r.catch_up, user_prompt);
                 let (text, new_sid, ok, stderr) = run_claude_print(
                     &bin,
                     &safe_dir,
@@ -1849,6 +1864,7 @@ pub async fn execute_provider_chat_turn(
                     &resume_prompt,
                     Some(sid),
                     native_effort,
+                    r.fork,
                 )
                 .await?;
                 let lost_session = !ok && text.is_empty() && missing_claude_session(&stderr);
@@ -1866,6 +1882,7 @@ pub async fn execute_provider_chat_turn(
                         &contextual_prompt,
                         None,
                         native_effort,
+                        false,
                     )
                     .await?
                 }
@@ -1940,6 +1957,7 @@ pub async fn execute_provider_chat_turn(
                     &contextual_prompt,
                     None,
                     None,
+                    false,
                 )
                 .await?;
                 checked_cli_reply("Claude Code", ok, text, &stderr)?
@@ -2105,7 +2123,11 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             &dir,
             &history,
             "next step",
-            Some(("live-session", &catch_up)),
+            Some(ClaudeResume {
+                session_id: "live-session",
+                catch_up: &catch_up,
+                fork: false,
+            }),
         )
         .await
         .unwrap();
@@ -2116,6 +2138,32 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
         assert!(out.content.contains("codex wrote tests"));
         assert!(out.content.contains("next step"));
         assert!(!out.content.contains("old question"));
+        assert!(!std::fs::read_to_string(dir.join("claude-args.txt"))
+            .unwrap()
+            .contains("--fork-session"));
+    }
+
+    #[tokio::test]
+    async fn imported_session_is_forked_not_appended() {
+        let dir = temp_dir("fork");
+        let (rep, model) = report(&mock_claude(&dir));
+        execute_provider_chat_turn(
+            &rep,
+            &model,
+            "low",
+            &dir,
+            &[],
+            "continue",
+            Some(ClaudeResume {
+                session_id: "terminal-session",
+                catch_up: &[],
+                fork: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let args = std::fs::read_to_string(dir.join("claude-args.txt")).unwrap();
+        assert!(args.contains("--resume\nterminal-session\n--fork-session\n"));
     }
 
     #[tokio::test]
@@ -2130,7 +2178,11 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             &dir,
             &history,
             "next step",
-            Some(("dead-session", &[])),
+            Some(ClaudeResume {
+                session_id: "dead-session",
+                catch_up: &[],
+                fork: false,
+            }),
         )
         .await
         .unwrap();
@@ -2183,7 +2235,11 @@ echo '{"type":"result","result":"fresh reply"}'
                 &dir,
                 &[],
                 "hello",
-                Some(("old", &[])),
+                Some(ClaudeResume {
+                    session_id: "old",
+                    catch_up: &[],
+                    fork: false,
+                }),
             )
             .await;
             let calls = std::fs::read_to_string(dir.join("calls")).unwrap();

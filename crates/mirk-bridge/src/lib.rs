@@ -5,6 +5,7 @@ pub mod model_discovery;
 pub mod path_norm;
 pub mod provider_setup;
 pub mod providers;
+pub mod running_agents;
 pub mod sdk_bin;
 pub mod session_importer;
 pub mod tunnel;

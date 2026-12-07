@@ -2028,6 +2028,47 @@ async fn delete_provider_history_handler(
 /// local mode, take a per-provider lock (a second request gets 409) and are audit-logged.
 /// The package list is fixed in the bridge (a `ProviderId` maps to an official package), so
 /// nothing a client sends ever reaches a command line.
+/// Reinstalling a provider's CLI, or signing it in again, while that provider's own tool
+/// (Claude Code / Claude desktop, Gemini CLI, Codex, Antigravity) is running would pull the
+/// program out from under it or replace the credentials it is using. Mirk refuses both and
+/// says what to close; a first install or first sign-in never disturbs anything and proceeds.
+async fn disruption_refusal(pid: ProviderId, action: &str) -> Option<String> {
+    let st = mirk_bridge::provider_auth_status(pid, false).await;
+    let disruptive = match action {
+        "install" => st.installed,
+        _ => st.installed && st.state != mirk_bridge::AuthState::NotAuthenticated,
+    };
+    if !disruptive {
+        return None;
+    }
+    let running =
+        tokio::task::spawn_blocking(move || mirk_bridge::running_agents::running_agents(pid))
+            .await
+            .unwrap_or_default();
+    if running.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = running.iter().map(|a| a.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    let what = if action == "install" {
+        "reinstall"
+    } else {
+        "sign in again to"
+    };
+    info!(
+        target: "mirk::audit",
+        "provider {action} refused: provider={} running={}",
+        pid.as_str(),
+        names.join(",")
+    );
+    Some(format!(
+        "{} is running on this computer ({}). Mirk won't {what} it while it runs, so your open session and its sign-in are left untouched. Close it first, then try again.",
+        provider_jobs::provider_name(pid),
+        names.join(", ")
+    ))
+}
+
 async fn run_provider_setup(
     state: &AppState,
     headers: &HeaderMap,
@@ -2052,6 +2093,9 @@ async fn run_provider_setup(
             ),
         ));
     };
+    if let Some(msg) = disruption_refusal(pid, action).await {
+        return Err(json_error(StatusCode::CONFLICT, &msg));
+    }
     let origin = origin_from_headers(headers);
     info!(
         target: "mirk::audit",
@@ -3204,7 +3248,13 @@ async fn run_chat_message(
     };
     let claude_resume = claude_session
         .as_deref()
-        .map(|sid| (sid, claude_catch_up.as_slice()));
+        .map(|sid| mirk_bridge::providers::ClaudeResume {
+            session_id: sid,
+            catch_up: claude_catch_up.as_slice(),
+            // A session Mirk did not create (imported from a terminal) may still
+            // be open in Claude Code; fork it instead of appending to it.
+            fork: !state.store.is_external_session_linked(sid).unwrap_or(false),
+        });
 
     // Execute REAL SDK / CLI turn!
     let exec_result = execute_provider_chat_turn(
