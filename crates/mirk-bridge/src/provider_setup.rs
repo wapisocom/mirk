@@ -1,0 +1,1664 @@
+//! One-click provider setup: install the official CLI, start the sign-in, watch for it to finish.
+//!
+//! * Install: only fixed, official packages (a [`ProviderId`] maps to a package name; nothing a
+//!   client sends reaches a command line). npm failures are summarised so the real `npm error`
+//!   line is shown instead of `npm warn` / `npm notice` noise.
+//! * Sign-in: Gemini goes through `gemini --acp` (`initialize` -> `authenticate`), which lets the
+//!   CLI open the browser itself and write its own settings. When that cannot work (no browser,
+//!   old CLI) or for the other CLIs, a real terminal window is opened; on a machine without a
+//!   display the exact command is returned for the user to run. The result states honestly
+//!   what happened and whether the user still has to act.
+//! * [`login_status_poll`] watches the sign-in state (2 s interval, up to 2 min) and can be
+//!   cancelled with a [`CancelHandle`].
+
+use crate::auth_detect::{self, AuthEnv, AuthReport, AuthState};
+use crate::path_norm::{try_quote_shell_arg, ShellDialect};
+use crate::providers::{
+    check_antigravity_install_and_auth, display_path, launch_desktop_path, open_system_url,
+    provider_cli_binary, provider_cli_binary_async, ProviderId, SdkActionOutcome,
+};
+use crate::sdk_bin::{self, Platform};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+pub const LOGIN_POLL_MAX_WAIT: Duration = Duration::from_secs(120);
+pub const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const ACP_EARLY_WAIT: Duration = Duration::from_secs(6);
+const ACP_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+// ---------------------------------------------------------------------------------------------
+// Result types (additive: `SdkActionOutcome` itself is unchanged)
+// ---------------------------------------------------------------------------------------------
+
+/// What the UI should do after an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextStep {
+    /// Start the sign-in (`launch_provider_sdk_login_detailed`).
+    Login,
+    /// Wait for / check the sign-in (`login_status_poll`, Verify).
+    Verify,
+    /// Something must be installed first (Node.js, the app).
+    Install,
+    /// Installed, but Mirk must be restarted to see it (PATH).
+    Restart,
+    None,
+}
+
+/// `SdkActionOutcome` plus the information a one-click flow needs. Serialises flat: the four
+/// original fields stay at the top level.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SdkActionDetail {
+    #[serde(flatten)]
+    pub outcome: SdkActionOutcome,
+    pub next_step: NextStep,
+    /// The user still has to finish something outside Mirk (browser / terminal): poll with
+    /// [`login_status_poll`].
+    #[serde(default)]
+    pub awaiting_user: bool,
+    /// Command to run in the user's own terminal when Mirk could not open one.
+    #[serde(default)]
+    pub manual_command: Option<String>,
+    /// Sign-in URL the user must open, when no browser could be launched.
+    #[serde(default)]
+    pub login_url: Option<String>,
+}
+
+impl SdkActionDetail {
+    fn new(provider: ProviderId, action: &str, ok: bool, message: impl Into<String>) -> Self {
+        Self {
+            outcome: SdkActionOutcome {
+                provider_id: provider,
+                action: action.to_string(),
+                ok,
+                message: message.into(),
+            },
+            next_step: NextStep::None,
+            awaiting_user: false,
+            manual_command: None,
+            login_url: None,
+        }
+    }
+    fn next(mut self, n: NextStep) -> Self {
+        self.next_step = n;
+        self
+    }
+    fn awaiting(mut self) -> Self {
+        self.awaiting_user = true;
+        self
+    }
+    fn manual(mut self, cmd: impl Into<String>) -> Self {
+        self.manual_command = Some(cmd.into());
+        self
+    }
+}
+
+/// Cooperative cancellation for sign-in watchers and the background ACP process.
+#[derive(Debug, Clone, Default)]
+pub struct CancelHandle(Arc<AtomicBool>);
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+static ACTIVE_LOGINS: Mutex<Option<HashMap<ProviderId, CancelHandle>>> = Mutex::new(None);
+
+fn register_login(provider: ProviderId) -> CancelHandle {
+    let handle = CancelHandle::new();
+    if let Ok(mut g) = ACTIVE_LOGINS.lock() {
+        if let Some(old) = g
+            .get_or_insert_with(HashMap::new)
+            .insert(provider, handle.clone())
+        {
+            old.cancel();
+        }
+    }
+    handle
+}
+
+/// Stops a running background sign-in helper (the Gemini ACP process) for `provider`.
+pub fn cancel_provider_login(provider: ProviderId) {
+    if let Ok(mut g) = ACTIVE_LOGINS.lock() {
+        if let Some(h) = g.as_mut().and_then(|m| m.remove(&provider)) {
+            h.cancel();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Auth status of one provider (cheap) and the sign-in watcher
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderAuthStatus {
+    pub provider_id: ProviderId,
+    pub installed: bool,
+    pub state: AuthState,
+    /// Legacy boolean: `Unknown` counts as usable.
+    pub authenticated: bool,
+    pub detail: String,
+    pub needs_setup: bool,
+}
+
+fn status_from(provider: ProviderId, installed: bool, rep: &AuthReport) -> ProviderAuthStatus {
+    ProviderAuthStatus {
+        provider_id: provider,
+        installed,
+        state: rep.state,
+        authenticated: installed && rep.state.usable(),
+        detail: rep.detail.clone(),
+        needs_setup: rep.needs_setup,
+    }
+}
+
+/// Current sign-in state of one provider, without model discovery or the other providers.
+/// `fresh` bypasses the short-lived CLI answer cache. Blocking work runs on the blocking pool.
+pub async fn provider_auth_status(provider: ProviderId, fresh: bool) -> ProviderAuthStatus {
+    tokio::task::spawn_blocking(move || provider_auth_status_blocking(provider, fresh))
+        .await
+        .unwrap_or_else(|_| ProviderAuthStatus {
+            provider_id: provider,
+            installed: false,
+            state: AuthState::Unknown,
+            authenticated: false,
+            detail: "Status check failed".to_string(),
+            needs_setup: false,
+        })
+}
+
+pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> ProviderAuthStatus {
+    let home = sdk_bin::user_home_dir();
+    let env = AuthEnv::real(&home);
+    match provider {
+        ProviderId::ClaudeCode => {
+            let bin = provider_cli_binary(provider);
+            let rep = match &bin {
+                Some(_) => auth_detect::detect_claude_auth(&env, bin.as_deref(), fresh),
+                None => AuthReport {
+                    state: AuthState::NotAuthenticated,
+                    source: auth_detect::AuthSource::None,
+                    detail: "Claude Code is not installed".to_string(),
+                    needs_setup: false,
+                },
+            };
+            status_from(provider, bin.is_some(), &rep)
+        }
+        ProviderId::OpenAiCodex => {
+            let bin = provider_cli_binary(provider);
+            let rep = auth_detect::detect_codex_auth(&env, bin.as_deref());
+            status_from(provider, bin.is_some(), &rep)
+        }
+        ProviderId::GoogleGemini => {
+            let bin = provider_cli_binary(provider);
+            let rep = auth_detect::detect_gemini_auth(&env).report;
+            status_from(provider, bin.is_some(), &rep)
+        }
+        ProviderId::Antigravity => {
+            let (installed, _bin, app, signed_in, _detail) =
+                check_antigravity_install_and_auth(&home);
+            let g = provider_cli_binary(ProviderId::GoogleGemini)
+                .map(|_| auth_detect::detect_gemini_auth(&env).report);
+            let c = provider_cli_binary(ProviderId::ClaudeCode)
+                .map(|b| auth_detect::detect_claude_auth(&env, Some(&b), fresh));
+            let rep =
+                auth_detect::antigravity_auth(signed_in, g.as_ref(), c.as_ref(), app.is_some());
+            status_from(provider, installed, &rep)
+        }
+        ProviderId::OllamaLocal => {
+            let installed = provider_cli_binary(provider).is_some();
+            let rt = tokio::runtime::Handle::try_current();
+            let (alive, n) = match rt {
+                Ok(h) => h.block_on(crate::providers::probe_ollama_models_quick_pub()),
+                Err(_) => (false, 0),
+            };
+            let (state, detail) = if alive && n > 0 {
+                (AuthState::Authenticated, "Ollama running".to_string())
+            } else if alive {
+                (
+                    AuthState::NotAuthenticated,
+                    "Ollama is running but no models are downloaded yet".to_string(),
+                )
+            } else {
+                (
+                    AuthState::NotAuthenticated,
+                    "Ollama is installed but not running. Start the Ollama app, then press Verify."
+                        .to_string(),
+                )
+            };
+            ProviderAuthStatus {
+                provider_id: provider,
+                installed: installed || alive,
+                state,
+                authenticated: state.usable(),
+                detail,
+                needs_setup: false,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LoginPollOptions {
+    pub max_wait: Duration,
+    pub interval: Duration,
+}
+
+impl Default for LoginPollOptions {
+    fn default() -> Self {
+        Self {
+            max_wait: LOGIN_POLL_MAX_WAIT,
+            interval: LOGIN_POLL_INTERVAL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginPollOutcome {
+    pub provider_id: ProviderId,
+    /// The sign-in finished (state is `Authenticated`, or `Unknown` = usable but unverifiable).
+    pub authenticated: bool,
+    pub state: AuthState,
+    pub detail: String,
+    pub needs_setup: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub polls: u32,
+    pub elapsed_ms: u64,
+}
+
+/// Watches one provider's sign-in state every `interval` until it is usable, `max_wait` passes
+/// (default 2 min / 2 s) or `cancel` is triggered. Each check is a fresh one (no cached answer).
+pub async fn login_status_poll(
+    provider: ProviderId,
+    opts: LoginPollOptions,
+    cancel: &CancelHandle,
+) -> LoginPollOutcome {
+    let started = Instant::now();
+    let mut polls = 0u32;
+    loop {
+        polls += 1;
+        let st = provider_auth_status(provider, true).await;
+        let done = st.installed && st.state != AuthState::NotAuthenticated && !st.needs_setup;
+        let cancelled = cancel.is_cancelled();
+        let timed_out = !done && started.elapsed() + opts.interval > opts.max_wait;
+        if done || cancelled || timed_out {
+            return LoginPollOutcome {
+                provider_id: provider,
+                authenticated: done,
+                state: st.state,
+                detail: st.detail,
+                needs_setup: st.needs_setup,
+                timed_out: timed_out && !done && !cancelled,
+                cancelled: cancelled && !done,
+                polls,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+        tokio::time::sleep(opts.interval).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    /// Use this `npm` instead of looking one up (tests).
+    pub npm_bin: Option<PathBuf>,
+    pub timeout: Duration,
+    /// Open nodejs.org / download pages when something is missing.
+    pub open_pages: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            npm_bin: None,
+            timeout: INSTALL_TIMEOUT,
+            open_pages: true,
+        }
+    }
+}
+
+fn provider_label(p: ProviderId) -> &'static str {
+    match p {
+        ProviderId::ClaudeCode => "Claude Code",
+        ProviderId::OpenAiCodex => "Codex",
+        ProviderId::GoogleGemini => "Gemini CLI",
+        ProviderId::Antigravity => "Antigravity",
+        ProviderId::OllamaLocal => "Ollama",
+    }
+}
+
+fn npm_package(p: ProviderId) -> Option<&'static str> {
+    match p {
+        ProviderId::ClaudeCode => Some("@anthropic-ai/claude-code"),
+        ProviderId::OpenAiCodex => Some("@openai/codex"),
+        ProviderId::GoogleGemini => Some("@google/gemini-cli"),
+        _ => None,
+    }
+}
+
+fn cli_command_name(p: ProviderId) -> &'static str {
+    match p {
+        ProviderId::ClaudeCode => "claude",
+        ProviderId::OpenAiCodex => "codex",
+        ProviderId::GoogleGemini => "gemini",
+        ProviderId::Antigravity => "agy",
+        ProviderId::OllamaLocal => "ollama",
+    }
+}
+
+/// Keeps the lines that explain an `npm install` failure: `npm error` / `npm ERR!` lines first
+/// (warn / notice / log-file pointers are noise), with friendly text for the usual causes.
+pub fn summarize_npm_failure(stderr: &str, stdout: &str) -> String {
+    let all = format!("{stderr}\n{stdout}");
+    let lower = all.to_ascii_lowercase();
+    if lower.contains("eacces")
+        || lower.contains("eperm") && !lower.contains("operation not permitted, rename")
+    {
+        return "npm can't write to its global folder (permission denied). Set a user folder with \"npm config set prefix ~/.npm-global\" or use a Node version manager, then retry.".to_string();
+    }
+    if [
+        "enotfound",
+        "etimedout",
+        "econnreset",
+        "eai_again",
+        "econnrefused",
+        "network",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+        && lower.contains("npm")
+    {
+        return "npm could not reach the package registry. Check your internet connection or proxy and retry.".to_string();
+    }
+    let strip = |l: &str| {
+        let l = l.trim();
+        let l = l
+            .strip_prefix("npm error")
+            .or_else(|| l.strip_prefix("npm ERR!"))
+            .unwrap_or(l);
+        l.trim().to_string()
+    };
+    let mut errors: Vec<String> = all
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("npm error") || l.starts_with("npm ERR!"))
+        .map(strip)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("A complete log")
+                && !l.contains("-debug-")
+                && !l.starts_with("code ")
+                || l.starts_with("code ")
+        })
+        .collect();
+    errors.dedup();
+    if errors.is_empty() {
+        errors = all
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("npm warn")
+                    && !l.starts_with("npm WARN")
+                    && !l.starts_with("npm notice")
+            })
+            .map(ToString::to_string)
+            .collect();
+        let n = errors.len();
+        errors = errors.split_off(n.saturating_sub(3));
+    }
+    let text: String = errors.into_iter().take(4).collect::<Vec<_>>().join(" · ");
+    let text: String = text.chars().take(400).collect();
+    if text.is_empty() {
+        "npm failed without an error message".to_string()
+    } else {
+        text
+    }
+}
+
+fn node_major(text: &str) -> Option<u64> {
+    text.trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Installs the official CLI of `provider` (compat wrapper around the detailed variant).
+pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutcome> {
+    Ok(install_provider_sdk_detailed(provider).await?.outcome)
+}
+
+pub async fn install_provider_sdk_detailed(provider: ProviderId) -> Result<SdkActionDetail> {
+    install_provider_sdk_with(provider, InstallOptions::default()).await
+}
+
+/// Install with injectable `npm` / timeout (tests). Never returns `Err` for an expected failure:
+/// the outcome carries `ok: false` and a readable message.
+pub async fn install_provider_sdk_with(
+    provider: ProviderId,
+    opts: InstallOptions,
+) -> Result<SdkActionDetail> {
+    let label = provider_label(provider);
+    match provider {
+        ProviderId::Antigravity => {
+            if opts.open_pages {
+                open_system_url("https://antigravity.google/download");
+            }
+            Ok(SdkActionDetail::new(
+                provider,
+                "install",
+                true,
+                "The official Antigravity download page was opened in your browser. Click 'Verify' after installing.",
+            )
+            .next(NextStep::Verify))
+        }
+        ProviderId::OllamaLocal => {
+            if opts.open_pages {
+                open_system_url("https://ollama.com/download");
+            }
+            Ok(SdkActionDetail::new(
+                provider,
+                "install",
+                true,
+                "The official Ollama download page was opened in your browser. Click 'Verify' after installing.",
+            )
+            .next(NextStep::Verify))
+        }
+        ProviderId::ClaudeCode | ProviderId::OpenAiCodex | ProviderId::GoogleGemini => {
+            if provider == ProviderId::ClaudeCode && opts.npm_bin.is_none() {
+                let native = install_claude_code_native(opts.timeout).await;
+                if native.outcome.ok
+                    || sdk_bin::locate_sdk_binary_async(&["npm"], &[])
+                        .await
+                        .is_none()
+                {
+                    return Ok(native);
+                }
+            }
+            let pkg = npm_package(provider).unwrap_or_default();
+            let npm = match opts.npm_bin.clone() {
+                Some(n) => Some(n),
+                None => sdk_bin::locate_sdk_binary_async(&["npm"], &[]).await,
+            };
+            let Some(npm) = npm else {
+                if opts.open_pages {
+                    open_system_url("https://nodejs.org/en/download");
+                }
+                let need = if provider == ProviderId::GoogleGemini {
+                    "Node.js 20 or newer"
+                } else {
+                    "Node.js"
+                };
+                return Ok(SdkActionDetail::new(
+                    provider,
+                    "install",
+                    false,
+                    format!("{label} needs {need}. We opened nodejs.org — install it, then press Connect again."),
+                )
+                .next(NextStep::Install));
+            };
+            if provider == ProviderId::GoogleGemini && opts.npm_bin.is_none() {
+                if let Some(node) = sdk_bin::locate_sdk_binary_async(&["node"], &[]).await {
+                    let major = tokio::task::spawn_blocking(move || {
+                        sdk_bin::run_blocking(&node, &["--version"], Duration::from_secs(5), None)
+                            .ok()
+                            .and_then(|r| node_major(&r.stdout))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if major.is_some_and(|m| m < 20) {
+                        if opts.open_pages {
+                            open_system_url("https://nodejs.org/en/download");
+                        }
+                        return Ok(SdkActionDetail::new(
+                            provider,
+                            "install",
+                            false,
+                            "Gemini CLI needs Node.js 20 or newer. We opened nodejs.org — install it, then press Connect again.",
+                        )
+                        .next(NextStep::Install));
+                    }
+                }
+            }
+
+            let spec = format!("{pkg}@latest");
+            let mut cmd = match sdk_bin::cli_command(
+                &npm,
+                &["install", "-g", "--no-fund", "--no-audit", &spec],
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(SdkActionDetail::new(
+                        provider,
+                        "install",
+                        false,
+                        format!("Could not start npm: {e}"),
+                    ))
+                }
+            };
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            sdk_bin::apply_no_window_tokio(&mut cmd);
+            let out = match tokio::time::timeout(opts.timeout, cmd.output()).await {
+                Err(_) => {
+                    let mins = (opts.timeout.as_secs() / 60).max(1);
+                    return Ok(SdkActionDetail::new(
+                        provider,
+                        "install",
+                        false,
+                        format!("The installer didn't finish within {mins} minutes. Check your internet connection and press Connect to retry."),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    return Ok(SdkActionDetail::new(
+                        provider,
+                        "install",
+                        false,
+                        format!("Could not run npm: {e}"),
+                    ))
+                }
+                Ok(Ok(o)) => o,
+            };
+            if !out.status.success() {
+                let msg = summarize_npm_failure(
+                    &String::from_utf8_lossy(&out.stderr),
+                    &String::from_utf8_lossy(&out.stdout),
+                );
+                return Ok(SdkActionDetail::new(
+                    provider,
+                    "install",
+                    false,
+                    format!("Install error: {msg}"),
+                ));
+            }
+            sdk_bin::forget_lookup_caches();
+            let name = cli_command_name(provider);
+            let found = opts.npm_bin.is_some()
+                || sdk_bin::locate_sdk_binary_async(&[name], &[])
+                    .await
+                    .is_some();
+            if found {
+                Ok(SdkActionDetail::new(
+                    provider,
+                    "install",
+                    true,
+                    format!("{label} installed (`{pkg}`). Next: sign in."),
+                )
+                .next(NextStep::Login))
+            } else {
+                Ok(SdkActionDetail::new(
+                    provider,
+                    "install",
+                    false,
+                    format!("Installed, but Mirk can't find the \"{name}\" command yet. Restart Mirk so it picks up the new PATH."),
+                )
+                .next(NextStep::Restart))
+            }
+        }
+    }
+}
+
+/// Runs Anthropic's official native installer (`claude.ai/install`), which needs no Node.js.
+async fn install_claude_code_native(timeout: Duration) -> SdkActionDetail {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex",
+        ]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("bash");
+        c.args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"]);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    sdk_bin::apply_no_window_tokio(&mut cmd);
+    let result = tokio::time::timeout(timeout, cmd.output()).await;
+    let mk = |ok: bool, m: String| SdkActionDetail::new(ProviderId::ClaudeCode, "install", ok, m);
+    sdk_bin::forget_lookup_caches();
+    if let Some(bin) = sdk_bin::locate_sdk_binary_async(&["claude"], &[]).await {
+        return mk(
+            true,
+            format!(
+                "Claude Code installed ({}). Next: sign in.",
+                display_path(&bin)
+            ),
+        )
+        .next(NextStep::Login);
+    }
+    match result {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let tail = lines[lines.len().saturating_sub(3)..].join(" ");
+            mk(
+                false,
+                format!(
+                    "The Claude Code installer did not finish: {}",
+                    tail.chars().take(300).collect::<String>()
+                ),
+            )
+        }
+        Ok(Err(e)) => mk(false, format!("Could not start the Claude Code installer: {e}")),
+        Err(_) => mk(
+            false,
+            "The Claude Code installer didn't finish within 10 minutes. Check your internet connection and press Connect to retry.".to_string(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal launching
+// ---------------------------------------------------------------------------------------------
+
+/// A prepared way to open a terminal window running one command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    /// A helper script to write (path, contents, executable) before starting `program`.
+    pub script: Option<(PathBuf, String)>,
+}
+
+fn posix_command_line(bin: &Path, args: &[&str]) -> Result<String, String> {
+    let mut parts = vec![
+        try_quote_shell_arg(&bin.to_string_lossy(), ShellDialect::Posix)
+            .map_err(|e| e.to_string())?,
+    ];
+    for a in args {
+        parts.push(try_quote_shell_arg(a, ShellDialect::Posix).map_err(|e| e.to_string())?);
+    }
+    Ok(parts.join(" "))
+}
+
+/// Pure: decides how to open a terminal on `plat`. `which` resolves a program name on `PATH`.
+/// Windows: `cmd /C start "<title>" <bin> <args>` (arguments validated for `cmd.exe`).
+/// macOS: a temporary `.command` script opened with `open` (Terminal.app).
+/// Linux: the first installed terminal emulator, only when a display exists.
+pub fn plan_terminal_launch(
+    plat: Platform,
+    gui_available: bool,
+    which: &dyn Fn(&str) -> Option<PathBuf>,
+    bin: &Path,
+    args: &[&str],
+    title: &str,
+    tmp_dir: &Path,
+) -> Result<TerminalLaunch, String> {
+    match plat {
+        Platform::Windows => {
+            sdk_bin::check_launch_args(bin, args, Platform::Windows).map_err(|e| e.to_string())?;
+            let bad = |s: &str| {
+                s.chars()
+                    .any(|c| matches!(c, '%' | '"' | '&' | '|' | '<' | '>' | '^' | '\r' | '\n'))
+            };
+            if bad(&bin.to_string_lossy()) || bad(title) {
+                return Err(
+                    "the program path contains characters cmd.exe cannot start safely".to_string(),
+                );
+            }
+            let mut a = vec![
+                "/C".to_string(),
+                "start".to_string(),
+                title.to_string(),
+                bin.to_string_lossy().to_string(),
+            ];
+            a.extend(args.iter().map(|s| (*s).to_string()));
+            Ok(TerminalLaunch {
+                program: "cmd".to_string(),
+                args: a,
+                script: None,
+            })
+        }
+        Platform::Macos => {
+            let line = posix_command_line(bin, args)?;
+            let script = format!(
+                "#!/bin/bash\nclear\n{line}\nstatus=$?\necho\necho \"Finished (exit code $status). You can close this window.\"\nread -n 1 -s -r -p \"Press any key to close...\"\nrm -f \"$0\"\n"
+            );
+            let path = tmp_dir.join(format!("mirk-signin-{}.command", uuid::Uuid::new_v4()));
+            Ok(TerminalLaunch {
+                program: "open".to_string(),
+                args: vec![path.to_string_lossy().to_string()],
+                script: Some((path, script)),
+            })
+        }
+        Platform::Linux => {
+            if !gui_available {
+                return Err("no graphical session".to_string());
+            }
+            let line = posix_command_line(bin, args)?;
+            let inner = format!("{line}; echo; printf 'Press Enter to close...'; read _");
+            // (program, leading args before the command)
+            let candidates: [(&str, &[&str]); 7] = [
+                ("x-terminal-emulator", &["-e"]),
+                ("gnome-terminal", &["--"]),
+                ("konsole", &["-e"]),
+                ("xfce4-terminal", &["-x"]),
+                ("kitty", &[]),
+                ("alacritty", &["-e"]),
+                ("xterm", &["-e"]),
+            ];
+            for (prog, lead) in candidates {
+                if let Some(path) = which(prog) {
+                    let mut a: Vec<String> = lead.iter().map(|s| (*s).to_string()).collect();
+                    a.extend(["sh".to_string(), "-c".to_string(), inner.clone()]);
+                    return Ok(TerminalLaunch {
+                        program: path.to_string_lossy().to_string(),
+                        args: a,
+                        script: None,
+                    });
+                }
+            }
+            Err("no terminal emulator found".to_string())
+        }
+    }
+}
+
+fn which_on_path(name: &str) -> Option<PathBuf> {
+    let path = sdk_bin::real_env("PATH")?;
+    sdk_bin::split_path_list(&path, Platform::current())
+        .into_iter()
+        .map(|d| d.join(name))
+        .find(|p| sdk_bin::is_launchable_file(p, Platform::current()))
+}
+
+fn gui_available(plat: Platform) -> bool {
+    match plat {
+        Platform::Windows | Platform::Macos => true,
+        Platform::Linux => {
+            sdk_bin::real_env("DISPLAY").is_some() || sdk_bin::real_env("WAYLAND_DISPLAY").is_some()
+        }
+    }
+}
+
+/// Opens a real terminal running `bin args`. `Err` carries the reason (no display, no terminal).
+fn open_terminal(bin: &Path, args: &[&str], title: &str) -> Result<(), String> {
+    let plat = Platform::current();
+    let plan = plan_terminal_launch(
+        plat,
+        gui_available(plat),
+        &which_on_path,
+        bin,
+        args,
+        title,
+        &std::env::temp_dir(),
+    )?;
+    if let Some((path, contents)) = &plan.script {
+        std::fs::write(path, contents).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let mut cmd = std::process::Command::new(&plan.program);
+    cmd.args(&plan.args);
+    sdk_bin::apply_no_window_std(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not start {}: {e}", plan.program))
+}
+
+/// Shell-ready text of a command, shown when no terminal could be opened.
+fn manual_line(program: &str, args: &[&str]) -> String {
+    std::iter::once(program)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Starts a sign-in in a real terminal, or explains how to do it by hand.
+fn terminal_login(
+    provider: ProviderId,
+    bin: &Path,
+    args: &[&str],
+    title: &str,
+    after: &str,
+) -> SdkActionDetail {
+    let manual = manual_line(cli_command_name(provider), args);
+    match open_terminal(bin, args, title) {
+        Ok(()) => SdkActionDetail::new(
+            provider,
+            "login",
+            true,
+            format!(
+                "A terminal window opened for {title}. {after} This card updates automatically."
+            ),
+        )
+        .next(NextStep::Verify)
+        .awaiting()
+        .manual(manual),
+        Err(why) => {
+            tracing::info!(provider = provider.as_str(), %why, "could not open a terminal for sign-in");
+            SdkActionDetail::new(
+                provider,
+                "login",
+                false,
+                format!("Couldn't open a terminal. Run \"{manual}\" in your own terminal once to sign in, then press Verify."),
+            )
+            .next(NextStep::Verify)
+            .manual(manual)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gemini sign-in through ACP
+// ---------------------------------------------------------------------------------------------
+
+/// How the ACP sign-in attempt stands after the early-wait window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpLogin {
+    /// The CLI finished authenticating already.
+    Authenticated,
+    /// The CLI is waiting for the user (it opened the browser); a background task keeps the
+    /// process alive until it finishes, is cancelled or times out.
+    Waiting,
+    /// The CLI could not open a browser and asks for a pasted code: this flow cannot finish it.
+    NeedsCode(Option<String>),
+    /// ACP is not usable (old CLI, error): fall back to a terminal.
+    Failed(String),
+}
+
+enum AcpEvent {
+    Line(String),
+    Text(String),
+    Closed,
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// First `https://` URL in `text` (up to whitespace), for the manual-code fallback.
+pub fn extract_login_url(text: &str) -> Option<String> {
+    let clean = strip_ansi(text);
+    let start = clean.find("https://")?;
+    let url: String = clean[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    (url.len() > 12).then_some(url)
+}
+
+/// Drives `gemini --acp`: `initialize`, then `authenticate` with `oauth-personal`. Returns once the
+/// outcome is known or `early_wait` elapsed; a still-waiting login keeps running in the
+/// background (cancel via `cancel`, or `total` timeout) and the process is killed at the end.
+pub async fn gemini_acp_login(
+    bin: &Path,
+    cancel: CancelHandle,
+    early_wait: Duration,
+    total: Duration,
+) -> AcpLogin {
+    let mut cmd = match sdk_bin::cli_command(bin, &["--acp"]) {
+        Ok(c) => c,
+        Err(e) => return AcpLogin::Failed(e.to_string()),
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .current_dir(sdk_bin::user_home_dir());
+    sdk_bin::apply_no_window_tokio(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return AcpLogin::Failed(format!("could not start: {e}")),
+    };
+    let (Some(mut stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return AcpLogin::Failed("no pipes".to_string());
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AcpEvent>();
+    let tx_out = tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            let _ = tx_out.send(AcpEvent::Line(l));
+        }
+        let _ = tx_out.send(AcpEvent::Closed);
+    });
+    tokio::spawn(async move {
+        let mut r = BufReader::new(stderr);
+        let mut buf = [0u8; 2048];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut r, &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = tx.send(AcpEvent::Text(
+                        String::from_utf8_lossy(&buf[..n]).to_string(),
+                    ));
+                }
+            }
+        }
+    });
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#;
+    if stdin
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .is_err()
+    {
+        return AcpLogin::Failed("could not talk to the CLI".to_string());
+    }
+    let _ = stdin.flush().await;
+
+    let (res_tx, res_rx) = tokio::sync::oneshot::channel::<AcpLogin>();
+    let res_tx = Arc::new(Mutex::new(Some(res_tx)));
+    let report = {
+        let res_tx = res_tx.clone();
+        move |r: AcpLogin| {
+            if let Ok(mut g) = res_tx.lock() {
+                if let Some(t) = g.take() {
+                    let _ = t.send(r);
+                }
+            }
+        }
+    };
+    let supervisor_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut sent_auth = false;
+        let mut text_seen = String::new();
+        let outcome_done = loop {
+            if supervisor_cancel.is_cancelled() || started.elapsed() > total {
+                break false;
+            }
+            let ev = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+            let ev = match ev {
+                Err(_) => continue,
+                Ok(None) => break false,
+                Ok(Some(e)) => e,
+            };
+            match ev {
+                AcpEvent::Closed => {
+                    // The process ended: success only if authenticate already answered OK.
+                    report(AcpLogin::Failed(
+                        "the CLI exited before signing in".to_string(),
+                    ));
+                    break false;
+                }
+                AcpEvent::Text(t) => {
+                    text_seen.push_str(&t);
+                    let low = strip_ansi(&text_seen).to_ascii_lowercase();
+                    if low.contains("authorization code") || low.contains("enter the code") {
+                        report(AcpLogin::NeedsCode(extract_login_url(&text_seen)));
+                        break false;
+                    }
+                }
+                AcpEvent::Line(l) => {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(l.trim()) else {
+                        // Non-JSON on stdout can still be the manual-code prompt.
+                        text_seen.push_str(&l);
+                        let low = strip_ansi(&text_seen).to_ascii_lowercase();
+                        if low.contains("authorization code") {
+                            report(AcpLogin::NeedsCode(extract_login_url(&text_seen)));
+                            break false;
+                        }
+                        continue;
+                    };
+                    match v.get("id").and_then(serde_json::Value::as_i64) {
+                        Some(1) => {
+                            if v.get("error").is_some() {
+                                report(AcpLogin::Failed("initialize was refused".to_string()));
+                                break false;
+                            }
+                            let offered = v
+                                .pointer("/result/authMethods")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|a| {
+                                    a.iter().any(|m| {
+                                        m.get("id").and_then(serde_json::Value::as_str)
+                                            == Some("oauth-personal")
+                                    })
+                                });
+                            if !offered {
+                                report(AcpLogin::Failed(
+                                    "this Gemini CLI does not offer Google sign-in over ACP"
+                                        .to_string(),
+                                ));
+                                break false;
+                            }
+                            if !sent_auth {
+                                sent_auth = true;
+                                let auth = r#"{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"oauth-personal"}}"#;
+                                if stdin
+                                    .write_all(format!("{auth}\n").as_bytes())
+                                    .await
+                                    .is_err()
+                                {
+                                    report(AcpLogin::Failed(
+                                        "could not talk to the CLI".to_string(),
+                                    ));
+                                    break false;
+                                }
+                                let _ = stdin.flush().await;
+                            }
+                        }
+                        Some(2) => {
+                            if v.get("error").is_some() {
+                                report(AcpLogin::Failed(
+                                    "the CLI rejected the sign-in".to_string(),
+                                ));
+                                break false;
+                            }
+                            report(AcpLogin::Authenticated);
+                            break true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let _ = outcome_done;
+        // Nothing more to wait for: make sure the caller is released, then stop the process.
+        report(AcpLogin::Waiting);
+        let _ = child.kill().await;
+    });
+
+    match tokio::time::timeout(early_wait, res_rx).await {
+        Ok(Ok(r)) => r,
+        // Still in progress: the user is signing in in the browser.
+        _ => AcpLogin::Waiting,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sign-in entry points
+// ---------------------------------------------------------------------------------------------
+
+/// Starts the official sign-in of `provider` (compat wrapper around the detailed variant).
+pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkActionOutcome> {
+    Ok(launch_provider_sdk_login_detailed(provider).await?.outcome)
+}
+
+/// Starts the official sign-in and reports honestly what happened (`ok`, whether the user must
+/// still act, the next step, the manual command if no terminal could be opened).
+pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<SdkActionDetail> {
+    auth_detect::invalidate_auth_cache();
+    let cancel = register_login(provider);
+    let missing = |name: &str| {
+        SdkActionDetail::new(
+            provider,
+            "login",
+            false,
+            format!("Install {name} first: press Connect to install it."),
+        )
+        .next(NextStep::Install)
+    };
+    Ok(match provider {
+        ProviderId::ClaudeCode => match provider_cli_binary_async(provider).await {
+            None => missing("Claude Code"),
+            Some(bin) => {
+                tokio::task::spawn_blocking(move || {
+                    terminal_login(
+                        provider,
+                        &bin,
+                        &["auth", "login"],
+                        "Claude Code sign-in",
+                        "Approve your Claude account in the browser.",
+                    )
+                })
+                .await?
+            }
+        },
+        ProviderId::OpenAiCodex => match provider_cli_binary_async(provider).await {
+            None => missing("Codex"),
+            Some(bin) => {
+                let headless = !gui_available(Platform::current());
+                tokio::task::spawn_blocking(move || {
+                    if headless {
+                        let manual = "codex login --device-auth".to_string();
+                        SdkActionDetail::new(
+                            provider,
+                            "login",
+                            false,
+                            format!("No desktop session was found. Run \"{manual}\" in a terminal to sign in, then press Verify."),
+                        )
+                        .next(NextStep::Verify)
+                        .manual(manual)
+                    } else {
+                        terminal_login(
+                            provider,
+                            &bin,
+                            &["login"],
+                            "OpenAI Codex sign-in",
+                            "Sign in with ChatGPT in the browser.",
+                        )
+                    }
+                })
+                .await?
+            }
+        },
+        ProviderId::GoogleGemini => match provider_cli_binary_async(provider).await {
+            None => missing("the Gemini CLI"),
+            Some(bin) => gemini_login(provider, bin, cancel).await?,
+        },
+        ProviderId::Antigravity => antigravity_login(provider),
+        ProviderId::OllamaLocal => match provider_cli_binary(provider) {
+            None => {
+                open_system_url("https://ollama.com/download");
+                SdkActionDetail::new(provider, "login", false, "Install Ollama first.")
+                    .next(NextStep::Install)
+            }
+            Some(bin) => {
+                tokio::task::spawn_blocking(move || {
+                    terminal_login(
+                        provider,
+                        &bin,
+                        &["pull", "qwen2.5-coder:7b"],
+                        "Ollama model download",
+                        "The model (about 4.7 GB) downloads there.",
+                    )
+                })
+                .await?
+            }
+        },
+    })
+}
+
+async fn gemini_login(
+    provider: ProviderId,
+    bin: PathBuf,
+    cancel: CancelHandle,
+) -> Result<SdkActionDetail> {
+    let plat = Platform::current();
+    if gui_available(plat) {
+        match gemini_acp_login(&bin, cancel, ACP_EARLY_WAIT, ACP_TOTAL_TIMEOUT).await {
+            AcpLogin::Authenticated => {
+                return Ok(SdkActionDetail::new(
+                    provider,
+                    "login",
+                    true,
+                    "Gemini sign-in completed.",
+                )
+                .next(NextStep::Verify))
+            }
+            AcpLogin::Waiting => {
+                return Ok(SdkActionDetail::new(
+                    provider,
+                    "login",
+                    true,
+                    "Finish signing in to Google in your browser. This card updates automatically.",
+                )
+                .next(NextStep::Verify)
+                .awaiting())
+            }
+            AcpLogin::NeedsCode(_) | AcpLogin::Failed(_) => {
+                // fall through to the terminal flow
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        terminal_login(
+            provider,
+            &bin,
+            &[],
+            "Google Gemini sign-in",
+            "Choose \"Login with Google\" and finish in the browser.",
+        )
+    })
+    .await
+    .map_err(Into::into)
+}
+
+fn antigravity_login(provider: ProviderId) -> SdkActionDetail {
+    let home = sdk_bin::user_home_dir();
+    let (_, bin, app, signed_in, detail) = check_antigravity_install_and_auth(&home);
+    let launched = match (app.as_deref(), bin.as_deref()) {
+        (Some(a), _) if launch_desktop_path(a) => true,
+        (_, Some(b)) if launch_desktop_path(b) => true,
+        _ => false,
+    };
+    if launched {
+        let (m, awaiting) = if signed_in {
+            (
+                format!("Antigravity app opened. Connection refreshed · {detail}."),
+                false,
+            )
+        } else {
+            (
+                "Antigravity app opened. Sign in with your Google account in the app; this card updates automatically.".to_string(),
+                true,
+            )
+        };
+        let mut d = SdkActionDetail::new(provider, "login", true, m).next(NextStep::Verify);
+        d.awaiting_user = awaiting;
+        d
+    } else if signed_in {
+        SdkActionDetail::new(
+            provider,
+            "login",
+            true,
+            format!(
+                "Could not launch the Antigravity app, but the local session is valid · {detail}."
+            ),
+        )
+        .next(NextStep::Verify)
+    } else {
+        open_system_url("https://antigravity.google/download");
+        SdkActionDetail::new(
+            provider,
+            "login",
+            false,
+            "Antigravity app not found; the official download page was opened.",
+        )
+        .next(NextStep::Install)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mirk-setup-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn npm_summary_prefers_error_lines_over_warn_and_notice() {
+        let stderr = "npm warn deprecated @github/keytar@7.10.6: x\nnpm warn deprecated y\nnpm notice New major version available\nnpm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@google%2fnope\nnpm error A complete log of this run can be found in: /x/_logs/2026-debug-0.log\n";
+        let s = summarize_npm_failure(stderr, "");
+        assert!(s.contains("E404"), "{s}");
+        assert!(s.contains("404 Not Found"), "{s}");
+        assert!(
+            !s.contains("deprecated") && !s.contains("notice") && !s.contains("complete log"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn npm_summary_recognises_permission_and_network_problems() {
+        let eacces = "npm warn a\nnpm warn b\nnpm warn c\nnpm error code EACCES\nnpm error syscall mkdir\nnpm error path /usr/lib/node_modules\n";
+        let s = summarize_npm_failure(eacces, "");
+        assert!(
+            s.contains("permission denied") && s.contains("npm config set prefix"),
+            "{s}"
+        );
+        let net = "npm error code ENOTFOUND\nnpm error network request to https://registry.npmjs.org failed\n";
+        assert!(summarize_npm_failure(net, "").contains("registry"));
+        // No `npm error` lines at all: last meaningful lines, without warn / notice.
+        let odd = "npm warn x\nsomething broke\nnpm notice y\n";
+        assert_eq!(summarize_npm_failure(odd, ""), "something broke");
+        assert!(!summarize_npm_failure("", "").is_empty());
+    }
+
+    #[test]
+    fn node_version_parse() {
+        assert_eq!(node_major("v22.11.0\n"), Some(22));
+        assert_eq!(node_major("18.0.0"), Some(18));
+        assert_eq!(node_major("oops"), None);
+    }
+
+    #[test]
+    fn terminal_plan_per_platform() {
+        let none = |_: &str| None;
+        let tmpd = Path::new("/tmp");
+        // Windows: validated `cmd /C start`, .cmd path kept; hostile characters refused.
+        let w = plan_terminal_launch(
+            Platform::Windows,
+            true,
+            &none,
+            Path::new(r"C:\Users\A\AppData\Roaming\npm\gemini.cmd"),
+            &[],
+            "Google Gemini sign-in",
+            tmpd,
+        )
+        .unwrap();
+        assert_eq!(w.program, "cmd");
+        assert_eq!(&w.args[..3], ["/C", "start", "Google Gemini sign-in"]);
+        assert!(plan_terminal_launch(
+            Platform::Windows,
+            true,
+            &none,
+            Path::new(r"C:\a&b\gemini.cmd"),
+            &[],
+            "t",
+            tmpd
+        )
+        .is_err());
+        // macOS: a .command script, single-quoted command line, opened with `open`.
+        let m = plan_terminal_launch(
+            Platform::Macos,
+            true,
+            &none,
+            Path::new("/Users/me/it's here/claude"),
+            &["auth", "login"],
+            "t",
+            tmpd,
+        )
+        .unwrap();
+        assert_eq!(m.program, "open");
+        let (path, body) = m.script.unwrap();
+        assert!(path.to_string_lossy().ends_with(".command"));
+        assert!(body.contains("auth") && body.contains("login") && body.starts_with("#!/bin/bash"));
+        // Linux: needs a display and a terminal.
+        assert!(plan_terminal_launch(
+            Platform::Linux,
+            false,
+            &none,
+            Path::new("/x/gemini"),
+            &[],
+            "t",
+            tmpd
+        )
+        .is_err());
+        assert!(plan_terminal_launch(
+            Platform::Linux,
+            true,
+            &none,
+            Path::new("/x/gemini"),
+            &[],
+            "t",
+            tmpd
+        )
+        .is_err());
+        let which =
+            |n: &str| (n == "gnome-terminal").then(|| PathBuf::from("/usr/bin/gnome-terminal"));
+        let l = plan_terminal_launch(
+            Platform::Linux,
+            true,
+            &which,
+            Path::new("/x/gemini"),
+            &[],
+            "t",
+            tmpd,
+        )
+        .unwrap();
+        assert_eq!(l.program, "/usr/bin/gnome-terminal");
+        assert_eq!(l.args[0], "--");
+        assert!(l.args.last().unwrap().contains("'/x/gemini'"));
+    }
+
+    #[test]
+    fn login_url_extraction_strips_terminal_codes() {
+        let t = "\u{1b}[2J\u{1b}[HPlease visit the following URL:\n\nhttps://accounts.google.com/o/oauth2/v2/auth?x=1&y=2\n\n\u{1b}[1G\u{1b}[0JEnter the authorization code";
+        assert_eq!(
+            extract_login_url(t).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/v2/auth?x=1&y=2")
+        );
+        assert!(extract_login_url("nothing").is_none());
+    }
+
+    #[test]
+    fn cancel_handle_is_shared() {
+        let c = CancelHandle::new();
+        let d = c.clone();
+        assert!(!d.is_cancelled());
+        c.cancel();
+        assert!(d.is_cancelled());
+    }
+
+    #[test]
+    fn action_detail_serialises_flat_with_next_step() {
+        let d = SdkActionDetail::new(ProviderId::GoogleGemini, "install", true, "ok")
+            .next(NextStep::Login);
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["action"], "install");
+        assert_eq!(v["next_step"], "login");
+        assert_eq!(v["provider_id"], "google_gemini");
+    }
+
+    #[cfg(unix)]
+    mod fake_cli {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+
+        fn opts(npm: PathBuf, timeout: Duration) -> InstallOptions {
+            InstallOptions {
+                npm_bin: Some(npm),
+                timeout,
+                open_pages: false,
+            }
+        }
+
+        #[tokio::test]
+        async fn npm_error_line_survives_three_warn_lines() {
+            let d = tmp("npm-eacces");
+            let npm = script(
+                &d,
+                "npm",
+                "echo 'npm warn deprecated a' >&2; echo 'npm warn deprecated b' >&2; echo 'npm notice c' >&2; echo 'npm error code EACCES' >&2; exit 243",
+            );
+            let r = install_provider_sdk_with(
+                ProviderId::GoogleGemini,
+                opts(npm, Duration::from_secs(20)),
+            )
+            .await
+            .unwrap();
+            assert!(!r.outcome.ok);
+            assert!(
+                r.outcome.message.contains("permission denied"),
+                "{}",
+                r.outcome.message
+            );
+            assert!(!r.outcome.message.contains("deprecated"));
+        }
+
+        #[tokio::test]
+        async fn successful_install_points_to_login() {
+            let d = tmp("npm-ok");
+            let npm = script(
+                &d,
+                "npm",
+                "echo \"$@\" > \"$(dirname \"$0\")/args.txt\"; exit 0",
+            );
+            let r = install_provider_sdk_with(
+                ProviderId::OpenAiCodex,
+                opts(npm, Duration::from_secs(20)),
+            )
+            .await
+            .unwrap();
+            assert!(r.outcome.ok, "{}", r.outcome.message);
+            assert_eq!(r.next_step, NextStep::Login);
+            let args = std::fs::read_to_string(d.join("args.txt")).unwrap();
+            assert!(
+                args.contains("install -g --no-fund --no-audit @openai/codex@latest"),
+                "{args}"
+            );
+        }
+
+        #[tokio::test]
+        async fn hung_installer_hits_the_injected_timeout() {
+            let d = tmp("npm-hang");
+            let npm = script(&d, "npm", "sleep 30");
+            let started = Instant::now();
+            let r = install_provider_sdk_with(
+                ProviderId::GoogleGemini,
+                opts(npm, Duration::from_millis(400)),
+            )
+            .await
+            .unwrap();
+            assert!(!r.outcome.ok);
+            assert!(
+                r.outcome.message.contains("didn't finish"),
+                "{}",
+                r.outcome.message
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        #[tokio::test]
+        async fn acp_login_completes_with_a_fake_gemini() {
+            let d = tmp("acp-ok");
+            let bin = script(
+                &d,
+                "gemini",
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}';;
+    *'"authenticate"'*) echo '{"jsonrpc":"2.0","id":2,"result":{}}'; exit 0;;
+  esac
+done"#,
+            );
+            let r = gemini_acp_login(
+                &bin,
+                CancelHandle::new(),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+            )
+            .await;
+            assert_eq!(r, AcpLogin::Authenticated);
+        }
+
+        #[tokio::test]
+        async fn acp_login_without_a_browser_asks_for_the_terminal_fallback() {
+            let d = tmp("acp-code");
+            let bin = script(
+                &d,
+                "gemini",
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}';;
+    *'"authenticate"'*) echo 'Please visit the following URL to authorize the application:' >&2; echo 'https://accounts.google.com/o/oauth2/v2/auth?x=1' >&2; echo 'Enter the authorization code: ' >&2; sleep 30;;
+  esac
+done"#,
+            );
+            let started = Instant::now();
+            let r = gemini_acp_login(
+                &bin,
+                CancelHandle::new(),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+            )
+            .await;
+            assert_eq!(
+                r,
+                AcpLogin::NeedsCode(Some(
+                    "https://accounts.google.com/o/oauth2/v2/auth?x=1".to_string()
+                ))
+            );
+            assert!(started.elapsed() < Duration::from_secs(9));
+        }
+
+        #[tokio::test]
+        async fn acp_login_waits_in_the_background_and_old_cli_fails_over() {
+            let d = tmp("acp-wait");
+            let waiting = script(
+                &d,
+                "gemini-wait",
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}';;
+    *'"authenticate"'*) sleep 30;;
+  esac
+done"#,
+            );
+            let cancel = CancelHandle::new();
+            let r = gemini_acp_login(
+                &waiting,
+                cancel.clone(),
+                Duration::from_millis(800),
+                Duration::from_secs(20),
+            )
+            .await;
+            assert_eq!(r, AcpLogin::Waiting);
+            cancel.cancel();
+            let old = script(&d, "gemini-old", "echo 'Unknown argument: acp' >&2; exit 1");
+            let r2 = gemini_acp_login(
+                &old,
+                CancelHandle::new(),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+            )
+            .await;
+            assert!(matches!(r2, AcpLogin::Failed(_)), "{r2:?}");
+        }
+
+        #[tokio::test]
+        async fn login_poll_times_out_and_can_be_cancelled() {
+            // Gemini with an empty home: never signs in.
+            let st = LoginPollOptions {
+                max_wait: Duration::from_millis(700),
+                interval: Duration::from_millis(100),
+            };
+            let started = Instant::now();
+            let out = login_status_poll(ProviderId::GoogleGemini, st, &CancelHandle::new()).await;
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(out.polls >= 1);
+            // Whatever the machine state, cancelling returns immediately.
+            let c = CancelHandle::new();
+            c.cancel();
+            let out2 = login_status_poll(
+                ProviderId::GoogleGemini,
+                LoginPollOptions {
+                    max_wait: Duration::from_secs(60),
+                    interval: Duration::from_secs(5),
+                },
+                &c,
+            )
+            .await;
+            assert!(out2.cancelled || out2.authenticated);
+        }
+    }
+}

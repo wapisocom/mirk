@@ -68,6 +68,9 @@ pub enum ModelSource {
     Live,
     /// Read from the CLI's own local cache or config file.
     CliCache,
+    /// Listed just now by the provider's own CLI (`gemini models list`, `codex debug models`):
+    /// the account's real list, no API key needed.
+    CliList,
     /// A CLI alias that always resolves to the newest version (`opus`, `sonnet`, ...).
     Alias,
     /// The last successful live list, shown because the current attempt failed.
@@ -79,12 +82,13 @@ pub enum ModelSource {
 
 impl ModelSource {
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Live)
+        matches!(self, Self::Live | Self::CliList)
     }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
             Self::CliCache => "cli_cache",
+            Self::CliList => "cli_list",
             Self::Alias => "alias",
             Self::LastGood => "last_good",
             Self::Fallback => "fallback",
@@ -213,6 +217,20 @@ pub trait ModelDiscovery: Send + Sync {
         &'a self,
         http: &'a reqwest::Client,
     ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, DiscoveryError>>;
+    /// Listing through the provider's own CLI (its sign-in, no API key): `Ok(None)` = not
+    /// applicable (CLI missing, too old, no list command); `Err` = tried and failed. Must bound
+    /// its own run time.
+    fn discover_cli<'a>(
+        &'a self,
+        _home: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Whether models listed through the API can also be run by the CLI (it signs in with that
+    /// same API key), so they may be selected.
+    fn api_models_run_via_cli(&self, _home: &Path) -> bool {
+        false
+    }
     /// Whether an API key (or equivalent) is present. Never reveals the key.
     fn has_credentials(&self) -> bool {
         false
@@ -239,7 +257,7 @@ pub struct DiscoveryOutcome {
 impl DiscoveryOutcome {
     /// True when this outcome is a successful live listing (safe to remember as "last good").
     pub fn is_live_success(&self) -> bool {
-        self.source == ModelSource::Live && self.error.is_none()
+        matches!(self.source, ModelSource::Live | ModelSource::CliList) && self.error.is_none()
     }
 }
 
@@ -272,7 +290,14 @@ impl std::fmt::Debug for ProviderCredentials {
 /// Reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`), `GEMINI_API_KEY` /
 /// `GOOGLE_API_KEY` and `OLLAMA_HOST` from the process environment.
 pub fn credentials_from_env() -> ProviderCredentials {
-    credentials_from_lookup(|k| std::env::var(k).ok())
+    let mut c = credentials_from_lookup(|k| std::env::var(k).ok());
+    if c.gemini_api_key.is_none() {
+        // The Gemini CLI also reads its key from `~/.gemini/.env`.
+        let home = crate::sdk_bin::user_home_dir();
+        c.gemini_api_key =
+            crate::auth_detect::gemini_key_from_dotenv(&crate::auth_detect::AuthEnv::real(&home));
+    }
+    c
 }
 
 /// Same as [`credentials_from_env`] with an injectable lookup (tests, no global env races).
@@ -714,15 +739,24 @@ impl ModelDiscovery for AnthropicDiscovery {
         claude_offline_models(home)
     }
 
+    fn discover_cli<'a>(
+        &'a self,
+        home: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+        Box::pin(claude_cli_aliases(home))
+    }
+
     fn has_credentials(&self) -> bool {
         self.api_key.is_some()
     }
 
     fn fingerprint(&self) -> u64 {
-        match &self.api_key {
-            Some(k) => credential_fingerprint(&[&self.base, k]),
-            None => 0,
-        }
+        cli_fingerprint(
+            ProviderId::ClaudeCode,
+            self.api_key
+                .as_ref()
+                .map(|k| credential_fingerprint(&[&self.base, k])),
+        )
     }
 
     fn discover_live<'a>(
@@ -797,7 +831,11 @@ fn dedupe(models: &mut Vec<DiscoveredModel>) {
 /// resolve to the newest model, plus whatever the user pinned in `~/.claude/settings.json`.
 pub fn claude_offline_models(home: &Path) -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
-    let settings = home.join(".claude").join("settings.json");
+    let cfg_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| home.join(".claude"));
+    let settings = cfg_dir.join("settings.json");
     if let Ok(raw) = std::fs::read_to_string(settings) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(m) = v.get("model").and_then(Value::as_str).map(str::trim) {
@@ -835,6 +873,15 @@ impl ModelDiscovery for ClaudeCliAliases {
     }
     fn offline_models(&self, home: &Path) -> Vec<DiscoveredModel> {
         claude_offline_models(home)
+    }
+    fn discover_cli<'a>(
+        &'a self,
+        home: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+        Box::pin(claude_cli_aliases(home))
+    }
+    fn fingerprint(&self) -> u64 {
+        cli_fingerprint(ProviderId::ClaudeCode, None)
     }
     fn discover_live<'a>(
         &'a self,
@@ -893,15 +940,24 @@ impl ModelDiscovery for OpenAiDiscovery {
         codex_offline_models(home)
     }
 
+    fn discover_cli<'a>(
+        &'a self,
+        home: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+        Box::pin(codex_cli_models(home))
+    }
+
     fn has_credentials(&self) -> bool {
         self.api_key.is_some()
     }
 
     fn fingerprint(&self) -> u64 {
-        match &self.api_key {
-            Some(k) => credential_fingerprint(&[&self.base, k]),
-            None => 0,
-        }
+        cli_fingerprint(
+            ProviderId::OpenAiCodex,
+            self.api_key
+                .as_ref()
+                .map(|k| credential_fingerprint(&[&self.base, k])),
+        )
     }
 
     fn discover_live<'a>(
@@ -1123,6 +1179,15 @@ impl ModelDiscovery for CodexCliCache {
     fn offline_models(&self, home: &Path) -> Vec<DiscoveredModel> {
         codex_offline_models(home)
     }
+    fn discover_cli<'a>(
+        &'a self,
+        home: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+        Box::pin(codex_cli_models(home))
+    }
+    fn fingerprint(&self) -> u64 {
+        cli_fingerprint(ProviderId::OpenAiCodex, None)
+    }
     fn discover_live<'a>(
         &'a self,
         _http: &'a reqwest::Client,
@@ -1138,24 +1203,55 @@ fn fallback(id: &str, name: &str, ctx: usize, thinking: bool) -> DiscoveredModel
     m
 }
 
-/// Static fallbacks: shown as "not live". They carry no scores.
+/// Static fallbacks: shown as "not live". They carry no scores. Codex: the `list`-visibility
+/// entries of the catalog bundled with codex-cli 0.174.0 (`codex debug models --bundled`).
 pub fn codex_fallback_models() -> Vec<DiscoveredModel> {
     vec![
-        fallback("gpt-5.4", "GPT-5.4", 400_000, true),
-        fallback("gpt-5.3-codex", "GPT-5.3 Codex", 400_000, true),
-        fallback("codex-mini-latest", "Codex Mini (Fast)", 200_000, false),
+        fallback("gpt-6.2-sol", "GPT-6.2-Sol", 500_000, true),
+        fallback("gpt-6.2-astra", "GPT-6.2-Astra", 272_000, true),
+        fallback("gpt-6-astra", "GPT-6-Astra", 272_000, true),
+        fallback("gpt-6.1-sol", "GPT-6.1-Sol", 500_000, true),
+        fallback("gpt-6.1-terra", "GPT-6.1 Terra", 500_000, true),
+        fallback("gpt-6-sol", "GPT-6-Sol", 272_000, true),
+        fallback("gpt-6-luna", "GPT-6-Luna", 272_000, true),
+        fallback("gpt-5.6-sol", "GPT-5.6-Sol", 272_000, true),
+        fallback("gpt-5.6-terra", "GPT-5.6-Terra", 272_000, true),
+        fallback("gpt-5.6-luna", "GPT-5.6-Luna", 272_000, true),
+        fallback("gpt-5.5", "GPT-5.5", 272_000, true),
     ]
 }
 
+/// Gemini CLI's own model constants (`packages/core/src/config/models.ts`, identical in the
+/// 0.72.0 npm package) plus the `auto` alias. Used for CLIs older than 0.67.0 (no
+/// `gemini models list`) and when listing fails.
 pub fn gemini_fallback_models() -> Vec<DiscoveredModel> {
     vec![
-        fallback("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 1_000_000, true),
-        fallback("gemini-2.5-pro", "Gemini 2.5 Pro", 1_000_000, true),
-        fallback("gemini-2.5-flash", "Gemini 2.5 Flash", 1_000_000, false),
+        fallback("auto", "Auto (Gemini CLI decides)", 1_048_576, true),
+        fallback("gemini-2.5-pro", "Gemini 2.5 Pro", 1_048_576, true),
+        fallback("gemini-3.5-flash", "Gemini 3.5 Flash", 1_048_576, false),
+        fallback(
+            "gemini-3.1-flash-lite",
+            "Gemini 3.1 Flash-Lite",
+            1_048_576,
+            false,
+        ),
+        fallback(
+            "gemini-3.1-pro-preview",
+            "Gemini 3.1 Pro (Preview)",
+            1_048_576,
+            true,
+        ),
+        fallback(
+            "gemini-3-flash-preview",
+            "Gemini 3 Flash (Preview)",
+            1_048_576,
+            false,
+        ),
     ]
 }
 
 pub fn antigravity_fallback_models() -> Vec<DiscoveredModel> {
+    // Display names match the model id that is really run (the slugs stay stable).
     let mk = |slug: &str, id: &str, name: &str, ctx: usize, thinking: bool| {
         let mut m = fallback(id, name, ctx, thinking);
         m.slug_hint = Some(slug.to_string());
@@ -1165,21 +1261,21 @@ pub fn antigravity_fallback_models() -> Vec<DiscoveredModel> {
         mk(
             "agy-gemini-3-1-pro-high",
             "gemini-3.1-pro-preview",
-            "Gemini 3.1 Pro (High)",
+            "Gemini 3.1 Pro (Preview)",
             1_000_000,
             true,
         ),
         mk(
             "agy-gemini-3-1-pro-low",
             "gemini-2.5-pro",
-            "Gemini 3.1 Pro (Low)",
+            "Gemini 2.5 Pro",
             1_000_000,
-            false,
+            true,
         ),
         mk(
             "agy-gemini-3-flash",
-            "gemini-2.5-flash",
-            "Gemini 3 Flash",
+            "gemini-3-flash-preview",
+            "Gemini 3 Flash (Preview)",
             1_000_000,
             false,
         ),
@@ -1248,8 +1344,26 @@ impl ModelDiscovery for GeminiDiscovery {
     }
 
     fn offline_models(&self, _home: &Path) -> Vec<DiscoveredModel> {
-        // No documented local cache for the Gemini CLI: static fallback only ("not live").
+        // Static fallback ("not live"): used when the CLI is missing, too old or failed.
         gemini_fallback_models()
+    }
+
+    fn discover_cli<'a>(
+        &'a self,
+        _home: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+        Box::pin(async move {
+            let Some(bin) =
+                crate::providers::provider_cli_binary_async(ProviderId::GoogleGemini).await
+            else {
+                return Ok(None);
+            };
+            gemini_models_from_cli(&bin, GEMINI_LIST_TIMEOUT).await
+        })
+    }
+
+    fn api_models_run_via_cli(&self, home: &Path) -> bool {
+        crate::auth_detect::gemini_cli_uses_api_key(&crate::auth_detect::AuthEnv::real(home))
     }
 
     fn has_credentials(&self) -> bool {
@@ -1257,10 +1371,12 @@ impl ModelDiscovery for GeminiDiscovery {
     }
 
     fn fingerprint(&self) -> u64 {
-        match &self.api_key {
-            Some(k) => credential_fingerprint(&[&self.base, k]),
-            None => 0,
-        }
+        cli_fingerprint(
+            ProviderId::GoogleGemini,
+            self.api_key
+                .as_ref()
+                .map(|k| credential_fingerprint(&[&self.base, k])),
+        )
     }
 
     fn discover_live<'a>(
@@ -1474,24 +1590,342 @@ impl ModelDiscovery for OllamaDiscovery {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Listing through the provider CLIs (no API key)
+// ---------------------------------------------------------------------------------------------
+
+/// Gemini CLI `models list` exists from this version on.
+pub const GEMINI_LIST_MIN_VERSION: (u64, u64, u64) = (0, 67, 0);
+/// Budget for `gemini models list -o json`.
+pub const GEMINI_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget for `codex debug models`.
+pub const CODEX_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const CLAUDE_HELP_TIMEOUT: Duration = Duration::from_secs(6);
+/// Whole CLI-listing step of one provider.
+pub const CLI_LIST_BUDGET: Duration = Duration::from_secs(20);
+
+/// First `major.minor.patch` found in `text` (`"0.72.0"`, `"codex-cli 0.174.0"`, `"v22.1.3"`).
+pub fn parse_semver(text: &str) -> Option<(u64, u64, u64)> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter_map(|tok| {
+            let mut it = tok.trim_matches('.').split('.');
+            let a = it.next()?.parse().ok()?;
+            let b = it.next()?.parse().ok()?;
+            let c = it.next()?.parse().ok()?;
+            Some((a, b, c))
+        })
+        .next()
+}
+
+/// Cheap, non-reversible signature of a provider CLI's state (binary + sign-in files), so a
+/// cached model list is dropped after an install or a sign-in. Combined with the API-key
+/// fingerprint.
+fn cli_fingerprint(provider: ProviderId, key_fp: Option<u64>) -> u64 {
+    let mtime = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_default()
+    };
+    let home = crate::sdk_bin::user_home_dir();
+    let env = crate::auth_detect::AuthEnv::real(&home);
+    let bin = crate::providers::provider_cli_binary_quick(provider);
+    let mut parts: Vec<String> = vec![
+        bin.as_ref()
+            .map(|b| b.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        bin.as_deref().map(mtime).unwrap_or_default(),
+    ];
+    let files: Vec<std::path::PathBuf> = match provider {
+        ProviderId::GoogleGemini => {
+            let d = crate::auth_detect::gemini_dir(&env);
+            ["settings.json", "oauth_creds.json", ".env"]
+                .iter()
+                .map(|f| d.join(f))
+                .collect()
+        }
+        ProviderId::OpenAiCodex => {
+            vec![crate::auth_detect::codex_home_dir(&env).join("auth.json")]
+        }
+        ProviderId::ClaudeCode => {
+            let d = crate::auth_detect::claude_config_dir(&env);
+            vec![d.join(".credentials.json"), d.join("settings.json")]
+        }
+        _ => Vec::new(),
+    };
+    parts.extend(files.iter().map(|f| mtime(f)));
+    if parts.iter().all(String::is_empty) && key_fp.is_none() {
+        return 0;
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    credential_fingerprint(&refs) ^ key_fp.unwrap_or(0)
+}
+
+async fn run_cli_discovery(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<crate::sdk_bin::CliRun, DiscoveryError> {
+    let bin = bin.to_path_buf();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    let home = crate::sdk_bin::user_home_dir();
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::sdk_bin::run_blocking_with(
+            &bin,
+            &refs,
+            timeout,
+            Some(&home),
+            &[("NO_BROWSER", Some("true"))],
+        )
+    })
+    .await
+    .map_err(|_| DiscoveryError::Network("cli task failed".to_string()))?
+    .map_err(|e| DiscoveryError::Network(e.to_string()))
+}
+
+/// Parses the JSON of `gemini models list -o json` (array, or `{"models": [...]}`). Tolerates
+/// text around the JSON. Entries without a valid id are skipped; an unreadable result is a
+/// parse error.
+pub fn parse_gemini_models_list(stdout: &str) -> Result<Vec<DiscoveredModel>, DiscoveryError> {
+    let t = stdout.trim();
+    let val: Value = serde_json::from_str(t)
+        .ok()
+        .or_else(|| {
+            let (a, b) = (t.find('[')?, t.rfind(']')?);
+            serde_json::from_str(t.get(a..=b)?).ok()
+        })
+        .ok_or_else(|| DiscoveryError::Parse("not JSON".to_string()))?;
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("models").and_then(Value::as_array))
+        .ok_or_else(|| DiscoveryError::Parse("no model array".to_string()))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = ["modelId", "id"]
+            .iter()
+            .find_map(|k| item.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !validate_cli_model_id(id) {
+            continue;
+        }
+        let name = ["displayName", "name"]
+            .iter()
+            .find_map(|k| item.get(*k).and_then(Value::as_str))
+            .unwrap_or("");
+        let mut m = DiscoveredModel::new(
+            id,
+            &sanitize_display_name(name, id),
+            ModelSource::CliList,
+            RunnableVia::Cli,
+        );
+        m.context_window_tokens = item
+            .pointer("/contextLimits/inputTokens")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .map(|n| n as usize);
+        m.max_output_tokens = item
+            .pointer("/contextLimits/outputTokens")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .map(|n| n as usize);
+        out.push(m);
+    }
+    dedupe(&mut out);
+    out.truncate(MAX_MODELS);
+    Ok(out)
+}
+
+/// `gemini models list -o json` (CLI >= 0.67.0): the models the signed-in account can really
+/// select. `Ok(None)` for an older CLI (the static list is used and the UI suggests an update);
+/// `Err` for a timeout, a crash or unreadable output.
+pub async fn gemini_models_from_cli(
+    bin: &Path,
+    timeout: Duration,
+) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
+    let version = run_cli_discovery(bin, &["--version"], timeout.min(Duration::from_secs(5)))
+        .await
+        .ok()
+        .and_then(|r| parse_semver(&r.stdout));
+    if version.is_some_and(|v| v < GEMINI_LIST_MIN_VERSION) {
+        return Ok(None);
+    }
+    let run = run_cli_discovery(bin, &["models", "list", "-o", "json"], timeout).await?;
+    if run.code != Some(0) {
+        return Err(DiscoveryError::Parse(format!(
+            "gemini models list exited with {:?}",
+            run.code
+        )));
+    }
+    let models = parse_gemini_models_list(&run.stdout)?;
+    Ok((!models.is_empty()).then_some(models))
+}
+
+/// `codex debug models` (not a stable contract: everything is parsed defensively), then the
+/// config-file models. `Ok(None)` makes the caller use the cache file / static list.
+pub async fn codex_cli_models(home: &Path) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
+    let Some(bin) = crate::providers::provider_cli_binary_async(ProviderId::OpenAiCodex).await
+    else {
+        return Ok(None);
+    };
+    codex_models_from_cli(&bin, home, CODEX_LIST_TIMEOUT).await
+}
+
+pub async fn codex_models_from_cli(
+    bin: &Path,
+    home: &Path,
+    timeout: Duration,
+) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
+    let parse = |stdout: &str, src: ModelSource| {
+        let t = stdout.trim();
+        let json = t.find('{').map(|i| &t[i..]).unwrap_or(t);
+        let mut v = parse_codex_models_cache(json, None);
+        for m in &mut v {
+            m.source = src;
+        }
+        v
+    };
+    let mut list = match run_cli_discovery(bin, &["debug", "models"], timeout).await {
+        Ok(r) if r.code == Some(0) => parse(&r.stdout, ModelSource::CliList),
+        _ => Vec::new(),
+    };
+    if list.is_empty() {
+        if home.join(".codex").join("models_cache.json").is_file() {
+            return Ok(None); // the cache file is the next source
+        }
+        if let Ok(r) = run_cli_discovery(bin, &["debug", "models", "--bundled"], timeout).await {
+            if r.code == Some(0) {
+                list = parse(&r.stdout, ModelSource::CliCache);
+            }
+        }
+    }
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(raw) = std::fs::read_to_string(home.join(".codex").join("config.toml")) {
+        for id in codex_config_models(&raw) {
+            if !list.iter().any(|m| m.api_model_id == id) {
+                let mut d = DiscoveredModel::new(
+                    &id,
+                    &format!("OpenAI ({id})"),
+                    ModelSource::CliCache,
+                    RunnableVia::Cli,
+                );
+                d.supports_thinking = Some(true);
+                list.insert(0, d);
+            }
+        }
+    }
+    Ok(Some(list))
+}
+
+/// Alias words in the `--model` section of `claude --help`
+/// (`... alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') ...`).
+pub fn parse_claude_help_aliases(help: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    for line in help.lines() {
+        let t = line.trim();
+        if t.starts_with("--model ") || t.starts_with("-m, --model") {
+            in_section = true;
+        } else if in_section && t.starts_with('-') {
+            break;
+        }
+        if !in_section {
+            continue;
+        }
+        let mut rest = t;
+        while let Some(i) = rest.find('\'') {
+            let after = &rest[i + 1..];
+            let Some(j) = after.find('\'') else { break };
+            let w = &after[..j];
+            if (2..=16).contains(&w.len())
+                && w.chars().all(|c| c.is_ascii_lowercase())
+                && !out.iter().any(|x| x == w)
+            {
+                out.push(w.to_string());
+            }
+            rest = &after[j + 1..];
+        }
+    }
+    out
+}
+
+/// Claude aliases the installed CLI itself advertises (plus the settings model), e.g. `fable`
+/// on 2.1.337. `Ok(None)` when the help cannot be read: the static alias list applies.
+pub async fn claude_cli_aliases(
+    home: &Path,
+) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
+    let Some(bin) = crate::providers::provider_cli_binary_async(ProviderId::ClaudeCode).await
+    else {
+        return Ok(None);
+    };
+    claude_aliases_from_cli(&bin, home).await
+}
+
+pub async fn claude_aliases_from_cli(
+    bin: &Path,
+    home: &Path,
+) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
+    let run = run_cli_discovery(bin, &["--help"], CLAUDE_HELP_TIMEOUT).await?;
+    let parsed = parse_claude_help_aliases(&format!("{}\n{}", run.stdout, run.stderr));
+    if parsed.is_empty() {
+        return Ok(None);
+    }
+    let mut ids: Vec<String> = parsed;
+    for base in ["opus", "sonnet", "haiku"] {
+        if !ids.iter().any(|i| i == base) {
+            ids.push(base.to_string());
+        }
+    }
+    let mut out: Vec<DiscoveredModel> = claude_offline_models(home)
+        .into_iter()
+        .filter(|m| m.source == ModelSource::CliCache)
+        .collect();
+    for id in ids {
+        let mut cap = id.clone();
+        if let Some(c) = cap.get_mut(0..1) {
+            c.make_ascii_uppercase();
+        }
+        let mut d = DiscoveredModel::new(
+            &id,
+            &format!("Claude {cap} (latest)"),
+            ModelSource::Alias,
+            RunnableVia::Cli,
+        );
+        d.supports_thinking = Some(id != "haiku");
+        out.push(d);
+    }
+    Ok(Some(out))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Orchestration: one provider, fallback chain
 // ---------------------------------------------------------------------------------------------
 
-/// Merges the live API list with CLI-local entries: ids present in both become `Both`,
-/// CLI cache / alias entries missing from the API list are appended (the CLI can run them),
-/// static fallbacks are NOT appended (they may not exist for this key).
+/// Merges the live API list with CLI-side entries. A live id the CLI can also run becomes
+/// `Both` (when `api_runs_via_cli`, i.e. the CLI signs in with the same API key, every live
+/// model is runnable). CLI cache / list / alias entries missing from the API list are appended
+/// (the CLI can run them); static fallbacks are NOT appended (they may not exist for this key).
 fn merge_live_with_offline(
     mut live: Vec<DiscoveredModel>,
     offline: &[DiscoveredModel],
+    api_runs_via_cli: bool,
 ) -> Vec<DiscoveredModel> {
     for l in &mut live {
-        if offline.iter().any(|o| o.api_model_id == l.api_model_id) {
+        if api_runs_via_cli || offline.iter().any(|o| o.api_model_id == l.api_model_id) {
             l.runnable_via = RunnableVia::Both;
         }
     }
     for o in offline {
-        if matches!(o.source, ModelSource::CliCache | ModelSource::Alias)
-            && !live.iter().any(|l| l.api_model_id == o.api_model_id)
+        if matches!(
+            o.source,
+            ModelSource::CliCache | ModelSource::Alias | ModelSource::CliList
+        ) && !live.iter().any(|l| l.api_model_id == o.api_model_id)
         {
             live.push(o.clone());
         }
@@ -1500,18 +1934,22 @@ fn merge_live_with_offline(
 }
 
 fn dominant_offline_source(models: &[DiscoveredModel]) -> ModelSource {
-    if models.iter().any(|m| m.source == ModelSource::CliCache) {
-        ModelSource::CliCache
-    } else if models.iter().any(|m| m.source == ModelSource::Alias) {
-        ModelSource::Alias
-    } else {
-        ModelSource::Fallback
+    for src in [
+        ModelSource::CliList,
+        ModelSource::CliCache,
+        ModelSource::Alias,
+    ] {
+        if models.iter().any(|m| m.source == src) {
+            return src;
+        }
     }
+    ModelSource::Fallback
 }
 
-/// Runs discovery for one provider. Order: live listing -> (on any failure) the last good live
-/// list -> CLI cache / aliases -> static fallback. Never panics, never logs credentials.
-/// A live success with zero models is valid ("the account really has none").
+/// Runs discovery for one provider. Order: API listing (key) merged with the provider CLI's own
+/// list -> (API failure) the CLI list, else the last good list -> CLI cache / aliases -> static
+/// fallback. The CLI listing and the API listing run concurrently. Never panics, never logs
+/// credentials. A live success with zero models is valid ("the account really has none").
 pub async fn discover_provider(
     d: &dyn ModelDiscovery,
     http: &reqwest::Client,
@@ -1521,12 +1959,29 @@ pub async fn discover_provider(
     let started = Instant::now();
     let offline = d.offline_models(home);
     let provider = d.provider().as_str();
-    let live = match tokio::time::timeout(PROVIDER_BUDGET, d.discover_live(http)).await {
-        Ok(r) => r,
-        Err(_) => Err(DiscoveryError::Network(
-            "provider time budget exceeded".to_string(),
-        )),
+    let cli_fut = async {
+        match tokio::time::timeout(CLI_LIST_BUDGET, d.discover_cli(home)).await {
+            Ok(Ok(Some(v))) if !v.is_empty() => Some(v),
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                tracing::debug!(provider, error_kind = ?e.kind(), "cli model listing failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(provider, "cli model listing timed out");
+                None
+            }
+        }
     };
+    let live_fut = async {
+        match tokio::time::timeout(PROVIDER_BUDGET, d.discover_live(http)).await {
+            Ok(r) => r,
+            Err(_) => Err(DiscoveryError::Network(
+                "provider time budget exceeded".to_string(),
+            )),
+        }
+    };
+    let (cli, live) = tokio::join!(cli_fut, live_fut);
     let fetched_at = Utc::now();
     match live {
         Ok(models) => {
@@ -1536,31 +1991,47 @@ pub async fn discover_provider(
                 duration_ms = started.elapsed().as_millis() as u64,
                 "model discovery ok"
             );
+            let local = cli.as_deref().unwrap_or(&offline);
             DiscoveryOutcome {
-                models: merge_live_with_offline(models, &offline),
+                models: merge_live_with_offline(models, local, d.api_models_run_via_cli(home)),
                 source: ModelSource::Live,
                 stale: false,
                 error: None,
                 fetched_at,
             }
         }
-        Err(DiscoveryError::NoCredentials) => DiscoveryOutcome {
-            source: dominant_offline_source(&offline),
-            models: offline,
-            stale: false,
-            error: None,
-            fetched_at,
-        },
+        Err(DiscoveryError::NoCredentials) => {
+            let models = cli.unwrap_or(offline);
+            DiscoveryOutcome {
+                source: dominant_offline_source(&models),
+                models,
+                stale: false,
+                error: None,
+                fetched_at,
+            }
+        }
         Err(e) => {
             let kind = e.kind();
             tracing::warn!(provider, error_kind = ?kind, duration_ms = started.elapsed().as_millis() as u64, "model discovery failed; using previous list");
+            if let Some(models) = cli.filter(|m| m.iter().any(|x| x.source == ModelSource::CliList))
+            {
+                // The API key failed but the CLI knows the account's models: that list is
+                // current, so it is not marked stale.
+                return DiscoveryOutcome {
+                    source: dominant_offline_source(&models),
+                    models,
+                    stale: false,
+                    error: None,
+                    fetched_at,
+                };
+            }
             match last_good.filter(|g| !g.is_empty()) {
                 Some(good) => {
                     let relabelled: Vec<DiscoveredModel> = good
                         .iter()
                         .cloned()
                         .map(|mut m| {
-                            if m.source == ModelSource::Live {
+                            if matches!(m.source, ModelSource::Live | ModelSource::CliList) {
                                 m.source = ModelSource::LastGood;
                             }
                             m
@@ -2549,5 +3020,344 @@ mod tests {
                 .count(),
             96
         );
+    }
+}
+
+#[cfg(test)]
+mod cli_listing_tests {
+    use super::*;
+
+    const GEMINI_JSON: &str = r#"[
+ {"modelId":"auto","name":"Auto","description":"x","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
+ {"modelId":"gemini-2.5-pro","name":"gemini-2.5-pro","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
+ {"modelId":"gemini-3.5-flash","name":"gemini-3.5-flash"},
+ {"modelId":"gemini-3.1-flash-lite","name":"gemini-3.1-flash-lite"},
+ {"modelId":"gemini-3.1-pro-preview","name":"gemini-3.1-pro-preview"},
+ {"modelId":"gemini-3-flash-preview","name":"gemini-3-flash-preview"},
+ {"modelId":"--evil flag"}, {"name":"no id"}
+]"#;
+
+    #[test]
+    fn semver_and_gemini_list_parsing() {
+        assert_eq!(parse_semver("0.72.0\n"), Some((0, 72, 0)));
+        assert_eq!(parse_semver("codex-cli 0.174.0"), Some((0, 174, 0)));
+        assert_eq!(parse_semver("nope"), None);
+        assert!((0, 66, 9) < GEMINI_LIST_MIN_VERSION && (0, 67, 0) >= GEMINI_LIST_MIN_VERSION);
+        let m = parse_gemini_models_list(GEMINI_JSON).unwrap();
+        assert_eq!(m.len(), 6, "invalid ids are skipped");
+        assert!(m
+            .iter()
+            .all(|x| x.source == ModelSource::CliList && x.runnable_via == RunnableVia::Cli));
+        assert_eq!(m[1].context_window_tokens, Some(1_048_576));
+        assert_eq!(m[1].max_output_tokens, Some(65_536));
+        // Banner text around the JSON is tolerated; garbage is a parse error.
+        assert_eq!(
+            parse_gemini_models_list(&format!("Loaded cached credentials.\n{GEMINI_JSON}\n"))
+                .unwrap()
+                .len(),
+            6
+        );
+        assert!(matches!(
+            parse_gemini_models_list("<html>"),
+            Err(DiscoveryError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_gemini_models_list("{\"a\":1}"),
+            Err(DiscoveryError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn fallbacks_match_the_verified_catalogs() {
+        let ids: Vec<_> = gemini_fallback_models()
+            .into_iter()
+            .map(|m| m.api_model_id)
+            .collect();
+        for want in [
+            "auto",
+            "gemini-2.5-pro",
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-pro-preview",
+            "gemini-3-flash-preview",
+        ] {
+            assert!(ids.iter().any(|i| i == want), "{want}");
+        }
+        assert!(!ids.iter().any(|i| i == "gemini-2.5-flash"));
+        assert!(codex_fallback_models()
+            .iter()
+            .any(|m| m.api_model_id == "gpt-6.2-sol"));
+        // Antigravity labels describe the id that really runs.
+        for m in antigravity_fallback_models() {
+            if m.api_model_id == "gemini-2.5-pro" {
+                assert_eq!(m.display_name, "Gemini 2.5 Pro");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_help_aliases_are_parsed_from_the_model_section() {
+        let help = "  --fallback-model <model>   Models to fall back to ('x')\n  --model <model>                       Model for the current session. Use an\n                                        alias for the latest model (e.g.\n                                        'fable', 'opus', or 'sonnet') or a\n                                        model's full name.\n  --mcp-config <c>   something 'nope'\n";
+        assert_eq!(
+            parse_claude_help_aliases(help),
+            vec!["fable", "opus", "sonnet"]
+        );
+        assert!(parse_claude_help_aliases("nothing here").is_empty());
+    }
+
+    #[test]
+    fn api_models_become_runnable_when_the_cli_uses_the_same_key() {
+        let live = |id: &str| DiscoveredModel::new(id, id, ModelSource::Live, RunnableVia::Api);
+        let cli = vec![DiscoveredModel::new(
+            "gemini-2.5-pro",
+            "x",
+            ModelSource::CliList,
+            RunnableVia::Cli,
+        )];
+        // OAuth CLI: only the intersection is runnable; the CLI-only id is appended.
+        let m = merge_live_with_offline(vec![live("gemini-2.5-pro"), live("gemma-4")], &cli, false);
+        let via = |id: &str| {
+            m.iter()
+                .find(|x| x.api_model_id == id)
+                .unwrap()
+                .runnable_via
+        };
+        assert_eq!(via("gemini-2.5-pro"), RunnableVia::Both);
+        assert_eq!(via("gemma-4"), RunnableVia::Api);
+        // API-key CLI: every live model can be selected ("API only - soon" trap gone).
+        let m2 = merge_live_with_offline(vec![live("gemini-2.5-pro"), live("gemma-4")], &cli, true);
+        assert!(m2.iter().all(|x| x.runnable_via == RunnableVia::Both));
+        let m3 = merge_live_with_offline(vec![live("zz")], &cli, false);
+        assert!(m3.iter().any(|x| x.api_model_id == "gemini-2.5-pro"));
+    }
+
+    /// Test double: a provider whose CLI answer and API answer are injected.
+    struct Fake {
+        cli: Result<Option<Vec<DiscoveredModel>>, DiscoveryErrorKind>,
+        api_via_cli: bool,
+        api_key: bool,
+    }
+    impl ModelDiscovery for Fake {
+        fn provider(&self) -> ProviderId {
+            ProviderId::GoogleGemini
+        }
+        fn offline_models(&self, _h: &Path) -> Vec<DiscoveredModel> {
+            gemini_fallback_models()
+        }
+        fn discover_cli<'a>(
+            &'a self,
+            _h: &'a Path,
+        ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+            let r = self
+                .cli
+                .clone()
+                .map_err(|_| DiscoveryError::Parse("bad".into()));
+            Box::pin(async move { r })
+        }
+        fn api_models_run_via_cli(&self, _h: &Path) -> bool {
+            self.api_via_cli
+        }
+        fn discover_live<'a>(
+            &'a self,
+            _h: &'a reqwest::Client,
+        ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, DiscoveryError>> {
+            let key = self.api_key;
+            Box::pin(async move {
+                if key {
+                    Ok(vec![DiscoveredModel::new(
+                        "gemma-4",
+                        "Gemma 4",
+                        ModelSource::Live,
+                        RunnableVia::Api,
+                    )])
+                } else {
+                    Err(DiscoveryError::NoCredentials)
+                }
+            })
+        }
+    }
+
+    fn cli_models() -> Vec<DiscoveredModel> {
+        parse_gemini_models_list(GEMINI_JSON).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cli_list_becomes_the_outcome_and_is_runnable_via_cli() {
+        let d = Fake {
+            cli: Ok(Some(cli_models())),
+            api_via_cli: false,
+            api_key: false,
+        };
+        let o = discover_provider(&d, &discovery_http_client(), &std::env::temp_dir(), None).await;
+        assert_eq!(o.source, ModelSource::CliList);
+        assert!(o.source.is_live() && o.error.is_none() && o.is_live_success());
+        assert_eq!(o.models.len(), 6);
+        assert!(o.models.iter().all(|m| m.runnable_via == RunnableVia::Cli));
+    }
+
+    #[tokio::test]
+    async fn failing_cli_falls_back_to_the_static_list_and_old_cli_too() {
+        for cli in [Err(DiscoveryErrorKind::Parse), Ok(None)] {
+            let d = Fake {
+                cli,
+                api_via_cli: false,
+                api_key: false,
+            };
+            let o =
+                discover_provider(&d, &discovery_http_client(), &std::env::temp_dir(), None).await;
+            assert_eq!(o.source, ModelSource::Fallback);
+            assert!(o.models.iter().all(|m| m.source == ModelSource::Fallback));
+        }
+    }
+
+    #[tokio::test]
+    async fn key_plus_cli_with_api_key_auth_makes_all_models_selectable() {
+        let d = Fake {
+            cli: Ok(Some(cli_models())),
+            api_via_cli: true,
+            api_key: true,
+        };
+        let o = discover_provider(&d, &discovery_http_client(), &std::env::temp_dir(), None).await;
+        assert_eq!(o.source, ModelSource::Live);
+        assert!(o.models.iter().all(|m| m.runnable_via != RunnableVia::Api));
+        assert!(o.models.iter().any(|m| m.api_model_id == "gemma-4"));
+    }
+
+    #[cfg(unix)]
+    mod fake_cli {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+        fn dir(tag: &str) -> std::path::PathBuf {
+            let d = std::env::temp_dir().join(format!("mirk-cli-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        fn fake_gemini(d: &Path, version: &str, list_body: &str) -> std::path::PathBuf {
+            script(
+                d,
+                "gemini",
+                &format!("case \"$1\" in --version) echo {version};; models) {list_body};; esac"),
+            )
+        }
+
+        #[tokio::test]
+        async fn gemini_models_list_runs_the_fake_cli() {
+            let d = dir("gm-ok");
+            std::fs::write(d.join("list.json"), GEMINI_JSON).unwrap();
+            let bin = fake_gemini(
+                &d,
+                "0.72.0",
+                &format!("cat '{}'", d.join("list.json").display()),
+            );
+            let m = gemini_models_from_cli(&bin, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(m.len(), 6);
+            assert!(m.iter().all(|x| x.runnable_via == RunnableVia::Cli));
+        }
+
+        #[tokio::test]
+        async fn gemini_old_cli_bad_json_exit41_and_timeout() {
+            let d = dir("gm-bad");
+            let old = fake_gemini(&d, "0.66.0", "echo should-not-run; exit 9");
+            assert!(gemini_models_from_cli(&old, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .is_none());
+            let bad = fake_gemini(&d, "0.72.0", "echo '<<not json>>'");
+            assert!(matches!(
+                gemini_models_from_cli(&bad, Duration::from_secs(10)).await,
+                Err(DiscoveryError::Parse(_))
+            ));
+            let e41 = fake_gemini(&d, "0.72.0", "echo 'auth' >&2; exit 41");
+            assert!(gemini_models_from_cli(&e41, Duration::from_secs(10))
+                .await
+                .is_err());
+            let hung = script(
+                &d,
+                "gemini-hung",
+                "case \"$1\" in --version) echo 0.72.0;; *) sleep 20;; esac",
+            );
+            let started = Instant::now();
+            assert!(gemini_models_from_cli(&hung, Duration::from_millis(500))
+                .await
+                .is_err());
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        #[tokio::test]
+        async fn codex_debug_models_then_bundled_then_cache() {
+            let d = dir("cx");
+            let home = dir("cx-home");
+            let json = r#"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","context_window":500000,"supported_reasoning_levels":[{"effort":"low"}]},{"slug":"codex-auto-review","display_name":"Auto Review","visibility":"hide"}]}"#;
+            let ok = script(
+                &d,
+                "codex",
+                &format!("echo 'WARNING: aliases' >&2; echo '{json}'"),
+            );
+            let m = codex_models_from_cli(&ok, &home, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(m.len(), 1, "hidden models are skipped");
+            assert_eq!(m[0].api_model_id, "gpt-6.2-sol");
+            assert_eq!(m[0].source, ModelSource::CliList);
+            assert_eq!(m[0].context_window_tokens, Some(500_000));
+            // `debug models` fails, `--bundled` works.
+            let bundled = script(
+                &d,
+                "codex-b",
+                &format!("if [ \"$3\" = \"--bundled\" ]; then echo '{json}'; else exit 2; fi"),
+            );
+            let b = codex_models_from_cli(&bundled, &home, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(b[0].source, ModelSource::CliCache);
+            // Broken output and an existing cache file: defer to the cache (Ok(None)).
+            let broken = script(&d, "codex-x", "echo '{broken'");
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            std::fs::write(home.join(".codex/models_cache.json"), "{}").unwrap();
+            assert!(
+                codex_models_from_cli(&broken, &home, Duration::from_secs(10))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn claude_help_gives_fable_and_the_base_aliases() {
+            let d = dir("cl");
+            let home = dir("cl-home");
+            std::fs::write(
+                d.join("help.txt"),
+                "  --model <model>   Use an alias (e.g.\n  'fable', 'opus', or 'sonnet') or a\n  --other x\n",
+            )
+            .unwrap();
+            let bin = script(
+                &d,
+                "claude",
+                &format!("cat '{}'", d.join("help.txt").display()),
+            );
+            let m = claude_aliases_from_cli(&bin, &home).await.unwrap().unwrap();
+            let ids: Vec<_> = m.iter().map(|x| x.api_model_id.as_str()).collect();
+            assert!(ids.starts_with(&["fable", "opus", "sonnet"]) && ids.contains(&"haiku"));
+            assert!(m.iter().all(|x| x.source == ModelSource::Alias));
+            let silent = script(&d, "claude-silent", "exit 0");
+            assert!(claude_aliases_from_cli(&silent, &home)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 }

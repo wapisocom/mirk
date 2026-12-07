@@ -1,3 +1,4 @@
+use crate::auth_detect::{self, AuthEnv, AuthReport, AuthSource, AuthState};
 use crate::model_discovery::{
     credentials_from_env, discoverer_for, discovery_http_client_with, ollama_base_from_host,
     DiscoveredModel, DiscoveryErrorKind, DiscoveryOutcome, ModelDiscovery, ModelSource,
@@ -13,11 +14,11 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::sdk_bin::cli_command;
 use crate::session_importer::redact_sensitive_text;
 
 /// Official AI Company / Agent SDK providers supported by Mirk without API keys.
@@ -372,131 +373,9 @@ pub struct ProviderTurnOutput {
     pub provider_session_id: Option<String>,
 }
 
-fn user_home_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn apply_no_window_std(cmd: &mut std::process::Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let _ = cmd;
-}
-
-fn apply_no_window_tokio(cmd: &mut Command) {
-    #[cfg(target_os = "windows")]
-    {
-        #[allow(unused_imports)]
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let _ = cmd;
-}
-
-/// Finds an executable across `PATH` plus standard Windows (`%APPDATA%\npm`, `%LOCALAPPDATA%\Programs`)
-/// and Unix (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) SDK locations.
-pub fn locate_sdk_binary(names: &[&str], extra_paths: &[PathBuf]) -> Option<PathBuf> {
-    for p in extra_paths {
-        if p.is_file() {
-            return Some(p.clone());
-        }
-    }
-
-    let home = user_home_dir();
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(path_os) = std::env::var_os("PATH") {
-        search_dirs.extend(std::env::split_paths(&path_os));
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        search_dirs.push(PathBuf::from(&appdata).join("npm"));
-    }
-    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(&local_appdata);
-        search_dirs.push(base.join("Programs").join("Antigravity").join("bin"));
-        search_dirs.push(base.join("Programs").join("Antigravity"));
-        search_dirs.push(base.join("Programs").join("Ollama"));
-        search_dirs.push(base.join("Programs").join("claude-code"));
-        search_dirs.push(
-            base.join("Programs")
-                .join("OpenAI")
-                .join("Codex")
-                .join("bin"),
-        );
-    }
-    search_dirs.push(home.join(".local").join("bin"));
-    search_dirs.push(home.join(".claude").join("local"));
-    search_dirs.push(home.join(".npm-global").join("bin"));
-    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    search_dirs.push(PathBuf::from("/usr/local/bin"));
-    // Claude desktop app ships its own Claude Code build (used by its "Code" tab)
-    if names.contains(&"claude") {
-        if let Some(dir) = claude_desktop_bundled_cli_dir() {
-            search_dirs.push(dir);
-        }
-    }
-
-    for dir in search_dirs {
-        for name in names {
-            let direct = dir.join(name);
-            if direct.is_file() {
-                return Some(direct);
-            }
-            #[cfg(target_os = "windows")]
-            for ext in ["cmd", "exe", "bat"] {
-                let with_ext = dir.join(format!("{name}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn version_key(name: &str) -> Vec<u64> {
-    name.split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .collect()
-}
-
-/// Directory of the newest Claude Code build bundled inside the Claude desktop app
-/// (`%APPDATA%\Claude\claude-code\<version>\claude.exe`,
-/// macOS `~/Library/Application Support/Claude/claude-code/<version>/claude`).
-fn claude_desktop_bundled_cli_dir() -> Option<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        roots.push(PathBuf::from(appdata).join("Claude").join("claude-code"));
-    }
-    roots.push(user_home_dir().join("Library/Application Support/Claude/claude-code"));
-    for root in roots {
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let best = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.join("claude.exe").is_file() || p.join("claude").is_file())
-            .max_by_key(|p| {
-                version_key(
-                    &p.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                )
-            });
-        if best.is_some() {
-            return best;
-        }
-    }
-    None
-}
+pub use crate::provider_setup::{install_provider_sdk, launch_provider_sdk_login};
+pub use crate::sdk_bin::locate_sdk_binary;
+use crate::sdk_bin::{apply_no_window_std, apply_no_window_tokio, user_home_dir};
 
 fn scan_start_menu_shortcuts(dir: &Path, names_lower: &[String], depth: usize) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
@@ -611,7 +490,7 @@ fn path_is_launchable_app(p: &Path) -> bool {
 }
 
 /// Opens a desktop app / shortcut detached from Mirk (no console window).
-fn launch_desktop_path(p: &Path) -> bool {
+pub(crate) fn launch_desktop_path(p: &Path) -> bool {
     if !path_is_launchable_app(p) {
         return false;
     }
@@ -632,7 +511,7 @@ fn launch_desktop_path(p: &Path) -> bool {
     }
 }
 
-fn display_path(p: &Path) -> String {
+pub(crate) fn display_path(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
@@ -784,126 +663,6 @@ fn models_for(
     (specs, info)
 }
 
-/// Positive `claude auth status` results are cached briefly so the frequent provider probes
-/// don't spawn the CLI every time (negative results are never cached, so 'Verify' right
-/// after signing in sees the new state).
-static CLAUDE_AUTH_CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, String)>>> = OnceLock::new();
-
-/// Runs `claude auth status` (JSON, exit code 0 = signed in) with a hard timeout.
-/// Returns `None` when the CLI is too old to know the command or does not answer.
-fn claude_auth_status_cli(bin: &Path) -> Option<(bool, String)> {
-    let cache = CLAUDE_AUTH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((at, cached_bin, detail)) = guard.as_ref() {
-            if cached_bin == bin && at.elapsed() < Duration::from_secs(60) {
-                return Some((true, detail.clone()));
-            }
-        }
-    }
-
-    let mut cmd = std::process::Command::new(bin);
-    cmd.args(["auth", "status"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_no_window_std(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(80)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let json: Option<Value> = serde_json::from_str(stdout.trim()).ok();
-    let Some(val) = json else {
-        // Not JSON: an old CLI that doesn't have `auth status`
-        return None;
-    };
-    let method = val
-        .get("authMethod")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let logged_in = out.status.success()
-        && val.get("loggedIn").and_then(Value::as_bool).unwrap_or(true)
-        && method != "none";
-    if !logged_in {
-        return Some((
-            false,
-            "Claude Code is installed but not signed in · click 'Sign in with SDK' and approve your Claude account in the browser".to_string(),
-        ));
-    }
-    let who = ["email", "emailAddress", "account"]
-        .iter()
-        .find_map(|k| val.get(*k).and_then(Value::as_str))
-        .map(ToString::to_string);
-    let detail = match (who, method.as_str()) {
-        (Some(w), _) => format!("Claude account connected ({w})"),
-        (None, "claude.ai") => "Claude subscription account connected".to_string(),
-        (None, "") => "Claude account connected".to_string(),
-        (None, m) => format!("Claude Code signed in ({m})"),
-    };
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), bin.to_path_buf(), detail.clone()));
-    }
-    Some((true, detail))
-}
-
-fn check_claude_auth(home: &Path, bin: Option<&Path>) -> (bool, String) {
-    let creds = home.join(".claude").join(".credentials.json");
-    if let Ok(raw) = std::fs::read_to_string(&creds) {
-        if raw.contains("claudeAiOauth") || raw.contains("accessToken") {
-            return (
-                true,
-                "Claude OAuth account connected (~/.claude/.credentials.json)".to_string(),
-            );
-        }
-    }
-    let claude_json = home.join(".claude.json");
-    if let Ok(raw) = std::fs::read_to_string(&claude_json) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(acct) = val.get("oauthAccount") {
-                let email = acct
-                    .get("emailAddress")
-                    .and_then(Value::as_str)
-                    .unwrap_or("OAuth active");
-                return (true, format!("Claude Code account connected ({email})"));
-            }
-        }
-    }
-    // macOS keeps the login in the keychain: ask the CLI itself
-    if let Some(b) = bin {
-        if let Some(res) = claude_auth_status_cli(b) {
-            return res;
-        }
-    }
-    // Old CLI without `auth status`: existing local transcripts imply an earlier sign-in
-    let projects = home.join(".claude").join("projects");
-    if bin.is_some()
-        && projects.is_dir()
-        && std::fs::read_dir(&projects)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
-    {
-        return (
-            true,
-            "Claude Code local session folder detected (~/.claude/projects)".to_string(),
-        );
-    }
-    (
-        false,
-        "Waiting for Claude Code SDK sign-in (`claude auth login`)".to_string(),
-    )
-}
-
 /// Antigravity desktop app (exe / Start Menu shortcut / .app bundle), if installed.
 fn antigravity_desktop_app() -> Option<PathBuf> {
     let mut extra = Vec::new();
@@ -976,7 +735,7 @@ fn antigravity_signed_in_email(home: &Path) -> Option<String> {
 }
 
 /// Returns `(installed, cli_bin, desktop_app, authenticated, detail)`.
-fn check_antigravity_install_and_auth(
+pub(crate) fn check_antigravity_install_and_auth(
     home: &Path,
 ) -> (bool, Option<PathBuf>, Option<PathBuf>, bool, String) {
     let mut extra = Vec::new();
@@ -1029,56 +788,140 @@ fn check_antigravity_install_and_auth(
         );
     }
 
-    // Antigravity executes via its local authenticated CLI (`agy` / `gemini` / `claude`) or desktop session
-    let authenticated = has_user_state || bin.is_some();
-    let email = antigravity_signed_in_email(home);
-    let detail = match (&email, has_user_state, app.is_some()) {
-        (Some(e), _, _) => format!("Antigravity account connected ({e})"),
-        (None, true, _) => "Antigravity local workspace and session detected".to_string(),
-        (None, false, true) => "Antigravity app detected · open it once and sign in".to_string(),
+    // Signed in only when the app state holds an account. A data folder or an installed app
+    // proves nothing (the caller may add "a usable Gemini / Claude CLI" on top). The account
+    // itself is never exposed.
+    let authenticated = antigravity_signed_in_email(home).is_some();
+    let detail = match (authenticated, has_user_state, app.is_some()) {
+        (true, _, _) => "Antigravity account connected".to_string(),
+        (false, _, true) => {
+            "Antigravity is installed but not signed in. Open Antigravity and sign in with Google."
+                .to_string()
+        }
         _ => "AGY CLI detected".to_string(),
     };
     (installed, bin, app, authenticated, detail)
 }
 
-fn check_codex_auth(home: &Path) -> (bool, String) {
-    let auth_json = std::env::var_os("CODEX_HOME")
-        .map(|d| PathBuf::from(d).join("auth.json"))
-        .unwrap_or_else(|| home.join(".codex").join("auth.json"));
-    if let Ok(raw) = std::fs::read_to_string(&auth_json) {
-        if raw.contains("tokens") || raw.contains("access_token") || raw.len() > 20 {
-            return (
-                true,
-                "ChatGPT OAuth session connected (~/.codex/auth.json)".to_string(),
-            );
-        }
-    }
-    (
-        false,
-        "Waiting for ChatGPT OAuth sign-in (`codex login`)".to_string(),
-    )
+/// `MIRK_*_BIN` override + normal lookup for the CLI of `provider` (Antigravity has no single CLI
+/// and returns `None`).
+pub(crate) fn provider_cli_binary(provider: ProviderId) -> Option<PathBuf> {
+    provider_cli_binary_with(provider, false)
 }
 
-fn check_gemini_auth(home: &Path) -> (bool, String) {
-    let oauth_creds = home.join(".gemini").join("oauth_creds.json");
-    if let Ok(raw) = std::fs::read_to_string(&oauth_creds) {
-        if raw.contains("refresh_token") || raw.contains("access_token") {
-            return (
-                true,
-                "Google OAuth session connected (~/.gemini/oauth_creds.json)".to_string(),
-            );
+/// Lookup that never starts a child process (file-system checks only): cheap enough for
+/// fingerprints and other hot paths.
+pub(crate) fn provider_cli_binary_quick(provider: ProviderId) -> Option<PathBuf> {
+    provider_cli_binary_with(provider, true)
+}
+
+/// Blocking-pool variant for async callers.
+pub(crate) async fn provider_cli_binary_async(provider: ProviderId) -> Option<PathBuf> {
+    tokio::task::spawn_blocking(move || provider_cli_binary(provider))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn provider_cli_binary_with(provider: ProviderId, quick: bool) -> Option<PathBuf> {
+    let (var, names): (&str, &[&str]) = match provider {
+        ProviderId::ClaudeCode => ("MIRK_CLAUDE_BIN", &["claude"]),
+        ProviderId::OpenAiCodex => ("MIRK_CODEX_BIN", &["codex"]),
+        ProviderId::GoogleGemini => ("MIRK_GEMINI_BIN", &["gemini"]),
+        ProviderId::OllamaLocal => ("MIRK_OLLAMA_BIN", &["ollama"]),
+        ProviderId::Antigravity => return None,
+    };
+    let extra: Vec<PathBuf> = std::env::var_os(var)
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if quick {
+        crate::sdk_bin::locate_sdk_binary_quick(names, &extra)
+    } else {
+        locate_sdk_binary(names, &extra)
+    }
+}
+
+pub(crate) async fn probe_ollama_models_quick_pub() -> (bool, usize) {
+    let (alive, models) = probe_ollama_models_quick().await;
+    (alive, models.len())
+}
+
+/// A probe report plus the extra facts a one-click flow needs. Serialises flat: every field of
+/// [`ProviderProbeReport`] stays at the top level. No account identity is included.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderProbeDetail {
+    #[serde(flatten)]
+    pub report: ProviderProbeReport,
+    /// `authenticated` / `not_authenticated` / `unknown` (secure storage: usable but unverified).
+    pub auth_state: AuthState,
+    pub auth_source: AuthSource,
+    /// Signed in, but a one-time setup step is missing (Gemini without a selected method).
+    #[serde(default)]
+    pub needs_setup: bool,
+    /// A short hint for the model list ("Update Gemini CLI ...").
+    #[serde(default)]
+    pub model_hint: Option<String>,
+}
+
+struct ProbeParts {
+    provider: ProviderId,
+    installed: bool,
+    auth: AuthReport,
+    bin: Option<PathBuf>,
+    version: Option<String>,
+    desktop_app: Option<PathBuf>,
+    install_hint: &'static str,
+    login_hint: &'static str,
+    models: Vec<ProviderModelSpec>,
+    info: Option<ProviderDiscoveryInfo>,
+    has_api_key: bool,
+    model_hint: Option<String>,
+}
+
+impl ProbeParts {
+    fn finish(self, prefs: &HashMap<String, bool>) -> ProviderProbeDetail {
+        let authenticated = self.installed && self.auth.state.usable();
+        let default_on = self.installed && authenticated;
+        let enabled = prefs
+            .get(self.provider.as_str())
+            .copied()
+            .unwrap_or(default_on);
+        let ready = enabled && self.installed && authenticated;
+        ProviderProbeDetail {
+            auth_state: self.auth.state,
+            auth_source: self.auth.source,
+            needs_setup: self.auth.needs_setup,
+            model_hint: self.model_hint,
+            report: ProviderProbeReport {
+                provider_id: self.provider,
+                company_name: self.provider.company_name().to_string(),
+                sdk_label: self.provider.sdk_label().to_string(),
+                installed: self.installed,
+                authenticated,
+                enabled,
+                ready,
+                binary_path: self.bin.as_ref().map(|p| p.to_string_lossy().to_string()),
+                version: self.version,
+                auth_detail: self.auth.detail,
+                install_hint: self.install_hint.to_string(),
+                login_hint: self.login_hint.to_string(),
+                models: self.models,
+                desktop_app: self.desktop_app.as_deref().map(display_path),
+                discovery: self.info,
+                has_api_key: self.has_api_key,
+            },
         }
     }
-    let accts = home.join(".gemini").join("google_accounts.json");
-    if let Ok(raw) = std::fs::read_to_string(&accts) {
-        if raw.contains('@') {
-            return (true, "Google account connected (~/.gemini)".to_string());
-        }
+}
+
+fn not_signed_in(detail: &str) -> AuthReport {
+    AuthReport {
+        state: AuthState::NotAuthenticated,
+        source: AuthSource::None,
+        detail: detail.to_string(),
+        needs_setup: false,
     }
-    (
-        false,
-        "Waiting for Google OAuth sign-in (first `gemini` run)".to_string(),
-    )
 }
 
 /// Probes all 5 official Company SDKs on the host machine in real time without API keys.
@@ -1092,227 +935,140 @@ pub async fn probe_all_providers(
 /// Like [`probe_all_providers`], but model lists come from `discovered` (see
 /// `model_discovery::DiscoveryService`). A provider missing from the map gets its offline
 /// list (CLI cache / aliases / static fallback); Ollama then falls back to a quick local probe.
-/// Authentication status is still read from the CLIs' own files; API keys are only checked for
-/// presence (`has_api_key`).
+/// Sign-in state comes from the CLIs themselves (`claude auth status`, `codex login status`) and
+/// their credential locations; API keys are only checked for presence (`has_api_key`).
 pub async fn probe_all_providers_with_discovery(
     saved_prefs: &std::collections::HashMap<String, bool>,
     discovered: &HashMap<ProviderId, DiscoveryOutcome>,
 ) -> Vec<ProviderProbeReport> {
+    probe_all_providers_detailed(saved_prefs, discovered)
+        .await
+        .into_iter()
+        .map(|d| d.report)
+        .collect()
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+/// Detailed probe (additive): the report plus `auth_state`, `auth_source`, `needs_setup` and
+/// `model_hint`. The providers are checked concurrently.
+pub async fn probe_all_providers_detailed(
+    saved_prefs: &std::collections::HashMap<String, bool>,
+    discovered: &HashMap<ProviderId, DiscoveryOutcome>,
+) -> Vec<ProviderProbeDetail> {
     let home = user_home_dir();
     let creds = credentials_from_env();
-    let mut reports = Vec::with_capacity(5);
 
-    // 1. Antigravity
-    {
-        let (installed, bin, app, authenticated, detail) =
-            check_antigravity_install_and_auth(&home);
-        let default_on = installed && authenticated;
-        let enabled = saved_prefs
-            .get(ProviderId::Antigravity.as_str())
-            .copied()
-            .unwrap_or(default_on);
-        let ready = enabled && installed && authenticated;
-        let (ag_models, ag_info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
-        reports.push(ProviderProbeReport {
-            provider_id: ProviderId::Antigravity,
-            company_name: ProviderId::Antigravity.company_name().to_string(),
-            sdk_label: ProviderId::Antigravity.sdk_label().to_string(),
-            installed,
-            authenticated,
-            enabled,
-            ready,
-            binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: quick_version_async(bin.clone()).await,
-            auth_detail: detail,
-            install_hint: "Install Antigravity Desktop / AGY CLI".to_string(),
-            login_hint: "Open the Antigravity app and sign in with your Google account".to_string(),
-            models: ag_models,
-            desktop_app: app.as_deref().map(display_path),
-            discovery: ag_info,
-            has_api_key: false,
-        });
-    }
-
-    // 2. Claude Code SDK
-    {
-        let mut extra = Vec::new();
-        if let Ok(c) = std::env::var("MIRK_CLAUDE_BIN") {
-            extra.push(PathBuf::from(c));
-        }
-        let bin = locate_sdk_binary(&["claude"], &extra);
+    let claude = async {
+        let bin = provider_cli_binary_async(ProviderId::ClaudeCode).await;
         let mut app_extra = Vec::new();
         if let Some(la) = std::env::var_os("LOCALAPPDATA") {
             app_extra.push(PathBuf::from(la).join("AnthropicClaude").join("claude.exe"));
         }
         let desktop_app = detect_desktop_app(&["Claude"], &app_extra);
         let installed = bin.is_some();
-        let (mut authenticated, mut detail) = if installed {
-            let (home_c, bin_c) = (home.clone(), bin.clone());
-            tokio::task::spawn_blocking(move || check_claude_auth(&home_c, bin_c.as_deref()))
-                .await
-                .unwrap_or_else(|_| (false, "Claude Code probe failed".to_string()))
+        let auth = if installed {
+            let (h, b) = (home.clone(), bin.clone());
+            blocking(move || {
+                auth_detect::detect_claude_auth(&AuthEnv::real(&h), b.as_deref(), false)
+            })
+            .await
+            .unwrap_or_else(|| not_signed_in("Claude Code probe failed"))
         } else if desktop_app.is_some() {
-            (
-                false,
-                "Claude desktop app detected · click 'Install Claude Code' so Mirk can chat with your Claude account (official installer, no Node.js needed)"
-                    .to_string(),
-            )
+            not_signed_in("Claude desktop app detected · click 'Install Claude Code' so Mirk can chat with your Claude account (official installer, no Node.js needed)")
         } else {
-            (
-                false,
-                "Claude Code is not installed yet · click 'Install Claude Code' (official installer, no Node.js needed)"
-                    .to_string(),
-            )
+            not_signed_in("Claude Code is not installed yet · click 'Install Claude Code' (official installer, no Node.js needed)")
         };
-        // Custom override scripts in tests (`MIRK_CLAUDE_BIN`) are immediately executable
-        if std::env::var_os("MIRK_CLAUDE_BIN").is_some() && installed {
-            authenticated = true;
-            detail = "MIRK_CLAUDE_BIN local SDK bridge ready".to_string();
-        }
-        let default_on = installed && authenticated;
-        let enabled = saved_prefs
-            .get(ProviderId::ClaudeCode.as_str())
-            .copied()
-            .unwrap_or(default_on);
-        let ready = enabled && installed && authenticated;
-        let (cl_models, cl_info) = models_for(ProviderId::ClaudeCode, discovered, &creds, &home);
-        reports.push(ProviderProbeReport {
-            provider_id: ProviderId::ClaudeCode,
-            company_name: ProviderId::ClaudeCode.company_name().to_string(),
-            sdk_label: ProviderId::ClaudeCode.sdk_label().to_string(),
+        let (models, info) = models_for(ProviderId::ClaudeCode, discovered, &creds, &home);
+        ProbeParts {
+            provider: ProviderId::ClaudeCode,
             installed,
-            authenticated,
-            enabled,
-            ready,
-            binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
+            auth,
             version: quick_version_async(bin.clone()).await,
-            auth_detail: detail,
-            install_hint: "Official installer: claude.ai/install (no Node.js needed)".to_string(),
-            login_hint: "claude auth login (browser OAuth · no API key needed)".to_string(),
-            models: cl_models,
-            desktop_app: desktop_app.as_deref().map(display_path),
-            discovery: cl_info,
+            bin,
+            desktop_app,
+            install_hint: "Official installer: claude.ai/install (no Node.js needed)",
+            login_hint: "claude auth login (browser OAuth · no API key needed)",
+            models,
+            info,
             has_api_key: creds.has_api_key(ProviderId::ClaudeCode),
-        });
-    }
-
-    // 3. OpenAI Codex SDK
-    {
-        let mut extra = Vec::new();
-        if let Ok(c) = std::env::var("MIRK_CODEX_BIN") {
-            extra.push(PathBuf::from(c));
+            model_hint: None,
         }
-        let bin = locate_sdk_binary(&["codex"], &extra);
+    };
+
+    let codex = async {
+        let bin = provider_cli_binary_async(ProviderId::OpenAiCodex).await;
         let desktop_app = detect_desktop_app(&["Codex", "OpenAI Codex"], &[]);
         let installed = bin.is_some();
-        let (mut authenticated, mut detail) = if installed {
-            check_codex_auth(&home)
+        let auth = if installed {
+            let (h, b) = (home.clone(), bin.clone());
+            blocking(move || auth_detect::detect_codex_auth(&AuthEnv::real(&h), b.as_deref()))
+                .await
+                .unwrap_or_else(|| not_signed_in("Codex probe failed"))
         } else if desktop_app.is_some() {
-            (
-                false,
-                "Codex desktop app detected · Mirk needs the Codex CLI to run it (`npm i -g @openai/codex`)"
-                    .to_string(),
-            )
+            not_signed_in("Codex desktop app detected · Mirk needs the Codex CLI to run it (`npm i -g @openai/codex`)")
         } else {
-            (
-                false,
-                "OpenAI Codex SDK is not installed yet (`npm i -g @openai/codex`)".to_string(),
-            )
+            not_signed_in("OpenAI Codex SDK is not installed yet (`npm i -g @openai/codex`)")
         };
-        if std::env::var_os("MIRK_CODEX_BIN").is_some() && installed {
-            authenticated = true;
-            detail = "MIRK_CODEX_BIN local SDK bridge ready".to_string();
-        }
-        let default_on = installed && authenticated;
-        let enabled = saved_prefs
-            .get(ProviderId::OpenAiCodex.as_str())
-            .copied()
-            .unwrap_or(default_on);
-        let ready = enabled && installed && authenticated;
-        let (cx_models, cx_info) = models_for(ProviderId::OpenAiCodex, discovered, &creds, &home);
-        reports.push(ProviderProbeReport {
-            provider_id: ProviderId::OpenAiCodex,
-            company_name: ProviderId::OpenAiCodex.company_name().to_string(),
-            sdk_label: ProviderId::OpenAiCodex.sdk_label().to_string(),
+        let (models, info) = models_for(ProviderId::OpenAiCodex, discovered, &creds, &home);
+        ProbeParts {
+            provider: ProviderId::OpenAiCodex,
             installed,
-            authenticated,
-            enabled,
-            ready,
-            binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
+            auth,
             version: quick_version_async(bin.clone()).await,
-            auth_detail: detail,
-            install_hint: "npm install -g @openai/codex".to_string(),
-            login_hint: "codex login (ChatGPT account OAuth · no API key needed)".to_string(),
-            models: cx_models,
-            desktop_app: desktop_app.as_deref().map(display_path),
-            discovery: cx_info,
+            bin,
+            desktop_app,
+            install_hint: "npm install -g @openai/codex",
+            login_hint: "codex login (ChatGPT account OAuth · no API key needed)",
+            models,
+            info,
             has_api_key: creds.has_api_key(ProviderId::OpenAiCodex),
-        });
-    }
-
-    // 4. Google Gemini SDK
-    {
-        let mut extra = Vec::new();
-        if let Ok(c) = std::env::var("MIRK_GEMINI_BIN") {
-            extra.push(PathBuf::from(c));
+            model_hint: None,
         }
-        let bin = locate_sdk_binary(&["gemini"], &extra);
+    };
+
+    let gemini = async {
+        let bin = provider_cli_binary_async(ProviderId::GoogleGemini).await;
         let desktop_app = detect_desktop_app(&["Gemini", "Google Gemini"], &[]);
         let installed = bin.is_some();
-        let (mut authenticated, mut detail) = if installed {
-            check_gemini_auth(&home)
+        let auth = if installed {
+            let h = home.clone();
+            blocking(move || auth_detect::detect_gemini_auth(&AuthEnv::real(&h)).report)
+                .await
+                .unwrap_or_else(|| not_signed_in("Gemini probe failed"))
         } else if desktop_app.is_some() {
-            (
-                false,
-                "Gemini Windows app detected · Mirk needs the Gemini CLI to run it (`npm i -g @google/gemini-cli`)"
-                    .to_string(),
-            )
+            not_signed_in("Gemini Windows app detected · Mirk needs the Gemini CLI to run it (`npm i -g @google/gemini-cli`)")
         } else {
-            (
-                false,
-                "Google Gemini CLI is not installed yet (`npm i -g @google/gemini-cli`)"
-                    .to_string(),
-            )
+            not_signed_in("Google Gemini CLI is not installed yet (`npm i -g @google/gemini-cli`)")
         };
-        if std::env::var_os("MIRK_GEMINI_BIN").is_some() && installed {
-            authenticated = true;
-            detail = "MIRK_GEMINI_BIN local SDK bridge ready".to_string();
-        }
-        let default_on = installed && authenticated;
-        let enabled = saved_prefs
-            .get(ProviderId::GoogleGemini.as_str())
-            .copied()
-            .unwrap_or(default_on);
-        let ready = enabled && installed && authenticated;
-        let (gm_models, gm_info) = models_for(ProviderId::GoogleGemini, discovered, &creds, &home);
-        reports.push(ProviderProbeReport {
-            provider_id: ProviderId::GoogleGemini,
-            company_name: ProviderId::GoogleGemini.company_name().to_string(),
-            sdk_label: ProviderId::GoogleGemini.sdk_label().to_string(),
+        let version = quick_version_async(bin.clone()).await;
+        let model_hint = version
+            .as_deref()
+            .and_then(crate::model_discovery::parse_semver)
+            .filter(|v| *v < crate::model_discovery::GEMINI_LIST_MIN_VERSION)
+            .map(|_| "Update Gemini CLI to 0.67 or newer to load your account's model list (showing a built-in list).".to_string());
+        let (models, info) = models_for(ProviderId::GoogleGemini, discovered, &creds, &home);
+        ProbeParts {
+            provider: ProviderId::GoogleGemini,
             installed,
-            authenticated,
-            enabled,
-            ready,
-            binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: quick_version_async(bin.clone()).await,
-            auth_detail: detail,
-            install_hint: "npm install -g @google/gemini-cli".to_string(),
-            login_hint: "Sign in from the browser with Google OAuth".to_string(),
-            models: gm_models,
-            desktop_app: desktop_app.as_deref().map(display_path),
-            discovery: gm_info,
+            auth,
+            version,
+            bin,
+            desktop_app,
+            install_hint: "npm install -g @google/gemini-cli",
+            login_hint: "Sign in from the browser with Google OAuth",
+            models,
+            info,
             has_api_key: creds.has_api_key(ProviderId::GoogleGemini),
-        });
-    }
-
-    // 5. Ollama Local Runtime
-    {
-        let mut extra = Vec::new();
-        if let Ok(c) = std::env::var("MIRK_OLLAMA_BIN") {
-            extra.push(PathBuf::from(c));
+            model_hint,
         }
-        let bin = locate_sdk_binary(&["ollama"], &extra);
-        let (daemon_alive, live_models, ol_info) = match discovered.get(&ProviderId::OllamaLocal) {
+    };
+
+    let ollama = async {
+        let bin = provider_cli_binary_async(ProviderId::OllamaLocal).await;
+        let (daemon_alive, live_models, info) = match discovered.get(&ProviderId::OllamaLocal) {
             Some(o) => {
                 let (m, info) = models_for(ProviderId::OllamaLocal, discovered, &creds, &home);
                 (o.error.is_none(), m, info)
@@ -1323,8 +1079,8 @@ pub async fn probe_all_providers_with_discovery(
             }
         };
         let installed = bin.is_some() || daemon_alive;
-        let authenticated = daemon_alive && !live_models.is_empty();
-        let detail = if authenticated {
+        let signed = daemon_alive && !live_models.is_empty();
+        let detail = if signed {
             format!(
                 "Ollama running · {} local models installed",
                 live_models.len()
@@ -1333,40 +1089,89 @@ pub async fn probe_all_providers_with_discovery(
             "Ollama is running but no models are downloaded yet (`ollama pull qwen2.5-coder:7b`)"
                 .to_string()
         } else if installed {
-            "Ollama is installed but the service is stopped (`ollama serve`)".to_string()
+            "Ollama is installed but not running. Start the Ollama app, then press Verify."
+                .to_string()
         } else {
             "Ollama is not installed (ollama.com)".to_string()
         };
-        let default_on = installed && authenticated;
-        let enabled = saved_prefs
-            .get(ProviderId::OllamaLocal.as_str())
-            .copied()
-            .unwrap_or(default_on);
-        let ready = enabled && installed && authenticated;
-        reports.push(ProviderProbeReport {
-            provider_id: ProviderId::OllamaLocal,
-            company_name: ProviderId::OllamaLocal.company_name().to_string(),
-            sdk_label: ProviderId::OllamaLocal.sdk_label().to_string(),
+        let auth = AuthReport {
+            state: if signed {
+                AuthState::Authenticated
+            } else {
+                AuthState::NotAuthenticated
+            },
+            source: if daemon_alive {
+                AuthSource::Daemon
+            } else {
+                AuthSource::None
+            },
+            detail,
+            needs_setup: false,
+        };
+        ProbeParts {
+            provider: ProviderId::OllamaLocal,
             installed,
-            authenticated,
-            enabled,
-            ready,
-            binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
+            auth,
             version: quick_version_async(bin.clone()).await,
-            auth_detail: detail,
-            install_hint: "winget install Ollama.Ollama".to_string(),
-            login_hint: "ollama pull qwen2.5-coder:7b".to_string(),
-            models: live_models,
+            bin,
             desktop_app: None,
-            discovery: ol_info,
+            install_hint: "winget install Ollama.Ollama",
+            login_hint: "ollama pull qwen2.5-coder:7b",
+            models: live_models,
+            info,
             has_api_key: false,
-        });
-    }
+            model_hint: None,
+        }
+    };
 
-    reports
+    let (claude, codex, gemini, ollama) = tokio::join!(claude, codex, gemini, ollama);
+
+    // Antigravity chats run through the local Gemini / Claude CLI: it is signed in only with an
+    // Antigravity account or one of those CLIs ready.
+    let agy = {
+        let h = home.clone();
+        let (g_auth, c_auth) = (
+            gemini.installed.then(|| gemini.auth.clone()),
+            claude.installed.then(|| claude.auth.clone()),
+        );
+        let (installed, bin, app, signed_in, _detail) =
+            blocking(move || check_antigravity_install_and_auth(&h))
+                .await
+                .unwrap_or((false, None, None, false, String::new()));
+        let auth = if installed {
+            auth_detect::antigravity_auth(
+                signed_in,
+                g_auth.as_ref(),
+                c_auth.as_ref(),
+                app.is_some(),
+            )
+        } else {
+            not_signed_in("Antigravity desktop app or AGY CLI not found")
+        };
+        let (models, info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
+        ProbeParts {
+            provider: ProviderId::Antigravity,
+            installed,
+            auth,
+            version: quick_version_async(bin.clone()).await,
+            bin,
+            desktop_app: app,
+            install_hint: "Install Antigravity Desktop / AGY CLI",
+            login_hint: "Open the Antigravity app and sign in with your Google account",
+            models,
+            info,
+            has_api_key: false,
+            model_hint: None,
+        }
+    };
+
+    [agy, claude, codex, gemini, ollama]
+        .into_iter()
+        .map(|p| p.finish(saved_prefs))
+        .collect()
 }
 
-fn open_system_url(url: &str) {
+pub(crate) fn open_system_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
         let mut cmd = std::process::Command::new("cmd");
@@ -1381,158 +1186,6 @@ fn open_system_url(url: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-}
-
-/// Installs the official SDK / CLI for a provider (using `npm` or `winget` / official download).
-pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutcome> {
-    match provider {
-        ProviderId::ClaudeCode | ProviderId::OpenAiCodex | ProviderId::GoogleGemini => {
-            if provider == ProviderId::ClaudeCode {
-                let native = install_claude_code_native().await;
-                // Fall back to npm only when the native installer failed and Node.js exists
-                if native.ok || locate_sdk_binary(&["npm"], &[]).is_none() {
-                    return Ok(native);
-                }
-            }
-            let pkg = match provider {
-                ProviderId::ClaudeCode => "@anthropic-ai/claude-code",
-                ProviderId::OpenAiCodex => "@openai/codex",
-                ProviderId::GoogleGemini => "@google/gemini-cli",
-                _ => unreachable!(),
-            };
-
-            let Some(npm_bin) = locate_sdk_binary(&["npm"], &[]) else {
-                open_system_url("https://nodejs.org/en/download");
-                return Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "install".to_string(),
-                    ok: false,
-                    message: format!(
-                        "Installing `{pkg}` requires Node.js/npm. The official Node.js download page was opened; press 'Install SDK' again after installing it."
-                    ),
-                });
-            };
-
-            let mut cmd = Command::new(&npm_bin);
-            cmd.args(["install", "-g", pkg])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            apply_no_window_tokio(&mut cmd);
-
-            cmd.kill_on_drop(true);
-            let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
-                .await
-                .map_err(|_| anyhow::anyhow!("npm install -g {pkg} timed out after 600s"))?
-                .with_context(|| format!("Failed running npm install -g {pkg}"))?;
-            if out.status.success() {
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "install".to_string(),
-                    ok: true,
-                    message: format!("`{pkg}` installed successfully. Now connect your account with 'Sign in with SDK'."),
-                })
-            } else {
-                let err = String::from_utf8_lossy(&out.stderr);
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "install".to_string(),
-                    ok: false,
-                    message: format!(
-                        "Install error: {}",
-                        err.lines().take(3).collect::<Vec<_>>().join(" ")
-                    ),
-                })
-            }
-        }
-        ProviderId::Antigravity => {
-            open_system_url("https://antigravity.google/download");
-            Ok(SdkActionOutcome {
-                provider_id: provider,
-                action: "install".to_string(),
-                ok: true,
-                message: "The official Antigravity download page was opened in your browser. Click 'Verify' after installing.".to_string(),
-            })
-        }
-        ProviderId::OllamaLocal => {
-            open_system_url("https://ollama.com/download");
-            Ok(SdkActionOutcome {
-                provider_id: provider,
-                action: "install".to_string(),
-                ok: true,
-                message: "The official Ollama download page was opened in your browser. Click 'Verify' after installing.".to_string(),
-            })
-        }
-    }
-}
-
-/// Runs Anthropic's official native Claude Code installer (`claude.ai/install`), which
-/// does not need Node.js. Installs to `~/.local/bin/claude(.exe)`.
-async fn install_claude_code_native() -> SdkActionOutcome {
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("powershell.exe");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex",
-        ]);
-        c
-    };
-    #[cfg(not(target_os = "windows"))]
-    let mut cmd = {
-        let mut c = Command::new("bash");
-        c.args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"]);
-        c
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_no_window_tokio(&mut cmd);
-
-    let result = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await;
-    let outcome = |ok: bool, message: String| SdkActionOutcome {
-        provider_id: ProviderId::ClaudeCode,
-        action: "install".to_string(),
-        ok,
-        message,
-    };
-    if let Some(bin) = locate_sdk_binary(&["claude"], &[]) {
-        return outcome(
-            true,
-            format!(
-                "Claude Code installed ({}). Now click 'Sign in with SDK' and approve your Claude account in the browser.",
-                display_path(&bin)
-            ),
-        );
-    }
-    match result {
-        Ok(Ok(out)) => {
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            );
-            let tail: Vec<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
-            let tail = tail[tail.len().saturating_sub(3)..].join(" ");
-            outcome(
-                false,
-                format!("The Claude Code installer did not finish: {}", tail.chars().take(300).collect::<String>()),
-            )
-        }
-        Ok(Err(e)) => outcome(false, format!("Could not start the Claude Code installer: {e}")),
-        Err(_) => outcome(
-            false,
-            "The Claude Code installer timed out (10 min). Check your internet connection and try again.".to_string(),
-        ),
     }
 }
 
@@ -1560,9 +1213,10 @@ pub async fn open_claude_session_in_desktop(
         .unwrap_or_else(user_home_dir);
 
     if let Some(bin) = locate_sdk_binary(&["claude"], &[]) {
-        let mut cmd = Command::new(&bin);
-        cmd.args(["--desktop", "--resume", session_id])
-            .current_dir(&dir)
+        let Ok(mut cmd) = cli_command(&bin, &["--desktop", "--resume", session_id]) else {
+            return outcome(false, "Could not start the Claude CLI.".to_string());
+        };
+        cmd.current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1678,11 +1332,11 @@ async fn run_claude_print(
     resume_id: Option<&str>,
 ) -> Result<(String, Option<String>, bool, String)> {
     ensure_safe_model_id(model_id)?;
-    let mut cmd = Command::new(bin);
-    cmd.args(["-p", "--model", model_id, "--output-format", "json"]);
+    let mut args: Vec<&str> = vec!["-p", "--model", model_id, "--output-format", "json"];
     if let Some(id) = resume_id.filter(|id| is_safe_session_id(id)) {
-        cmd.args(["--resume", id]);
+        args.extend(["--resume", id]);
     }
+    let mut cmd = cli_command(bin, &args)?;
     cmd.current_dir(dir);
     let out =
         run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Claude Code SDK").await?;
@@ -1691,6 +1345,32 @@ async fn run_claude_print(
     let session_id = claude_session_id_from_output(&stdout);
     let parsed = parse_claude_cli_output(&stdout);
     Ok((parsed, session_id, out.status.success(), stderr))
+}
+
+/// One non-interactive Gemini CLI turn. The prompt goes through **stdin** (never argv): a
+/// multi-line prompt cannot be passed to a Windows `.cmd` launcher at all, and long histories
+/// would hit command-line limits. `--prompt= ` (one space) only switches the CLI to headless
+/// mode; the CLI places the stdin text in front of it. Verified with gemini-cli 0.72.0.
+/// `GEMINI_CLI_TRUST_WORKSPACE=true` stops headless runs in a project folder from failing with
+/// exit 55 ("not a trusted directory"); the folder was chosen by the user in Mirk.
+async fn run_gemini_print(bin: &Path, dir: &Path, model_id: &str, prompt: &str) -> Result<String> {
+    ensure_safe_model_id(model_id)?;
+    let mut cmd = cli_command(bin, &["--prompt= ", "-m", model_id])?;
+    cmd.current_dir(dir)
+        .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+    let out = run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() && stdout.is_empty() {
+        if out.status.code() == Some(41) {
+            anyhow::bail!("Gemini rejected the sign-in. Press Reconnect to sign in again.");
+        }
+        anyhow::bail!(
+            "Gemini SDK error: {}",
+            stderr.chars().take(400).collect::<String>()
+        );
+    }
+    Ok(stdout)
 }
 
 fn claude_session_id_from_output(stdout: &str) -> Option<String> {
@@ -1709,154 +1389,6 @@ fn claude_session_id_from_output(stdout: &str) -> Option<String> {
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find_map(|v| from_val(&v))
-}
-
-/// Launches the official interactive OAuth / SDK login flow for a provider (zero API keys!).
-pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkActionOutcome> {
-    match provider {
-        ProviderId::ClaudeCode => {
-            let Some(bin) = locate_sdk_binary(&["claude"], &[]) else {
-                return Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: false,
-                    message: "Install Claude Code first with 'Install Claude Code'.".to_string(),
-                });
-            };
-            spawn_interactive_login_terminal(&bin, &["auth", "login"], "Claude Code sign-in");
-            Ok(SdkActionOutcome {
-                provider_id: provider,
-                action: "login".to_string(),
-                ok: true,
-                message: "Claude Code OAuth sign-in started. Approve your account in the window / browser that opened, then click 'Verify'.".to_string(),
-            })
-        }
-        ProviderId::OpenAiCodex => {
-            let Some(bin) = locate_sdk_binary(&["codex"], &[]) else {
-                return Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: false,
-                    message: "Install the OpenAI Codex SDK first with 'Install SDK'.".to_string(),
-                });
-            };
-            spawn_interactive_login_terminal(&bin, &["login"], "OpenAI Codex sign-in");
-            Ok(SdkActionOutcome {
-                provider_id: provider,
-                action: "login".to_string(),
-                ok: true,
-                message:
-                    "ChatGPT OAuth sign-in started. Sign in in the browser, then click 'Verify'."
-                        .to_string(),
-            })
-        }
-        ProviderId::GoogleGemini => {
-            let Some(bin) = locate_sdk_binary(&["gemini"], &[]) else {
-                return Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: false,
-                    message: "Install the Gemini CLI first with 'Install SDK'.".to_string(),
-                });
-            };
-            spawn_interactive_login_terminal(&bin, &[], "Google Gemini sign-in");
-            Ok(SdkActionOutcome {
-                provider_id: provider,
-                action: "login".to_string(),
-                ok: true,
-                message: "The Gemini CLI Google OAuth window opened. Sign in with your Google account, then click 'Verify'.".to_string(),
-            })
-        }
-        ProviderId::Antigravity => {
-            let (_, bin, app, authenticated, detail) =
-                check_antigravity_install_and_auth(&user_home_dir());
-            let launched_from = match (app.as_deref(), bin.as_deref()) {
-                (Some(a), _) if launch_desktop_path(a) => Some(a.to_path_buf()),
-                (_, Some(b)) if launch_desktop_path(b) => Some(b.to_path_buf()),
-                _ => None,
-            };
-            if launched_from.is_some() {
-                let status = if authenticated {
-                    format!("Connection refreshed · {detail}.")
-                } else {
-                    "Sign in with your Google account in the app, then press 'Verify'.".to_string()
-                };
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: true,
-                    message: format!(
-                        "Antigravity app opened (brought to front if already running). {status}"
-                    ),
-                })
-            } else if authenticated {
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: true,
-                    message: format!(
-                        "Could not launch the Antigravity app, but the local session is valid · {detail}. Connection and chat history refreshed."
-                    ),
-                })
-            } else {
-                open_system_url("https://antigravity.google/download");
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: false,
-                    message: "Antigravity app not found; the official download page was opened."
-                        .to_string(),
-                })
-            }
-        }
-        ProviderId::OllamaLocal => {
-            if let Some(bin) = locate_sdk_binary(&["ollama"], &[]) {
-                spawn_interactive_login_terminal(
-                    &bin,
-                    &["pull", "qwen2.5-coder:7b"],
-                    "Ollama Model Indir",
-                );
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: true,
-                    message: "`ollama pull qwen2.5-coder:7b` started. Click 'Verify' when the download finishes.".to_string(),
-                })
-            } else {
-                open_system_url("https://ollama.com/download");
-                Ok(SdkActionOutcome {
-                    provider_id: provider,
-                    action: "login".to_string(),
-                    ok: false,
-                    message: "Install Ollama first.".to_string(),
-                })
-            }
-        }
-    }
-}
-
-fn spawn_interactive_login_terminal(bin: &Path, args: &[&str], title: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        // Opens a dedicated interactive console ONLY when the user explicitly clicks "Sign in with SDK"
-        let bin_str = bin.to_string_lossy().to_string();
-        let mut cmd_args = vec!["/C", "start", title, &bin_str];
-        cmd_args.extend_from_slice(args);
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(&cmd_args);
-        apply_no_window_std(&mut cmd);
-        let _ = cmd.spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = title;
-        let _ = std::process::Command::new(bin).args(args).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = title;
-        let _ = std::process::Command::new(bin).args(args).spawn();
-    }
 }
 
 /// Compiles multi-turn thread history so multiple connected company SDKs can work together seamlessly
@@ -2136,17 +1668,19 @@ pub async fn execute_provider_chat_turn(
                 .context("OpenAI Codex SDK binary not found")?;
 
             ensure_safe_model_id(&model.api_model_id)?;
-            let mut cmd = Command::new(&bin);
             // `-` makes `codex exec` read the prompt from stdin: it stays out of the process
             // list and can never be parsed as a flag.
-            cmd.args([
-                "exec",
-                "--skip-git-repo-check",
-                "-m",
-                &model.api_model_id,
-                "-",
-            ])
-            .current_dir(&safe_dir);
+            let mut cmd = cli_command(
+                &bin,
+                &[
+                    "exec",
+                    "--skip-git-repo-check",
+                    "-m",
+                    &model.api_model_id,
+                    "-",
+                ],
+            )?;
+            cmd.current_dir(&safe_dir);
             let _ = effort;
 
             let out = run_cli_with_timeout(
@@ -2178,27 +1712,7 @@ pub async fn execute_provider_chat_turn(
                 .or_else(|| locate_sdk_binary(&["gemini"], &extra))
                 .context("Google Gemini CLI not found")?;
 
-            ensure_safe_model_id(&model.api_model_id)?;
-            let mut cmd = Command::new(&bin);
-            // `--prompt=<text>` keeps the text bound to the flag, so a prompt starting with `-`
-            // can't inject other options.
-            cmd.args([
-                format!("--prompt={contextual_prompt}"),
-                "-m".to_string(),
-                model.api_model_id.clone(),
-            ])
-            .current_dir(&safe_dir);
-
-            let out = run_cli_with_timeout(cmd, None, CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if !out.status.success() && stdout.is_empty() {
-                anyhow::bail!(
-                    "Gemini SDK error: {}",
-                    stderr.chars().take(400).collect::<String>()
-                );
-            }
-            stdout
+            run_gemini_print(&bin, &safe_dir, &model.api_model_id, &contextual_prompt).await?
         }
         ProviderId::Antigravity => {
             // Route Antigravity models through the locally authenticated Claude or Gemini SDK runtime on the host
@@ -2227,17 +1741,14 @@ pub async fn execute_provider_chat_turn(
                 }
             }
             if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
-                ensure_safe_model_id(&model.api_model_id)?;
-                let mut cmd = Command::new(&gemini_bin);
-                cmd.args([
-                    format!("--prompt={contextual_prompt}"),
-                    "-m".to_string(),
-                    model.api_model_id.clone(),
-                ])
-                .current_dir(&safe_dir);
-                let out =
-                    run_cli_with_timeout(cmd, None, CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stdout = run_gemini_print(
+                    &gemini_bin,
+                    &safe_dir,
+                    &model.api_model_id,
+                    &contextual_prompt,
+                )
+                .await
+                .unwrap_or_default();
                 if !stdout.is_empty() {
                     let git_diff = extract_real_git_diff(&safe_dir).await;
                     return Ok(ProviderTurnOutput {
@@ -2496,6 +2007,89 @@ model = "gpt-mini"
         assert!(ensure_safe_model_id("--dangerously-bypass-approvals-and-sandbox").is_err());
         assert!(ensure_safe_model_id("a b").is_err());
         assert!(ensure_safe_model_id("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gemini_prompt_goes_through_stdin_in_one_piece() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mirk-gem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("gemini");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nin=$(cat)\necho \"args=$*\"\necho \"stdin_lines=$(printf '%s\\n' \"$in\" | wc -l)\"\necho \"trust=$GEMINI_CLI_TRUST_WORKSPACE\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let model = ProviderModelSpec {
+            slug: "g".into(),
+            api_model_id: "gemini-2.5-pro".into(),
+            name: "G".into(),
+            provider_id: ProviderId::GoogleGemini,
+            company: "Google".into(),
+            overall_score: None,
+            coding_score: None,
+            reasoning_score: None,
+            context_window_tokens: 1,
+            supports_effort: false,
+            source: ModelSource::Fallback,
+            runnable_via: RunnableVia::Cli,
+            benchlm_match: None,
+            deprecated: false,
+            snapshot: false,
+            stale: false,
+        };
+        let rep = ProviderProbeReport {
+            provider_id: ProviderId::GoogleGemini,
+            company_name: "Google".into(),
+            sdk_label: "Gemini".into(),
+            installed: true,
+            authenticated: true,
+            enabled: true,
+            ready: true,
+            binary_path: Some(bin.to_string_lossy().to_string()),
+            version: None,
+            auth_detail: String::new(),
+            install_hint: String::new(),
+            login_hint: String::new(),
+            models: vec![],
+            desktop_app: None,
+            discovery: None,
+            has_api_key: false,
+        };
+        let history = vec![
+            ("user".to_string(), "first\nsecond".to_string()),
+            ("assistant".to_string(), "answer".to_string()),
+        ];
+        let out = execute_provider_chat_turn(
+            &rep,
+            &model,
+            "medium",
+            &dir,
+            &history,
+            "new\nquestion",
+            None,
+        )
+        .await
+        .unwrap();
+        // No line break ever reaches argv (a Windows .cmd launcher would refuse it) ...
+        assert!(
+            out.content.contains("args=--prompt=  -m gemini-2.5-pro"),
+            "{}",
+            out.content
+        );
+        // ... the multi-line prompt arrives whole on stdin ...
+        let lines: usize = out
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("stdin_lines="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(lines >= 6, "{}", out.content);
+        // ... and the headless run is not blocked by the folder-trust gate.
+        assert!(out.content.contains("trust=true"));
     }
 
     #[cfg(unix)]

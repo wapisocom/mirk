@@ -1,12 +1,16 @@
+pub mod auth_detect;
 pub mod claude_export;
 pub mod executor;
 pub mod model_discovery;
 pub mod path_norm;
+pub mod provider_setup;
 pub mod providers;
+pub mod sdk_bin;
 pub mod session_importer;
 pub mod tunnel;
 pub mod usage;
 
+pub use auth_detect::{AuthReport, AuthSource, AuthState, GeminiAuthKind};
 pub use claude_export::{parse_claude_export_bytes, parse_claude_export_json, CLAUDE_APP_FOLDER};
 pub use executor::{
     discover_installed_clis, execute_bridge_job, execute_bridge_job_with_policy,
@@ -24,12 +28,19 @@ pub use path_norm::{
     is_path_hygienic, normalize_path_between_dialects, normalize_path_for_dialect, quote_shell_arg,
     try_quote_shell_arg, PathNormError, ShellDialect,
 };
+pub use provider_setup::{
+    cancel_provider_login, install_provider_sdk_detailed, install_provider_sdk_with,
+    launch_provider_sdk_login_detailed, login_status_poll, plan_terminal_launch,
+    provider_auth_status, summarize_npm_failure, CancelHandle, InstallOptions, LoginPollOptions,
+    LoginPollOutcome, NextStep, ProviderAuthStatus, SdkActionDetail,
+};
 pub use providers::{
     apply_benchlm_scores, build_provider_routing_profiles, execute_provider_chat_turn,
     extract_real_git_diff, install_provider_sdk, launch_provider_sdk_login, locate_sdk_binary,
-    open_claude_session_in_desktop, probe_all_providers, probe_all_providers_with_discovery,
-    specs_from_discovered, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec,
-    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
+    open_claude_session_in_desktop, probe_all_providers, probe_all_providers_detailed,
+    probe_all_providers_with_discovery, specs_from_discovered, ProviderDiscoveryInfo, ProviderId,
+    ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport, ProviderTurnOutput, RealGitDiff,
+    SdkActionOutcome,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_default_local_agent_sessions,
