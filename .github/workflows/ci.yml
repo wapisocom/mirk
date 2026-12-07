@@ -86,6 +86,55 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  windows-smoke:
+    name: Windows smoke (real binaries)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked -p mirk-server -p mirk-cli
+      - name: Start mirkd and probe it
+        shell: bash
+        run: |
+          export MIRK_DB_PATH="$RUNNER_TEMP/mirk-smoke.db"
+          target/release/mirkd.exe > "$RUNNER_TEMP/mirkd.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:7420/health > "$RUNNER_TEMP/health.json" 2>/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != 1 ]; then echo "mirkd did not become healthy"; cat "$RUNNER_TEMP/mirkd.log"; exit 1; fi
+          cat "$RUNNER_TEMP/health.json"; echo
+          curl -fsS http://127.0.0.1:7420/ | grep -qi "<html" || { echo "Studio index missing"; exit 1; }
+          curl -fsS http://127.0.0.1:7420/app.js | grep -q "export\|import" || { echo "app.js missing"; exit 1; }
+          kill "$pid" || true
+      - name: Studio window starts (informational)
+        continue-on-error: true
+        shell: bash
+        run: |
+          export MIRK_DB_PATH="$RUNNER_TEMP/mirk-studio.db"
+          target/release/Mirk-Studio.exe > "$RUNNER_TEMP/studio.log" 2>&1 &
+          pid=$!
+          sleep 20
+          kill -0 "$pid" && echo "Mirk-Studio.exe is running" || { echo "Mirk-Studio.exe exited early"; cat "$RUNNER_TEMP/studio.log"; exit 1; }
+          kill "$pid" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-binaries
+          path: |
+            target/release/Mirk-Studio.exe
+            target/release/mirkd.exe
+            target/release/mirk.exe
+          if-no-files-found: error
+
   ui-syntax:
     name: UI syntax check
     runs-on: ubuntu-latest
