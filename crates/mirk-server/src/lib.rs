@@ -40,11 +40,13 @@ use mirk_core::{
     BenchLmModelProfile, ClientOrigin, ContextFileInput, DispatchOutcome, EffortLevel, EngineId,
     RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter, WorkflowBlueprint,
 };
+use mirk_core::state_machine::{ChatTurn, ExecutionApproval};
 use mirk_store::{
     ChatMessageRecord, CodeDiffSnippet, HandoffCardData, ImportOutcome, ImportedMessageInput,
     ImportedThreadInput, MirkStore, ThreadCursor, ThreadTaskItem,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -175,6 +177,7 @@ pub struct AppState {
     agents: Arc<Mutex<HashMap<String, RegisteredAgentHandle>>>,
     jobs: Arc<Mutex<HashMap<String, PendingJob>>>,
     approval_nonces: Arc<Mutex<HashMap<String, ApprovalNonce>>>,
+    chat_workers: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     /// Bearer token every `/api` and `/ws` request must present.
     auth_token: Arc<str>,
     limiter: Arc<auth::RateLimiter>,
@@ -224,6 +227,7 @@ impl AppState {
             agents: Arc::new(Mutex::new(HashMap::new())),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             approval_nonces: Arc::new(Mutex::new(HashMap::new())),
+            chat_workers: Arc::new(Mutex::new(HashMap::new())),
             auth_token: Arc::from(token),
             limiter: Arc::new(auth::RateLimiter::new(600, Duration::from_secs(10))),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
@@ -240,6 +244,20 @@ impl AppState {
     /// The bearer token clients must present. Treat it like a password.
     pub fn auth_token(&self) -> &str {
         &self.auth_token
+    }
+
+    fn thread_working_dir(&self, thread: &mirk_store::ChatThreadSummary) -> Result<PathBuf> {
+        let dir = match &thread.working_dir {
+            Some(dir) => dir.clone(),
+            None => self
+                .store
+                .get_folder_working_dir(&thread.folder)?
+                .ok_or_else(|| anyhow::anyhow!("Choose a directory for project '{}'.", thread.folder))?,
+        };
+        let input = paths::stored_dir_input(&dir);
+        paths::validate_user_dir(&input, &self.allowed_roots).map_err(|why| {
+            anyhow::anyhow!("Cannot use the project directory '{dir}': {why}. Choose its current location.")
+        })
     }
 
     /// Adds a directory (e.g. a temp project dir) to the roots `working_dir` / scan paths
@@ -406,6 +424,28 @@ impl AppState {
         mode: RoutingMode,
         requires_approval_on_commit: bool,
     ) -> Result<ServerWsEvent> {
+        self.submit_task(
+            session_id,
+            task_id,
+            prompt,
+            origin,
+            mode,
+            requires_approval_on_commit,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_task(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        prompt: &str,
+        origin: ClientOrigin,
+        mode: RoutingMode,
+        requires_approval_on_commit: bool,
+        chat: Option<ChatTurn>,
+    ) -> Result<ServerWsEvent> {
         if !valid_ident(session_id) || !valid_ident(task_id) {
             anyhow::bail!("session_id and task_id must be 1-128 characters of [A-Za-z0-9._:-]");
         }
@@ -420,7 +460,7 @@ impl AppState {
 
         let (machine, outcome) =
             self.store
-                .submit_command(session_id, task_id, prompt, origin, need_commit_gate)?;
+                .submit_with_chat(session_id, task_id, prompt, origin, need_commit_gate, chat)?;
 
         let routing = self.router.lock().ok().and_then(|r| {
             r.route_with_connections(
@@ -467,7 +507,25 @@ impl AppState {
         session_id: &str,
         event: SessionEvent,
     ) -> Result<ServerWsEvent> {
-        let (machine, record) = self.store.apply_event(session_id, event)?;
+        self.apply_event_at(session_id, event, None)
+    }
+
+    fn apply_event_at(&self, session_id: &str, event: SessionEvent, expected_seq: Option<u64>) -> Result<ServerWsEvent> {
+        let transition = self.store.apply_event_and_settle(session_id, event, expected_seq)?;
+        Ok(self.publish_transition(session_id, transition))
+    }
+
+    fn publish_transition(
+        &self,
+        session_id: &str,
+        transition: mirk_store::SettledTransition,
+    ) -> ServerWsEvent {
+        let mirk_store::SettledTransition {
+            session: machine,
+            record,
+            next,
+        } = transition;
+        let resume = record.event_name == "ApproveExecution";
         let evt = ServerWsEvent::StateTransitioned {
             session_id: session_id.to_string(),
             record,
@@ -475,25 +533,50 @@ impl AppState {
             pending_count: machine.pending_queue.len(),
         };
         let _ = self.events_tx.send(evt.clone());
-
-        if matches!(
-            machine.state,
-            SessionState::Completed | SessionState::RolledBack | SessionState::Failed
-        ) && !machine.pending_queue.is_empty()
-        {
-            if let Ok((updated, Some((_popped_cmd, next_rec)))) =
-                self.store.drain_next_queued_if_ready(session_id)
-            {
-                let _ = self.events_tx.send(ServerWsEvent::StateTransitioned {
-                    session_id: session_id.to_string(),
-                    record: next_rec,
-                    state: updated.state,
-                    pending_count: updated.pending_queue.len(),
-                });
+        if resume {
+            if let Some(task) = &machine.active_task {
+                drop(self.spawn_chat_turn(session_id.to_owned(), task.task_id.clone()));
             }
         }
 
-        Ok(evt)
+        if let Some((updated, next_rec)) = next {
+            let _ = self.events_tx.send(ServerWsEvent::StateTransitioned {
+                session_id: session_id.to_string(),
+                record: next_rec,
+                state: updated.state,
+                pending_count: updated.pending_queue.len(),
+            });
+            if let Some(task) = updated.active_task.filter(|t| t.chat.is_some()) {
+                drop(self.spawn_chat_turn(session_id.to_owned(), task.task_id));
+            }
+        }
+
+        evt
+    }
+
+    fn record_chat_step(
+        &self,
+        session_id: &str,
+        task: &ThreadTaskItem,
+        msg: &ChatMessageRecord,
+        event: SessionEvent,
+    ) -> Result<()> {
+        let committed = self.store.commit_chat_step(session_id, task, msg, event, |machine| {
+            evaluate_measured(&MeasuredInputs {
+                state_invariants_intact: Some(machine.state == SessionState::Verifying),
+                ..Default::default()
+            })
+            .report
+        })?;
+        self.publish_transition(session_id, committed.transition);
+        if let Some((report, verified)) = committed.verification {
+            let _ = self.events_tx.send(ServerWsEvent::ArbiterEvaluated {
+                session_id: session_id.into(),
+                report,
+            });
+            self.publish_transition(session_id, verified);
+        }
+        Ok(())
     }
 
     /// Single-use nonce a client must echo to approve the current `WAITING_APPROVAL` episode.
@@ -527,7 +610,7 @@ impl AppState {
         &self,
         session_id: &str,
         presented: Option<&str>,
-    ) -> Result<(), ExternalEventError> {
+    ) -> Result<u64, ExternalEventError> {
         let fail = |m: &str| Err(ExternalEventError::ApprovalNonce(m.to_string()));
         let Some(presented) = presented else {
             return fail(
@@ -550,7 +633,7 @@ impl AppState {
         if !auth::constant_time_eq(presented.as_bytes(), n.nonce.as_bytes()) {
             return fail("Invalid approval nonce");
         }
-        Ok(())
+        Ok(n.transition_seq)
     }
 
     /// The only way clients (REST `/events`, WS `apply_event`) may move a session.
@@ -571,9 +654,10 @@ impl AppState {
                 "Invalid session id".to_string(),
             ));
         }
+        let mut expected_seq = None;
         let event = match event {
             SessionEvent::ApproveAction { approver, .. } => {
-                self.verify_approval_nonce(session_id, nonce)?;
+                expected_seq = Some(self.verify_approval_nonce(session_id, nonce)?);
                 let approver = sanitize_label(&approver, 64);
                 SessionEvent::ApproveAction {
                     approver: if approver.is_empty() {
@@ -588,9 +672,28 @@ impl AppState {
                 reason: sanitize_label(&reason, 500),
                 origin,
             },
+            e @ SessionEvent::TriggerRollback { .. } => {
+                let machine = self.store.get_or_create_session(session_id)
+                    .map_err(ExternalEventError::State)?;
+                let running = self.chat_workers.lock().unwrap_or_else(|e| e.into_inner())
+                    .get(session_id)
+                    .is_some_and(|worker| worker.strong_count() > 0);
+                if running
+                    && matches!(
+                        machine.state,
+                        SessionState::Planning | SessionState::Executing | SessionState::Verifying
+                    )
+                    && machine.active_task.as_ref().is_some_and(|task| task.chat.is_some())
+                {
+                    return Err(ExternalEventError::State(anyhow::anyhow!(
+                        "The provider is executing this chat turn"
+                    )));
+                }
+                expected_seq = Some(machine.transition_seq);
+                e
+            }
             e @ (SessionEvent::ConfirmSkills { .. }
             | SessionEvent::RejectSkills
-            | SessionEvent::TriggerRollback { .. }
             | SessionEvent::ResetToIdle
             | SessionEvent::AttemptDirectComplete) => e,
             SessionEvent::SubmitTask { .. } => {
@@ -598,7 +701,9 @@ impl AppState {
                     "Submit tasks through the commands endpoint / submit_task".to_string(),
                 ))
             }
-            SessionEvent::PlanReady { .. }
+            SessionEvent::RequestExecutionApproval
+            | SessionEvent::PlanReady { .. }
+            | SessionEvent::TaskFailed { .. }
             | SessionEvent::ExecutionFinished { .. }
             | SessionEvent::VerificationPassed { .. }
             | SessionEvent::VerificationFailed { .. } => {
@@ -610,7 +715,7 @@ impl AppState {
         };
         let is_approve = matches!(event, SessionEvent::ApproveAction { .. });
         let resp = self
-            .handle_apply_event(session_id, event)
+            .apply_event_at(session_id, event, expected_seq)
             .map_err(ExternalEventError::State)?;
         if is_approve {
             // single use: the nonce dies with the approval it authorised
@@ -732,6 +837,9 @@ impl AppState {
         let (conn_id, target_agent, tx) = self.select_agent(engine, agent_id)?;
 
         let current = self.store.get_or_create_session(session_id)?;
+        if current.active_task.as_ref().is_some_and(|task| task.chat.is_some()) {
+            anyhow::bail!("This chat turn is already assigned to the local provider worker");
+        }
         if current.state == SessionState::Planning {
             let _ = self.handle_apply_event(
                 session_id,
@@ -1037,7 +1145,9 @@ fn import_real_local_sessions_on_boot(store: &MirkStore) -> Result<()> {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join(".git").exists() {
             if let Some(name) = cwd.file_name().and_then(|s| s.to_str()) {
-                let _ = store.upsert_project_folder(name, cwd.to_str());
+                if store.get_folder_working_dir(name)?.is_none() {
+                    let _ = store.upsert_project_folder(name, cwd.to_str());
+                }
             }
         }
     }
@@ -1128,7 +1238,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/threads/:thread_id",
-            get(get_thread_detail_handler).delete(delete_thread_handler),
+            get(get_thread_detail_handler)
+                .patch(set_thread_directory_handler)
+                .delete(delete_thread_handler),
         )
         .route(
             "/api/v1/threads/:thread_id/messages",
@@ -1444,6 +1556,9 @@ where
     let app = build_router(state.clone());
     // Startup model discovery (background) + daily prune of long-unseen models.
     state.spawn_discovery_maintenance();
+    for (session_id, task_id) in state.store.unclaimed_chat_turns()? {
+        drop(state.spawn_chat_turn(session_id, task_id));
+    }
     let mut watcher = state.shutdown_tx.subscribe();
     let mut watcher_graceful = state.shutdown_tx.subscribe();
     let trigger = state.clone();
@@ -1936,7 +2051,7 @@ async fn create_folder_handler(
 
     let resolved_dir = match working_dir {
         Some(ref wd) => match paths::validate_user_dir(wd, &state.allowed_roots) {
-            Ok(canon) => Some(canon.to_string_lossy().to_string()),
+            Ok(canon) => canon,
             Err(why) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -1957,15 +2072,15 @@ async fn create_folder_handler(
                 );
             }
             let ws_dir = home.join(".mirk").join("workspaces").join(&clean_name);
-            let _ = std::fs::create_dir_all(&ws_dir);
-            Some(ws_dir.to_string_lossy().to_string())
+            if let Err(err) = std::fs::create_dir_all(&ws_dir) {
+                return internal_error("Creating the project directory", &err);
+            }
+            ws_dir
         }
     };
 
-    match state
-        .store
-        .upsert_project_folder(&clean_name, resolved_dir.as_deref())
-    {
+    let dir = resolved_dir.to_string_lossy();
+    match state.store.attach_project_folder(&clean_name, &paths::stored_dir_input(&dir)) {
         Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
         Err(err) => internal_error("Creating the folder", &err),
     }
@@ -2125,6 +2240,7 @@ async fn route_preview_handler(
                 allowed_slugs = single;
             }
         }
+        prefer_requested_effort(&active_models, &mut allowed_slugs, body.effort_override);
         state.router.lock().ok().and_then(|r| {
             r.route_with_connections(
                 "preview",
@@ -2223,7 +2339,7 @@ async fn create_thread_handler(
         // imported transcript and not exist on this machine): accept that after a lexical
         // check. Any other directory must pass the full validation.
         Some(wd) if folder_dir.as_deref() == Some(wd.trim()) => {
-            match paths::check_path_lexically(&wd) {
+            match paths::check_path_lexically(&paths::stored_dir_input(&wd)) {
                 Ok(()) => Some(wd.trim().to_string()),
                 Err(why) => {
                     return json_error(
@@ -2234,7 +2350,7 @@ async fn create_thread_handler(
             }
         }
         Some(wd) => match paths::validate_user_dir(&wd, &state.allowed_roots) {
-            Ok(canon) => Some(canon.to_string_lossy().to_string()),
+            Ok(canon) => Some(paths::stored_dir_input(&canon.to_string_lossy()).into_owned()),
             Err(why) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -2242,7 +2358,13 @@ async fn create_thread_handler(
                 );
             }
         },
-        None => folder_dir,
+        None => match folder_dir {
+            Some(dir) => Some(dir),
+            None => match std::env::current_dir() {
+                Ok(dir) => Some(dir.to_string_lossy().into_owned()),
+                Err(err) => return internal_error("Choosing the directory for a new chat", &err),
+            },
+        },
     };
 
     match state.store.create_thread_full(
@@ -2257,6 +2379,29 @@ async fn create_thread_handler(
     ) {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
         Err(err) => internal_error("Creating the thread", &err),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetThreadDirectory {
+    working_dir: String,
+}
+
+async fn set_thread_directory_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(body): Json<SetThreadDirectory>,
+) -> axum::response::Response {
+    let dir = match paths::validate_user_dir(&body.working_dir, &state.allowed_roots) {
+        Ok(dir) => dir,
+        Err(why) => return json_error(StatusCode::BAD_REQUEST, &why),
+    };
+    let stored = dir.to_string_lossy();
+    let dir = paths::stored_dir_input(&stored);
+    match state.store.set_thread_working_dir(&thread_id, &dir) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "Thread not found"),
+        Err(err) => internal_error("Reconnecting the chat directory", &err),
     }
 }
 
@@ -2304,20 +2449,31 @@ async fn delete_thread_handler(
         .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PostThreadMessageBody {
     prompt: String,
     model_override: Option<String>,
     effort_override: Option<EffortLevel>,
     attached_skills: Option<Vec<String>>,
     mode: Option<RoutingMode>,
+    #[serde(default)]
+    handoff: bool,
 }
 
 async fn post_thread_message_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
-    Json(body): Json<PostThreadMessageBody>,
-) -> impl IntoResponse {
+    Json(mut body): Json<PostThreadMessageBody>,
+) -> axum::response::Response {
+    body.handoff = false;
+    submit_chat_message(thread_id, state, body).await
+}
+
+async fn submit_chat_message(
+    thread_id: String,
+    state: AppState,
+    body: PostThreadMessageBody,
+) -> axum::response::Response {
     let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -2332,48 +2488,34 @@ async fn post_thread_message_handler(
         );
     }
 
-    let prior_messages = state.store.list_messages(&thread_id).unwrap_or_default();
-    if prior_messages.is_empty() || (thread.title == "New chat" || thread.title == "Yeni Sohbet") {
-        let short_title: String = body.prompt.chars().take(42).collect();
-        let _ = state
-            .store
-            .update_thread_title(&thread_id, short_title.trim());
-    }
-
-    let user_msg = ChatMessageRecord {
-        message_id: new_id("m"),
+    let task_id = new_id("t");
+    let chat = ChatTurn {
         thread_id: thread_id.clone(),
-        seq: 0,
-        role: "user".to_string(),
-        content: body.prompt.clone(),
-        model_slug: None,
-        model_name: None,
-        effort: None,
-        selection_reason: None,
-        saved_tokens_pct: None,
-        code_diff: None,
-        handoff: None,
-        needs_approval: false,
-        created_at: Utc::now().to_rfc3339(),
+        request: match serde_json::to_value(&body) {
+            Ok(request) => request,
+            Err(err) => return internal_error("Encoding the chat request", &err),
+        },
+        approval: ExecutionApproval::NotRequested,
+        claimed: false,
+        needs_resubmission: false,
     };
-    let _ = state.store.append_message(&user_msg);
-
-    let profile = classify_task(&body.prompt, 4_800);
-    let mode = body.mode.unwrap_or(RoutingMode::Balanced);
-
-    // Check if session is currently locked (`EXECUTING`, `VERIFYING`, `WAITING_APPROVAL`)
-    let tid = new_id("t");
-    if let Ok(ServerWsEvent::DispatchResult {
-        outcome: DispatchOutcome::Queued { command, .. },
-        ..
-    }) = state.handle_submit_task(
+    let dispatch = match state.submit_task(
         &thread.session_id,
-        &tid,
+        &task_id,
         &body.prompt,
         ClientOrigin::DesktopStudio,
-        mode,
-        profile.requires_human_approval,
+        body.mode.unwrap_or(RoutingMode::Balanced),
+        false,
+        Some(chat),
     ) {
+        Ok(result) => result,
+        Err(err) => return internal_error("Submitting the chat request", &err),
+    };
+    if let ServerWsEvent::DispatchResult {
+        outcome: DispatchOutcome::Queued { command, .. },
+        ..
+    } = dispatch
+    {
         let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
         let messages = state.store.list_messages(&thread_id).unwrap_or_default();
         let tasks = state
@@ -2395,71 +2537,204 @@ async fn post_thread_message_handler(
             .into_response();
     }
 
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    match state.spawn_chat_turn(thread.session_id, task_id).await {
+        Ok(response) => response,
+        Err(err) => internal_error("Running the chat request", &err),
+    }
+}
 
-    // Honest Zero-Template Check: if NO Company SDK is connected yet, ask the user to connect one!
-    if active_models.is_empty() {
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::PlanReady {
-                selected_engine: EngineId::ClaudeCode,
-                recommended_skills: Vec::new(),
-                skills_need_confirm: false,
-            },
-        );
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::ExecutionFinished {
-                exit_code: 0,
-                output_digest: "sha256:no_provider".to_string(),
-                touched_files: Vec::new(),
-            },
-        );
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::VerificationPassed {
-                arbiter_score: 100.0,
-                needs_human_approval: false,
-                summary: "Provider SDK connection required".to_string(),
-            },
-        );
+impl AppState {
+    /// Serialize transcript writes and provider work for an individual session. A dropped
+    /// HTTP connection does not cancel the provider or strand later messages.
+    fn spawn_chat_turn(
+        &self,
+        session_id: String,
+        task_id: String,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
+        let state = self.clone();
+        let lock = {
+            let mut workers = self.chat_workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers.retain(|_, worker| worker.strong_count() != 0);
+            let entry = workers.entry(session_id.clone()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        tokio::spawn(async move {
+            let _guard = lock.lock().await;
+            let chat = match state.store.claim_chat_turn(&session_id, &task_id) {
+                Ok(chat) => chat,
+                Err(err) => return internal_error("Loading queued chat", &err),
+            };
+            let Some(chat) = chat else {
+                return json_error(StatusCode::CONFLICT, "This turn is no longer pending execution");
+            };
+            let thread = state.store.get_thread(&chat.thread_id);
+            let body = serde_json::from_value::<PostThreadMessageBody>(chat.request);
+            let response = match (thread, body) {
+                (Ok(Some(thread)), Ok(body))
+                    if thread.session_id == session_id && chat.needs_resubmission =>
+                {
+                    reject_chat_turn(
+                        &state,
+                        &thread,
+                        &task_id,
+                        &body.prompt,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "This queued message was saved by an older version without its execution settings. Send it again to run it.",
+                    )
+                }
+                (Ok(Some(thread)), Ok(body)) if thread.session_id == session_id => {
+                    run_chat_message(state.clone(), thread, task_id.clone(), body, chat.approval)
+                        .await
+                }
+                (Err(err), _) => internal_error("Reading the chat thread", &err),
+                (_, Err(err)) => internal_error("Reading the saved chat request", &err),
+                _ => json_error(StatusCode::NOT_FOUND, "Chat thread no longer exists"),
+            };
+            if !response.status().is_success() {
+                if let Ok(machine) = state.store.get_or_create_session(&session_id) {
+                    if machine.active_task.as_ref().is_some_and(|t| t.task_id == task_id)
+                        && matches!(
+                            machine.state,
+                            SessionState::Planning | SessionState::Executing | SessionState::Verifying
+                        )
+                    {
+                        let _ = state.apply_event_at(
+                            &session_id,
+                            SessionEvent::TaskFailed {
+                                reason: format!("Chat turn stopped ({})", response.status()),
+                            },
+                            Some(machine.transition_seq),
+                        );
+                    }
+                }
+            }
+            response
+        })
+    }
+}
 
-        let guide_msg = ChatMessageRecord {
-            message_id: new_id("m"),
+fn reject_chat_turn(
+    state: &AppState,
+    thread: &mirk_store::ChatThreadSummary,
+    task_id: &str,
+    prompt: &str,
+    status: StatusCode,
+    reason: &str,
+) -> axum::response::Response {
+    let source = if status == StatusCode::SERVICE_UNAVAILABLE {
+        "Mirk SDK Manager"
+    } else {
+        "Mirk"
+    };
+    let msg = ChatMessageRecord {
+        message_id: format!("error-{task_id}"),
+        thread_id: thread.thread_id.clone(),
+        seq: 0,
+        role: "assistant".into(),
+        content: reason.into(),
+        model_slug: None,
+        model_name: Some(source.into()),
+        effort: None,
+        selection_reason: (status == StatusCode::CONFLICT)
+            .then(|| "Project directory unavailable".into()),
+        saved_tokens_pct: None,
+        code_diff: None,
+        handoff: None,
+        needs_approval: false,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let task = ThreadTaskItem {
+        task_id: task_id.into(),
+        thread_id: thread.thread_id.clone(),
+        step_index: 0,
+        title: prompt.chars().take(72).collect(),
+        status: "failed".into(),
+        model_name: String::new(),
+        effort: String::new(),
+    };
+    if let Err(err) = state.record_chat_step(
+        &thread.session_id,
+        &task,
+        &msg,
+        SessionEvent::TaskFailed { reason: reason.into() },
+    ) {
+        return internal_error("Recording the failed chat request", &err);
+    }
+    (status, Json(serde_json::json!({ "status": "failed", "error": reason }))).into_response()
+}
+
+async fn run_chat_message(
+    state: AppState,
+    thread: mirk_store::ChatThreadSummary,
+    task_id: String,
+    body: PostThreadMessageBody,
+    approval: ExecutionApproval,
+) -> axum::response::Response {
+    let thread_id = thread.thread_id.clone();
+    let mut prior_messages = match state.store.list_messages(&thread_id) {
+        Ok(messages) => messages,
+        Err(err) => return internal_error("Loading chat history", &err),
+    };
+    // A resumed request already has its own prompt and approval card in the transcript.
+    let user_id = format!("user-{task_id}");
+    let gate_id = format!("gate-{task_id}");
+    let saved = prior_messages.iter().any(|m| m.message_id == user_id);
+    prior_messages.retain(|m| m.message_id != user_id && m.message_id != gate_id);
+    if prior_messages.is_empty() || (thread.title == "New chat" || thread.title == "Yeni Sohbet") {
+        let short_title: String = body.prompt.chars().take(42).collect();
+        let _ = state
+            .store
+            .update_thread_title(&thread_id, short_title.trim());
+    }
+
+    if !saved {
+        let user_msg = ChatMessageRecord {
+            message_id: user_id,
             thread_id: thread_id.clone(),
             seq: 0,
-            role: "assistant".to_string(),
-            content: "No connected company SDK was detected yet. To run real models, connect **Claude Code**, **Antigravity**, **OpenAI Codex**, **Google Gemini** or **Ollama** from **Connected Providers** in the sidebar (no API key needed; it works directly with your official SDK / OAuth account).".to_string(),
+            role: "user".to_string(),
+            content: body.prompt.clone(),
             model_slug: None,
-            model_name: Some("Mirk SDK Manager".to_string()),
+            model_name: None,
             effort: None,
-            selection_reason: Some("Waiting for an active company SDK connection".to_string()),
+            selection_reason: None,
             saved_tokens_pct: None,
             code_diff: None,
             handoff: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
-        let _ = state.store.append_message(&guide_msg);
+        if let Err(err) = state.store.append_message(&user_msg) {
+            return internal_error("Saving the chat prompt", &err);
+        }
+    }
 
-        let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
-        let messages = state.store.list_messages(&thread_id).unwrap_or_default();
-        let tasks = state
-            .store
-            .list_thread_tasks(&thread_id)
-            .unwrap_or_default();
-        let session = state.store.get_or_create_session(&thread.session_id).ok();
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "provider_required",
-                "thread": updated_thread,
-                "messages": messages,
-                "tasks": tasks,
-                "session": session,
-            })),
-        )
-            .into_response();
+    let profile = classify_task(&body.prompt, 4_800);
+    let mode = body.mode.unwrap_or(RoutingMode::Balanced);
+
+    let working_dir = match state.thread_working_dir(&thread) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return reject_chat_turn(
+                &state, &thread, &task_id, &body.prompt,
+                StatusCode::CONFLICT, &err.to_string(),
+            );
+        }
+    };
+    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    if active_models.is_empty() {
+        return reject_chat_turn(
+            &state,
+            &thread,
+            &task_id,
+            &body.prompt,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No connected provider is available. Connect a provider before sending this request.",
+        );
     }
 
     let limit_status = state.model_limit_status(&providers);
@@ -2471,12 +2746,25 @@ async fn post_thread_message_handler(
         body.model_override.as_deref(),
         &is_exhausted,
     );
-    if allowed_slugs.is_empty() {
+    let source = body
+        .handoff
+        .then(|| handoff_source(&thread.source_agent, &prior_messages, &active_models));
+    if allowed_slugs.is_empty() && !body.handoff {
         // Every model is at its limit: still try (limits may have reset meanwhile)
         allowed_slugs = state.chat_allowed_slugs(&active_models, None, &|_| false);
     }
     let mut pinned_fallback_note: Option<String> = None;
-    if let Some(ref pinned) = body.model_override {
+    if let Some((_, source_provider)) = &source {
+        if let Some(target) = &body.model_override {
+            allowed_slugs.retain(|slug| slug == target);
+        } else if let Some(source_provider) = source_provider {
+            for model in &active_models {
+                if model.provider_id == *source_provider {
+                    allowed_slugs.remove(&model.slug);
+                }
+            }
+        }
+    } else if let Some(ref pinned) = body.model_override {
         if !pinned.is_empty() && pinned != "auto" {
             if allowed_slugs.contains(pinned) && !is_exhausted(pinned) {
                 let mut single = HashSet::new();
@@ -2496,6 +2784,7 @@ async fn post_thread_message_handler(
         }
     }
 
+    prefer_requested_effort(&active_models, &mut allowed_slugs, body.effort_override);
     let routing = state.router.lock().ok().and_then(|r| {
         r.route_with_connections(
             &thread.session_id,
@@ -2531,9 +2820,17 @@ async fn post_thread_message_handler(
                 .find(|m| allowed_slugs.contains(&m.slug))
         })
         .or_else(|| active_models.iter().find(|m| router_runnable(m)))
+        .filter(|m| !body.handoff || allowed_slugs.contains(&m.slug))
         .cloned()
     else {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "No model is available");
+        return reject_chat_turn(
+            &state,
+            &thread,
+            &task_id,
+            &body.prompt,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No eligible model is available for this request.",
+        );
     };
 
     // The router may name a model whose provider is no longer ready (override / allow-list
@@ -2543,18 +2840,31 @@ async fn post_thread_message_handler(
         .find(|p| p.provider_id == chosen_spec.provider_id && p.ready)
         .cloned()
     else {
-        return json_error(
+        return reject_chat_turn(
+            &state,
+            &thread,
+            &task_id,
+            &body.prompt,
             StatusCode::SERVICE_UNAVAILABLE,
-            "The selected model's provider is not connected; pick another model",
+            "The selected model's provider is not connected. Pick another model.",
         );
     };
 
-    let chosen_effort = routing
-        .as_ref()
-        .map(|r| r.selected_effort.label().to_string())
-        .unwrap_or_else(|| "Medium".to_string());
+    let chosen_effort = match chosen_spec.chat_effort(
+        body.effort_override,
+        routing.as_ref().map(|decision| decision.selected_effort),
+    ) {
+        Ok(level) => level.map_or("Provider default", EffortLevel::label).to_string(),
+        Err(err) => {
+            return reject_chat_turn(
+                &state, &thread, &task_id, &body.prompt,
+                StatusCode::UNPROCESSABLE_ENTITY, &err.to_string(),
+            );
+        }
+    };
     let mut reason = routing
         .as_ref()
+        .filter(|_| chosen_effort != "Provider default")
         .map(|r| r.selection_reason.clone())
         .unwrap_or_else(|| format!("Selected via {} SDK", chosen_provider.company_name));
     if let Some(note) = &pinned_fallback_note {
@@ -2578,51 +2888,18 @@ async fn post_thread_message_handler(
             .unwrap_or_default()
     });
 
-    let _ = state.handle_apply_event(
-        &thread.session_id,
-        SessionEvent::PlanReady {
-            selected_engine: chosen_spec.provider_id.engine_family(),
-            recommended_skills: rec_skills.clone(),
-            skills_need_confirm: false,
-        },
-    );
-
-    // Safety Gate: If prompt contains destructive / push actions (`git push`, `rm -rf`, `deploy`),
-    // pause at `WAITING_APPROVAL` BEFORE executing destructive commands on disk!
-    if profile.requires_human_approval {
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::ExecutionFinished {
-                exit_code: 0,
-                output_digest: "sha256:awaiting_approval".to_string(),
-                touched_files: Vec::new(),
-            },
-        );
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::VerificationPassed {
-                arbiter_score: 98.0,
-                needs_human_approval: true,
-                summary: format!(
-                    "{} ({chosen_effort}) is waiting for approval of a critical action",
-                    chosen_spec.name
-                ),
-            },
-        );
-
-        let gate_tasks = vec![ThreadTaskItem {
-            task_id: new_id("tsk"),
+    if profile.requires_human_approval && approval != ExecutionApproval::Granted {
+        let gate_task = ThreadTaskItem {
+            task_id: task_id.clone(),
             thread_id: thread_id.clone(),
             step_index: 1,
             title: body.prompt.chars().take(72).collect(),
             status: "waiting_approval".to_string(),
             model_name: chosen_spec.name.clone(),
             effort: chosen_effort.clone(),
-        }];
-        let _ = state.store.replace_thread_tasks(&thread_id, &gate_tasks);
-
+        };
         let gate_msg = ChatMessageRecord {
-            message_id: new_id("m"),
+            message_id: gate_id,
             thread_id: thread_id.clone(),
             seq: 0,
             role: "assistant".to_string(),
@@ -2642,7 +2919,14 @@ async fn post_thread_message_handler(
             needs_approval: true,
             created_at: Utc::now().to_rfc3339(),
         };
-        let _ = state.store.append_message(&gate_msg);
+        if let Err(err) = state.record_chat_step(
+            &thread.session_id,
+            &gate_task,
+            &gate_msg,
+            SessionEvent::RequestExecutionApproval,
+        ) {
+            return internal_error("Saving the approval request", &err);
+        }
 
         let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
         let messages = state.store.list_messages(&thread_id).unwrap_or_default();
@@ -2665,6 +2949,17 @@ async fn post_thread_message_handler(
             .into_response();
     }
 
+    if let Err(err) = state.handle_apply_event(
+        &thread.session_id,
+        SessionEvent::PlanReady {
+            selected_engine: chosen_spec.provider_id.engine_family(),
+            recommended_skills: rec_skills.clone(),
+            skills_need_confirm: false,
+        },
+    ) {
+        return internal_error("Starting the selected provider", &err);
+    }
+
     // Broadcast real Live Stage start
     let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
         session_id: thread.session_id.clone(),
@@ -2676,31 +2971,53 @@ async fn post_thread_message_handler(
         progress_pct: 55,
     });
 
-    // Imported threads carry a directory read from a transcript: only use it when it is a
-    // clean, existing absolute directory; otherwise fall back to the daemon's directory.
-    let working_dir = thread
-        .working_dir
-        .as_deref()
-        .and_then(paths::usable_existing_dir)
-        .or_else(|| {
-            state
-                .store
-                .get_folder_working_dir(&thread.folder)
-                .ok()
-                .flatten()
-                .as_deref()
-                .and_then(paths::usable_existing_dir)
-        })
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let history_pairs: Vec<(String, String)> = prior_messages
         .iter()
-        .map(|m| (m.role.clone(), m.content.clone()))
+        .filter(|m| {
+            let control_message = m.message_id.starts_with("gate-")
+                || (m.role == "user" && m.content == DEFAULT_HANDOFF_REQUEST);
+            !body.handoff || !control_message
+        })
+        .map(|m| {
+            let role = if body.handoff && m.message_id.starts_with("error-") {
+                "status".to_string()
+            } else {
+                m.role.clone()
+            };
+            (role, m.content.clone())
+        })
         .collect();
+    let capsule = if let Some((from, _)) = source {
+        let mut files = match state.store.imported_thread_files(&thread_id) {
+            Ok(files) => files,
+            Err(err) => return internal_error("Reading files for the handoff", &err),
+        };
+        files.extend(
+            prior_messages
+                .iter()
+                .filter_map(|m| m.code_diff.as_ref().map(|d| d.file_path.clone())),
+        );
+        Some(compile_handoff_capsule(
+            &from,
+            &chosen_spec.name,
+            &chosen_effort,
+            &history_pairs,
+            &files,
+        ))
+    } else {
+        None
+    };
+    let handoff_prompt = capsule.as_ref().map(|c| {
+        format!(
+            "{}\n\n[Continuation request]\n{}",
+            c.system_handoff_prompt, body.prompt
+        )
+    });
 
     // Continue the thread's Claude Code session (imported from Claude Code / the Claude
     // desktop app's Code tab, or created by an earlier Mirk turn) instead of starting over.
-    let claude_session = if chosen_provider.provider_id == ProviderId::ClaudeCode {
+    let claude_session = if !body.handoff && chosen_provider.provider_id == ProviderId::ClaudeCode {
         thread_claude_session_id(thread.resume_cmd.as_deref())
     } else {
         None
@@ -2726,34 +3043,14 @@ async fn post_thread_message_handler(
         &chosen_spec,
         &chosen_effort,
         &working_dir,
-        &history_pairs,
-        &body.prompt,
+        if body.handoff { &[] } else { &history_pairs },
+        handoff_prompt.as_deref().unwrap_or(&body.prompt),
         claude_resume,
     )
     .await;
 
     let (reply_text, real_diff, task_status) = match exec_result {
         Ok(out) => {
-            let _ = state.handle_apply_event(
-                &thread.session_id,
-                SessionEvent::ExecutionFinished {
-                    exit_code: 0,
-                    output_digest: "sha256:sdk_ok".to_string(),
-                    touched_files: out
-                        .git_diff
-                        .as_ref()
-                        .map(|d| vec![d.file_path.clone()])
-                        .unwrap_or_default(),
-                },
-            );
-            let _ = state.handle_apply_event(
-                &thread.session_id,
-                SessionEvent::VerificationPassed {
-                    arbiter_score: 98.5,
-                    needs_human_approval: false,
-                    summary: format!("{} SDK response completed", chosen_spec.name),
-                },
-            );
             if chosen_provider.provider_id == ProviderId::ClaudeCode {
                 if let Some(sid) = out.provider_session_id.as_deref() {
                     if claude_session.as_deref() != Some(sid) {
@@ -2763,12 +3060,6 @@ async fn post_thread_message_handler(
                             &format!("claude --resume {sid}"),
                         );
                     }
-                }
-            }
-            // Short replies like "Claude AI usage limit reached|<epoch>" are limit notices, not answers
-            if out.content.chars().count() < 300 {
-                if let Some(until) = detect_limit_error(&out.content, Utc::now().timestamp()) {
-                    state.mark_limit_hit(&chosen_provider, &chosen_spec, until, &out.content);
                 }
             }
             let mapped_diff = out.git_diff.map(|d| CodeDiffSnippet {
@@ -2785,22 +3076,6 @@ async fn post_thread_message_handler(
             if let Some(until) = limit_until {
                 state.mark_limit_hit(&chosen_provider, &chosen_spec, until, &err_text);
             }
-            let _ = state.handle_apply_event(
-                &thread.session_id,
-                SessionEvent::ExecutionFinished {
-                    exit_code: 1,
-                    output_digest: "sha256:sdk_err".to_string(),
-                    touched_files: Vec::new(),
-                },
-            );
-            let _ = state.handle_apply_event(
-                &thread.session_id,
-                SessionEvent::VerificationPassed {
-                    arbiter_score: 95.0,
-                    needs_human_approval: false,
-                    summary: "SDK error report delivered".to_string(),
-                },
-            );
             let text = match limit_until {
                 Some(until) => {
                     let when = chrono::DateTime::from_timestamp(until, 0)
@@ -2818,41 +3093,27 @@ async fn post_thread_message_handler(
                     chosen_provider.company_name, err_text
                 ),
             };
-            (text, None, "pending")
+            (text, None, "failed")
         }
     };
 
-    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-        session_id: thread.session_id.clone(),
-        agent_source: chosen_provider.provider_id.as_str().to_string(),
-        model_name: chosen_spec.name.clone(),
-        phase: "completed".to_string(),
-        detail: "Completed".to_string(),
-        subagent_label: None,
-        progress_pct: 100,
-    });
-
-    // Append real task steps for this thread
-    let mut existing_tasks = state
-        .store
-        .list_thread_tasks(&thread_id)
-        .unwrap_or_default();
-    let next_step = existing_tasks.len() + 1;
-    existing_tasks.push(ThreadTaskItem {
-        task_id: new_id("tsk"),
+    let task = ThreadTaskItem {
+        task_id: task_id.clone(),
         thread_id: thread_id.clone(),
-        step_index: next_step,
+        step_index: 0,
         title: body.prompt.chars().take(72).collect(),
         status: task_status.to_string(),
         model_name: chosen_spec.name.clone(),
         effort: chosen_effort.clone(),
-    });
-    let _ = state
-        .store
-        .replace_thread_tasks(&thread_id, &existing_tasks);
+    };
 
+    let completed_handoff = capsule.as_ref().filter(|_| task_status == "completed");
     let assistant_msg = ChatMessageRecord {
-        message_id: new_id("m"),
+        message_id: if task_status == "failed" {
+            format!("error-{task_id}")
+        } else {
+            new_id("m")
+        },
         thread_id: thread_id.clone(),
         seq: 0,
         role: "assistant".to_string(),
@@ -2861,13 +3122,43 @@ async fn post_thread_message_handler(
         model_name: Some(chosen_spec.name.clone()),
         effort: Some(chosen_effort.clone()),
         selection_reason: Some(reason),
-        saved_tokens_pct: None,
+        saved_tokens_pct: completed_handoff.map(|c| c.saved_tokens_pct),
         code_diff: real_diff,
-        handoff: None,
+        handoff: completed_handoff.map(|c| HandoffCardData {
+            from_source: c.from_source.clone(),
+            to_model_name: c.to_model_name.clone(),
+            to_effort: c.to_effort.clone(),
+            raw_tokens: c.raw_transcript_tokens,
+            capsule_tokens: c.capsule_tokens,
+            saved_tokens_pct: c.saved_tokens_pct,
+            touched_files: c.touched_files.clone(),
+        }),
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
-    let _ = state.store.append_message(&assistant_msg);
+    let event = if task_status == "failed" {
+        SessionEvent::TaskFailed {
+            reason: format!("{} could not deliver the requested reply", chosen_provider.company_name),
+        }
+    } else {
+        SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: format!("sha256:{:x}", Sha256::digest(assistant_msg.content.as_bytes())),
+            touched_files: assistant_msg.code_diff.iter().map(|d| d.file_path.clone()).collect(),
+        }
+    };
+    if let Err(err) = state.record_chat_step(&thread.session_id, &task, &assistant_msg, event) {
+        return internal_error("Recording the chat outcome", &err);
+    }
+    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+        session_id: thread.session_id.clone(),
+        agent_source: chosen_provider.provider_id.as_str().to_string(),
+        model_name: chosen_spec.name.clone(),
+        phase: task_status.to_string(),
+        detail: if task_status == "failed" { "Provider failed" } else { "Reply saved" }.into(),
+        subagent_label: None,
+        progress_pct: 100,
+    });
 
     let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
     let messages = state.store.list_messages(&thread_id).unwrap_or_default();
@@ -2878,9 +3169,11 @@ async fn post_thread_message_handler(
     let session = state.store.get_or_create_session(&thread.session_id).ok();
 
     (
-        StatusCode::OK,
+        if task_status == "failed" { StatusCode::BAD_GATEWAY } else { StatusCode::OK },
         Json(serde_json::json!({
-            "status": "completed",
+            "status": if completed_handoff.is_some() { "handed_off" } else { task_status },
+            "error": (task_status == "failed").then_some(&assistant_msg.content),
+            "capsule": completed_handoff,
             "thread": updated_thread,
             "messages": messages,
             "tasks": tasks,
@@ -2890,6 +3183,8 @@ async fn post_thread_message_handler(
                 "company": chosen_provider.company_name,
                 "model_name": chosen_spec.name,
                 "effort": chosen_effort,
+                "from_source": completed_handoff.map(|c| &c.from_source),
+                "subagent_label": completed_handoff.map(|_| "StateCapsule Bridge"),
             }
         })),
     )
@@ -2993,6 +3288,7 @@ fn persist_imported_session(
         selection_reason: reason,
         default_model_name: sess.source.display_name().to_string(),
         messages,
+        touched_files: sess.touched_files,
         force,
     };
     match store.upsert_imported_session(&input) {
@@ -3210,15 +3506,11 @@ async fn open_thread_in_claude_handler(
         )
             .into_response();
     };
-    let working_dir = thread.working_dir.clone().or_else(|| {
-        state
-            .store
-            .get_folder_working_dir(&thread.folder)
-            .ok()
-            .flatten()
-    });
-    let usable_dir = working_dir.as_deref().and_then(paths::usable_existing_dir);
-    let outcome = open_claude_session_in_desktop(&sid, usable_dir.as_deref()).await;
+    let dir = match state.thread_working_dir(&thread) {
+        Ok(dir) => dir,
+        Err(err) => return json_error(StatusCode::CONFLICT, &err.to_string()),
+    };
+    let outcome = open_claude_session_in_desktop(&sid, Some(&dir)).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({ "outcome": outcome })),
@@ -3232,265 +3524,79 @@ struct HandoffThreadBody {
     continuation_prompt: Option<String>,
 }
 
+const DEFAULT_HANDOFF_REQUEST: &str = "Continue the previous agent's work from the handoff summary.";
+
 async fn handoff_thread_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
     Json(body): Json<HandoffThreadBody>,
-) -> impl IntoResponse {
-    let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Thread not found" })),
-        )
-            .into_response();
-    };
-
-    let history = state.store.list_messages(&thread_id).unwrap_or_default();
-    let from_label = match thread.source_agent.as_str() {
-        "claude_code" => "Claude Code",
-        "antigravity" => "Antigravity",
-        "codex_cli" => "Codex CLI",
-        "gemini_cli" => "Gemini CLI",
-        "cursor_ide" => "Cursor",
-        _ => history
-            .iter()
-            .rev()
-            .find_map(|m| m.model_name.as_deref())
-            .unwrap_or("Previous agent"),
-    }
-    .to_string();
-
-    let cont_prompt = body
+) -> axum::response::Response {
+    let prompt = body
         .continuation_prompt
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            "Continue where the previous agent left off and finish the remaining rate limiting, security and verification steps"
-                .to_string()
-        });
-    let profile = classify_task(&cont_prompt, 4_200);
-
-    // Same slug space as the router's live catalog; a manually pinned target is forced in.
-    let pinned_target = body
-        .target_model_slug
-        .as_deref()
-        .filter(|s| !s.is_empty() && *s != "auto");
-    let mut connected = state.routing_connected_slugs(pinned_target);
-    let mut excluded_engines = HashSet::new();
-
-    let is_auto_target = body
-        .target_model_slug
-        .as_deref()
-        .map(|s| s.is_empty() || s == "auto")
-        .unwrap_or(true);
-
-    if !is_auto_target {
-        if let Some(ref target) = body.target_model_slug {
-            let mut single = HashSet::new();
-            single.insert(target.clone());
-            connected = single;
-        }
-    } else {
-        let lower_from = from_label.to_lowercase();
-        if thread.source_agent == "claude_code" || lower_from.contains("claude") {
-            excluded_engines.insert(EngineId::ClaudeCode);
-        } else if thread.source_agent == "codex_cli"
-            || lower_from.contains("gpt")
-            || lower_from.contains("codex")
-        {
-            excluded_engines.insert(EngineId::Codex);
-        } else if lower_from.contains("gemini") {
-            excluded_engines.insert(EngineId::Gemini);
-        }
-    }
-
-    let routing = state.router.lock().ok().and_then(|r| {
-        r.route_with_connections(
-            &thread.session_id,
-            &profile,
-            RoutingMode::CriticalCode,
-            4.0,
-            &excluded_engines,
-            // An empty set means "nothing eligible", never "no filter".
-            Some(&connected),
-            None,
-        )
-    });
-
-    let chosen_engine = routing
-        .as_ref()
-        .map(|r| r.selected_engine)
-        .unwrap_or(EngineId::Gemini);
-    let chosen_slug = routing
-        .as_ref()
-        .map(|r| r.selected_model_slug.clone())
-        .unwrap_or_else(|| "gemini-4-neon".to_string());
-    let chosen_name = routing
-        .as_ref()
-        .map(|r| r.selected_model_name.clone())
-        .unwrap_or_else(|| "Gemini 4 Neon".to_string());
-    let chosen_effort = routing
-        .as_ref()
-        .map(|r| r.selected_effort.label().to_string())
-        .unwrap_or_else(|| "High".to_string());
-
-    let h_tid = new_id("ho");
-    if let Ok(ServerWsEvent::DispatchResult {
-        outcome: DispatchOutcome::Transitioned { .. },
-        ..
-    }) = state.handle_submit_task(
-        &thread.session_id,
-        &h_tid,
-        &cont_prompt,
-        ClientOrigin::DesktopStudio,
-        RoutingMode::CriticalCode,
-        false,
-    ) {
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::PlanReady {
-                selected_engine: chosen_engine,
-                recommended_skills: Vec::new(),
-                skills_need_confirm: false,
-            },
-        );
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::ExecutionFinished {
-                exit_code: 0,
-                output_digest: "sha256:handoff_verified".to_string(),
-                touched_files: Vec::new(),
-            },
-        );
-        let _ = state.handle_apply_event(
-            &thread.session_id,
-            SessionEvent::VerificationPassed {
-                arbiter_score: 99.0,
-                needs_human_approval: false,
-                summary: format!("{from_label} -> {chosen_name} StateCapsule handoff verified"),
-            },
-        );
-    }
-
-    let turn_pairs: Vec<(String, String)> = history
-        .iter()
-        .map(|m| (m.role.clone(), m.content.clone()))
-        .collect();
-    let touched_files: Vec<String> = history
-        .iter()
-        .filter_map(|m| m.code_diff.as_ref().map(|d| d.file_path.clone()))
-        .collect();
-
-    let capsule = compile_handoff_capsule(
-        &from_label,
-        &chosen_name,
-        &chosen_effort,
-        &turn_pairs,
-        &touched_files,
-    );
-
-    let _ = state.store.mark_thread_handoff(&thread_id, &from_label);
-
-    for (phase, detail, pct) in [
-        ("reading", "Reading the source agent JSONL history", 25u8),
-        (
-            "capsule",
-            "Mirk StateCapsule is compressing the context",
-            55u8,
-        ),
-        ("writing", "Target agent picked up where it left off", 82u8),
-        ("completed", "Handoff and verification completed", 100u8),
-    ] {
-        let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-            session_id: thread.session_id.clone(),
-            agent_source: thread.source_agent.clone(),
-            model_name: chosen_name.clone(),
-            phase: phase.to_string(),
-            detail: detail.to_string(),
-            subagent_label: Some(format!("{from_label} → StateCapsule")),
-            progress_pct: pct,
-        });
-    }
-
-    let handoff_msg = ChatMessageRecord {
-        message_id: new_id("m"),
-        thread_id: thread_id.clone(),
-        seq: 0,
-        role: "assistant".to_string(),
-        content: format!(
-            "The **{from_label}** session was compressed with `StateCapsule` (**{}** → **{} tokens**, **{:.1}% saved**) and handed to **{}** (`Effort: {}`) without interruption; the remaining task steps completed with an arbiter score of **99.0 / 100**.",
-            capsule.raw_transcript_tokens,
-            capsule.capsule_tokens,
-            capsule.saved_tokens_pct,
-            chosen_name,
-            chosen_effort
-        ),
-        model_slug: Some(chosen_slug),
-        model_name: Some(chosen_name.clone()),
-        effort: Some(chosen_effort.clone()),
-        selection_reason: Some(format!(
-            "Continued from the {from_label} session via cross-agent handoff"
-        )),
-        saved_tokens_pct: Some(capsule.saved_tokens_pct),
-        code_diff: None,
-        handoff: Some(HandoffCardData {
-            from_source: from_label.clone(),
-            to_model_name: chosen_name.clone(),
-            to_effort: chosen_effort.clone(),
-            raw_tokens: capsule.raw_transcript_tokens,
-            capsule_tokens: capsule.capsule_tokens,
-            saved_tokens_pct: capsule.saved_tokens_pct,
-            touched_files: capsule.touched_files.clone(),
-        }),
-        needs_approval: false,
-        created_at: Utc::now().to_rfc3339(),
+        .unwrap_or_else(|| DEFAULT_HANDOFF_REQUEST.into());
+    let message = PostThreadMessageBody {
+        prompt,
+        model_override: body
+            .target_model_slug
+            .filter(|s| !s.is_empty() && s != "auto"),
+        effort_override: None,
+        attached_skills: None,
+        mode: Some(RoutingMode::CriticalCode),
+        handoff: true,
     };
-    let _ = state.store.append_message(&handoff_msg);
+    // A handoff is a chat turn. It uses the same FIFO, approval and provider execution
+    // path, with a strict target and a compressed copy of the previous agent's context.
+    submit_chat_message(thread_id, state, message).await
+}
 
-    let mut tasks = state
-        .store
-        .list_thread_tasks(&thread_id)
-        .unwrap_or_default();
-    for t in &mut tasks {
-        if t.status != "completed" {
-            t.status = "completed".to_string();
-            t.model_name = chosen_name.clone();
-            t.effort = chosen_effort.clone();
-        }
+/// Among eligible models, prefer ones that can apply the requested effort. When none
+/// can, keep the selection so the caller can explain its transport-specific limitation.
+fn prefer_requested_effort(
+    models: &[ProviderModelSpec],
+    allowed: &mut HashSet<String>,
+    requested: Option<EffortLevel>,
+) {
+    let Some(level) = requested else { return };
+    let supported: HashSet<_> = models
+        .iter()
+        .filter(|m| allowed.contains(&m.slug) && m.chat_effort(Some(level), None).is_ok())
+        .map(|m| m.slug.clone())
+        .collect();
+    if !supported.is_empty() {
+        *allowed = supported;
     }
-    let next_idx = tasks.len() + 1;
-    tasks.push(ThreadTaskItem {
-        task_id: new_id("tsk"),
-        thread_id: thread_id.clone(),
-        step_index: next_idx,
-        title: format!("{from_label} → {chosen_name} StateCapsule handoff and verification"),
-        status: "completed".to_string(),
-        model_name: chosen_name.clone(),
-        effort: chosen_effort.clone(),
+}
+
+fn handoff_source(
+    source_agent: &str,
+    history: &[ChatMessageRecord],
+    models: &[ProviderModelSpec],
+) -> (String, Option<ProviderId>) {
+    let last_reply = history.iter().rev().find(|m| {
+        m.role == "assistant"
+            && !m.needs_approval
+            && m.model_slug.is_some()
+            && !m.message_id.starts_with("error-")
+            && !m.message_id.starts_with("gate-")
     });
-    let _ = state.store.replace_thread_tasks(&thread_id, &tasks);
-
-    let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
-    let messages = state.store.list_messages(&thread_id).unwrap_or_default();
-    let session = state.store.get_or_create_session(&thread.session_id).ok();
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "handed_off",
-            "capsule": capsule,
-            "thread": updated_thread,
-            "messages": messages,
-            "tasks": tasks,
-            "session": session,
-            "stage_agent": {
-                "from_source": from_label,
-                "model_name": chosen_name,
-                "effort": chosen_effort,
-                "subagent_label": "StateCapsule Bridge",
-            }
-        })),
-    )
-        .into_response()
+    let source_provider = last_reply
+        .and_then(|m| m.model_slug.as_deref())
+        .and_then(|slug| models.iter().find(|m| m.slug == slug))
+        .map(|m| m.provider_id)
+        .or_else(|| ProviderId::for_history_source(source_agent));
+    let label = last_reply
+        .and_then(|m| m.model_name.as_deref())
+        .unwrap_or(match source_agent {
+            "claude_code" => "Claude Code",
+            "claude_app" => "Claude app",
+            "antigravity" => "Antigravity",
+            "codex_cli" => "Codex CLI",
+            "gemini_cli" => "Gemini CLI",
+            "cursor_ide" => "Cursor",
+            _ => "Previous agent",
+        });
+    (label.to_string(), source_provider)
 }
 
 #[derive(Deserialize)]
@@ -3505,25 +3611,27 @@ async fn add_thread_task_handler(
     State(state): State<AppState>,
     Json(body): Json<AddTaskBody>,
 ) -> impl IntoResponse {
-    let mut current = state
-        .store
-        .list_thread_tasks(&thread_id)
-        .unwrap_or_default();
-    let next_idx = current.len() + 1;
-    current.push(ThreadTaskItem {
+    let task = ThreadTaskItem {
         task_id: new_id("tsk"),
         thread_id: thread_id.clone(),
-        step_index: next_idx,
+        step_index: 0,
         title: body.title,
         status: "pending".to_string(),
         model_name: body.model_name.unwrap_or_else(|| "Auto".to_string()),
         effort: body.effort.unwrap_or_else(|| "Auto".to_string()),
-    });
-    let _ = state.store.replace_thread_tasks(&thread_id, &current);
+    };
+    if let Err(err) = state.store.upsert_chat_task(&task) {
+        return internal_error("Adding a task", &err);
+    }
+    let current = match state.store.list_thread_tasks(&thread_id) {
+        Ok(tasks) => tasks,
+        Err(err) => return internal_error("Reading tasks", &err),
+    };
     (
         StatusCode::CREATED,
         Json(serde_json::json!({ "tasks": current })),
     )
+        .into_response()
 }
 
 #[derive(Deserialize)]

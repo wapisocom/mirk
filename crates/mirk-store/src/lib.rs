@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use mirk_core::{
     embedded_benchlm_catalog, ArbiterReport, ClientOrigin, DispatchOutcome, PendingCommand,
-    SessionEvent, SessionMachine, TaskCategory, TransitionRecord,
+    SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
+
+pub struct SettledTransition {
+    pub session: SessionMachine,
+    pub record: TransitionRecord,
+    pub next: Option<(SessionMachine, TransitionRecord)>,
+}
+
+/// Transitions to broadcast only after the chat transcript, task, and session commit.
+pub struct ChatStepCommit {
+    pub transition: SettledTransition,
+    pub verification: Option<(ArbiterReport, SettledTransition)>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectedModelRecord {
@@ -127,6 +139,7 @@ pub struct ImportedThreadInput {
     pub selection_reason: String,
     pub default_model_name: String,
     pub messages: Vec<ImportedMessageInput>,
+    pub touched_files: Vec<String>,
     /// Explicit user import (file upload): ignore tombstones and Mirk-link checks of tombstones.
     pub force: bool,
 }
@@ -261,17 +274,20 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
         }
         2 => {
             // Concurrent writers could historically produce duplicate `(thread_id, seq)`;
-            // renumber each thread contiguously (stable by seq, then rowid) before enforcing it.
+            // Freeze the original order before updating any rows in the affected threads.
             tx.execute_batch(
-                "UPDATE chat_messages SET seq = (
-                    SELECT COUNT(*) FROM chat_messages m2
-                    WHERE m2.thread_id = chat_messages.thread_id
-                      AND (m2.seq < chat_messages.seq
-                           OR (m2.seq = chat_messages.seq AND m2.rowid <= chat_messages.rowid))
+                "WITH ranked AS MATERIALIZED (
+                    SELECT rowid AS message_row, ROW_NUMBER() OVER (
+                        PARTITION BY thread_id ORDER BY seq, rowid
+                    ) AS new_seq
+                    FROM chat_messages
+                    WHERE thread_id IN (
+                        SELECT thread_id FROM chat_messages
+                        GROUP BY thread_id HAVING COUNT(*) <> COUNT(DISTINCT seq)
+                    )
                  )
-                 WHERE thread_id IN (
-                    SELECT thread_id FROM chat_messages GROUP BY thread_id HAVING COUNT(*) <> COUNT(DISTINCT seq)
-                 );
+                 UPDATE chat_messages SET seq = ranked.new_seq
+                 FROM ranked WHERE chat_messages.rowid = ranked.message_row;
                  CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_thread_seq_unique
                     ON chat_messages(thread_id, seq);",
             )?;
@@ -334,6 +350,22 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                  );
                  CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(updated_at DESC, thread_id DESC);
                  CREATE INDEX IF NOT EXISTS idx_chat_threads_external ON chat_threads(external_session_id);",
+            )?;
+        }
+        6 => {
+            if !column_exists(&tx, "chat_threads", "dir_binding")? {
+                tx.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN dir_binding TEXT
+                     CHECK (dir_binding IN ('source', 'folder', 'thread'))",
+                    [],
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS imported_thread_files (
+                    thread_id TEXT NOT NULL REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                    file_path TEXT NOT NULL,
+                    PRIMARY KEY (thread_id, file_path)
+                 );",
             )?;
         }
         other => anyhow::bail!("unknown schema migration {other}"),
@@ -527,6 +559,40 @@ impl MirkStore {
             working_dir: working_dir.map(ToString::to_string),
             created_at: now,
         })
+    }
+
+    /// Only an explicit folder attachment may move chats along with their project.
+    pub fn attach_project_folder(
+        &self,
+        folder_name: &str,
+        dir: &str,
+    ) -> Result<ProjectFolderRecord> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE chat_threads SET working_dir = ?2, dir_binding = 'folder'
+             WHERE folder = ?1 AND dir_binding IS NOT 'thread'
+             AND (working_dir IS NULL OR working_dir =
+                 (SELECT working_dir FROM project_folders WHERE folder_name = ?1))",
+            params![folder_name, dir],
+        )?;
+        tx.execute(
+            "INSERT INTO project_folders (folder_name, working_dir, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(folder_name) DO UPDATE SET working_dir = excluded.working_dir",
+            params![folder_name, dir, now],
+        )?;
+        let folder = tx.query_row(
+            "SELECT folder_name, working_dir, created_at FROM project_folders WHERE folder_name = ?1",
+            [folder_name],
+            |row| Ok(ProjectFolderRecord {
+                folder_name: row.get(0)?,
+                working_dir: row.get(1)?,
+                created_at: row.get(2)?,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(folder)
     }
 
     pub fn list_project_folders(&self) -> Result<Vec<ProjectFolderRecord>> {
@@ -938,7 +1004,7 @@ impl MirkStore {
         tx.execute(
             "INSERT INTO project_folders (folder_name, working_dir, created_at)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(folder_name) DO UPDATE SET working_dir = COALESCE(excluded.working_dir, project_folders.working_dir)",
+             ON CONFLICT(folder_name) DO UPDATE SET working_dir = COALESCE(project_folders.working_dir, excluded.working_dir)",
             params![folder_name, working_dir, now],
         )?;
         Ok(())
@@ -992,6 +1058,14 @@ impl MirkStore {
             params![thread_id, title, Utc::now().to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    pub fn set_thread_working_dir(&self, thread_id: &str, dir: &str) -> Result<bool> {
+        let count = self.lock().execute(
+            "UPDATE chat_threads SET working_dir = ?2, dir_binding = 'thread' WHERE thread_id = ?1",
+            params![thread_id, dir],
+        )?;
+        Ok(count == 1)
     }
 
     /// Remembers the provider-side session behind a thread (and its resume command).
@@ -1146,8 +1220,8 @@ impl MirkStore {
             tx.execute(
                 "INSERT INTO chat_threads (
                     thread_id, folder, working_dir, title, session_id, source_agent,
-                    external_session_id, resume_cmd, subagent_count, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    external_session_id, resume_cmd, subagent_count, created_at, updated_at, dir_binding
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'source')",
                 params![
                     tid,
                     input.folder,
@@ -1272,10 +1346,19 @@ impl MirkStore {
         }
 
         if !created {
-            let (cur_title, cur_updated, cur_folder): (String, String, String) = tx.query_row(
-                "SELECT title, updated_at, folder FROM chat_threads WHERE thread_id = ?1",
+            let (cur_title, cur_updated, cur_folder, cur_dir, binding) = tx.query_row(
+                "SELECT title, updated_at, folder, working_dir, dir_binding
+                 FROM chat_threads WHERE thread_id = ?1",
                 params![tid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
             )?;
             // The title follows the source (e.g. a later `ai-title`) unless the user renamed it.
             let imported_title: Option<String> = tx
@@ -1303,21 +1386,40 @@ impl MirkStore {
                 (None, _) if outcome.appended + outcome.updated > 0 && authored == 0 => now.clone(),
                 (None, _) => cur_updated.clone(),
             };
-            Self::upsert_project_folder_in_tx(
-                &tx,
-                &input.folder,
+            // Older databases did not record who selected the path. Preserve a local
+            // choice when the first scan that supplies a path disagrees with it.
+            let binding = match (
+                binding.as_deref(),
                 input.working_dir.as_deref(),
-                &now,
-            )?;
-            let folder = if authored == 0 {
-                input.folder.clone()
-            } else {
-                cur_folder
+                cur_dir.as_deref(),
+            ) {
+                (None, Some(source), Some(stored)) if stored != source => {
+                    let follows_folder: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM project_folders WHERE folder_name = ?1 AND working_dir = ?2)",
+                        params![cur_folder, stored],
+                        |row| row.get(0),
+                    )?;
+                    Some(if follows_folder { "folder" } else { "thread" })
+                }
+                (None, Some(_), _) => Some("source"),
+                (known, _, _) => known,
             };
+            let attached = matches!(binding, Some("folder" | "thread"));
+            let working_dir = if attached {
+                cur_dir.as_deref()
+            } else {
+                input.working_dir.as_deref().or(cur_dir.as_deref())
+            };
+            let folder = if authored == 0 && !attached {
+                &input.folder
+            } else {
+                &cur_folder
+            };
+            Self::upsert_project_folder_in_tx(&tx, folder, working_dir, &now)?;
             tx.execute(
                 "UPDATE chat_threads
                     SET title = ?2, updated_at = ?3, resume_cmd = COALESCE(?4, resume_cmd),
-                        subagent_count = ?5, working_dir = COALESCE(?6, working_dir), folder = ?7
+                        subagent_count = ?5, working_dir = ?6, folder = ?7, dir_binding = ?8
                   WHERE thread_id = ?1",
                 params![
                     tid,
@@ -1325,8 +1427,9 @@ impl MirkStore {
                     new_updated,
                     input.resume_cmd,
                     input.subagent_count as i64,
-                    input.working_dir,
+                    working_dir,
                     folder,
+                    binding,
                 ],
             )?;
             tx.execute(
@@ -1347,8 +1450,28 @@ impl MirkStore {
                 params![ext, tid, input.source_agent, input.title, now],
             )?;
         }
+        // The parser supplies the files from the current source transcript. Replace this
+        // snapshot on rescan, including when a provider discarded an abandoned branch.
+        tx.execute("DELETE FROM imported_thread_files WHERE thread_id = ?1", [&tid])?;
+        if !input.touched_files.is_empty() {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO imported_thread_files (thread_id, file_path) VALUES (?1, ?2)",
+            )?;
+            for path in &input.touched_files {
+                insert.execute(params![tid, path])?;
+            }
+        }
         tx.commit()?;
         Ok(outcome)
+    }
+
+    pub fn imported_thread_files(&self, thread_id: &str) -> Result<Vec<String>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare(
+            "SELECT file_path FROM imported_thread_files WHERE thread_id = ?1 ORDER BY file_path",
+        )?;
+        let rows = stmt.query_map([thread_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Deletes a thread and EVERYTHING derived from it: messages, tasks and external links
@@ -1444,6 +1567,73 @@ impl MirkStore {
     }
 
     pub fn append_message(&self, msg: &ChatMessageRecord) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::insert_message(&tx, msg)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves the observable result of one chat turn and claims its successor atomically.
+    pub fn commit_chat_step(
+        &self,
+        session_id: &str,
+        task: &ThreadTaskItem,
+        msg: &ChatMessageRecord,
+        event: SessionEvent,
+        evaluate: impl FnOnce(&SessionMachine) -> ArbiterReport,
+    ) -> Result<ChatStepCommit> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let active_chat = machine
+            .active_task
+            .as_ref()
+            .filter(|active| active.task_id == task.task_id)
+            .and_then(|active| active.chat.as_ref());
+        anyhow::ensure!(
+            active_chat.is_some_and(|chat| chat.thread_id == task.thread_id)
+                && msg.thread_id == task.thread_id,
+            "This chat turn is no longer the active task"
+        );
+
+        Self::insert_message(&tx, msg)?;
+        Self::write_chat_task(&tx, task)?;
+        let needs_verification = matches!(event, SessionEvent::ExecutionFinished { .. });
+        let transition = Self::apply_and_settle_in_tx(&tx, machine, event)?;
+        let verification = if needs_verification {
+            let report = evaluate(&transition.session);
+            Self::insert_arbiter_audit(&tx, session_id, &report)?;
+            let verdict = SessionEvent::VerificationPassed {
+                arbiter_score: report.total_score,
+                needs_human_approval: false,
+                summary: "Provider reply received and saved; verified the session transition only".into(),
+            };
+            let verified = Self::apply_and_settle_in_tx(&tx, transition.session.clone(), verdict)?;
+            Some((report, verified))
+        } else {
+            None
+        };
+        let final_state = verification
+            .as_ref()
+            .map_or(transition.session.state, |(_, verified)| verified.session.state);
+        anyhow::ensure!(
+            matches!(
+                (task.status.as_str(), final_state),
+                ("completed", SessionState::Completed)
+                    | ("failed", SessionState::Failed)
+                    | ("waiting_approval", SessionState::WaitingApproval)
+            ),
+            "Chat task status disagrees with the session outcome"
+        );
+        tx.commit()?;
+        Ok(ChatStepCommit {
+            transition,
+            verification,
+        })
+    }
+
+    fn insert_message(tx: &Transaction<'_>, msg: &ChatMessageRecord) -> Result<()> {
         // Serialize first: a JSON failure must abort the write, not silently store NULL.
         let diff_json = msg
             .code_diff
@@ -1458,9 +1648,6 @@ impl MirkStore {
             .transpose()
             .context("failed to serialize handoff")?;
 
-        let mut guard = self.lock();
-        // IMMEDIATE + UNIQUE(thread_id, seq): `MAX(seq)+1` cannot race with another writer.
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
             params![msg.thread_id],
@@ -1489,10 +1676,14 @@ impl MirkStore {
             ],
         )?;
         tx.execute(
-            "UPDATE chat_threads SET updated_at = ?2 WHERE thread_id = ?1",
-            params![msg.thread_id, Utc::now().to_rfc3339()],
+            "UPDATE chat_threads SET updated_at = ?2, handoff_from = COALESCE(?3, handoff_from)
+             WHERE thread_id = ?1",
+            params![
+                msg.thread_id,
+                Utc::now().to_rfc3339(),
+                msg.handoff.as_ref().map(|h| h.from_source.as_str()),
+            ],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1563,6 +1754,30 @@ impl MirkStore {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Keeps a chat turn's task id and position stable across approval and execution.
+    pub fn upsert_chat_task(&self, task: &ThreadTaskItem) -> Result<()> {
+        Self::write_chat_task(&self.lock(), task)
+    }
+
+    fn write_chat_task(conn: &Connection, task: &ThreadTaskItem) -> Result<()> {
+        conn.execute(
+            "INSERT INTO thread_tasks (task_id, thread_id, step_index, title, status, model_name, effort)
+             SELECT ?1, ?2, COALESCE(MAX(step_index), 0) + 1, ?3, ?4, ?5, ?6
+             FROM thread_tasks WHERE thread_id = ?2
+             ON CONFLICT(task_id) DO UPDATE SET status = excluded.status,
+                 model_name = excluded.model_name, effort = excluded.effort",
+            params![task.task_id, task.thread_id, task.title, task.status, task.model_name, task.effort],
+        )?;
+        Ok(())
+    }
+
+    fn resolve_chat_approval(tx: &Transaction<'_>, task_id: &str, status: &str) -> Result<()> {
+        tx.execute("UPDATE chat_messages SET needs_approval = 0 WHERE message_id = ?1",
+            [format!("gate-{task_id}")])?;
+        tx.execute("UPDATE thread_tasks SET status = ?2 WHERE task_id = ?1", params![task_id, status])?;
         Ok(())
     }
 
@@ -1649,13 +1864,71 @@ impl MirkStore {
         origin: ClientOrigin,
         requires_approval_on_commit: bool,
     ) -> Result<(SessionMachine, DispatchOutcome)> {
+        self.submit_with_chat(
+            session_id,
+            task_id,
+            prompt,
+            origin,
+            requires_approval_on_commit,
+            None,
+        )
+    }
+
+    pub fn unclaimed_chat_turns(&self) -> Result<Vec<(String, String)>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare(
+            "SELECT session_id, json_extract(snapshot_json, '$.active_task.task_id')
+             FROM sessions WHERE state = 'PLANNING' AND json_valid(snapshot_json)
+             AND json_extract(snapshot_json, '$.active_task.chat') IS NOT NULL
+             AND COALESCE(json_extract(snapshot_json, '$.active_task.chat.claimed'), 0) = 0",
+        )?;
+        let turns = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(turns.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn claim_chat_turn(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<Option<mirk_core::state_machine::ChatTurn>> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        if machine.state != mirk_core::SessionState::Planning {
+            return Ok(None);
+        }
+        let Some(chat) = machine
+            .active_task
+            .as_mut()
+            .filter(|task| task.task_id == task_id)
+            .and_then(|task| task.chat.as_mut())
+            .filter(|chat| !chat.claimed)
+        else {
+            return Ok(None);
+        };
+        chat.claimed = true;
+        let claimed = chat.clone();
+        Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
+        tx.commit()?;
+        Ok(Some(claimed))
+    }
+
+    pub fn submit_with_chat(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        prompt: &str,
+        origin: ClientOrigin,
+        requires_approval_on_commit: bool,
+        chat: Option<mirk_core::state_machine::ChatTurn>,
+    ) -> Result<(SessionMachine, DispatchOutcome)> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let prev_hist_len = machine.history.len();
         let outcome =
-            machine.submit_command(task_id, prompt, origin, requires_approval_on_commit)?;
+            machine.submit_with_chat(task_id, prompt, origin, requires_approval_on_commit, chat)?;
 
         Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
         tx.commit()?;
@@ -1695,10 +1968,84 @@ impl MirkStore {
         Ok((machine, popped))
     }
 
+    /// Publish the terminal transition and claim the FIFO head in one write transaction.
+    /// A concurrent submitter cannot reset the session and take over the drain.
+    pub fn apply_event_and_settle(
+        &self, session_id: &str, event: SessionEvent, expected_seq: Option<u64>,
+    ) -> Result<SettledTransition> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        if expected_seq.is_some_and(|seq| seq != machine.transition_seq) {
+            anyhow::bail!("The session has moved on; fetch its current state");
+        }
+        let transition = Self::apply_and_settle_in_tx(&tx, machine, event)?;
+        tx.commit()?;
+        Ok(transition)
+    }
+
+    fn apply_and_settle_in_tx(
+        tx: &Transaction<'_>,
+        mut machine: SessionMachine,
+        event: SessionEvent,
+    ) -> Result<SettledTransition> {
+        let prev_hist_len = machine.history.len();
+        let record = machine.apply_event(event)?;
+        if record.event_name == "LegacyChatNeedsResubmission" {
+            for queued in &mut machine.pending_queue {
+                if queued.chat.is_some() || queued.origin != ClientOrigin::DesktopStudio {
+                    continue;
+                }
+                let chat_id = queued.task_id.strip_prefix("t-").is_some_and(|id| {
+                    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                if !chat_id {
+                    continue;
+                }
+                let thread_id: Option<String> = tx.query_row(
+                    "SELECT t.thread_id FROM chat_threads t JOIN chat_messages m USING(thread_id)
+                     WHERE t.session_id = ?1 AND m.role = 'user' AND m.content = ?2 LIMIT 1",
+                    params![queued.session_id, queued.prompt],
+                    |r| r.get(0),
+                ).optional()?;
+                if let Some(thread_id) = thread_id {
+                    queued.chat = Some(mirk_core::state_machine::ChatTurn {
+                        thread_id,
+                        request: serde_json::json!({ "prompt": queued.prompt }),
+                        approval: mirk_core::state_machine::ExecutionApproval::NotRequested,
+                        claimed: false,
+                        needs_resubmission: true,
+                    });
+                }
+            }
+        }
+        if let Some(task) = machine.active_task.as_ref().filter(|task| task.chat.is_some()) {
+            match record.event_name.as_str() {
+                "ApproveExecution" => Self::resolve_chat_approval(tx, &task.task_id, "pending")?,
+                "RejectAction" | "TriggerRollback" => Self::resolve_chat_approval(tx, &task.task_id, "cancelled")?,
+                "TaskFailed" => Self::resolve_chat_approval(tx, &task.task_id, "failed")?,
+                _ => {}
+            }
+        }
+        let next = if machine.state.is_terminal_cycle_end() && !machine.pending_queue.is_empty() {
+            let mut updated = machine.clone();
+            let next = updated.drain_next_queued_if_ready()?;
+            Self::persist_machine_and_deltas(tx, &updated, prev_hist_len)?;
+            next.map(|(_, rec)| (updated, rec))
+        } else {
+            Self::persist_machine_and_deltas(tx, &machine, prev_hist_len)?;
+            None
+        };
+        Ok(SettledTransition { session: machine, record, next })
+    }
+
     pub fn record_arbiter_audit(&self, session_id: &str, report: &ArbiterReport) -> Result<()> {
-        let guard = self.lock();
+        Self::insert_arbiter_audit(&self.lock(), session_id, report)
+    }
+
+    fn insert_arbiter_audit(conn: &Connection, session_id: &str, report: &ArbiterReport) -> Result<()> {
         let json = serde_json::to_string(report)?;
-        guard.execute(
+        conn.execute(
             "INSERT INTO arbiter_audits (session_id, total_score, passed, report_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -1802,6 +2149,20 @@ impl MirkStore {
         )?;
 
         for rec in machine.history.iter().skip(prev_hist_len) {
+            if rec.event_name == "LegacyChatNeedsResubmission" {
+                tx.execute(
+                    "UPDATE chat_messages SET needs_approval = 0, content = ?2 WHERE message_id = (
+                        SELECT m.message_id FROM chat_messages m JOIN chat_threads t USING(thread_id)
+                        WHERE t.session_id = ?1 AND m.needs_approval = 1 ORDER BY m.seq DESC LIMIT 1
+                    )",
+                    params![machine.session_id, rec.note],
+                )?;
+                tx.execute(
+                    "UPDATE thread_tasks SET status = 'failed' WHERE status = 'waiting_approval'
+                     AND thread_id IN (SELECT thread_id FROM chat_threads WHERE session_id = ?1)",
+                    [&machine.session_id],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO state_transitions (session_id, seq, from_state, to_state, event_name, note, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1863,6 +2224,7 @@ mod tests {
             subagent_count: 0,
             selection_reason: "Imported from Claude Code local history".to_string(),
             default_model_name: "Claude Code".to_string(),
+            touched_files: vec![],
             messages: turns
                 .iter()
                 .map(|(key, role, content, ts)| ImportedMessageInput {
@@ -1876,6 +2238,23 @@ mod tests {
                 .collect(),
             force: false,
         }
+    }
+
+    #[test]
+    fn rescan_refreshes_files_even_when_all_message_keys_already_exist() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let mut import = imp_input("thread", "session", &[("u", "user", "Hello", None)]);
+        store.upsert_imported_session(&import).unwrap();
+        assert!(store.imported_thread_files("thread").unwrap().is_empty());
+
+        import.touched_files = vec!["src/old.rs".into(), "src/main.rs".into(), "src/main.rs".into()];
+        assert_eq!(store.upsert_imported_session(&import).unwrap().appended, 0);
+        assert_eq!(store.imported_thread_files("thread").unwrap(), ["src/main.rs", "src/old.rs"]);
+        import.touched_files = vec!["src/corrected.rs".into()];
+        store.upsert_imported_session(&import).unwrap();
+        assert_eq!(store.imported_thread_files("thread").unwrap(), ["src/corrected.rs"]);
+        store.delete_thread("thread").unwrap();
+        assert!(store.imported_thread_files("thread").unwrap().is_empty());
     }
 
     // Repro R10: a session that kept growing in the terminal is re-imported.
@@ -1928,6 +2307,74 @@ mod tests {
         assert_eq!(msgs[1].content, "hi there");
         let t = store.get_thread("th-ext-1").unwrap().unwrap();
         assert_eq!(t.updated_at, "2024-01-02T09:00:30+00:00");
+    }
+
+    #[test]
+    fn explicit_project_and_thread_paths_survive_reopen_and_reimport() {
+        let path = temp_db_path("reattach-rescan");
+        let project = imp_input("inherited", "ext-1", &[("1", "user", "first", None)]);
+        let mut individual = imp_input("individual", "ext-2", &[]);
+        {
+            let store = MirkStore::open(&path).unwrap();
+            store.upsert_imported_session(&project).unwrap();
+            store.upsert_imported_session(&individual).unwrap();
+            // The individual attachment is explicit even when its path currently
+            // coincides with the shared project path.
+            store
+                .set_thread_working_dir("individual", "/w/proj")
+                .unwrap();
+            store.attach_project_folder("proj", "/moved").unwrap();
+        }
+        {
+            let store = MirkStore::open(&path).unwrap();
+            let mut grown = imp_input(
+                "inherited",
+                "ext-1",
+                &[("1", "user", "first", None), ("2", "user", "new", None)],
+            );
+            grown.folder = "stale-folder-name".into();
+            individual.working_dir = Some("/stale".into());
+            store.upsert_imported_session(&grown).unwrap();
+            store.upsert_imported_session(&individual).unwrap();
+            assert_eq!(store.list_messages("inherited").unwrap().len(), 2);
+            let inherited = store.get_thread("inherited").unwrap().unwrap();
+            assert_eq!(inherited.folder, "proj");
+            assert_eq!(inherited.working_dir.as_deref(), Some("/moved"));
+            assert_eq!(store.get_folder_working_dir("proj").unwrap().as_deref(), Some("/moved"));
+            assert_eq!(store.get_thread("individual").unwrap().unwrap().working_dir.as_deref(), Some("/w/proj"));
+            assert!(store.get_folder_working_dir("stale-folder-name").unwrap().is_none());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unbound_imports_follow_the_source_and_legacy_overrides_are_preserved() {
+        let path = temp_db_path("legacy-attachment");
+        let mut source = imp_input("source", "source-id", &[]);
+        let old = imp_input("legacy", "legacy-id", &[]);
+        {
+            let store = MirkStore::open(&path).unwrap();
+            store.upsert_imported_session(&source).unwrap();
+            store.upsert_imported_session(&old).unwrap();
+            // Reproduce the v5 schema and a directory selected before binding provenance existed.
+            store.lock().execute_batch(
+                "ALTER TABLE chat_threads DROP COLUMN dir_binding;
+                 DROP TABLE imported_thread_files;
+                 UPDATE chat_threads SET working_dir = '/existing-attachment' WHERE thread_id = 'legacy';
+                 PRAGMA user_version = 5;",
+            ).unwrap();
+        }
+        let store = MirkStore::open(&path).unwrap();
+        store.upsert_imported_session(&source).unwrap();
+        source.working_dir = Some("/new-source".into());
+        store.upsert_imported_session(&old).unwrap();
+        store.upsert_imported_session(&source).unwrap();
+        let legacy = store.get_thread("legacy").unwrap().unwrap();
+        let tracked = store.get_thread("source").unwrap().unwrap();
+        assert_eq!(legacy.working_dir.as_deref(), Some("/existing-attachment"));
+        assert_eq!(tracked.working_dir.as_deref(), Some("/new-source"));
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2224,6 +2671,79 @@ mod tests {
         store.lock().query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
+    #[test]
+    fn chat_result_commits_reply_task_audit_and_fifo_together() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let thread = store.create_thread("chat", "project", "Test").unwrap();
+        let sid = &thread.session_id;
+        let chat = mirk_core::state_machine::ChatTurn {
+            thread_id: thread.thread_id.clone(),
+            request: serde_json::json!({"prompt": "First"}),
+            approval: Default::default(),
+            claimed: true,
+            needs_resubmission: false,
+        };
+        store
+            .submit_with_chat(sid, "first", "First", ClientOrigin::Cli, false, Some(chat))
+            .unwrap();
+        store
+            .apply_event(sid, SessionEvent::PlanReady {
+                selected_engine: EngineId::Gemini,
+                recommended_skills: vec![],
+                skills_need_confirm: false,
+            })
+            .unwrap();
+        store
+            .submit_command(sid, "second", "Second", ClientOrigin::Cli, false)
+            .unwrap();
+        let before = store.get_or_create_session(sid).unwrap();
+        let task = ThreadTaskItem {
+            task_id: "first".into(),
+            thread_id: thread.thread_id.clone(),
+            step_index: 0,
+            title: "First".into(),
+            status: "completed".into(),
+            model_name: "Gemini".into(),
+            effort: "Medium".into(),
+        };
+        let mut reply = msg("answer", &thread.thread_id, "Provider output");
+        reply.role = "assistant".into();
+        let commit = |score| {
+            let event = SessionEvent::ExecutionFinished {
+                exit_code: 0,
+                output_digest: "digest".into(),
+                touched_files: vec![],
+            };
+            store.commit_chat_step(sid, &task, &reply, event, |state| {
+                assert_eq!(state.state, SessionState::Verifying);
+                ArbiterReport {
+                    total_score: score,
+                    min_required: 95.0,
+                    passed: score >= 95.0,
+                    dimensions: vec![],
+                    findings: vec![],
+                }
+            })
+        };
+        assert!(commit(101.0).is_err());
+        let after = store.get_or_create_session(sid).unwrap();
+        assert_eq!(after.transition_seq, before.transition_seq);
+        assert_eq!(after.state, SessionState::Executing);
+        assert_eq!(after.pending_queue.len(), 1);
+        assert!(store.list_messages("chat").unwrap().is_empty());
+        assert!(store.list_thread_tasks("chat").unwrap().is_empty());
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM arbiter_audits"), 0);
+
+        let committed = commit(100.0).unwrap();
+        let (_, done) = committed.verification.unwrap();
+        assert_eq!(done.session.state, SessionState::Completed);
+        assert_eq!(done.next.unwrap().0.active_task.unwrap().task_id, "second");
+        assert_eq!(store.list_messages("chat").unwrap().len(), 1);
+        assert_eq!(store.list_thread_tasks("chat").unwrap()[0].status, "completed");
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM arbiter_audits"), 1);
+        assert!(commit(100.0).is_err()); // a stale worker cannot complete the next task
+    }
+
     fn drive_to_verifying(store: &MirkStore, sid: &str) {
         store
             .submit_command(sid, "t1", "secret prompt text", ClientOrigin::Cli, false)
@@ -2405,15 +2925,22 @@ mod tests {
             conn.execute_batch(SQLITE_SCHEMA).unwrap();
             conn.execute(
                 "INSERT INTO chat_threads (thread_id, title, session_id, created_at, updated_at)
-                 VALUES ('t', 'T', 'sess-t', 'now', 'now')",
+                 VALUES ('t', 'T', 'sess-t', 'now', 'now'),
+                        ('other', 'Other', 'sess-other', 'now', 'now')",
                 [],
             )
             .unwrap();
-            for (id, seq) in [("a", 1), ("b", 1), ("c", 2)] {
+            for (id, thread, seq) in [
+                ("c", "t", 2),
+                ("a", "t", 1),
+                ("z", "other", 8),
+                ("b", "t", 1),
+                ("d", "t", 2),
+            ] {
                 conn.execute(
                     "INSERT INTO chat_messages (message_id, thread_id, seq, role, content, created_at)
-                     VALUES (?1, 't', ?2, 'user', ?1, 'now')",
-                    params![id, seq],
+                     VALUES (?1, ?2, ?3, 'user', ?1, 'now')",
+                    params![id, thread, seq],
                 )
                 .unwrap();
             }
@@ -2422,13 +2949,14 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         let msgs = store.list_messages("t").unwrap();
         let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
-        assert_eq!(seqs, vec![1, 2, 3]);
+        assert_eq!(seqs, vec![1, 2, 3, 4]);
         assert_eq!(
             msgs.iter()
                 .map(|m| m.message_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["a", "b", "c"]
+            vec!["a", "b", "c", "d"]
         );
+        assert_eq!(store.list_messages("other").unwrap()[0].seq, 8);
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

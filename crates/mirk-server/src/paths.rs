@@ -1,9 +1,26 @@
 //! Validation of user supplied directories (`working_dir`, scan paths).
 
 use mirk_bridge::is_path_hygienic;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 const MAX_PATH_LEN: usize = 4096;
+
+/// Windows canonicalization returns extended-length paths. Convert stored disk and UNC
+/// paths to their ordinary spelling before applying the same validation as a fresh path.
+pub fn stored_dir_input(raw: &str) -> Cow<'_, str> {
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix(r"UNC\") {
+            return Cow::Owned(format!(r"\\{unc}"));
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
+            return Cow::Borrowed(rest);
+        }
+    }
+    Cow::Borrowed(raw)
+}
 
 /// `true` when any path segment (either separator style) is `..`.
 pub fn has_parent_segment(raw: &str) -> bool {

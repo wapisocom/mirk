@@ -2149,9 +2149,21 @@ pub fn parse_raw_transcript_payload_all(
     parsed.into_iter().collect()
 }
 
-/// Compiles a deterministic `HandoffCapsule` that compresses prior conversation turns from one
-/// AI agent (`from_source`) so another model (`to_model_name`) can continue seamlessly at ~94%
-/// lower input token cost.
+/// Keeps both ends of a long turn. Corrections and new requests often appear at the end.
+fn handoff_excerpt(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    if text.chars().nth(limit).is_none() {
+        return text.to_owned();
+    }
+    let head = limit / 2;
+    let tail = limit - head;
+    let head_end = text.char_indices().nth(head).unwrap().0;
+    let tail_start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    format!("{}\n[…]\n{}", &text[..head_end], &text[tail_start..])
+}
+
+/// Builds the continuation context from the latest user request, recent exchanges in order,
+/// and paths observed by the source agent.
 pub fn compile_handoff_capsule(
     from_source: &str,
     to_model_name: &str,
@@ -2159,54 +2171,85 @@ pub fn compile_handoff_capsule(
     turns: &[(String, String)],
     touched_files: &[String],
 ) -> HandoffCapsule {
-    let raw_concat: String = turns.iter().map(|(r, c)| format!("[{r}]: {c}\n")).collect();
-    let raw_transcript_tokens = estimate_tokens(&raw_concat).max(240);
-
-    let objective = turns
+    let raw_transcript_tokens: usize = turns
         .iter()
-        .find(|(r, _)| r == "user")
-        .map(|(_, c)| c.chars().take(160).collect::<String>())
+        .map(|(role, content)| estimate_tokens(role) + estimate_tokens(content))
+        .sum();
+    let latest_request = turns
+        .iter()
+        .rposition(|(role, text)| role == "user" && !text.trim().is_empty());
+    let objective = latest_request
+        .map(|i| handoff_excerpt(&turns[i].1, 4096))
         .unwrap_or_else(|| "Continue the current session seamlessly".to_string());
 
-    let mut key_decisions: Vec<String> = turns
+    let mut recent: Vec<_> = turns
         .iter()
-        .filter(|(r, _)| r == "assistant")
+        .enumerate()
         .rev()
-        .take(3)
-        .map(|(_, c)| {
-            let first_sentence = c.split(['.', '\n']).next().unwrap_or(c).trim();
-            first_sentence.chars().take(120).collect::<String>()
-        })
-        .filter(|s| !s.is_empty())
+        .filter(|(_, (_, text))| !text.trim().is_empty())
+        .take(8)
         .collect();
-    key_decisions.reverse();
-
-    if key_decisions.is_empty() {
-        key_decisions
-            .push("Previous agent context verified and moved into the state capsule".to_string());
+    recent.reverse();
+    if let Some((i, turn)) = turns
+        .iter()
+        .enumerate()
+        .find(|(_, (role, text))| role == "user" && !text.trim().is_empty())
+    {
+        if recent.first().is_some_and(|(first, _)| i < *first) {
+            recent.insert(0, (i, turn));
+        }
+    }
+    let mut context = Vec::with_capacity(recent.len());
+    let mut key_decisions = Vec::new();
+    for (i, (role, content)) in recent {
+        let text = if Some(i) == latest_request {
+            "(latest user request shown above)".to_owned()
+        } else {
+            handoff_excerpt(content, 320)
+        };
+        if role == "assistant" {
+            key_decisions.push(text.clone());
+        }
+        context.push(format!("{role}: {text}"));
     }
 
-    let files_list = if touched_files.is_empty() {
-        "No files changed yet".to_string()
+    // Preserve complete paths up to the prompt budget. A clipped file name could name
+    // an entirely different file. Deduplicate paths shared by imported tools and local diffs.
+    let mut seen = HashSet::new();
+    let mut included_files = Vec::new();
+    let mut remaining_bytes = 4096usize;
+    for path in touched_files {
+        if !path.is_empty() && seen.insert(path) && path.len() + 2 <= remaining_bytes {
+            remaining_bytes -= path.len() + 2;
+            included_files.push(path.clone());
+        }
+    }
+
+    let files_list = if seen.is_empty() {
+        "No files recorded".to_string()
     } else {
-        touched_files.join(", ")
+        let mut files = included_files.join(", ");
+        let omitted = seen.len() - included_files.len();
+        if omitted > 0 {
+            files.push_str(&format!(" ({omitted} additional paths omitted)"));
+        }
+        files
     };
 
     let system_handoff_prompt = format!(
         "[MIRK CROSS-AGENT STATE CAPSULE]\n\
          Source Agent : {from_source}\n\
          Target Model : {to_model_name} (Effort: {to_effort})\n\
-         Objective    : {objective}\n\
-         Key Progress : {}\n\
+         Latest user request: {objective}\n\
+         Conversation (chronological):\n{}\n\
          Touched Files: {files_list}\n\
-         Instruction  : Continue directly from the verified checkpoint without repeating completed work.",
-        key_decisions.join(" | ")
+         Instruction  : Use this conversation summary as context and check the current state before continuing.",
+        context.join("\n")
     );
 
-    let capsule_tokens = estimate_tokens(&system_handoff_prompt).min(raw_transcript_tokens);
+    let capsule_tokens = estimate_tokens(&system_handoff_prompt);
     let saved = raw_transcript_tokens.saturating_sub(capsule_tokens);
-    let saved_tokens_pct =
-        ((saved as f64 / raw_transcript_tokens as f64) * 100.0).clamp(15.0, 98.5);
+    let saved_tokens_pct = 100.0 * saved as f64 / raw_transcript_tokens.max(1) as f64;
 
     HandoffCapsule {
         from_source: from_source.to_string(),
@@ -2214,7 +2257,7 @@ pub fn compile_handoff_capsule(
         to_effort: to_effort.to_string(),
         objective,
         key_decisions,
-        touched_files: touched_files.to_vec(),
+        touched_files: included_files,
         raw_transcript_tokens,
         capsule_tokens,
         saved_tokens_pct,
@@ -2738,6 +2781,26 @@ mod tests {
         assert!(capsule.saved_tokens_pct > 50.0);
         assert!(capsule.system_handoff_prompt.contains("Antigravity"));
         assert!(capsule.system_handoff_prompt.contains("GPT-6.2 Sol"));
+    }
+
+    #[test]
+    fn handoff_bounds_large_history_and_preserves_the_final_correction() {
+        let mut turns = vec![("user".into(), "İlk görev".into())];
+        for n in 0..100 {
+            turns.push(("assistant".into(), format!("{n}: {}", "ö".repeat(500))));
+        }
+        turns.push(("user".into(), format!("Düzeltme: {} — son istek Türkçe.", "界".repeat(5000))));
+        let files: Vec<String> = (0..250).map(|i| format!("src/{i}/modül_örneği.rs")).collect();
+        let capsule = compile_handoff_capsule("Claude", "Gemini", "High", &turns, &files);
+        assert!(capsule.objective.starts_with("Düzeltme:"));
+        assert!(capsule.objective.ends_with("son istek Türkçe."));
+        assert!(capsule.system_handoff_prompt.contains("İlk görev"));
+        assert!(capsule.system_handoff_prompt.contains("additional paths omitted"));
+        assert!(capsule.system_handoff_prompt.chars().count() < 12_000);
+        for path in capsule.touched_files {
+            assert!(files.contains(&path));
+            assert!(capsule.system_handoff_prompt.contains(&path));
+        }
     }
 
     #[test]

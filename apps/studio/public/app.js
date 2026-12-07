@@ -1061,7 +1061,10 @@ function renderModelList() {
         return;
       }
       state.modelOverride = btn.getAttribute("data-model-pick");
+      const model = state.activeModels.find((m) => m.slug === state.modelOverride);
+      if (model?.supports_effort === false) state.effortOverride = "auto";
       document.getElementById("model-popover")?.classList.remove("is-open");
+      renderComposerPills();
       updateLivePreview();
     });
   });
@@ -1855,6 +1858,9 @@ function renderMessages() {
           </div>
           <div class="ai-prose">${formattedText}</div>
           ${needSdkBtn}
+          ${m.model_name === "Mirk" && m.selection_reason === "Project directory unavailable"
+            ? '<button type="button" class="selector-pill" data-reconnect-chat>Choose project directory</button>'
+            : ""}
           ${diffHtml}
           ${approvalHtml}
           <div class="msg-actions">
@@ -1880,6 +1886,9 @@ function renderMessages() {
 
   col.querySelectorAll("[data-msg-open-sdk]").forEach((btn) => {
     btn.addEventListener("click", () => openBrainModal("companies"));
+  });
+  col.querySelectorAll("[data-reconnect-chat]").forEach((btn) => {
+    btn.addEventListener("click", () => openFolderModal(state.activeThreadId));
   });
 
   col.querySelectorAll("[data-approve-inline]").forEach((btn) => {
@@ -1983,13 +1992,25 @@ function renderComposerPills() {
   }
 
   if (effortLabelEl) {
-    const effRaw =
-      state.effortOverride !== "auto"
-        ? state.effortOverride
-        : r?.selected_effort || "medium";
-    const eff = effRaw.charAt(0).toUpperCase() + effRaw.slice(1);
-    effortLabelEl.textContent =
-      state.effortOverride === "auto" ? `Effort: Auto · ${eff}` : `Effort: ${eff}`;
+    const automaticModel = state.modelOverride === "auto";
+    const modelSlug = automaticModel ? r?.selected_model_slug : state.modelOverride;
+    const model = state.activeModels.find((m) => m.slug === modelSlug);
+    const providerDefault = model?.supports_effort === false;
+    const unavailable = automaticModel
+      ? state.activeModels.length > 0 && state.activeModels.every((m) => m.supports_effort === false)
+      : providerDefault;
+    if (state.effortOverride === "auto") {
+      const level = providerDefault ? "Provider default" : r?.selected_effort;
+      effortLabelEl.textContent = level
+        ? `Effort: Auto · ${level.charAt(0).toUpperCase() + level.slice(1)}`
+        : "Effort: Auto";
+    } else {
+      const level = state.effortOverride;
+      effortLabelEl.textContent = `Effort: ${level.charAt(0).toUpperCase() + level.slice(1)}${unavailable ? " · unavailable" : ""}`;
+    }
+    document.querySelectorAll("#effort-popover [data-effort]").forEach((button) => {
+      button.disabled = unavailable && button.dataset.effort !== "auto";
+    });
   }
 }
 
@@ -2123,11 +2144,12 @@ function renderTasksDrawer() {
             <span class="task-ring">${isDone ? "✓" : ""}</span>
             <div style="min-width:0;flex:1;">
               <div class="task-title">${escapeHtml(t.title)}</div>
+              ${t.status === "failed" ? '<span class="subtle-meta-pill">Failed</span>' : ""}
               <div class="task-submeta">
                 ${brand.svg}
                 <span>${escapeHtml(t.model_name)}</span>
                 <span>·</span>
-                <span>Effort: ${escapeHtml(t.effort)}</span>
+                ${t.effort ? `<span>Effort: ${escapeHtml(t.effort)}</span>` : ""}
               </div>
             </div>
           </div>`;
@@ -2227,10 +2249,15 @@ function openBrainModal(tab = "companies") {
     tab === "bench" ? "flex" : "none";
 }
 
-async function openFolderModal() {
+async function openFolderModal(threadId = null) {
   const modal = document.getElementById("folder-modal-backdrop");
   const list = document.getElementById("discovered-projects-list");
   if (!modal || !list) return;
+  modal.dataset.threadId = threadId || "";
+  document.getElementById("folder-modal-title").textContent =
+    threadId ? "Reconnect this chat to its project directory" : "Add Project Folder";
+  modal.querySelector("button[type=submit]").textContent =
+    threadId ? "Use this directory" : "Add & open folder";
   openModal(modal);
   list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Scanning projects on this computer...</div>`;
 
@@ -2261,29 +2288,60 @@ async function openFolderModal() {
     btn.addEventListener("click", async () => {
       const path = btn.getAttribute("data-pick-project-path");
       const name = btn.getAttribute("data-pick-project-name");
-      await attachRealProjectFolder(name, path);
-      closeModal(modal);
+      if (await attachRealProjectFolder(name, path, modal.dataset.threadId)) closeModal(modal);
     });
   });
 }
 
-async function attachRealProjectFolder(folderName, workingDir) {
-  const res = await fetch("/api/v1/folders", {
-    method: "POST",
+async function attachRealProjectFolder(folderName, workingDir, threadId) {
+  if (threadId && !workingDir) {
+    showToast("Enter the full path to the project directory.", true);
+    return false;
+  }
+  const res = await fetch(threadId ? `/api/v1/threads/${encodeURIComponent(threadId)}` : "/api/v1/folders", {
+    method: threadId ? "PATCH" : "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       folder_name: folderName || null,
       working_dir: workingDir || null,
     }),
   });
-  if (!res.ok) return;
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({}));
+    showToast(error.error || "Could not attach this directory.", true);
+    return false;
+  }
+  if (threadId) {
+    await loadFoldersAndThreads(false);
+    if (state.activeThreadId === threadId) await openThread(threadId);
+    showToast("Project directory updated. You can resend the request.");
+    return true;
+  }
   const rec = await res.json();
   state.activeFolder = rec.folder_name;
   await loadFoldersAndThreads(false);
   await createNewThread(rec.folder_name);
+  return true;
 }
 
 /* ---------- WebSocket Live Sync ---------- */
+let sessionRefreshSeq = 0;
+async function refreshActiveChat(sessionId) {
+  const threadId = state.activeThreadId;
+  const navigation = openThreadSeq;
+  const refresh = ++sessionRefreshSeq;
+  if (!threadId || sessionId !== state.activeSessionId) return;
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (refresh === sessionRefreshSeq && navigation === openThreadSeq &&
+        threadId === state.activeThreadId && sessionId === state.activeSessionId) {
+      applyThreadPayload(data);
+    }
+  } catch (_) {}
+}
+
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/client`);
@@ -2298,8 +2356,13 @@ function connectWebSocket() {
   ws.addEventListener("message", (ev) => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.event === "state_transitioned" || msg.event === "session_snapshot") {
+      if (msg.session_id === state.activeSessionId &&
+          (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
         updateSessionPill(msg.state);
+        if (msg.event === "state_transitioned" &&
+            ["WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
+          refreshActiveChat(msg.session_id);
+        }
       }
     } catch (_) {}
   });
@@ -2654,7 +2717,7 @@ function bindEvents() {
   });
 
   // Real Project Folder Modal
-  document.getElementById("new-folder-btn")?.addEventListener("click", openFolderModal);
+  document.getElementById("new-folder-btn")?.addEventListener("click", () => openFolderModal());
   document.getElementById("close-folder-modal-btn")?.addEventListener("click", () => {
     closeModal(folderModal);
   });
@@ -2666,10 +2729,11 @@ function bindEvents() {
     const inp = document.getElementById("folder-path-input");
     const raw = inp?.value.trim();
     if (!raw) return;
-    inp.value = "";
     const looksLikePath = raw.includes("/") || raw.includes("\\") || raw.includes(":");
-    await attachRealProjectFolder(looksLikePath ? null : raw, looksLikePath ? raw : null);
-    closeModal(folderModal);
+    if (await attachRealProjectFolder(looksLikePath ? null : raw, looksLikePath ? raw : null, folderModal.dataset.threadId)) {
+      inp.value = "";
+      closeModal(folderModal);
+    }
   });
 
   // Auto-Scan Real Local OS Agent Histories
