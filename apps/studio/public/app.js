@@ -18,6 +18,9 @@ const state = {
   activeSessionId: null,
   providers: [],
   activeModels: [],
+  /** slug -> { enabled, available } from the store (discovered provider models) */
+  modelState: {},
+  modelSearch: "",
   benchlmCatalog: [],
   modelOverride: "auto",
   effortOverride: "auto",
@@ -27,6 +30,9 @@ const state = {
   workflowData: null,
   ws: null,
   searchQuery: "",
+  threadsTotal: 0,
+  threadsNextCursor: null,
+  threadsLoadingMore: false,
   isSending: false,
   usage: [],
   modelStatus: {},
@@ -146,6 +152,139 @@ function initDesktopWindowChrome() {
 /* ==========================================================================
    60FPS HIGH-DPI SPATIAL AGENT STAGE (Reflects Real Connected Company SDKs)
    ========================================================================== */
+/* ---------- Accessibility helpers (WCAG 2.1 AA) ---------- */
+const prefersReducedMotion = window.matchMedia
+  ? window.matchMedia("(prefers-reduced-motion: reduce)")
+  : { matches: false };
+
+/* Politely announce a short status message to screen readers. */
+let srAnnounceTimer = null;
+function announce(text) {
+  const el = document.getElementById("sr-live");
+  if (!el) return;
+  clearTimeout(srAnnounceTimer);
+  el.textContent = "";
+  srAnnounceTimer = setTimeout(() => {
+    el.textContent = String(text || "").slice(0, 300);
+  }, 60);
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function visibleFocusables(root) {
+  return Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.offsetParent !== null || el === document.activeElement
+  );
+}
+
+/* Modal dialogs: move focus in, trap Tab, make the page behind inert, restore focus on close. */
+const modalOpeners = new WeakMap();
+function openModal(backdrop) {
+  if (!backdrop || backdrop.classList.contains("is-open")) return;
+  modalOpeners.set(backdrop, document.activeElement);
+  backdrop.classList.add("is-open");
+  document.getElementById("ide-root")?.setAttribute("inert", "");
+  const sheet = backdrop.querySelector(".modal-sheet");
+  const first = sheet ? visibleFocusables(sheet)[0] : null;
+  (first || sheet)?.focus();
+}
+
+function closeModal(backdrop) {
+  if (!backdrop || !backdrop.classList.contains("is-open")) return;
+  backdrop.classList.remove("is-open");
+  const anyOpen = document.querySelector(".modal-backdrop.is-open");
+  if (!anyOpen) document.getElementById("ide-root")?.removeAttribute("inert");
+  const opener = modalOpeners.get(backdrop);
+  if (opener && typeof opener.focus === "function" && document.contains(opener)) {
+    opener.focus();
+  } else {
+    document.getElementById("composer-input")?.focus();
+  }
+}
+
+function trapModalTab(ev) {
+  const open = document.querySelector(".modal-backdrop.is-open .modal-sheet");
+  if (!open || ev.key !== "Tab") return false;
+  const items = visibleFocusables(open);
+  if (items.length === 0) {
+    ev.preventDefault();
+    open.focus();
+    return true;
+  }
+  const firstEl = items[0];
+  const lastEl = items[items.length - 1];
+  const active = document.activeElement;
+  if (ev.shiftKey && (active === firstEl || active === open)) {
+    ev.preventDefault();
+    lastEl.focus();
+  } else if (!ev.shiftKey && active === lastEl) {
+    ev.preventDefault();
+    firstEl.focus();
+  } else if (!open.contains(active)) {
+    ev.preventDefault();
+    firstEl.focus();
+  }
+  return true;
+}
+
+/* Keep ARIA state attributes in sync with the CSS classes the UI toggles. */
+function initAriaSync() {
+  const sync = () => {
+    document.querySelectorAll('[role="tab"]').forEach((tab) => {
+      const on = tab.classList.contains("is-active");
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.setAttribute("tabindex", on ? "0" : "-1");
+    });
+    [
+      ["model-popover", "model-pill-btn"],
+      ["effort-popover", "effort-pill-btn"],
+    ].forEach(([popId, btnId]) => {
+      const open = document.getElementById(popId)?.classList.contains("is-open");
+      document.getElementById(btnId)?.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    const root = document.getElementById("ide-root");
+    if (root) {
+      document
+        .getElementById("toggle-left-btn")
+        ?.setAttribute("aria-expanded", root.classList.contains("left-collapsed") ? "false" : "true");
+      document
+        .getElementById("toggle-right-btn")
+        ?.setAttribute("aria-expanded", root.classList.contains("right-collapsed") ? "false" : "true");
+    }
+  };
+  const obs = new MutationObserver(sync);
+  document
+    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #ide-root')
+    .forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ["class"] }));
+  sync();
+
+  // Roving-tabindex arrow-key navigation for tab lists.
+  document.addEventListener("keydown", (ev) => {
+    const tab = ev.target.closest && ev.target.closest('[role="tab"]');
+    if (!tab || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) return;
+    const tabs = Array.from(tab.closest('[role="tablist"]')?.querySelectorAll('[role="tab"]') || []);
+    if (tabs.length === 0) return;
+    let i = tabs.indexOf(tab);
+    if (ev.key === "ArrowRight") i = (i + 1) % tabs.length;
+    else if (ev.key === "ArrowLeft") i = (i - 1 + tabs.length) % tabs.length;
+    else if (ev.key === "Home") i = 0;
+    else i = tabs.length - 1;
+    ev.preventDefault();
+    tabs[i].focus();
+    tabs[i].click();
+  });
+
+  // Elements marked data-kbd-click behave like buttons for Enter / Space.
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const el = ev.target;
+    if (!el || !el.matches || !el.matches("[data-kbd-click]")) return;
+    ev.preventDefault();
+    el.click();
+  });
+}
+
 const stageEngine = {
   rafId: null,
   tickAngle: 0,
@@ -205,7 +344,7 @@ function mountSpatialStageNodes() {
     } else {
       const b = providerBrand(n.brandKey);
       html += `
-        <div id="snode-${id}" class="spatial-station" data-stage-station="${id}" style="left:${left};top:${top};">
+        <div id="snode-${id}" class="spatial-station" data-stage-station="${id}" role="button" tabindex="0" data-kbd-click aria-label="${escapeHtml(n.label)}: play the multi-agent flow" style="left:${left};top:${top};">
           <div class="station-orb">
             <span class="station-spin-ring"></span>
             ${b.svg}
@@ -472,7 +611,10 @@ function renderSpatialCanvasFrame(now) {
   });
 
   ctx.restore();
-  stageEngine.rafId = requestAnimationFrame(renderSpatialCanvasFrame);
+  // With reduced motion, draw a single static frame instead of running the 60fps loop.
+  stageEngine.rafId = prefersReducedMotion.matches
+    ? null
+    : requestAnimationFrame(renderSpatialCanvasFrame);
 }
 
 function toggleImmersiveStage(forceState = null) {
@@ -487,6 +629,7 @@ function toggleImmersiveStage(forceState = null) {
 
   root?.classList.toggle("stage-takeover", next);
   overlay?.setAttribute("aria-hidden", next ? "false" : "true");
+  if (overlay) overlay.inert = !next;
   btn?.setAttribute("aria-pressed", next ? "true" : "false");
   if (lbl) lbl.textContent = next ? "Close Stage" : "Live Stage";
   if (folderTag) folderTag.textContent = state.activeFolder || "Workspace";
@@ -523,6 +666,10 @@ function applyLeftRailState(collapsed) {
 function runBootCurtain() {
   const curtain = document.getElementById("boot-curtain");
   if (!curtain) return;
+  if (prefersReducedMotion.matches) {
+    curtain.classList.add("is-done");
+    return;
+  }
   setTimeout(() => {
     curtain.classList.add("is-done");
   }, 680);
@@ -540,13 +687,13 @@ function applyProvidersPayload(data) {
   if (Array.isArray(data.providers)) state.providers = data.providers;
   if (Array.isArray(data.active_models)) state.activeModels = data.active_models;
   if (Array.isArray(data.benchlm_catalog)) state.benchlmCatalog = data.benchlm_catalog;
+  if (data.model_state && typeof data.model_state === "object") state.modelState = data.model_state;
 
-  // Reset pinned model override if its provider was disconnected
-  if (
-    state.modelOverride !== "auto" &&
-    !state.activeModels.some((m) => m.slug === state.modelOverride)
-  ) {
-    state.modelOverride = "auto";
+  // Reset the pinned model when it is gone (provider disconnected, removed from the provider's
+  // list, marked unavailable) or cannot run a chat yet (API-only listing).
+  if (state.modelOverride !== "auto") {
+    const pinned = state.activeModels.find((m) => m.slug === state.modelOverride);
+    if (!pinned || !isModelSelectable(pinned)) state.modelOverride = "auto";
   }
 
   renderConnectedDock();
@@ -613,9 +760,10 @@ async function importClaudeExport(file) {
     await loadFoldersAndThreads(false);
     const total = Number(data.total) || 0;
     const added = Number(data.imported_count) || 0;
+    const refreshed = Number(data.updated_count) || 0;
     showSdkBanner(
-      added > 0
-        ? `${added} Claude app chats imported into the “Claude app” folder (${total} in the export).`
+      added > 0 || refreshed > 0
+        ? `${added} Claude app chats imported${refreshed ? `, ${refreshed} updated` : ""} in the “Claude app” folder (${total} in the export).`
         : total > 0
           ? `All ${total} chats in this export are already in Mirk.`
           : "This export contains no chats."
@@ -636,7 +784,11 @@ function renderConnectedDock() {
     if (readyCompanies.length === 0) {
       sub.textContent = "Click to connect a company SDK";
     } else {
-      sub.textContent = `${readyCompanies.length} connected · ${state.activeModels.length} models`;
+      // Real count: the models of the connected providers (not a fixed/seeded number).
+      const modelCount = readyCompanies.reduce((n, p) => n + (p.models || []).length, 0);
+      sub.textContent = `${readyCompanies.length} connected · ${modelCount} model${
+        modelCount === 1 ? "" : "s"
+      }`;
     }
   }
 
@@ -709,33 +861,167 @@ function renderModelPopover() {
     return;
   }
 
+  // Scaffold once: a persistent search box (so typing is never interrupted by a re-render)
+  // above a list that is re-rendered on every data change.
+  if (!pop.querySelector("#model-search")) {
+    pop.innerHTML = `
+      <div class="model-search-wrap">
+        <input id="model-search" class="model-search" type="search" autocomplete="off"
+          spellcheck="false" placeholder="Search models…" aria-label="Search models"
+          aria-controls="model-list" />
+      </div>
+      <div id="model-list" class="model-list"></div>`;
+    const input = pop.querySelector("#model-search");
+    input.value = state.modelSearch;
+    // clicks inside the search box must not reach the window handler that closes the popover
+    pop.querySelector(".model-search-wrap").addEventListener("click", (ev) => ev.stopPropagation());
+    input.addEventListener("input", () => {
+      state.modelSearch = input.value;
+      renderModelList();
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        pop.querySelector("#model-list .popover-item:not([aria-disabled='true'])")?.focus();
+      }
+    });
+    if (!pop.dataset.kbdBound) {
+      pop.dataset.kbdBound = "1";
+      pop.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+        const items = Array.from(pop.querySelectorAll("#model-list .popover-item"));
+        const i = items.indexOf(document.activeElement);
+        if (i < 0) return;
+        ev.preventDefault();
+        if (ev.key === "ArrowDown") items[Math.min(items.length - 1, i + 1)]?.focus();
+        else if (i === 0) pop.querySelector("#model-search")?.focus();
+        else items[i - 1]?.focus();
+      });
+    }
+  }
+  renderModelList();
+}
+
+/* Model status helpers (source badges, availability, scores). */
+const MODEL_SOURCE_BADGES = {
+  live: ["Live", "is-live", "Fetched live from the provider"],
+  cli_cache: ["CLI cache", "is-cache", "Read from the CLI's own local cache"],
+  alias: ["Alias", "is-alias", "CLI alias that resolves to the newest version"],
+  fallback: ["Built-in list", "is-static", "Built-in list: not fetched live"],
+  last_good: ["Last good", "is-stale", "Last successful live list (the latest refresh failed)"],
+};
+
+function formatScore(v) {
+  // null / undefined / non-numeric means "no BenchLM score" -- never show it as 0.0
+  if (v === null || v === undefined || v === "") return "—";
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(1) : "—";
+}
+
+function modelAvailability(m) {
+  const st = state.modelState[m.slug];
+  if (st && st.available === false) return "unavailable";
+  if (m.runnable_via === "api") return "api_only";
+  return "ok";
+}
+
+/** A model the user can pin: available and runnable through a connected chat path. */
+function isModelSelectable(m) {
+  return modelAvailability(m) === "ok";
+}
+
+function discoveryNotice(prov) {
+  const d = prov.discovery;
+  if (!d) return null;
+  switch (d.error_kind) {
+    case "unauthorized":
+      return { cls: "is-error", text: "API key rejected (401/403): showing the previous list" };
+    case "rate_limited":
+      return { cls: "is-warn", text: "Rate limited by the provider: showing the previous list" };
+    case "network":
+    case "http":
+      return { cls: "is-warn", text: "Provider unreachable: showing the previous list" };
+    case "parse":
+      return { cls: "is-warn", text: "Unreadable provider response: showing the previous list" };
+    default:
+      break;
+  }
+  if (d.source === "fallback") return { cls: "is-warn", text: "Built-in list, not fetched live" };
+  return null;
+}
+
+function renderModelList() {
+  const list = document.getElementById("model-list");
+  if (!list) return;
+  const q = state.modelSearch.trim().toLowerCase();
+  const readyProviders = state.providers.filter((p) => p.ready);
+
+  const selectable = state.activeModels.filter(isModelSelectable).length;
   let html = `
     <button type="button" class="popover-item ${
       state.modelOverride === "auto" ? "is-selected" : ""
-    }" data-model-pick="auto">
+    }" data-model-pick="auto" ${state.modelOverride === "auto" ? 'aria-current="true"' : ""}>
       <span style="display:inline-flex;align-items:center;gap:7px;">
-        <span>✦</span>
+        <span aria-hidden="true">✦</span>
         <strong>Auto (Mirk picks the best model)</strong>
       </span>
-      <span style="font-size:11px;color:var(--text-muted);">${state.activeModels.length} models</span>
+      <span style="font-size:11px;color:var(--text-muted);">${selectable} model${
+        selectable === 1 ? "" : "s"
+      }</span>
     </button>`;
 
+  let shown = 0;
   readyProviders.forEach((prov) => {
     const b = providerBrand(prov.provider_id);
-    html += `<div class="popover-group-label">${escapeHtml(prov.company_name)}</div>`;
+    const models = (prov.models || []).filter((m) => {
+      if (!q) return true;
+      return [m.name, m.api_model_id, m.slug, prov.company_name]
+        .some((s) => String(s || "").toLowerCase().includes(q));
+    });
+    if (models.length === 0) return;
+
+    const notice = discoveryNotice(prov);
+    html += `<div class="popover-group-label">${escapeHtml(prov.company_name)}${
+      prov.has_api_key ? ' <span class="model-tag is-key" title="API key found in the environment">API key</span>' : ""
+    } <span class="model-group-count">${models.length}</span></div>`;
+    if (notice) {
+      html += `<div class="popover-notice ${notice.cls}" role="status">${escapeHtml(notice.text)}</div>`;
+    }
     const limitLine = providerLimitLine(prov.provider_id);
     if (limitLine) html += `<div class="popover-limit-line">${limitLine}</div>`;
-    (prov.models || []).forEach((m) => {
+
+    models.forEach((m) => {
+      shown++;
       const st = state.modelStatus[m.slug] || null;
       const exhausted = !!st?.exhausted;
-      let badge = "";
+      const avail = modelAvailability(m);
+      const dim = m.deprecated || m.snapshot || avail !== "ok";
+      const disabled = exhausted || avail !== "ok";
+
+      const src = MODEL_SOURCE_BADGES[m.source] || MODEL_SOURCE_BADGES.fallback;
+      let badges = `<span class="model-tag ${src[1]}" title="${escapeHtml(src[2])}">${escapeHtml(
+        src[0]
+      )}</span>`;
+      if (m.deprecated) badges += `<span class="model-tag is-dim">Deprecated</span>`;
+      if (m.snapshot) badges += `<span class="model-tag is-dim" title="Dated snapshot of an alias">Snapshot</span>`;
+      if (avail === "unavailable") badges += `<span class="model-tag is-error">Unavailable</span>`;
+      if (avail === "api_only") {
+        badges += `<span class="model-tag is-dim" title="Listed through the API; chat through an API key is not wired up yet">API only · soon</span>`;
+      }
+      const score = `<span class="model-score" title="${
+        m.overall_score === null || m.overall_score === undefined
+          ? "No BenchLM score for this model"
+          : "BenchLM overall score"
+      }">${formatScore(m.overall_score)}</span>`;
+
+      let limit = "";
       if (exhausted) {
-        badge = `<span class="limit-badge is-out">${
+        limit = `<span class="limit-badge is-out">${
           st.resets_at ? `Resets ${formatResetTime(st.resets_at)}` : "Limit reached"
         }</span>`;
       } else if (st && typeof st.remaining_pct === "number") {
         const pct = Math.round(st.remaining_pct);
-        badge = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">${pct}% left</span>`;
+        limit = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">${pct}% left</span>`;
       }
       const tip = exhausted
         ? `${st.reason || "Limit reached"}${st.resets_at ? ` · resets ${formatResetTime(st.resets_at)}` : ""}`
@@ -743,30 +1029,39 @@ function renderModelPopover() {
       html += `
         <button type="button" class="popover-item ${
           state.modelOverride === m.slug ? "is-selected" : ""
-        } ${exhausted ? "is-exhausted" : ""}" data-model-pick="${escapeHtml(m.slug)}" ${
-          exhausted ? 'aria-disabled="true"' : ""
+        } ${exhausted ? "is-exhausted" : ""} ${dim ? "is-dim" : ""}" data-model-pick="${escapeHtml(
+          m.slug
+        )}" ${disabled ? 'aria-disabled="true"' : ""} ${
+          state.modelOverride === m.slug ? 'aria-current="true"' : ""
         } title="${escapeHtml(tip)}">
           <span style="display:inline-flex;align-items:center;gap:7px;min-width:0;">
             ${b.svg}
             <span class="model-name-col">
               <span class="model-label">${escapeHtml(m.name)}</span>
               <span class="model-sub">${escapeHtml(m.api_model_id)}</span>
+              <span class="model-tags">${badges}</span>
             </span>
           </span>
-          ${badge}
+          <span class="model-right">${score}${limit}</span>
         </button>`;
     });
   });
 
-  pop.innerHTML = html;
-  pop.querySelectorAll("[data-model-pick]").forEach((btn) => {
+  if (q && shown === 0) {
+    html += `<div class="popover-notice" role="status">No model matches “${escapeHtml(
+      state.modelSearch.trim()
+    )}”.</div>`;
+  }
+
+  list.innerHTML = html;
+  list.querySelectorAll("[data-model-pick]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
-      if (btn.classList.contains("is-exhausted")) {
+      if (btn.getAttribute("aria-disabled") === "true") {
         ev.stopPropagation();
         return;
       }
       state.modelOverride = btn.getAttribute("data-model-pick");
-      pop.classList.remove("is-open");
+      document.getElementById("model-popover")?.classList.remove("is-open");
       updateLivePreview();
     });
   });
@@ -1086,7 +1381,7 @@ function renderConnectionsModal() {
             <td style="display:flex;align-items:center;gap:7px;">${b.svg} <strong>${escapeHtml(
           m.name
         )}</strong></td>
-            <td>${(Number(m.overall_score) || 0).toFixed(1)}</td>
+            <td>${formatScore(m.overall_score)}</td>
             <td>${escapeHtml(m.categories?.coding ?? "—")}</td>
             <td>${escapeHtml(m.categories?.reasoning ?? "—")}</td>
             <td>${ctxStr}</td>
@@ -1106,7 +1401,13 @@ async function probeAllSdksAndHistory() {
     await loadFoldersAndThreads(false);
     await loadWorkflowDrawer();
     await updateLivePreview();
-    if (data.imported_sessions > 0) {
+    const rejected = (data.discovery || []).filter((d) => d.error_kind === "unauthorized");
+    if (rejected.length > 0) {
+      const names = rejected
+        .map((d) => state.providers.find((p) => p.provider_id === d.id)?.company_name || d.id)
+        .join(", ");
+      showSdkBanner(`API key rejected by ${names} (401/403): showing the previous model list.`);
+    } else if (data.imported_sessions > 0) {
       showSdkBanner(`SDK status updated · ${data.imported_sessions} new local chat histories imported.`);
     } else {
       showSdkBanner("All company SDKs and local sessions verified.");
@@ -1119,7 +1420,7 @@ async function probeAllSdksAndHistory() {
 async function loadFoldersAndThreads(selectFirst = false) {
   const [fRes, tRes] = await Promise.all([
     fetch("/api/v1/folders"),
-    fetch("/api/v1/threads"),
+    fetch("/api/v1/threads?limit=200"),
   ]);
 
   if (fRes.ok) {
@@ -1129,6 +1430,8 @@ async function loadFoldersAndThreads(selectFirst = false) {
   if (tRes.ok) {
     const tData = await tRes.json();
     state.threads = tData.threads || [];
+    state.threadsTotal = Number(tData.total) || state.threads.length;
+    state.threadsNextCursor = tData.has_more ? tData.next_cursor : null;
   }
 
   state.threads.forEach((t) => {
@@ -1154,6 +1457,64 @@ async function loadFoldersAndThreads(selectFirst = false) {
     renderMessages();
     renderTasksDrawer();
   }
+}
+
+/* Older chats beyond the first page (keyset cursor from the daemon) */
+async function loadMoreThreads() {
+  const cur = state.threadsNextCursor;
+  if (!cur || state.threadsLoadingMore) return;
+  state.threadsLoadingMore = true;
+  renderFolderTree();
+  try {
+    const qs = new URLSearchParams({
+      limit: "200",
+      before: cur.updated_at,
+      before_id: cur.thread_id,
+    });
+    if (state.searchQuery.trim()) qs.set("q", state.searchQuery.trim());
+    const res = await fetch(`/api/v1/threads?${qs.toString()}`);
+    if (!res.ok) {
+      showToast("Could not load older chats.", true);
+      return;
+    }
+    const data = await res.json();
+    mergeThreads(data.threads || []);
+    state.threadsNextCursor = data.has_more ? data.next_cursor : null;
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  } finally {
+    state.threadsLoadingMore = false;
+    renderFolderTree();
+  }
+}
+
+function mergeThreads(extra) {
+  const known = new Set(state.threads.map((t) => t.thread_id));
+  extra.forEach((t) => {
+    if (!known.has(t.thread_id)) {
+      state.threads.push(t);
+      if (!state.folders.some((f) => f.folder_name === t.folder)) {
+        state.folders.push({ folder_name: t.folder, working_dir: t.working_dir || null });
+      }
+    }
+  });
+}
+
+/* The daemon searches ALL chats; the sidebar only holds the loaded pages */
+let threadSearchTimer = null;
+function searchThreadsOnServer() {
+  clearTimeout(threadSearchTimer);
+  const q = state.searchQuery.trim();
+  if (!q || state.threads.length >= state.threadsTotal) return;
+  threadSearchTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(`/api/v1/threads?limit=200&q=${encodeURIComponent(q)}`);
+      if (!res.ok || q !== state.searchQuery.trim()) return;
+      const data = await res.json();
+      mergeThreads(data.threads || []);
+      renderFolderTree();
+    } catch (_) {}
+  }, 300);
 }
 
 function renderEmptyOrHeader() {
@@ -1236,7 +1597,7 @@ function renderFolderTree() {
           <div class="folder-header" data-toggle-folder="${escapeHtml(folder)}" title="${escapeHtml(
         fObj.working_dir || folder
       )}">
-            <div class="folder-left">
+            <div class="folder-left" role="button" tabindex="0" data-kbd-click aria-expanded="${isCollapsed ? "false" : "true"}">
               <svg class="folder-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(
@@ -1245,7 +1606,7 @@ function renderFolderTree() {
             </div>
             <button type="button" class="tb-icon-btn" style="width:22px;height:22px;" data-new-in-folder="${escapeHtml(
               folder
-            )}" title="New chat in this project">+</button>
+            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">+</button>
           </div>
           <div class="folder-threads">
             ${
@@ -1257,7 +1618,15 @@ function renderFolderTree() {
     })
     .join("");
 
-  container.innerHTML = html;
+  const moreHtml = state.threadsNextCursor
+    ? `<button type="button" class="mini-sync-pill" data-load-more-threads style="margin:8px 10px;" ${
+        state.threadsLoadingMore ? "disabled" : ""
+      }>${state.threadsLoadingMore ? "Loading…" : `Load older chats (${state.threads.length} of ${state.threadsTotal})`}</button>`
+    : "";
+  container.innerHTML = html + moreHtml;
+  container
+    .querySelector("[data-load-more-threads]")
+    ?.addEventListener("click", () => loadMoreThreads());
 }
 
 function applyThreadPayload(data) {
@@ -1335,14 +1704,23 @@ async function createNewThread(folder) {
   document.getElementById("composer-input")?.focus();
 }
 
+let openThreadSeq = 0;
 async function openThread(threadId) {
   if (!threadId) return;
+  const mySeq = ++openThreadSeq;
   try {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (mySeq === openThreadSeq) showToast("Could not open this chat.", true);
+      return;
+    }
     const data = await res.json();
+    // A later click won while this response was in flight: drop the stale one.
+    if (mySeq !== openThreadSeq) return;
     applyThreadPayload(data);
-  } catch (_) {}
+  } catch (_) {
+    if (mySeq === openThreadSeq) showToast("Could not reach the Mirk service.", true);
+  }
 }
 
 /* ---------- Center Chat Rendering (Zero Templates · Functional Actions) ---------- */
@@ -1351,6 +1729,7 @@ function renderMessages() {
   if (!col) return;
 
   if (state.messages.length === 0) {
+    renderMessages._prev = { key: `${state.activeThreadId || ""}`, count: 0 };
     const readyCount = state.providers.filter((p) => p.ready).length;
     const sdkSubtitle =
       readyCount > 0
@@ -1485,6 +1864,20 @@ function renderMessages() {
     })
     .join("");
 
+  // Screen readers: announce a newly arrived reply in the thread that is already open.
+  const announceKey = `${state.activeThreadId || ""}`;
+  const prev = renderMessages._prev || { key: null, count: 0 };
+  const lastMsg = state.messages[state.messages.length - 1];
+  if (
+    prev.key === announceKey &&
+    state.messages.length > prev.count &&
+    lastMsg &&
+    lastMsg.role !== "user"
+  ) {
+    announce(`${lastMsg.model_name || "Assistant"} replied: ${String(lastMsg.content || "").slice(0, 200)}`);
+  }
+  renderMessages._prev = { key: announceKey, count: state.messages.length };
+
   col.querySelectorAll("[data-msg-open-sdk]").forEach((btn) => {
     btn.addEventListener("click", () => openBrainModal("companies"));
   });
@@ -1492,7 +1885,7 @@ function renderMessages() {
   col.querySelectorAll("[data-approve-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
-      await fetch(`/api/v1/sessions/${state.activeSessionId}/events`, {
+      await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1508,7 +1901,7 @@ function renderMessages() {
   col.querySelectorAll("[data-reject-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
-      await fetch(`/api/v1/sessions/${state.activeSessionId}/events`, {
+      await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1724,7 +2117,7 @@ function renderTasksDrawer() {
         const isDone = t.status === "completed";
         const brand = providerBrand(t.model_name);
         return `
-          <div class="task-row ${isDone ? "is-done" : ""}" data-task-toggle="${escapeHtml(
+          <div class="task-row ${isDone ? "is-done" : ""}" role="checkbox" aria-checked="${isDone ? "true" : "false"}" tabindex="0" data-kbd-click data-task-toggle="${escapeHtml(
           t.task_id
         )}" data-cur-status="${escapeHtml(t.status)}">
             <span class="task-ring">${isDone ? "✓" : ""}</span>
@@ -1746,7 +2139,7 @@ function renderTasksDrawer() {
         const tid = row.getAttribute("data-task-toggle");
         const cur = row.getAttribute("data-cur-status");
         const next = cur === "completed" ? "pending" : "completed";
-        await fetch(`/api/v1/tasks/${tid}`, {
+        await fetch(`/api/v1/tasks/${encodeURIComponent(tid)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ status: next }),
@@ -1754,6 +2147,9 @@ function renderTasksDrawer() {
         const found = state.tasks.find((x) => x.task_id === tid);
         if (found) found.status = next;
         renderTasksDrawer();
+        document
+          .querySelector(`[data-task-toggle="${CSS.escape(tid)}"]`)
+          ?.focus();
       });
     });
   }
@@ -1821,7 +2217,7 @@ async function loadWorkflowDrawer() {
 function openBrainModal(tab = "companies") {
   const modal = document.getElementById("brain-modal-backdrop");
   if (!modal) return;
-  modal.classList.add("is-open");
+  openModal(modal);
   document.querySelectorAll("[data-mtab]").forEach((b) => {
     b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
   });
@@ -1835,7 +2231,7 @@ async function openFolderModal() {
   const modal = document.getElementById("folder-modal-backdrop");
   const list = document.getElementById("discovered-projects-list");
   if (!modal || !list) return;
-  modal.classList.add("is-open");
+  openModal(modal);
   list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Scanning projects on this computer...</div>`;
 
   const res = await fetch("/api/v1/fs/discover-projects");
@@ -1866,7 +2262,7 @@ async function openFolderModal() {
       const path = btn.getAttribute("data-pick-project-path");
       const name = btn.getAttribute("data-pick-project-name");
       await attachRealProjectFolder(name, path);
-      modal.classList.remove("is-open");
+      closeModal(modal);
     });
   });
 }
@@ -2213,13 +2609,23 @@ function bindEvents() {
   });
 
   window.addEventListener("keydown", (ev) => {
+    if (trapModalTab(ev)) return;
     if (ev.key === "Escape") {
       if (modal?.classList.contains("is-open")) {
-        modal.classList.remove("is-open");
+        closeModal(modal);
         return;
       }
       if (folderModal?.classList.contains("is-open")) {
-        folderModal.classList.remove("is-open");
+        closeModal(folderModal);
+        return;
+      }
+      const openPop = document.querySelector(".popover-menu.is-open");
+      if (openPop) {
+        openPop.classList.remove("is-open");
+        const pill = document.getElementById(
+          openPop.id === "model-popover" ? "model-pill-btn" : "effort-pill-btn"
+        );
+        pill?.focus();
         return;
       }
       if (state.stageTakeover) {
@@ -2250,10 +2656,10 @@ function bindEvents() {
   // Real Project Folder Modal
   document.getElementById("new-folder-btn")?.addEventListener("click", openFolderModal);
   document.getElementById("close-folder-modal-btn")?.addEventListener("click", () => {
-    folderModal?.classList.remove("is-open");
+    closeModal(folderModal);
   });
   folderModal?.addEventListener("click", (ev) => {
-    if (ev.target === folderModal) folderModal.classList.remove("is-open");
+    if (ev.target === folderModal) closeModal(folderModal);
   });
   document.getElementById("attach-folder-form")?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -2263,31 +2669,62 @@ function bindEvents() {
     inp.value = "";
     const looksLikePath = raw.includes("/") || raw.includes("\\") || raw.includes(":");
     await attachRealProjectFolder(looksLikePath ? null : raw, looksLikePath ? raw : null);
-    folderModal?.classList.remove("is-open");
+    closeModal(folderModal);
   });
 
   // Auto-Scan Real Local OS Agent Histories
   document.getElementById("sync-external-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
+    if (btn.disabled) return;
+    btn.disabled = true;
     btn.textContent = "Scanning...";
-    const res = await fetch("/api/v1/external-sessions/scan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      await loadFoldersAndThreads(false);
-      if (data.threads?.length > 0 && !state.activeThreadId) {
-        await openThread(data.threads[0].thread_id);
-      }
-      btn.textContent = data.imported_count > 0 ? `✓ ${data.imported_count} new` : "✓ Up to date";
+    const reset = (label, ms = 1800) =>
       setTimeout(() => {
         btn.textContent = "↻ Sync";
-      }, 1800);
-    } else {
-      btn.textContent = "↻ Sync";
+        btn.disabled = false;
+      }, ms);
+    try {
+      const res = await fetch("/api/v1/external-sessions/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || `Sync failed (HTTP ${res.status}).`, true);
+        btn.textContent = "Sync failed";
+        reset();
+        return;
+      }
+      await loadFoldersAndThreads(false);
+      const added = Number(data.imported_count) || 0;
+      const updated = Number(data.updated_count) || 0;
+      const skipped =
+        (Number(data.skipped_deleted_count) || 0) + (Number(data.skipped_disconnected_count) || 0);
+      if (data.threads?.length > 0 && !state.activeThreadId) {
+        await openThread(data.threads[0].thread_id);
+      } else if (updated > 0 && state.activeThreadId) {
+        // The open chat may have grown in the terminal: show its new messages.
+        await openThread(state.activeThreadId);
+      }
+      const parts = [];
+      if (added) parts.push(`${added} new`);
+      if (updated) parts.push(`${updated} updated`);
+      btn.textContent = parts.length ? `✓ ${parts.join(", ")}` : "✓ Up to date";
+      const scan = data.scan || {};
+      const notes = [];
+      if (data.messages_added) notes.push(`${data.messages_added} messages added`);
+      if (skipped) notes.push(`${skipped} skipped (deleted or disconnected)`);
+      if (scan.truncated_by_limit) {
+        notes.push(`${scan.truncated_by_limit} oldest transcripts over the scan limit were left out`);
+      }
+      if (scan.bad_lines) notes.push(`${scan.bad_lines} unreadable lines ignored`);
+      if (notes.length) showToast(`History sync: ${notes.join(" · ")}.`);
+    } catch (_) {
+      showToast("Could not reach the Mirk service.", true);
+      btn.textContent = "Sync failed";
     }
+    reset();
   });
 
   // Upload .jsonl / .json Chat Transcript Export directly from disk
@@ -2297,22 +2734,51 @@ function bindEvents() {
   });
   uploadInput?.addEventListener("change", async (ev) => {
     const file = ev.target.files?.[0];
-    if (!file) return;
-    const content = await file.text();
-    const res = await fetch("/api/v1/external-sessions/import-raw", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        filename: file.name,
-        content,
-        folder: state.activeFolder,
-      }),
-    });
     uploadInput.value = "";
-    if (res.ok) {
-      const data = await res.json();
+    if (!file) return;
+    // A Claude export ZIP is binary: it goes to the dedicated endpoint, never through file.text().
+    if (/\.zip$/i.test(file.name || "")) {
+      await importClaudeExport(file);
+      return;
+    }
+    const maxBytes = 64 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showToast(
+        `${file.name} is ${(file.size / (1024 * 1024)).toFixed(0)} MB; the limit for one transcript is 64 MB.`,
+        true
+      );
+      return;
+    }
+    try {
+      const content = await file.text();
+      const res = await fetch("/api/v1/external-sessions/import-raw", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name,
+          content,
+          folder: state.activeFolder,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const why =
+          res.status === 413
+            ? "the file is too large for the daemon (limit 64 MB)"
+            : data.error || `HTTP ${res.status}`;
+        showToast(`Import failed: ${why}`, true);
+        return;
+      }
       await loadFoldersAndThreads(false);
       if (data.thread_id) await openThread(data.thread_id);
+      const n = Number(data.conversations) || 1;
+      showToast(
+        n > 1
+          ? `${n} conversations imported from ${file.name}.`
+          : `Imported ${file.name}.`
+      );
+    } catch (_) {
+      showToast("Import failed: could not read the file or reach the Mirk service.", true);
     }
   });
 
@@ -2359,7 +2825,7 @@ function bindEvents() {
     if (delBtn) {
       ev.stopPropagation();
       const id = delBtn.getAttribute("data-del-thread");
-      await fetch(`/api/v1/threads/${id}`, { method: "DELETE" });
+      await fetch(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (state.activeThreadId === id) {
         state.activeThreadId = null;
         state.activeThread = null;
@@ -2392,12 +2858,19 @@ function bindEvents() {
       state.activeFolder = f;
       if (state.collapsedFolders.has(f)) state.collapsedFolders.delete(f);
       else state.collapsedFolders.add(f);
+      const hadKbdFocus = document.activeElement?.classList?.contains("folder-left");
       renderFolderTree();
+      if (hadKbdFocus) {
+        document
+          .querySelector(`.folder-header[data-toggle-folder="${CSS.escape(f)}"] .folder-left`)
+          ?.focus();
+      }
     }
   });
 
   document.getElementById("thread-search-input")?.addEventListener("input", (ev) => {
     state.searchQuery = ev.target.value;
+    searchThreadsOnServer();
     renderFolderTree();
   });
 
@@ -2419,7 +2892,10 @@ function bindEvents() {
     ev.stopPropagation();
     effortPop?.classList.remove("is-open");
     modelPop?.classList.toggle("is-open");
-    if (modelPop?.classList.contains("is-open")) loadUsage(false);
+    if (modelPop?.classList.contains("is-open")) {
+      loadUsage(false);
+      document.getElementById("model-search")?.focus({ preventScroll: true });
+    }
   });
 
   document.getElementById("effort-pill-btn")?.addEventListener("click", (ev) => {
@@ -2463,7 +2939,7 @@ function bindEvents() {
       await createNewThread(state.activeFolder || "workspace");
     }
     inp.value = "";
-    const res = await fetch(`/api/v1/threads/${state.activeThreadId}/tasks`, {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2494,9 +2970,9 @@ function bindEvents() {
   document.getElementById("open-connections-btn")?.addEventListener("click", () => openBrainModal("companies"));
   document.getElementById("brain-modal-btn")?.addEventListener("click", () => openBrainModal("bench"));
   document.getElementById("probe-sdks-btn")?.addEventListener("click", probeAllSdksAndHistory);
-  document.getElementById("close-modal-btn")?.addEventListener("click", () => modal?.classList.remove("is-open"));
+  document.getElementById("close-modal-btn")?.addEventListener("click", () => closeModal(modal));
   modal?.addEventListener("click", (ev) => {
-    if (ev.target === modal) modal.classList.remove("is-open");
+    if (ev.target === modal) closeModal(modal);
   });
 
   document.querySelectorAll("[data-mtab]").forEach((btn) => {
@@ -2505,7 +2981,7 @@ function bindEvents() {
 
   document.getElementById("sync-bench-modal-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
-    btn.textContent = "Senkronize ediliyor...";
+    btn.textContent = "Syncing...";
     await fetch("/api/v1/models/sync", { method: "POST" });
     await loadProviders();
     btn.textContent = "Updated ✓";
@@ -2518,7 +2994,19 @@ function bindEvents() {
     const res = await fetch("/api/v1/devsly/oauth-pkce");
     if (!res.ok) return;
     const pkce = await res.json();
-    window.open(pkce.authorization_url, "_blank", "noopener");
+    // Only ever open an https:// URL on the Devsly host in the system browser.
+    let target = null;
+    try {
+      const u = new URL(String(pkce.authorization_url || ""));
+      if (u.protocol === "https:" && (u.hostname === "devsly.io" || u.hostname.endsWith(".devsly.io"))) {
+        target = u.toString();
+      }
+    } catch (_) {}
+    if (!target) {
+      showToast("Refused to open an unexpected sign-in URL.", true);
+      return;
+    }
+    window.open(target, "_blank", "noopener,noreferrer");
   });
 
   document.getElementById("voice-mic-btn")?.addEventListener("click", () => {
@@ -2535,6 +3023,7 @@ function bindEvents() {
 }
 
 initDesktopWindowChrome();
+initAriaSync();
 applyTheme(state.theme);
 applyLeftRailState(state.leftCollapsed);
 mountSpatialStageNodes();

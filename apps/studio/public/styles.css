@@ -25,7 +25,7 @@
 
   --text-primary: #F4F4F6;
   --text-secondary: #A1A1AA;
-  --text-muted: #71717A;
+  --text-muted: #9A9AA4; /* >= 5.1:1 on all dark surfaces (WCAG AA) */
 
   --btn-solid-bg: #F4F4F6;
   --btn-solid-fg: #121215;
@@ -43,6 +43,7 @@
   --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.09);
   --logo-primary: #F4F4F6;
   --logo-secondary: #8E8E98;
+  --focus-ring: #8AB4FF;
 }
 
 [data-theme="light"] {
@@ -60,7 +61,7 @@
 
   --text-primary: #16161A;
   --text-secondary: #52525B;
-  --text-muted: #71717A;
+  --text-muted: #5C5C69; /* >= 5.4:1 on all light surfaces (WCAG AA) */
 
   --btn-solid-bg: #16161A;
   --btn-solid-fg: #FFFFFF;
@@ -78,6 +79,7 @@
   --shadow-modal: 0 24px 60px rgba(15, 15, 20, 0.18);
   --logo-primary: #16161A;
   --logo-secondary: #686873;
+  --focus-ring: #1D4ED8;
 }
 
 :root {
@@ -561,8 +563,7 @@ body.is-desktop-app .app-titlebar {
 }
 
 .sidebar-search:focus {
-  outline: none;
-  border-color: var(--border-strong);
+  border-color: var(--focus-ring);
 }
 
 .folder-tree {
@@ -1440,7 +1441,7 @@ body.is-desktop-app .app-titlebar {
 
 .code-act:focus-visible,
 .msg-act:focus-visible {
-  outline: 2px solid var(--border-strong);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -1625,7 +1626,12 @@ body.is-desktop-app .app-titlebar {
 }
 
 .composer-textarea:focus {
-  outline: none;
+  outline: none; /* the focus ring is drawn on the whole composer box below */
+}
+
+.composer-box:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .composer-textarea::placeholder {
@@ -2189,11 +2195,18 @@ body.is-desktop-app .app-titlebar {
   .ide-layout {
     grid-template-columns: 240px minmax(0, 1fr) 0px;
   }
+  /* panel has zero width here: keep it out of the tab order / accessibility tree */
+  .drawer-right {
+    visibility: hidden;
+  }
 }
 
 @media (max-width: 760px) {
   .ide-layout {
     grid-template-columns: 0px minmax(0, 1fr) 0px;
+  }
+  .sidebar-left {
+    visibility: hidden;
   }
   .action-card-grid {
     grid-template-columns: 1fr;
@@ -2303,4 +2316,231 @@ body.is-desktop-app .app-titlebar {
   .claude-import-zone {
     transition: none;
   }
+}
+
+/* ==========================================================================
+   Accessibility (WCAG 2.1 AA)
+   ========================================================================== */
+.sr-only {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  left: 8px;
+  top: -48px;
+  z-index: 10000;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background-color: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  top: 8px;
+}
+
+/* Collapsed / hidden panels must not be reachable with the keyboard. */
+.ide-shell.right-collapsed .drawer-right,
+.ide-shell.stage-takeover .drawer-right,
+.ide-shell.stage-takeover .sidebar-left {
+  visibility: hidden;
+}
+
+/* Global, visible keyboard focus indicator for every interactive element. */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+[role="button"]:focus-visible,
+[role="checkbox"]:focus-visible,
+[role="tab"]:focus-visible,
+.folder-header:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.modal-sheet:focus {
+  outline: none;
+}
+
+[data-kbd-click] {
+  cursor: pointer;
+}
+
+/* Respect the user's motion preference everywhere (animations, transitions, scrolling). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+  .boot-curtain {
+    display: none !important;
+  }
+  .boot-mark .wing-left,
+  .boot-mark .wing-right,
+  .boot-mark .apex-diamond,
+  .boot-wordmark {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Windows high-contrast / forced-colors: rely on system colors for focus. */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
+
+/* ---------- Model picker: search, source badges, discovery notices ---------- */
+.model-search-wrap {
+  position: sticky;
+  top: -6px;
+  z-index: 1;
+  margin: -6px -6px 4px;
+  padding: 8px 8px 6px;
+  background-color: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.model-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+
+.model-search:focus-visible {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 1px;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-group-count {
+  margin-left: 4px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.popover-notice {
+  margin: 0 6px 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  background-color: var(--bg-elevated);
+}
+
+.popover-notice.is-warn {
+  color: var(--status-warn);
+}
+
+.popover-notice.is-error {
+  color: var(--status-err, #e5484d);
+}
+
+.model-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.model-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  background-color: transparent;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+.model-tag.is-live {
+  color: var(--status-ok, #2fa56a);
+  border-color: currentColor;
+}
+
+.model-tag.is-cache,
+.model-tag.is-alias {
+  color: var(--text-secondary);
+}
+
+.model-tag.is-static,
+.model-tag.is-stale {
+  color: var(--status-warn);
+  border-color: currentColor;
+}
+
+.model-tag.is-error {
+  color: var(--status-err, #e5484d);
+  border-color: currentColor;
+}
+
+.model-tag.is-dim,
+.model-tag.is-key {
+  color: var(--text-muted);
+}
+
+.model-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.model-score {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.popover-item.is-dim {
+  opacity: 0.55;
+}
+
+.popover-item.is-dim:hover,
+.popover-item.is-dim:focus-visible {
+  opacity: 0.9;
+}
+
+.popover-item[aria-disabled="true"]:not(.is-exhausted) {
+  cursor: not-allowed;
+}
+
+.popover-item:focus-visible {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: -2px;
 }
