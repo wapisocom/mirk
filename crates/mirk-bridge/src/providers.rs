@@ -1970,9 +1970,7 @@ pub async fn execute_provider_chat_turn(
                 )
                 .await?
             } else {
-                anyhow::bail!(
-                    "To run Antigravity models, verify a local Gemini CLI or Claude Code SDK session in Connected Providers."
-                );
+                anyhow::bail!("To run Antigravity models, connect Gemini or Claude in Providers.");
             }
         }
     };

@@ -3174,7 +3174,7 @@ async fn run_chat_message(
         return internal_error("Starting the selected provider", &err);
     }
 
-    // Broadcast real Live Stage start
+    // Broadcast that the turn started
     let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
         session_id: thread.session_id.clone(),
         agent_source: chosen_provider.provider_id.as_str().to_string(),
@@ -3298,7 +3298,11 @@ async fn run_chat_message(
             let text = match limit_until {
                 Some(until) => {
                     let when = chrono::DateTime::from_timestamp(until, 0)
-                        .map(|d| d.with_timezone(&chrono::Local).format("%b %d, %H:%M").to_string())
+                        .map(|d| {
+                            d.with_timezone(&chrono::Local)
+                                .format("%b %d, %H:%M")
+                                .to_string()
+                        })
                         .unwrap_or_else(|| "soon".to_string());
                     format!(
                         "**{} · {} usage limit reached.** Estimated reset: {when}.\n\nMirk will skip this model in automatic selection until the limit resets; it appears struck through in the model list. Pick another model or company to continue.\n\n`{}`",
@@ -3308,7 +3312,7 @@ async fn run_chat_message(
                     )
                 }
                 None => format!(
-                    "**{} SDK error:** {}\n\nPlease check the session status in **Connected Providers** (`Verify` / `Sign in with SDK`).",
+                    "**{} SDK error:** {}\n\nCheck it in **Providers** (Re-check or Reconnect).",
                     chosen_provider.company_name, err_text
                 ),
             };

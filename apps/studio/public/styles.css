@@ -335,36 +335,6 @@ body.is-desktop-app .app-titlebar {
   color: var(--text-primary);
 }
 
-.tb-stage-btn {
-  appearance: none;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-elevated);
-  color: var(--text-primary);
-  height: 25px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  margin-right: 2px;
-  transition: background-color 160ms var(--ease-apple), border-color 160ms var(--ease-apple);
-}
-
-.tb-stage-btn:hover {
-  border-color: var(--border-strong);
-  background-color: var(--bg-active);
-}
-
-.ide-shell.stage-takeover .tb-stage-btn {
-  background-color: var(--btn-solid-bg);
-  color: var(--btn-solid-fg);
-  border-color: transparent;
-}
-
 /* Integrated Windows / Desktop Caption Buttons (Minimize / Maximize / Close) */
 .win-controls {
   display: inline-flex;
@@ -418,17 +388,6 @@ body.is-desktop-app .app-titlebar {
 
 .ide-shell.left-collapsed.right-collapsed .ide-layout {
   grid-template-columns: 56px minmax(0, 1fr) 0px;
-}
-
-.ide-shell.stage-takeover .ide-layout {
-  grid-template-columns: 0px minmax(0, 1fr) 0px !important;
-}
-
-.ide-shell.stage-takeover .sidebar-left,
-.ide-shell.stage-takeover .drawer-right {
-  opacity: 0;
-  pointer-events: none;
-  border-color: transparent;
 }
 
 /* ---------- Left Sidebar: Real Project Folders, Transcripts & 56px Mini-Rail ---------- */
@@ -512,34 +471,6 @@ body.is-desktop-app .app-titlebar {
   background-color: var(--bg-active);
   color: var(--text-primary);
   border-color: var(--border-subtle);
-}
-
-.rail-agent-ring-btn {
-  position: relative;
-  appearance: none;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-elevated);
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.rail-pulse-ring {
-  position: absolute;
-  inset: -2px;
-  border-radius: 50%;
-  border: 1.5px solid var(--status-ok);
-  opacity: 0.75;
-}
-
-.rail-pulse-ring.is-busy {
-  border-color: var(--status-warn);
-  border-top-color: transparent;
-  animation: spinOrbit 950ms linear infinite;
 }
 
 .sidebar-search-row {
@@ -1145,39 +1076,6 @@ body.is-desktop-app .app-titlebar {
   position: relative;
 }
 
-.resume-cli-pill {
-  appearance: none;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  padding: 3px 7px;
-  border-radius: 5px;
-  cursor: pointer;
-  max-width: 145px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.resume-cli-pill:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.stage-orb-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background-color: var(--status-ok);
-  flex-shrink: 0;
-}
-
-.stage-orb-dot.is-busy {
-  background-color: var(--status-warn);
-}
-
 .state-dot {
   width: 6px;
   height: 6px;
@@ -1192,315 +1090,6 @@ body.is-desktop-app .app-titlebar {
   display: flex;
   flex-direction: column;
   transition: opacity 240ms var(--ease-apple), transform 260ms var(--ease-apple);
-}
-
-.ide-shell.stage-takeover .calm-workspace-pane {
-  opacity: 0;
-  transform: scale(0.985);
-  pointer-events: none;
-}
-
-/* ---------- Full-Screen Immersive "Live Agent Stage" ---------- */
-.immersive-stage-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 40;
-  background-color: var(--bg-sidebar);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: scale(1.015);
-  transition: opacity 280ms var(--ease-apple), transform 320ms var(--ease-apple), visibility 280ms var(--ease-apple);
-  overflow: hidden;
-}
-
-.ide-shell.stage-takeover .immersive-stage-overlay {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transform: scale(1);
-}
-
-.immersive-dot-grid {
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
-  background-size: 24px 24px;
-  mask-image: radial-gradient(ellipse 76% 70% at 50% 48%, #000 42%, transparent 96%);
-  -webkit-mask-image: radial-gradient(ellipse 76% 70% at 50% 48%, #000 42%, transparent 96%);
-  opacity: 0.72;
-  pointer-events: none;
-}
-
-.spatial-stage-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
-}
-
-.spatial-nodes-container {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.spatial-station {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  pointer-events: auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 13px 9px 10px;
-  border-radius: 14px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-composer);
-  cursor: pointer;
-  transition: transform 220ms var(--ease-apple), border-color 200ms var(--ease-apple);
-}
-
-.spatial-station:hover {
-  transform: translate(-50%, calc(-50% - 2px));
-  border-color: var(--border-strong);
-}
-
-.spatial-station.is-active-node {
-  border-color: var(--text-primary);
-}
-
-.spatial-station.is-verified-node {
-  border-color: var(--status-ok);
-}
-
-.spatial-station.is-offline-node {
-  opacity: 0.45;
-}
-
-.station-orb {
-  position: relative;
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.station-spin-ring {
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  border: 1.6px solid transparent;
-}
-
-.spatial-station.is-active-node .station-spin-ring {
-  border-color: var(--text-primary);
-  border-right-color: transparent;
-  animation: spinOrbit 900ms linear infinite;
-}
-
-.spatial-station.is-verified-node .station-spin-ring {
-  border-color: var(--status-ok);
-}
-
-.station-info {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.station-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-}
-
-.station-state-tag {
-  font-size: 10.5px;
-  font-family: var(--font-mono);
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.spatial-core-hub {
-  position: absolute;
-  left: 50%;
-  top: 47%;
-  transform: translate(-50%, -50%);
-  pointer-events: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-
-.core-reactor-disc {
-  position: relative;
-  width: 82px;
-  height: 82px;
-  border-radius: 50%;
-  background-color: var(--bg-canvas);
-  border: 1.5px solid var(--border-strong);
-  box-shadow: var(--shadow-modal);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.core-outer-ring {
-  position: absolute;
-  inset: -8px;
-  border-radius: 50%;
-  border: 1px dashed var(--border-strong);
-  animation: spinOrbit 18s linear infinite;
-}
-
-.spatial-core-hub.is-compressing .core-outer-ring {
-  border-color: var(--text-primary);
-  animation-duration: 2.8s;
-}
-
-.core-label-pill {
-  padding: 4px 11px;
-  border-radius: 999px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  font-size: 11.5px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  box-shadow: var(--shadow-composer);
-}
-
-.spatial-satellite {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  padding: 5px 11px;
-  border-radius: 999px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  opacity: 0.65;
-  transition: opacity 220ms var(--ease-apple), border-color 220ms var(--ease-apple), transform 240ms var(--ease-apple);
-}
-
-.spatial-satellite.is-firing {
-  opacity: 1;
-  border-color: var(--status-ok);
-  color: var(--text-primary);
-  transform: translate(-50%, calc(-50% - 3px));
-}
-
-.immersive-top-badge {
-  position: absolute;
-  top: 18px;
-  left: 22px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.immersive-hud-dock {
-  position: absolute;
-  bottom: 22px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(820px, calc(100% - 40px));
-  padding: 10px 14px;
-  border-radius: 16px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-modal);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.hud-telemetry-readout {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  flex: 1;
-}
-
-.hud-step-pill {
-  flex-shrink: 0;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 3px 8px;
-  border-radius: 6px;
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-primary);
-}
-
-.hud-live-caption {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.hud-actions-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.hud-btn {
-  appearance: none;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-elevated);
-  color: var(--text-primary);
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 9px;
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 150ms var(--ease-apple);
-}
-
-.hud-btn:hover {
-  border-color: var(--border-strong);
-}
-
-.hud-btn.is-primary {
-  background-color: var(--btn-solid-bg);
-  color: var(--btn-solid-fg);
-  border-color: transparent;
-  font-weight: 600;
-}
-
-@keyframes spinOrbit {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
 }
 
 /* ---------- Chat Area & Functional Empty State ---------- */
@@ -1553,7 +1142,7 @@ body.is-desktop-app .app-titlebar {
 .starter-card {
   appearance: none;
   text-align: left;
-  padding: 14px 15px;
+  padding: 13px 14px;
   border-radius: 12px;
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
@@ -1561,14 +1150,61 @@ body.is-desktop-app .app-titlebar {
   font-family: var(--font-sans);
   cursor: pointer;
   display: flex;
-  flex-direction: column;
-  gap: 5px;
-  transition: transform 160ms var(--ease-apple), border-color 160ms var(--ease-apple);
+  align-items: flex-start;
+  gap: 11px;
+  transition: transform 220ms var(--ease-apple), border-color 180ms var(--ease-apple),
+    box-shadow 220ms var(--ease-apple), background-color 180ms var(--ease-apple);
 }
 
 .starter-card:hover {
   border-color: var(--border-strong);
-  transform: translateY(-1px);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.18);
+}
+
+.starter-card:active {
+  transform: translateY(0) scale(0.985);
+}
+
+.starter-icon {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--bg-hover);
+  color: var(--text-secondary);
+  transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple);
+}
+
+.starter-card:hover .starter-icon {
+  color: var(--text-primary);
+  background-color: var(--bg-active);
+}
+
+.starter-card.is-done .starter-icon {
+  color: var(--status-ok);
+  background-color: color-mix(in srgb, var(--status-ok) 14%, transparent);
+}
+
+.starter-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.starter-text strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.starter-text span {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 
 /* Messages */
@@ -1594,7 +1230,6 @@ body.is-desktop-app .app-titlebar {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  animation: fadeSlideUp 200ms var(--ease-apple);
 }
 
 @keyframes fadeSlideUp {
@@ -1929,42 +1564,6 @@ body.is-desktop-app .app-titlebar {
   gap: 8px;
 }
 
-.skill-suggest-bar {
-  display: none;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 7px 12px;
-  border-radius: 11px;
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-  animation: fadeSlideUp 180ms var(--ease-apple);
-}
-
-.skill-suggest-bar.is-visible {
-  display: flex;
-}
-
-.skill-attach-btn {
-  appearance: none;
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  cursor: pointer;
-}
-
-.skill-attach-btn.is-attached {
-  background-color: var(--btn-solid-bg);
-  color: var(--btn-solid-fg);
-  border-color: transparent;
-}
-
 .composer-box {
   position: relative;
   border-radius: 16px;
@@ -2204,7 +1803,7 @@ body.is-desktop-app .app-titlebar {
   cursor: progress;
 }
 
-/* ---------- Right Drawer: Tasks & Multi-Agent Workflow ---------- */
+/* ---------- Right Drawer: Tasks ---------- */
 .drawer-right {
   background-color: var(--bg-drawer);
   border-left: 1px solid var(--border-subtle);
@@ -2360,24 +1959,6 @@ body.is-desktop-app .app-titlebar {
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 12px;
-}
-
-.wf-step-card {
-  position: relative;
-  padding: 11px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.wf-connector {
-  width: 1.5px;
-  height: 10px;
-  background-color: var(--border-strong);
-  margin: 0 auto;
 }
 
 .solid-action-btn {
@@ -2746,9 +2327,7 @@ body.is-desktop-app .app-titlebar {
 }
 
 /* Collapsed / hidden panels must not be reachable with the keyboard. */
-.ide-shell.right-collapsed .drawer-right,
-.ide-shell.stage-takeover .drawer-right,
-.ide-shell.stage-takeover .sidebar-left {
+.ide-shell.right-collapsed .drawer-right {
   visibility: hidden;
 }
 
@@ -2938,4 +2517,328 @@ body.is-desktop-app .app-titlebar {
 .popover-item:focus-visible {
   outline: 2px solid var(--accent, currentColor);
   outline-offset: -2px;
+}
+
+/* ==========================================================================
+   Motion & polish
+   ========================================================================== */
+:root {
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Messages: only new ones animate in. */
+.msg-user-wrap.is-new {
+  animation: msgInUser 340ms var(--ease-out-soft) both;
+}
+
+.msg-ai-wrap.is-new {
+  animation: msgInAi 420ms var(--ease-out-soft) both;
+}
+
+@keyframes msgInUser {
+  from { opacity: 0; transform: translate(14px, 6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes msgInAi {
+  from { opacity: 0; transform: translateY(10px); filter: blur(3px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+
+/* Reply in progress. */
+.pending-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+}
+
+.pending-dots {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.pending-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--text-secondary);
+  animation: dotBounce 1.1s var(--ease-out-soft) infinite;
+}
+
+.pending-dots i:nth-child(2) { animation-delay: 0.14s; }
+.pending-dots i:nth-child(3) { animation-delay: 0.28s; }
+
+@keyframes dotBounce {
+  0%, 70%, 100% { transform: translateY(0); opacity: 0.35; }
+  35% { transform: translateY(-5px); opacity: 1; }
+}
+
+.pending-text {
+  background: linear-gradient(90deg, var(--text-muted) 0%, var(--text-primary) 50%, var(--text-muted) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: textShimmer 1.8s linear infinite;
+}
+
+@keyframes textShimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+/* While a turn runs: a slow glow travels around the composer and the session dot breathes. */
+.composer-box {
+  transition: box-shadow 260ms var(--ease-apple), border-color 260ms var(--ease-apple);
+}
+
+.ide-shell.is-working .composer-box {
+  border-color: transparent;
+  background:
+    linear-gradient(var(--bg-composer), var(--bg-composer)) padding-box,
+    conic-gradient(from var(--glow-angle, 0deg), transparent 0deg, var(--text-muted) 60deg, transparent 140deg, transparent 360deg) border-box;
+  animation: glowSpin 2.4s linear infinite;
+}
+
+@property --glow-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes glowSpin {
+  to { --glow-angle: 360deg; }
+}
+
+.ide-shell.is-working .send-circle-btn {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.ide-shell.is-working #session-live-dot {
+  background-color: var(--status-warn);
+  animation: dotBreathe 1.4s ease-in-out infinite;
+}
+
+@keyframes dotBreathe {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-warn) 55%, transparent); }
+  50% { box-shadow: 0 0 0 5px transparent; }
+}
+
+.send-circle-btn:active {
+  transform: scale(0.9);
+}
+
+/* Popovers scale out of their pill. */
+.popover-menu.is-open {
+  animation: popIn 220ms var(--ease-out-soft) both;
+  transform-origin: bottom left;
+}
+
+@keyframes popIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+.popover-item {
+  transition: background-color 120ms var(--ease-apple), transform 160ms var(--ease-apple);
+}
+
+.popover-item:active {
+  transform: scale(0.985);
+}
+
+/* Modals. */
+.modal-backdrop.is-open {
+  animation: backdropIn 220ms ease both;
+}
+
+.modal-backdrop.is-open .modal-sheet {
+  animation: sheetIn 320ms var(--ease-out-soft) both;
+}
+
+@keyframes backdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes sheetIn {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Provider cards. */
+.company-sdk-card {
+  transition: border-color 200ms var(--ease-apple), transform 220ms var(--ease-apple),
+    box-shadow 220ms var(--ease-apple);
+  animation: cardIn 360ms var(--ease-out-soft) both;
+}
+
+.company-sdk-card:nth-child(2) { animation-delay: 40ms; }
+.company-sdk-card:nth-child(3) { animation-delay: 80ms; }
+.company-sdk-card:nth-child(4) { animation-delay: 120ms; }
+.company-sdk-card:nth-child(5) { animation-delay: 160ms; }
+
+@keyframes cardIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+.company-sdk-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
+}
+
+.company-sdk-card.is-ready:hover {
+  border-color: rgba(52, 211, 153, 0.55);
+}
+
+.company-sdk-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sdk-status-badge .status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background-color: currentColor;
+  vertical-align: 1px;
+  animation: readyPulse 2.4s ease-in-out infinite;
+}
+
+@keyframes readyPulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-ok) 60%, transparent); }
+  50% { box-shadow: 0 0 0 4px transparent; }
+}
+
+.company-sdk-models-more > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.company-sdk-models-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.company-sdk-models-more[open] .sdk-model-chip.is-more {
+  display: none;
+}
+
+.company-sdk-models-more[open] > .company-sdk-models {
+  margin-top: 5px;
+  animation: cardIn 240ms var(--ease-out-soft) both;
+}
+
+.sdk-model-chip.is-more {
+  color: var(--text-primary);
+  border-style: dashed;
+}
+
+.sdk-model-chip {
+  transition: border-color 140ms var(--ease-apple), color 140ms var(--ease-apple);
+}
+
+.sdk-model-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* Sidebar rows. */
+.thread-row {
+  transition: background-color 140ms var(--ease-apple), transform 160ms var(--ease-apple);
+}
+
+.thread-row:active {
+  transform: scale(0.985);
+}
+
+.thread-row.is-active::before {
+  animation: barGrow 260ms var(--ease-spring) both;
+}
+
+@keyframes barGrow {
+  from { transform: scaleY(0); }
+  to { transform: scaleY(1); }
+}
+
+.tb-icon-btn,
+.hist-icon-btn,
+.rail-icon-btn,
+.selector-pill {
+  transition: background-color 140ms var(--ease-apple), color 140ms var(--ease-apple),
+    border-color 140ms var(--ease-apple), transform 140ms var(--ease-apple);
+}
+
+.tb-icon-btn:active,
+.hist-icon-btn:active,
+.rail-icon-btn:active,
+.selector-pill:active {
+  transform: scale(0.94);
+}
+
+/* Right drawer. */
+.drawer-heading {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 4px 2px;
+}
+
+.task-row.is-new {
+  animation: cardIn 260ms var(--ease-out-soft) both;
+}
+
+.selector-pill.inline-action {
+  align-self: flex-start;
+  width: auto;
+}
+
+.progress-bar-fill {
+  transition: width 520ms var(--ease-out-soft);
+}
+
+/* Empty state entrance. */
+.empty-welcome .welcome-mark {
+  animation: markIn 620ms var(--ease-spring) both;
+}
+
+.empty-welcome .welcome-title,
+.empty-welcome .welcome-sub {
+  animation: cardIn 420ms var(--ease-out-soft) both;
+}
+
+.empty-welcome .welcome-title { animation-delay: 60ms; }
+.empty-welcome .welcome-sub { animation-delay: 110ms; }
+.empty-welcome .starter-card { animation: cardIn 420ms var(--ease-out-soft) both; }
+.empty-welcome .starter-card:nth-child(1) { animation-delay: 160ms; }
+.empty-welcome .starter-card:nth-child(2) { animation-delay: 210ms; }
+.empty-welcome .starter-card:nth-child(3) { animation-delay: 260ms; }
+
+@keyframes markIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.8) rotate(-6deg); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Toast springs up. */
+.mirk-toast {
+  transition: opacity 220ms ease, transform 320ms var(--ease-spring);
+}
+
+/* Theme switch cross-fades instead of flashing. */
+html.theme-anim,
+html.theme-anim *,
+html.theme-anim *::before,
+html.theme-anim *::after {
+  transition: background-color 320ms ease, color 320ms ease, border-color 320ms ease,
+    fill 320ms ease !important;
 }

@@ -24,7 +24,6 @@
     <div class="win-grip grip-se" data-win-resize="se"></div>
   </div>
 
-  <!-- Cinematic Apple Spring Launch Curtain -->
   <div id="boot-curtain" class="boot-curtain" aria-hidden="true" inert>
     <svg class="boot-mark" width="52" height="52" viewBox="0 0 48 48" fill="none">
       <path class="wing-left" d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="#F4F4F6"/>
@@ -35,7 +34,6 @@
   </div>
 
   <div id="ide-root" class="ide-shell">
-    <!-- UNIFIED SEAMLESS DESKTOP TITLEBAR (Replaces ugly OS titlebar + bloated top strip) -->
     <header id="app-titlebar" class="app-titlebar">
       <div class="titlebar-left">
         <button id="toggle-left-btn" type="button" class="tb-icon-btn" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar" aria-controls="sidebar-left" aria-expanded="true">
@@ -72,23 +70,15 @@
           </svg>
           <span>Open in Claude</span>
         </button>
-        <button id="cli-resume-pill" type="button" class="resume-cli-pill" style="display:none;" title="Copy the resume command for your local terminal" aria-label="Copy the resume command for your local terminal"></button>
-
-        <button id="immersive-stage-btn" type="button" class="tb-stage-btn" title="Live agent orchestration stage" aria-pressed="false">
-          <span id="header-stage-dot" class="stage-orb-dot" aria-hidden="true"></span>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3"/>
-            <path d="M12 2a10 10 0 0 1 10 10"/>
-            <path d="M12 22a10 10 0 0 1-10-10"/>
-          </svg>
-          <span id="immersive-stage-btn-label">Live Stage</span>
+        <button id="cli-resume-pill" type="button" class="tb-icon-btn" style="display:none;" title="Copy terminal command" aria-label="Copy the resume command for your terminal">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         </button>
 
         <button id="theme-switch-btn" type="button" class="tb-icon-btn" title="Toggle light / dark theme" aria-label="Toggle light or dark theme">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
 
-        <button id="toggle-right-btn" type="button" class="tb-icon-btn" title="Toggle tasks &amp; workflow panel (Ctrl+J)" aria-label="Toggle tasks panel" aria-controls="drawer-right" aria-expanded="true">
+        <button id="toggle-right-btn" type="button" class="tb-icon-btn" title="Toggle tasks panel (Ctrl+J)" aria-label="Toggle tasks panel" aria-controls="drawer-right" aria-expanded="true">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2.5"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
         </button>
 
@@ -113,7 +103,7 @@
       <aside id="sidebar-left" class="sidebar-left" aria-label="Projects, agent histories and connected providers">
         <div class="sidebar-expanded-wrap">
           <div class="sidebar-search-row">
-            <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Search projects or chats..." aria-label="Search chats" />
+            <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Search chats" aria-label="Search chats" />
             <button id="new-folder-btn" type="button" class="tb-icon-btn" title="Add project folder" aria-label="Add project folder" aria-haspopup="dialog">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
             </button>
@@ -147,8 +137,8 @@
           <div class="sidebar-footer">
             <button id="open-connections-btn" type="button" class="connected-dock-btn" aria-haspopup="dialog">
               <div style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;">
-                <span style="font-size:12px;font-weight:600;">Connected Providers (SDK)</span>
-                <span id="connected-count-sub" style="font-size:11px;color:var(--text-muted);" role="status">Checking SDK status...</span>
+                <span style="font-size:12px;font-weight:600;">Providers</span>
+                <span id="connected-count-sub" style="font-size:11px;color:var(--text-muted);" role="status">Checking…</span>
               </div>
               <div id="connected-provider-avatars" class="provider-avatar-stack"></div>
             </button>
@@ -169,10 +159,6 @@
           <div id="rail-folders-stack" class="rail-folders-stack"></div>
 
           <div class="rail-bottom-group">
-            <button id="rail-live-stage-btn" type="button" class="rail-agent-ring-btn" title="Open the full-screen live agent stage" aria-label="Open the full-screen live agent stage">
-              <span id="rail-agent-pulse" class="rail-pulse-ring"></span>
-              <span id="rail-active-agent-icon" style="display:inline-flex;"></span>
-            </button>
             <div id="rail-providers-stack" class="rail-providers-stack"></div>
           </div>
         </div>
@@ -187,16 +173,8 @@
 
           <div class="composer-zone">
             <div class="composer-container">
-              <div id="skill-suggest-bar" class="skill-suggest-bar" role="status" aria-live="polite">
-                <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                  Suggested Devsly skills:
-                </span>
-                <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
-              </div>
-
               <div class="composer-box">
-                <textarea id="composer-input" class="composer-textarea" rows="2" aria-label="Message" placeholder="Describe your task. Model and effort are picked automatically from your connected providers..."></textarea>
+                <textarea id="composer-input" class="composer-textarea" rows="2" aria-label="Message" placeholder="Ask Mirk to build, fix or explain something…"></textarea>
 
                 <div class="composer-toolbar">
                   <div class="composer-pills-left">
@@ -223,11 +201,8 @@
                   </div>
 
                   <div class="composer-actions-right">
-                    <button id="brain-modal-btn" type="button" class="tb-icon-btn" title="Routing brain &amp; BenchLM matrix" aria-label="Routing brain" aria-haspopup="dialog">
+                    <button id="brain-modal-btn" type="button" class="tb-icon-btn" title="Model scores" aria-label="Model scores" aria-haspopup="dialog">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-                    </button>
-                    <button id="voice-mic-btn" type="button" class="tb-icon-btn" title="Voice input (speech-to-text)" aria-label="Voice input">
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
                     </button>
                     <button id="send-message-btn" type="button" class="send-circle-btn" aria-label="Send message" title="Send (Enter)">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
@@ -239,50 +214,15 @@
           </div>
         </div>
 
-        <!-- FULL-SCREEN IMMERSIVE "LIVE AGENT STAGE" -->
-        <section id="immersive-stage-overlay" class="immersive-stage-overlay" aria-label="Full-screen live agent orchestration stage" aria-hidden="true" inert>
-          <div class="immersive-dot-grid"></div>
-          <canvas id="spatial-stage-canvas" class="spatial-stage-canvas" role="img" aria-label="Animated diagram of tasks handed off between the connected AI providers. The same information is available in the station cards."></canvas>
-          <div id="spatial-nodes-container" class="spatial-nodes-container"></div>
-
-          <div class="immersive-top-badge">
-            <span class="stage-orb-dot is-live"></span>
-            <strong style="font-size:12.5px;letter-spacing:-0.01em;">Mirk Multi-Agent Orchestration Stage</strong>
-            <span style="color:var(--text-muted);">·</span>
-            <span id="immersive-folder-tag" style="font-size:12px;color:var(--text-secondary);">Workspace</span>
-          </div>
-
-          <div class="immersive-hud-dock">
-            <div class="hud-telemetry-readout">
-              <span id="hud-step-badge" class="hud-step-pill">READY</span>
-              <span id="hud-live-caption" class="hud-live-caption" role="status" aria-live="polite">Connected provider SDKs work together on a single workflow</span>
-            </div>
-
-            <div class="hud-actions-group">
-              <button id="stage-sim-workflow-btn" type="button" class="hud-btn is-primary">
-                <span aria-hidden="true">▶</span> Play multi-agent flow
-              </button>
-              <button id="stage-open-sdk-btn" type="button" class="hud-btn">
-                <span aria-hidden="true">⚙</span> Provider connections
-              </button>
-              <button id="stage-exit-btn" type="button" class="hud-btn" title="Back to chat (Esc)">
-                <span aria-hidden="true">✕</span> Back to chat
-              </button>
-            </div>
-          </div>
-        </section>
       </main>
 
-      <!-- RIGHT DRAWER: Project Task Tracker & Multi-Agent Workflow -->
-      <aside id="drawer-right" class="drawer-right" aria-label="Task tracker and workflow manager">
+      <!-- Right drawer: tasks -->
+      <aside id="drawer-right" class="drawer-right" aria-label="Tasks">
         <div class="drawer-top">
-          <div class="segmented-switch" role="tablist" aria-label="Task panel sections">
-            <button id="drawer-tab-tasks" type="button" role="tab" aria-selected="true" aria-controls="drawer-pane-tasks" class="seg-btn is-active" data-dtab="tasks">Tasks</button>
-            <button id="drawer-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-workflow" tabindex="-1" class="seg-btn" data-dtab="workflow">Workflow</button>
-          </div>
+          <span class="drawer-heading">Tasks</span>
         </div>
 
-        <div id="drawer-pane-tasks" class="drawer-body" role="tabpanel" aria-labelledby="drawer-tab-tasks">
+        <div id="drawer-pane-tasks" class="drawer-body">
           <div class="progress-card">
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
               <strong id="drawer-folder-label">Project tasks</strong>
@@ -304,27 +244,19 @@
             <div id="queue-items-box" class="task-list"></div>
           </div>
         </div>
-
-        <div id="drawer-pane-workflow" class="drawer-body" role="tabpanel" aria-labelledby="drawer-tab-workflow" style="display:none;">
-          <div style="font-size:12px;color:var(--text-secondary);line-height:1.5;">
-            Splits a single job into steps and routes each one to the best model and effort across your connected providers.
-          </div>
-          <div id="workflow-steps-container" style="display:flex;flex-direction:column;gap:4px;"></div>
-          <button id="run-folder-workflow-btn" type="button" class="solid-action-btn">Run workflow in this folder</button>
-        </div>
       </aside>
     </div>
   </div>
 
-  <!-- MODAL 1: Connected Company SDKs (NO API Keys · Pure Official SDK / OAuth) & BenchLM Brain -->
+  <!-- Providers & model scores -->
   <div id="brain-modal-backdrop" class="modal-backdrop">
     <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title-text" tabindex="-1">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-          <strong id="modal-title-text" style="font-size:14.5px;">Provider Connections &amp; Routing Brain</strong>
+          <strong id="modal-title-text" style="font-size:14.5px;">Providers</strong>
           <div class="segmented-switch" style="width:250px;" role="tablist" aria-label="Connections sections">
-            <button id="modal-tab-companies" type="button" role="tab" aria-selected="true" aria-controls="modal-pane-companies" class="seg-btn is-active" data-mtab="companies">Providers</button>
-            <button id="modal-tab-bench" type="button" role="tab" aria-selected="false" aria-controls="modal-pane-bench" tabindex="-1" class="seg-btn" data-mtab="bench">BenchLM Brain</button>
+            <button id="modal-tab-companies" type="button" role="tab" aria-selected="true" aria-controls="modal-pane-companies" class="seg-btn is-active" data-mtab="companies">Connections</button>
+            <button id="modal-tab-bench" type="button" role="tab" aria-selected="false" aria-controls="modal-pane-bench" tabindex="-1" class="seg-btn" data-mtab="bench">Model scores</button>
           </div>
         </div>
         <button id="close-modal-btn" type="button" class="tb-icon-btn" aria-label="Close dialog"><span aria-hidden="true">✕</span></button>
@@ -332,25 +264,21 @@
 
       <div id="modal-pane-companies" class="modal-body" role="tabpanel" aria-labelledby="modal-tab-companies">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <div style="font-size:12.5px;color:var(--text-secondary);max-width:480px;">
-            No API keys. Mirk connects directly to the <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>OpenAI Codex</strong>, <strong>Google Gemini</strong> and <strong>Ollama</strong> SDK sessions on this computer; each connected provider's real models become available automatically.
+          <div style="font-size:12.5px;color:var(--text-secondary);">
+            Uses the tools you are already signed in to on this computer. No API keys.
           </div>
-          <button id="probe-sdks-btn" type="button" class="selector-pill">↻ Verify SDKs &amp; histories</button>
+          <button id="probe-sdks-btn" type="button" class="selector-pill">Re-check</button>
         </div>
 
         <div id="sdk-action-banner" class="sdk-action-banner" style="display:none;" role="status" aria-live="polite"></div>
         <div id="companies-toggle-list" style="display:flex;flex-direction:column;gap:10px;"></div>
 
-        <div style="display:flex;justify-content:space-between;align-items:center;padding-top:10px;border-top:1px solid var(--border-subtle);">
-          <span style="font-size:12px;color:var(--text-secondary);">Devsly MCP skill library (experimental: sign-in is not completed yet, no skills are loaded)</span>
-          <button id="devsly-oauth-btn" type="button" class="selector-pill">Open Devsly.io sign-in page</button>
-        </div>
       </div>
 
       <div id="modal-pane-bench" class="modal-body" role="tabpanel" aria-labelledby="modal-tab-bench" style="display:none;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span style="font-size:12px;color:var(--text-secondary);">Background capability, reasoning and speed reference matrix (<a href="https://benchlm.ai" target="_blank" rel="noopener noreferrer" style="color:var(--text-primary);">BenchLM.ai</a>)</span>
-          <button id="sync-bench-modal-btn" type="button" class="selector-pill">Refresh live data</button>
+          <span style="font-size:12px;color:var(--text-secondary);">Scores Auto uses to pick a model · source <a href="https://benchlm.ai" target="_blank" rel="noopener noreferrer" style="color:var(--text-primary);">BenchLM.ai</a></span>
+          <button id="sync-bench-modal-btn" type="button" class="selector-pill">Refresh scores</button>
         </div>
         <div style="overflow-x:auto;">
           <table class="brain-table">
@@ -370,7 +298,7 @@
     </div>
   </div>
 
-  <!-- MODAL 2: Attach Real Project Directory from PC -->
+  <!-- Add project folder -->
   <div id="folder-modal-backdrop" class="modal-backdrop">
     <div class="modal-sheet" style="max-width:540px;" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title" tabindex="-1">
       <div class="modal-header">
@@ -379,12 +307,12 @@
       </div>
       <div class="modal-body">
         <div style="font-size:12.5px;color:var(--text-secondary);">
-          Attach a real project directory from this computer; your connected agent SDKs work directly in that directory.
+          Pick a folder on this computer. Agents work directly in it.
         </div>
         <form id="attach-folder-form" style="display:flex;flex-direction:column;gap:8px;">
           <input id="folder-path-input" type="text" class="sidebar-search" style="height:36px;" aria-label="Directory path or folder name" placeholder="Directory path (e.g. C:\Users\Name\Projects\app) or folder name..." />
           <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button type="submit" class="solid-action-btn" style="width:auto;padding:8px 16px;">Add &amp; open folder</button>
+            <button type="submit" class="solid-action-btn" style="width:auto;padding:8px 16px;">Add folder</button>
           </div>
         </form>
         <div style="font-size:11px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;margin-top:4px;">
