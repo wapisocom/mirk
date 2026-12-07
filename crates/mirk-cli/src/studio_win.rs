@@ -1,20 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use anyhow::Result;
-use mirk_server::{spawn_server, AppState, DaemonMode};
+use mirk_server::{
+    default_token_path, default_user_db_path, load_or_create_token, spawn_server, AppState,
+    DaemonMode,
+};
 use mirk_store::MirkStore;
 use std::net::{SocketAddr, TcpStream};
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 use std::time::Duration;
-
-fn default_user_db_path() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".mirk")
-        .join("mirk.db")
-}
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -119,7 +114,17 @@ fn start_daemon_thread(bind: SocketAddr) -> Result<SocketAddr> {
                     return;
                 }
             };
-            let state = AppState::new(DaemonMode::Local, store);
+            // same-origin token flow: the Studio page receives this token from the daemon it
+            // is served by; other tools read it from ~/.mirk/token
+            let state = match load_or_create_token(&default_token_path())
+                .and_then(|token| AppState::with_token(DaemonMode::Local, store, token))
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = addr_tx.send(Err(e));
+                    return;
+                }
+            };
             match spawn_server(bind, state).await {
                 Ok((actual_addr, handle)) => {
                     let _ = addr_tx.send(Ok(actual_addr));

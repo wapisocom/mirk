@@ -1,51 +1,68 @@
+pub mod auth;
+mod discovery;
+pub mod measure;
+pub mod paths;
+
 use anyhow::Result;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as AxumPath, Query, State,
+        ConnectInfo, Path as AxumPath, Query, State,
     },
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use mirk_adapters::{
     build_dynamic_schemas_for_selection, generate_devsly_pkce_challenge, BenchLmSyncClient,
     BENCHLM_ATTRIBUTION,
 };
 use mirk_bridge::{
-    compile_handoff_capsule, discover_default_local_agent_sessions, execute_provider_chat_turn,
-    install_provider_sdk, is_path_hygienic, launch_provider_sdk_login,
-    open_claude_session_in_desktop, parse_claude_export_bytes, parse_raw_transcript_payload,
-    probe_all_providers, scan_external_transcript_directory, ExternalAgentSource,
-    ImportedAgentSession, ProviderId, ProviderModelSpec, ProviderProbeReport,
+    compile_handoff_capsule, discover_default_local_agent_sessions_with_report,
+    execute_provider_chat_turn, install_provider_sdk, launch_provider_sdk_login,
+    normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
+    parse_raw_transcript_payload_all, probe_all_providers,
+    scan_external_transcript_directory_with_report, ExternalAgentSource, ImportedAgentSession,
+    ProviderId, ProviderModelSpec, ProviderProbeReport, ScanReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
     ProviderUsage,
 };
 use mirk_core::{
-    arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
+    arbiter::MIN_ARBITER_SCORE,
     circuit_breaker::{BreakerDecision, CircuitBreaker},
     classify_task, embedded_benchlm_catalog, pack_context_within_budget,
     protocol::{AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent},
     BenchLmModelProfile, ClientOrigin, ContextFileInput, DispatchOutcome, EffortLevel, EngineId,
     RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter, WorkflowBlueprint,
 };
-use mirk_store::{ChatMessageRecord, CodeDiffSnippet, HandoffCardData, MirkStore, ThreadTaskItem};
+use mirk_store::{
+    ChatMessageRecord, CodeDiffSnippet, HandoffCardData, ImportOutcome, ImportedMessageInput,
+    ImportedThreadInput, MirkStore, ThreadCursor, ThreadTaskItem,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, watch, Semaphore},
 };
+
+pub use auth::{
+    default_agent_id_path, default_benchlm_cache_path, default_token_path, default_user_db_path,
+    load_or_create_agent_id, load_or_create_token, mirk_home_dir, read_client_token,
+};
+pub use discovery::{discovery_summary, router_runnable, ProviderRefresh};
+pub use measure::{evaluate_measured, self_check_inputs, MeasuredInputs, MeasuredReport};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -66,8 +83,81 @@ pub struct ConnectedAgentInfo {
 }
 
 struct RegisteredAgentHandle {
+    /// Unique per WebSocket connection (an agent id can be re-registered only after its
+    /// previous connection is gone).
+    conn_id: String,
     info: ConnectedAgentInfo,
-    tx: mpsc::UnboundedSender<ServerToAgentCommand>,
+    tx: mpsc::Sender<ServerToAgentCommand>,
+}
+
+/// A job handed to a bridge agent. Only that very connection may report on it.
+struct PendingJob {
+    session_id: String,
+    conn_id: String,
+    agent_id: String,
+    engine: EngineId,
+    working_dir: String,
+}
+
+/// Server-minted, single-use approval token bound to one `WAITING_APPROVAL` episode.
+struct ApprovalNonce {
+    nonce: String,
+    transition_seq: u64,
+    issued: Instant,
+}
+
+const APPROVAL_NONCE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Longest accepted prompt / command text.
+const MAX_PROMPT_CHARS: usize = 200_000;
+const MAX_VERIFY_CMD_CHARS: usize = 8_192;
+const MAX_TOUCHED_FILES: usize = 1_000;
+const MAX_CLIENT_WS_CONNECTIONS: usize = 64;
+const MAX_AGENT_WS_CONNECTIONS: usize = 16;
+/// Largest WebSocket message accepted from clients and agents.
+const WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+const WS_OUTBOUND_QUEUE: usize = 256;
+const MAX_IN_FLIGHT_REQUESTS: usize = 256;
+
+/// Session / task / job ids end up in the DB, logs and URLs.
+pub fn valid_ident(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Unguessable id with the full 122 random bits of a UUID.
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}-{}", Uuid::new_v4().simple())
+}
+
+/// Free text coming from clients (approver names, reasons): no control characters, bounded.
+fn sanitize_label(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Why an externally supplied session event was not applied.
+#[derive(Debug)]
+pub enum ExternalEventError {
+    /// The event kind may only be produced by the daemon itself.
+    Forbidden(String),
+    /// `ApproveAction` without a valid single-use nonce.
+    ApprovalNonce(String),
+    /// The state machine refused the transition.
+    State(anyhow::Error),
+}
+
+impl std::fmt::Display for ExternalEventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Forbidden(m) | Self::ApprovalNonce(m) => f.write_str(m),
+            Self::State(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// `(fetched at, usage per company)`
@@ -83,16 +173,46 @@ pub struct AppState {
     pub breakers: Arc<Mutex<HashMap<String, CircuitBreaker>>>,
     pub events_tx: broadcast::Sender<ServerWsEvent>,
     agents: Arc<Mutex<HashMap<String, RegisteredAgentHandle>>>,
+    jobs: Arc<Mutex<HashMap<String, PendingJob>>>,
+    approval_nonces: Arc<Mutex<HashMap<String, ApprovalNonce>>>,
+    /// Bearer token every `/api` and `/ws` request must present.
+    auth_token: Arc<str>,
+    limiter: Arc<auth::RateLimiter>,
+    in_flight: Arc<Semaphore>,
+    client_ws: auth::ConnectionCounter,
+    agent_ws: auth::ConnectionCounter,
+    allowed_roots: Arc<Vec<PathBuf>>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
     /// Last fetched real usage per company (cached; the Claude endpoint rate-limits hard).
     usage_cache: Arc<Mutex<UsageCache>>,
     /// Models whose limit was hit at runtime: `slug -> (exhausted until unix secs, reason)`.
     exhausted_models: Arc<Mutex<HashMap<String, (i64, String)>>>,
+    /// Live model discovery (cache, background refresh, store/router sync).
+    discovery: Arc<discovery::DiscoveryRuntime>,
 }
 
 impl AppState {
+    /// State with a fresh random in-memory token (see [`AppState::auth_token`]).
     pub fn new(mode: DaemonMode, store: MirkStore) -> Self {
+        Self::build(mode, store, auth::generate_token())
+    }
+
+    /// State using a caller supplied token (e.g. loaded from `~/.mirk/token`).
+    pub fn with_token(mode: DaemonMode, store: MirkStore, token: String) -> Result<Self> {
+        if !auth::is_valid_token_format(&token) {
+            anyhow::bail!(
+                "Invalid access token: it must be {}-{} characters of [A-Za-z0-9._~-]",
+                auth::TOKEN_MIN_LEN,
+                auth::TOKEN_MAX_LEN
+            );
+        }
+        Ok(Self::build(mode, store, token))
+    }
+
+    fn build(mode: DaemonMode, store: MirkStore, token: String) -> Self {
         let _ = import_real_local_sessions_on_boot(&store);
         let (events_tx, _) = broadcast::channel(1024);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             mode,
             store,
@@ -102,9 +222,69 @@ impl AppState {
             breakers: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             agents: Arc::new(Mutex::new(HashMap::new())),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            approval_nonces: Arc::new(Mutex::new(HashMap::new())),
+            auth_token: Arc::from(token),
+            limiter: Arc::new(auth::RateLimiter::new(600, Duration::from_secs(10))),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            client_ws: auth::ConnectionCounter::new(MAX_CLIENT_WS_CONNECTIONS),
+            agent_ws: auth::ConnectionCounter::new(MAX_AGENT_WS_CONNECTIONS),
+            allowed_roots: Arc::new(paths::default_allowed_roots()),
+            shutdown_tx: Arc::new(shutdown_tx),
             usage_cache: Arc::new(Mutex::new(None)),
             exhausted_models: Arc::new(Mutex::new(HashMap::new())),
+            discovery: Arc::new(discovery::DiscoveryRuntime::new()),
         }
+    }
+
+    /// The bearer token clients must present. Treat it like a password.
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    /// Adds a directory (e.g. a temp project dir) to the roots `working_dir` / scan paths
+    /// may point into.
+    #[must_use]
+    pub fn with_allowed_root(mut self, root: impl AsRef<Path>) -> Self {
+        if let Ok(canon) = root.as_ref().canonicalize() {
+            let mut roots = (*self.allowed_roots).clone();
+            roots.push(canon);
+            self.allowed_roots = Arc::new(roots);
+        }
+        self
+    }
+
+    /// Replaces the per-client request budget (default: 600 requests / 10 s).
+    #[must_use]
+    pub fn with_rate_limit(mut self, max_requests: u32, window: Duration) -> Self {
+        self.limiter = Arc::new(auth::RateLimiter::new(max_requests, window));
+        self
+    }
+
+    /// Asks every WebSocket handler and the HTTP server to wind down.
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    fn token_matches(&self, presented: &str) -> bool {
+        auth::constant_time_eq(presented.as_bytes(), self.auth_token.as_bytes())
+    }
+
+    /// Does this request carry the daemon token (Bearer header, or WebSocket sub-protocol)?
+    fn headers_authorized(&self, headers: &HeaderMap) -> bool {
+        if let Some(t) = auth::bearer_token(headers) {
+            if self.token_matches(&t) {
+                return true;
+            }
+        }
+        if let Some((_, t)) = auth::ws_protocol_token(headers) {
+            return self.token_matches(&t);
+        }
+        false
+    }
+
+    fn request_authorized(&self, headers: &HeaderMap) -> bool {
+        self.headers_authorized(headers)
     }
 
     fn cached_usage(&self) -> Vec<ProviderUsage> {
@@ -208,7 +388,12 @@ impl AppState {
     pub fn connected_agents(&self) -> Vec<ConnectedAgentInfo> {
         self.agents
             .lock()
-            .map(|m| m.values().map(|h| h.info.clone()).collect())
+            .map(|m| {
+                m.values()
+                    .filter(|h| !h.tx.is_closed())
+                    .map(|h| h.info.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -221,9 +406,17 @@ impl AppState {
         mode: RoutingMode,
         requires_approval_on_commit: bool,
     ) -> Result<ServerWsEvent> {
+        if !valid_ident(session_id) || !valid_ident(task_id) {
+            anyhow::bail!("session_id and task_id must be 1-128 characters of [A-Za-z0-9._:-]");
+        }
+        if prompt.trim().is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
+            anyhow::bail!("prompt must be 1-{MAX_PROMPT_CHARS} characters");
+        }
         let profile = classify_task(prompt, 4_000);
         let need_commit_gate = requires_approval_on_commit || profile.requires_human_approval;
-        let connected = self.store.enabled_model_slugs().ok();
+        // Same slug space as the router's live catalog: enabled + available provider models.
+        // Never "no filter": an empty set means nothing is routable.
+        let connected = Some(self.routing_connected_slugs(None));
 
         let (machine, outcome) =
             self.store
@@ -266,6 +459,9 @@ impl AppState {
         Ok(resp)
     }
 
+    /// Applies ANY session event. This is the daemon's own path: it is used for events
+    /// the server derives itself (plan, execution, verification). Never expose it to
+    /// clients directly; use [`AppState::handle_external_event`].
     pub fn handle_apply_event(
         &self,
         session_id: &str,
@@ -282,7 +478,7 @@ impl AppState {
 
         if matches!(
             machine.state,
-            SessionState::Completed | SessionState::RolledBack
+            SessionState::Completed | SessionState::RolledBack | SessionState::Failed
         ) && !machine.pending_queue.is_empty()
         {
             if let Ok((updated, Some((_popped_cmd, next_rec)))) =
@@ -300,6 +496,171 @@ impl AppState {
         Ok(evt)
     }
 
+    /// Single-use nonce a client must echo to approve the current `WAITING_APPROVAL` episode.
+    /// `None` unless the session is currently waiting for approval.
+    pub fn issue_approval_nonce(&self, session_id: &str) -> Option<String> {
+        let machine = self.store.get_or_create_session(session_id).ok()?;
+        let mut map = self.approval_nonces.lock().ok()?;
+        if machine.state != SessionState::WaitingApproval {
+            map.remove(session_id);
+            return None;
+        }
+        if let Some(n) = map.get(session_id) {
+            if n.transition_seq == machine.transition_seq && n.issued.elapsed() < APPROVAL_NONCE_TTL
+            {
+                return Some(n.nonce.clone());
+            }
+        }
+        let nonce = auth::generate_token();
+        map.insert(
+            session_id.to_string(),
+            ApprovalNonce {
+                nonce: nonce.clone(),
+                transition_seq: machine.transition_seq,
+                issued: Instant::now(),
+            },
+        );
+        Some(nonce)
+    }
+
+    fn verify_approval_nonce(
+        &self,
+        session_id: &str,
+        presented: Option<&str>,
+    ) -> Result<(), ExternalEventError> {
+        let fail = |m: &str| Err(ExternalEventError::ApprovalNonce(m.to_string()));
+        let Some(presented) = presented else {
+            return fail(
+                "Approval requires the single-use `nonce` of the pending approval (read it from GET /api/v1/sessions/:id)",
+            );
+        };
+        let machine = self
+            .store
+            .get_or_create_session(session_id)
+            .map_err(ExternalEventError::State)?;
+        let Ok(map) = self.approval_nonces.lock() else {
+            return fail("Approval nonce store unavailable");
+        };
+        let Some(n) = map.get(session_id) else {
+            return fail("No approval is pending for this session (or the nonce was already used)");
+        };
+        if n.transition_seq != machine.transition_seq || n.issued.elapsed() >= APPROVAL_NONCE_TTL {
+            return fail("The approval nonce is stale; fetch the session again");
+        }
+        if !auth::constant_time_eq(presented.as_bytes(), n.nonce.as_bytes()) {
+            return fail("Invalid approval nonce");
+        }
+        Ok(())
+    }
+
+    /// The only way clients (REST `/events`, WS `apply_event`) may move a session.
+    ///
+    /// * `PlanReady`, `ExecutionFinished`, `VerificationPassed/Failed` and `SubmitTask` are
+    ///   daemon-internal facts and are refused: a client cannot claim a score or a result.
+    /// * `ApproveAction` needs the server-issued single-use nonce; its `origin` and
+    ///   `approver` are normalised server side.
+    pub fn handle_external_event(
+        &self,
+        session_id: &str,
+        event: SessionEvent,
+        nonce: Option<&str>,
+        origin: ClientOrigin,
+    ) -> Result<ServerWsEvent, ExternalEventError> {
+        if !valid_ident(session_id) {
+            return Err(ExternalEventError::Forbidden(
+                "Invalid session id".to_string(),
+            ));
+        }
+        let event = match event {
+            SessionEvent::ApproveAction { approver, .. } => {
+                self.verify_approval_nonce(session_id, nonce)?;
+                let approver = sanitize_label(&approver, 64);
+                SessionEvent::ApproveAction {
+                    approver: if approver.is_empty() {
+                        "operator".to_string()
+                    } else {
+                        approver
+                    },
+                    origin,
+                }
+            }
+            SessionEvent::RejectAction { reason, .. } => SessionEvent::RejectAction {
+                reason: sanitize_label(&reason, 500),
+                origin,
+            },
+            e @ (SessionEvent::ConfirmSkills { .. }
+            | SessionEvent::RejectSkills
+            | SessionEvent::TriggerRollback { .. }
+            | SessionEvent::ResetToIdle
+            | SessionEvent::AttemptDirectComplete) => e,
+            SessionEvent::SubmitTask { .. } => {
+                return Err(ExternalEventError::Forbidden(
+                    "Submit tasks through the commands endpoint / submit_task".to_string(),
+                ))
+            }
+            SessionEvent::PlanReady { .. }
+            | SessionEvent::ExecutionFinished { .. }
+            | SessionEvent::VerificationPassed { .. }
+            | SessionEvent::VerificationFailed { .. } => {
+                return Err(ExternalEventError::Forbidden(
+                    "This event is produced by the daemon only and cannot be sent by clients"
+                        .to_string(),
+                ))
+            }
+        };
+        let is_approve = matches!(event, SessionEvent::ApproveAction { .. });
+        let resp = self
+            .handle_apply_event(session_id, event)
+            .map_err(ExternalEventError::State)?;
+        if is_approve {
+            // single use: the nonce dies with the approval it authorised
+            if let Ok(mut map) = self.approval_nonces.lock() {
+                map.remove(session_id);
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Picks the bridge agent for `engine`: an explicit `agent_id`, else the agent that
+    /// has the engine's CLI installed (lexicographically first when several do).
+    fn select_agent(
+        &self,
+        engine: EngineId,
+        agent_id: Option<&str>,
+    ) -> Result<(String, String, mpsc::Sender<ServerToAgentCommand>)> {
+        let guard = self
+            .agents
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Agents lock poisoned"))?;
+        let live = || guard.values().filter(|h| !h.tx.is_closed());
+        if let Some(wanted) = agent_id {
+            return live()
+                .find(|h| h.info.agent_id == wanted)
+                .map(|h| (h.conn_id.clone(), h.info.agent_id.clone(), h.tx.clone()))
+                .ok_or_else(|| anyhow::anyhow!("Bridge agent `{wanted}` is not connected"));
+        }
+        let cli = match engine {
+            EngineId::ClaudeCode => "claude",
+            EngineId::Gemini => "gemini",
+            EngineId::Codex => "codex",
+            EngineId::LocalLlm => "ollama",
+        };
+        let mut candidates: Vec<&RegisteredAgentHandle> = live().collect();
+        let with_cli: Vec<&RegisteredAgentHandle> = candidates
+            .iter()
+            .copied()
+            .filter(|h| h.info.detected_clis.iter().any(|c| c == cli))
+            .collect();
+        if !with_cli.is_empty() {
+            candidates = with_cli;
+        }
+        candidates.sort_by(|a, b| a.info.agent_id.cmp(&b.info.agent_id));
+        candidates
+            .first()
+            .map(|h| (h.conn_id.clone(), h.info.agent_id.clone(), h.tx.clone()))
+            .ok_or_else(|| anyhow::anyhow!("No active mirk-bridge agent connected"))
+    }
+
     pub fn dispatch_job_to_bridge(
         &self,
         session_id: &str,
@@ -309,9 +670,66 @@ impl AppState {
         prompt_or_cmd: &str,
         verify_cmd: Option<String>,
     ) -> Result<()> {
-        if !is_path_hygienic(working_dir) {
-            anyhow::bail!("Rejected unhygienic working_dir `{working_dir}`");
+        self.dispatch_job_to_agent(
+            session_id,
+            job_id,
+            engine,
+            working_dir,
+            prompt_or_cmd,
+            verify_cmd,
+            None,
+        )
+    }
+
+    /// Like [`AppState::dispatch_job_to_bridge`] but lets the caller name the target agent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_job_to_agent(
+        &self,
+        session_id: &str,
+        job_id: &str,
+        engine: EngineId,
+        working_dir: &str,
+        prompt_or_cmd: &str,
+        verify_cmd: Option<String>,
+        agent_id: Option<&str>,
+    ) -> Result<()> {
+        if !valid_ident(session_id) || !valid_ident(job_id) {
+            anyhow::bail!("session_id and job_id must be 1-128 characters of [A-Za-z0-9._:-]");
         }
+        // the directory lives on the agent's machine: only a lexical check is possible here
+        if let Err(why) = paths::check_path_lexically(working_dir) {
+            anyhow::bail!("Rejected working_dir `{working_dir}`: {why}");
+        }
+        if prompt_or_cmd.trim().is_empty() || prompt_or_cmd.chars().count() > MAX_PROMPT_CHARS {
+            anyhow::bail!("prompt_or_cmd must be 1-{MAX_PROMPT_CHARS} characters");
+        }
+        if verify_cmd
+            .as_deref()
+            .map(|v| v.chars().count() > MAX_VERIFY_CMD_CHARS)
+            .unwrap_or(false)
+        {
+            anyhow::bail!("verify_cmd is too long");
+        }
+        if self
+            .jobs
+            .lock()
+            .map(|j| j.contains_key(job_id))
+            .unwrap_or(true)
+        {
+            anyhow::bail!("Job `{job_id}` already exists");
+        }
+
+        // Destructive / publishing commands (`git push`, `rm -rf`, deploys, ...) must pass the
+        // human approval gate BEFORE they run, not after: never auto-dispatch them.
+        let gated = |text: &str| classify_task(text, 4_000).requires_human_approval;
+        if gated(prompt_or_cmd) || verify_cmd.as_deref().map(gated).unwrap_or(false) {
+            anyhow::bail!(
+                "The command looks destructive or publishing and needs human approval; it is not dispatched to a bridge agent automatically"
+            );
+        }
+
+        // choose the agent BEFORE touching the session so a missing agent cannot strand it
+        let (conn_id, target_agent, tx) = self.select_agent(engine, agent_id)?;
 
         let current = self.store.get_or_create_session(session_id)?;
         if current.state == SessionState::Planning {
@@ -330,28 +748,226 @@ impl AppState {
             );
         }
 
-        let tx = {
-            let guard = self
-                .agents
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Agents lock poisoned"))?;
-            guard
-                .values()
-                .next()
-                .map(|h| h.tx.clone())
-                .ok_or_else(|| anyhow::anyhow!("No active mirk-bridge agent connected"))?
-        };
+        self.jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Jobs lock poisoned"))?
+            .insert(
+                job_id.to_string(),
+                PendingJob {
+                    session_id: session_id.to_string(),
+                    conn_id,
+                    agent_id: target_agent,
+                    engine,
+                    working_dir: working_dir.to_string(),
+                },
+            );
 
-        tx.send(ServerToAgentCommand::ExecuteJob {
+        let sent = tx.try_send(ServerToAgentCommand::ExecuteJob {
             session_id: session_id.to_string(),
             job_id: job_id.to_string(),
             engine,
             working_dir: working_dir.to_string(),
             prompt_or_cmd: prompt_or_cmd.to_string(),
             verify_cmd,
-        })
-        .map_err(|_| anyhow::anyhow!("Bridge agent channel closed"))?;
+        });
+        if sent.is_err() {
+            if let Ok(mut j) = self.jobs.lock() {
+                j.remove(job_id);
+            }
+            self.fail_session_after_job(session_id, "BRIDGE_UNAVAILABLE");
+            anyhow::bail!("Bridge agent channel closed or full");
+        }
+        Ok(())
+    }
 
+    /// Puts an `EXECUTING` session whose job can no longer finish into the approval
+    /// gate (the user decides), instead of leaving it locked forever.
+    fn fail_session_after_job(&self, session_id: &str, code: &str) {
+        let _ = self.handle_apply_event(
+            session_id,
+            SessionEvent::ExecutionFinished {
+                exit_code: -1,
+                output_digest: format!("sha256:{}", code.to_ascii_lowercase()),
+                touched_files: Vec::new(),
+            },
+        );
+        let _ = self.handle_apply_event(
+            session_id,
+            SessionEvent::VerificationFailed {
+                error_code: code.to_string(),
+                error_message: "The bridge job could not complete".to_string(),
+                circuit_tripped: true,
+                escalate_to_approval: true,
+            },
+        );
+    }
+
+    /// Is `job_id` an open job of `session_id` that was handed to connection `conn_id`?
+    fn job_belongs_to(&self, conn_id: &str, session_id: &str, job_id: &str) -> bool {
+        self.jobs
+            .lock()
+            .map(|j| {
+                j.get(job_id)
+                    .map(|p| p.conn_id == conn_id && p.session_id == session_id)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Settles every job still open on a connection that went away.
+    fn orphan_jobs_of_connection(&self, conn_id: &str) {
+        let orphaned: Vec<(String, PendingJob)> = match self.jobs.lock() {
+            Ok(mut j) => {
+                let ids: Vec<String> = j
+                    .iter()
+                    .filter(|(_, p)| p.conn_id == conn_id)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| j.remove(&id).map(|p| (id, p)))
+                    .collect()
+            }
+            Err(_) => return,
+        };
+        for (job_id, p) in orphaned {
+            warn!(job = %job_id, agent = %p.agent_id, "bridge agent disconnected with an open job");
+            self.fail_session_after_job(&p.session_id, "AGENT_DISCONNECTED");
+        }
+    }
+
+    /// Handles a `JobCompleted` frame from connection `conn_id`. Only the connection the
+    /// job was dispatched to, for the session it was dispatched for, is believed.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_job(
+        &self,
+        conn_id: &str,
+        session_id: &str,
+        job_id: &str,
+        exec_exit_code: i32,
+        verify_exit_code: i32,
+        output_digest: String,
+        touched_files: Vec<String>,
+    ) -> Result<(), String> {
+        let job = {
+            let mut jobs = self.jobs.lock().map_err(|_| "jobs lock poisoned")?;
+            match jobs.get(job_id) {
+                Some(p) if p.conn_id == conn_id && p.session_id == session_id => {}
+                _ => {
+                    return Err(format!(
+                        "unknown job `{job_id}` for this connection/session"
+                    ))
+                }
+            }
+            jobs.remove(job_id).ok_or("job vanished")?
+        };
+        if touched_files.len() > MAX_TOUCHED_FILES {
+            warn!(job = %job_id, "agent reported an implausible number of touched files");
+        }
+        let touched_files: Vec<String> = touched_files
+            .into_iter()
+            .take(MAX_TOUCHED_FILES)
+            .map(|f| f.chars().take(1024).collect())
+            .collect();
+        let output_digest: String = output_digest.chars().take(256).collect();
+
+        // Hygiene is measured on what the agent says it touched, relative to the job's dir.
+        let work = Path::new(&job.working_dir);
+        let hygiene_ok = touched_files.iter().all(|f| {
+            if paths::check_path_lexically(f).is_err() {
+                return false;
+            }
+            let p = Path::new(f);
+            !p.is_absolute() || p.starts_with(work)
+        });
+
+        let exec_applied = self
+            .handle_apply_event(
+                session_id,
+                SessionEvent::ExecutionFinished {
+                    exit_code: exec_exit_code,
+                    output_digest,
+                    touched_files,
+                },
+            )
+            .is_ok();
+        if !exec_applied {
+            return Err("session was not EXECUTING; result ignored".to_string());
+        }
+
+        let overall_exit = if exec_exit_code != 0 {
+            exec_exit_code
+        } else {
+            verify_exit_code
+        };
+        // Only what the daemon can actually observe is measured; everything else is
+        // reported as NOT MEASURED and excluded from the score (see `measure.rs`).
+        let measured = evaluate_measured(&MeasuredInputs {
+            state_invariants_intact: Some(exec_applied),
+            verification_exit_code: Some(overall_exit),
+            safety_and_path_hygiene_ok: Some(hygiene_ok),
+            ..Default::default()
+        });
+        let arbiter_report = measured.report;
+        let _ = self.store.record_arbiter_audit(session_id, &arbiter_report);
+        let _ = self.events_tx.send(ServerWsEvent::ArbiterEvaluated {
+            session_id: session_id.to_string(),
+            report: arbiter_report.clone(),
+        });
+
+        if arbiter_report.passed {
+            if let Ok(mut cb_map) = self.breakers.lock() {
+                cb_map
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .record_success();
+            }
+            let _ = self.handle_apply_event(
+                session_id,
+                SessionEvent::VerificationPassed {
+                    arbiter_score: arbiter_report.total_score,
+                    // the state machine adds the task's own approval requirement
+                    needs_human_approval: false,
+                    summary: format!(
+                        "Bridge execution & verification passed ({:.1}/100 over measured dimensions)",
+                        arbiter_report.total_score
+                    ),
+                },
+            );
+        } else {
+            let alternatives: Vec<EngineId> = [EngineId::Gemini, EngineId::Codex]
+                .into_iter()
+                .filter(|e| *e != job.engine)
+                .collect();
+            let decision = self
+                .breakers
+                .lock()
+                .map(|mut map| {
+                    map.entry(session_id.to_string())
+                        .or_default()
+                        .record_failure(
+                            job.engine,
+                            &format!("EXIT_{overall_exit}"),
+                            &arbiter_report.findings.join("; "),
+                            &alternatives,
+                        )
+                })
+                .unwrap_or(BreakerDecision::HaltAndAwaitApproval {
+                    consecutive_failures: 2,
+                    error_fingerprint: "err".to_string(),
+                    reason: "Breaker lock fallback".to_string(),
+                });
+
+            let tripped = !matches!(decision, BreakerDecision::RetryCurrentEngine { .. });
+            let _ = self.handle_apply_event(
+                session_id,
+                SessionEvent::VerificationFailed {
+                    error_code: format!("EXIT_{overall_exit}"),
+                    error_message: format!("{decision:?}"),
+                    circuit_tripped: tripped,
+                    escalate_to_approval: tripped,
+                },
+            );
+        }
         Ok(())
     }
 }
@@ -363,11 +979,43 @@ fn history_source_allowed(source_agent: &str, prefs: &HashMap<String, bool>) -> 
         .unwrap_or(true)
 }
 
-/// Imports real local sessions whose company is connected. Returns newly imported count.
+/// Imports real local sessions whose company is connected (also refreshing threads whose
+/// transcript grew). Returns the number of threads created or changed.
 fn import_allowed_local_sessions(store: &MirkStore, only: Option<ProviderId>) -> usize {
+    import_local_sessions_report(store, only).changed()
+}
+
+/// What one history import pass did.
+#[derive(Debug, Default, Clone, Serialize)]
+struct ImportTally {
+    /// New threads.
+    created: usize,
+    /// Existing threads that received new or changed messages.
+    updated: usize,
+    /// Existing threads that were already up to date.
+    unchanged: usize,
+    /// Sessions skipped because the user deleted them earlier or Mirk owns them.
+    skipped_deleted_or_linked: usize,
+    /// Sessions of providers whose connection is switched off.
+    skipped_disconnected: usize,
+    messages_added: usize,
+    scan: ScanReport,
+}
+
+impl ImportTally {
+    fn changed(&self) -> usize {
+        self.created + self.updated
+    }
+}
+
+fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> ImportTally {
     let prefs = store.provider_preferences().unwrap_or_default();
-    let mut imported = 0usize;
-    for sess in discover_default_local_agent_sessions() {
+    let (sessions, scan) = discover_default_local_agent_sessions_with_report();
+    let mut tally = ImportTally {
+        scan,
+        ..Default::default()
+    };
+    for sess in sessions {
         let src = sess.source.as_str();
         if let Some(pid) = only {
             if !pid.history_sources().contains(&src) {
@@ -375,13 +1023,12 @@ fn import_allowed_local_sessions(store: &MirkStore, only: Option<ProviderId>) ->
             }
         }
         if !history_source_allowed(src, &prefs) {
+            tally.skipped_disconnected += 1;
             continue;
         }
-        if persist_imported_session(store, sess).is_some() {
-            imported += 1;
-        }
+        tally.record(persist_imported_session(store, sess, false));
     }
-    imported
+    tally
 }
 
 fn import_real_local_sessions_on_boot(store: &MirkStore) -> Result<()> {
@@ -400,26 +1047,10 @@ fn import_real_local_sessions_on_boot(store: &MirkStore) -> Result<()> {
 async fn refresh_live_providers_and_router(
     state: &AppState,
 ) -> (Vec<ProviderProbeReport>, Vec<ProviderModelSpec>) {
-    let prefs = state.store.provider_preferences().unwrap_or_default();
-    let reports = probe_all_providers(&prefs).await;
-    let mut active_models = Vec::new();
-    for rep in &reports {
-        if rep.ready {
-            active_models.extend(rep.models.clone());
-        }
-    }
-
-    if !active_models.is_empty() {
-        let profiles: Vec<BenchLmModelProfile> = active_models
-            .iter()
-            .map(ProviderModelSpec::to_benchlm_profile)
-            .collect();
-        if let Ok(mut router) = state.router.lock() {
-            router.replace_benchlm_catalog(profiles);
-        }
-    }
-
-    (reports, active_models)
+    // Passive: reads the discovery cache only (a background refresh starts when due), then
+    // synchronises router + store. Never calls an external API itself.
+    let r = state.refresh_providers_cached().await;
+    (r.reports, r.active_models)
 }
 
 const STUDIO_INDEX_HTML: &str = include_str!("../../../apps/studio/public/index.html");
@@ -478,7 +1109,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/external-sessions/import-raw",
-            post(import_raw_external_session_handler),
+            post(import_raw_external_session_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(IMPORT_RAW_MAX_BYTES)),
         )
         .route(
             "/api/v1/import/claude-export",
@@ -523,9 +1155,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ws/client", get(ws_client_upgrade))
         .route("/ws/agent", get(ws_agent_upgrade))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            DEFAULT_BODY_LIMIT_BYTES,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            local_security_guard,
+            security_middleware,
         ))
         .with_state(state)
 }
@@ -535,7 +1170,7 @@ pub fn build_router(state: AppState) -> Router {
 const STUDIO_CSP: &str =
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob:; font-src 'self' data:; \
-connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; \
+connect-src 'self' ws://127.0.0.1:* ws://localhost:*; \
 object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 fn is_loopback_host(host_header: &str) -> bool {
@@ -590,11 +1225,87 @@ pub fn local_request_allowed(
     true
 }
 
-async fn local_security_guard(
+/// Largest request body accepted by any route except the Claude export upload.
+const DEFAULT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Routes under these prefixes require the daemon token. Static studio assets and a
+/// minimal `/health` stay public so the page can load and clients can probe liveness.
+fn path_requires_auth(path: &str) -> bool {
+    path.starts_with("/api/") || path.starts_with("/ws/")
+}
+
+/// Per-request wall-clock budget. Chat turns, installers, probes and imports legitimately
+/// run for minutes; everything else must answer quickly.
+fn request_timeout(path: &str) -> Duration {
+    let long = path.starts_with("/api/v1/providers")
+        || path.starts_with("/api/v1/import/")
+        || path.starts_with("/api/v1/external-sessions")
+        || path.starts_with("/api/v1/models/sync")
+        || (path.starts_with("/api/v1/threads/") && path.ends_with("/messages"))
+        || path.ends_with("/handoff")
+        || path.ends_with("/open-in-claude");
+    if long {
+        Duration::from_secs(20 * 60)
+    } else if path.starts_with("/ws/") {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
+fn json_error(status: StatusCode, message: &str) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// Logs the real error and hands the client a generic message (no SQL / path leaks).
+fn internal_error(context: &str, err: &dyn std::fmt::Display) -> axum::response::Response {
+    warn!("{context}: {err}");
+    json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &format!("{context} failed (see daemon log)"),
+    )
+}
+
+/// Outer middleware: all checks, then the security headers on whatever comes out.
+async fn security_middleware(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let mut res = gate_request(state, req, next).await;
+    let h = res.headers_mut();
+    let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
+        h.insert(
+            header::HeaderName::from_static(k),
+            header::HeaderValue::from_static(v),
+        );
+    };
+    set(h, "x-content-type-options", "nosniff");
+    set(h, "x-frame-options", "DENY");
+    set(h, "referrer-policy", "no-referrer");
+    set(h, "cross-origin-opener-policy", "same-origin");
+    set(h, "cross-origin-resource-policy", "same-origin");
+    set(
+        h,
+        "permissions-policy",
+        "camera=(), geolocation=(), payment=(), usb=(), microphone=(self)",
+    );
+    set(h, "content-security-policy", STUDIO_CSP);
+    res
+}
+
+async fn gate_request(
+    state: AppState,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let path = req.uri().path().to_string();
+
+    // 1. Browser protections (DNS rebinding / cross-site) for the local daemon.
     if state.mode == DaemonMode::Local {
         let headers = req.headers();
         let value = |name: header::HeaderName| -> Result<Option<String>, ()> {
@@ -618,48 +1329,146 @@ async fn local_security_guard(
         };
         if !allowed {
             warn!(
-                path = %req.uri().path(),
+                path = %path,
+                peer = ?peer,
                 "blocked non-local request to the Mirk daemon"
             );
-            return (
+            return json_error(
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "Forbidden: Mirk only accepts requests from its own local app." })),
-            )
-                .into_response();
+                "Forbidden: Mirk only accepts requests from its own local app.",
+            );
         }
     }
 
-    let mut res = next.run(req).await;
-    let h = res.headers_mut();
-    let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
-        h.insert(
-            header::HeaderName::from_static(k),
-            header::HeaderValue::from_static(v),
+    // 2. Per-client request budget (also locks out clients that keep failing auth).
+    if let Some(peer) = peer {
+        if let Err(retry_after) = state.limiter.check(peer.ip()) {
+            let mut res = json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
+            if let Ok(v) = header::HeaderValue::from_str(&retry_after.to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return res;
+        }
+    }
+
+    // 3. Authentication.
+    if path_requires_auth(&path) && !state.request_authorized(req.headers()) {
+        if let Some(peer) = peer {
+            state.limiter.record_auth_failure(peer.ip());
+        }
+        warn!(path = %path, peer = ?peer, "rejected unauthenticated request");
+        let mut res = json_error(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized: a valid Mirk access token is required",
         );
+        res.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+        return res;
+    }
+
+    // 4. Concurrency cap, 5. wall-clock timeout, 6. panic isolation.
+    let Ok(_permit) = state.in_flight.clone().try_acquire_owned() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Server is busy");
     };
-    set(h, "x-content-type-options", "nosniff");
-    set(h, "x-frame-options", "DENY");
-    set(h, "referrer-policy", "no-referrer");
-    set(h, "cross-origin-opener-policy", "same-origin");
-    set(h, "cross-origin-resource-policy", "same-origin");
-    set(
-        h,
-        "permissions-policy",
-        "camera=(), geolocation=(), payment=(), usb=(), microphone=(self)",
-    );
-    set(h, "content-security-policy", STUDIO_CSP);
-    res
+    let work = std::panic::AssertUnwindSafe(next.run(req)).catch_unwind();
+    match tokio::time::timeout(request_timeout(&path), work).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => {
+            warn!(path = %path, "request handler panicked");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        }
+        Err(_) => json_error(StatusCode::GATEWAY_TIMEOUT, "The request timed out"),
+    }
 }
 
+/// Refuses to expose an unauthenticated-by-design local daemon to the network.
+/// Only hub mode (token mandatory) may listen on a non-loopback address.
+pub fn validate_bind(mode: DaemonMode, addr: SocketAddr) -> Result<()> {
+    if !addr.ip().is_loopback() && mode != DaemonMode::Hub {
+        anyhow::bail!(
+            "Refusing to bind {addr}: local mode only listens on loopback addresses. \
+Use `--mode hub` (token authentication is mandatory there) to serve other machines."
+        );
+    }
+    Ok(())
+}
+
+/// Resolves on SIGINT or SIGTERM (Ctrl+C on Windows).
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
+}
+
+/// Starts the daemon; it runs until the task is aborted or [`AppState::request_shutdown`].
 pub async fn spawn_server(
     bind_addr: SocketAddr,
     state: AppState,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
+    spawn_server_with_shutdown(bind_addr, state, std::future::pending::<()>()).await
+}
+
+/// Starts the daemon with graceful shutdown: when `shutdown` resolves (or
+/// [`AppState::request_shutdown`] is called) new connections stop, WebSockets are
+/// closed and in-flight requests get 10 s to finish. The returned task resolves
+/// afterwards, at which point the caller drops its `AppState`/store handles, which
+/// closes SQLite and folds the WAL file back into the database.
+pub async fn spawn_server_with_shutdown<F>(
+    bind_addr: SocketAddr,
+    state: AppState,
+    shutdown: F,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    validate_bind(state.mode, bind_addr)?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let app = build_router(state);
+    let app = build_router(state.clone());
+    // Startup model discovery (background) + daily prune of long-unseen models.
+    state.spawn_discovery_maintenance();
+    let mut watcher = state.shutdown_tx.subscribe();
+    let mut watcher_graceful = state.shutdown_tx.subscribe();
+    let trigger = state.clone();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await?;
+        let graceful = async move {
+            tokio::select! {
+                _ = shutdown => {},
+                _ = watcher_graceful.wait_for(|stop| *stop) => {},
+            }
+            trigger.request_shutdown();
+        };
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(graceful);
+        let drain_deadline = async move {
+            let _ = watcher.wait_for(|stop| *stop).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        };
+        tokio::select! {
+            r = serve => r?,
+            _ = drain_deadline => warn!("graceful shutdown timed out; closing remaining connections"),
+        }
+        info!("mirkd stopped");
         Ok(())
     });
     Ok((local_addr, handle))
@@ -694,7 +1503,93 @@ async fn studio_css_handler() -> impl IntoResponse {
     )
 }
 
-async fn studio_js_handler() -> impl IntoResponse {
+/// Client-side glue injected in front of the studio script. It is the "same origin" token
+/// flow: the page that the daemon itself serves receives the daemon token (local mode only;
+/// a hub never embeds it and asks the operator for it instead) and attaches it to same-origin
+/// `fetch`/`WebSocket` traffic. It also asks the person for consent before provider
+/// installers run, and supplies the single-use approval nonce for approve clicks.
+const STUDIO_AUTH_SHIM: &str = r##"(function () {
+  "use strict";
+  var EMBEDDED_TOKEN = __MIRK_TOKEN__;
+  var nativeFetch = window.fetch.bind(window);
+  var NativeWebSocket = window.WebSocket;
+  var asked = false;
+  function sameOrigin(u) {
+    try { return new URL(u, window.location.href).origin === window.location.origin; }
+    catch (e) { return false; }
+  }
+  function token() {
+    if (EMBEDDED_TOKEN) return EMBEDDED_TOKEN;
+    try {
+      var t = window.localStorage.getItem("mirk_token");
+      if (!t && !asked) {
+        asked = true;
+        t = (window.prompt("Mirk hub access token:") || "").trim();
+        if (t) window.localStorage.setItem("mirk_token", t);
+      }
+      return t || "";
+    } catch (e) { return ""; }
+  }
+  function forgetToken() {
+    if (EMBEDDED_TOKEN) return;
+    asked = false;
+    try { window.localStorage.removeItem("mirk_token"); } catch (e) {}
+  }
+  window.fetch = async function (input, init) {
+    if (typeof input !== "string" || !sameOrigin(input)) return nativeFetch(input, init);
+    var url = new URL(input, window.location.href);
+    var opts = Object.assign({}, init || {});
+    var headers = new Headers(opts.headers || {});
+    var method = String(opts.method || "GET").toUpperCase();
+    var t = token();
+    if (t) headers.set("Authorization", "Bearer " + t);
+    var m = url.pathname.match(/^\/api\/v1\/providers\/([^/]+)\/(install|login)$/);
+    if (method === "POST" && m) {
+      var what = m[2] === "install"
+        ? "download and run the official installer for"
+        : "open the official sign-in flow of";
+      if (!window.confirm("Mirk is about to " + what + " \u201c" + decodeURIComponent(m[1]) + "\u201d on this computer. Continue?")) {
+        return new Response(JSON.stringify({ error: "Cancelled by the user" }),
+          { status: 499, headers: { "Content-Type": "application/json" } });
+      }
+      headers.set("X-Mirk-Confirm", "yes");
+    }
+    m = url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/events$/);
+    if (method === "POST" && m && typeof opts.body === "string") {
+      try {
+        var evt = JSON.parse(opts.body);
+        if (evt && evt.type === "approve_action" && !evt.nonce) {
+          var sr = await nativeFetch("/api/v1/sessions/" + m[1], { headers: { Authorization: "Bearer " + t } });
+          if (sr.ok) {
+            var sj = await sr.json();
+            if (sj.approval_nonce) { evt.nonce = sj.approval_nonce; opts.body = JSON.stringify(evt); }
+          }
+        }
+      } catch (e) {}
+    }
+    opts.headers = headers;
+    var res = await nativeFetch(input, opts);
+    if (res.status === 401) forgetToken();
+    return res;
+  };
+  function MirkWebSocket(url, protocols) {
+    var protos = protocols === undefined ? [] : Array.isArray(protocols) ? protocols.slice() : [protocols];
+    if (sameOrigin(String(url).replace(/^ws/, "http"))) {
+      var t = token();
+      if (t) protos.push("mirk.token." + t);
+    }
+    return protos.length ? new NativeWebSocket(url, protos) : new NativeWebSocket(url);
+  }
+  MirkWebSocket.prototype = NativeWebSocket.prototype;
+  ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k) { MirkWebSocket[k] = NativeWebSocket[k]; });
+  window.WebSocket = MirkWebSocket;
+})();
+"##;
+
+async fn studio_js_handler(State(state): State<AppState>) -> impl IntoResponse {
+    // Only the loopback-only local daemon may hand its token to the page it serves.
+    let embedded = (state.mode == DaemonMode::Local).then(|| format!("\"{}\"", state.auth_token()));
+    let shim = STUDIO_AUTH_SHIM.replace("__MIRK_TOKEN__", embedded.as_deref().unwrap_or("null"));
     (
         [
             (
@@ -703,7 +1598,7 @@ async fn studio_js_handler() -> impl IntoResponse {
             ),
             (header::CACHE_CONTROL, NO_STORE),
         ],
-        STUDIO_APP_JS,
+        format!("{shim}\n{STUDIO_APP_JS}"),
     )
 }
 
@@ -718,12 +1613,14 @@ async fn studio_logo_handler() -> impl IntoResponse {
 }
 
 async fn download_windows_exe_handler() -> impl IntoResponse {
-    let candidates = [
-        "target/x86_64-pc-windows-gnu/release/Mirk-Studio.exe",
-        "target/x86_64-pc-windows-msvc/release/Mirk-Studio.exe",
-    ];
+    // Only a binary that ships next to the daemon is ever served (never a CWD-relative path).
+    let candidates: Vec<PathBuf> = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .map(|dir| vec![dir.join("Mirk-Studio.exe")])
+        .unwrap_or_default();
     for p in candidates {
-        if let Ok(bytes) = tokio::fs::read(p).await {
+        if let Ok(bytes) = tokio::fs::read(&p).await {
             return (
                 StatusCode::OK,
                 [
@@ -754,14 +1651,20 @@ struct HealthResponse {
     connected_agents: Vec<ConnectedAgentInfo>,
 }
 
-async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn health_handler(State(state): State<AppState>, headers: HeaderMap) -> Json<HealthResponse> {
+    // Liveness is public; the machine inventory of connected agents is not.
+    let connected_agents = if state.headers_authorized(&headers) {
+        state.connected_agents()
+    } else {
+        Vec::new()
+    };
     Json(HealthResponse {
         status: "ok",
         app: "mirk",
         version: env!("CARGO_PKG_VERSION"),
         mode: state.mode,
         min_arbiter_score: MIN_ARBITER_SCORE,
-        connected_agents: state.connected_agents(),
+        connected_agents,
     })
 }
 
@@ -778,6 +1681,7 @@ async fn get_providers_handler(State(state): State<AppState>) -> impl IntoRespon
             "providers": providers,
             "active_models": active_models,
             "benchlm_catalog": benchlm_catalog,
+            "model_state": state.model_state_json(),
         })),
     )
 }
@@ -785,7 +1689,10 @@ async fn get_providers_handler(State(state): State<AppState>) -> impl IntoRespon
 async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
     // Also re-scan real local agent transcripts whenever the user verifies SDK connections
     let imported_sessions = import_allowed_local_sessions(&state.store, None);
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    // Explicit user action: force live discovery (the bridge rate-limits it to 1 per 10 s).
+    let refreshed = state.refresh_providers_forced().await;
+    let discovery = discovery_summary(&refreshed.reports);
+    let (providers, active_models) = (refreshed.reports, refreshed.active_models);
     let benchlm_catalog = state
         .benchlm_reference
         .lock()
@@ -797,6 +1704,8 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
             "providers": providers,
             "active_models": active_models,
             "benchlm_catalog": benchlm_catalog,
+            "discovery": discovery,
+            "model_state": state.model_state_json(),
             "imported_sessions": imported_sessions,
         })),
     )
@@ -844,7 +1753,9 @@ async fn toggle_provider_handler(
         )
             .into_response();
     };
-    let _ = state.store.set_provider_enabled(pid.as_str(), body.enabled);
+    if let Err(err) = state.store.set_provider_enabled(pid.as_str(), body.enabled) {
+        return internal_error("Updating the provider setting", &err);
+    }
     let mut removed_threads = 0usize;
     let mut imported_sessions = 0usize;
     if body.enabled {
@@ -868,10 +1779,32 @@ async fn toggle_provider_handler(
         .into_response()
 }
 
+/// Installers and sign-in flows start external processes: they only run when the request
+/// carries `X-Mirk-Confirm: yes` (the studio sets it after the person confirmed a dialog;
+/// scripts must opt in explicitly).
+fn consent_given(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-mirk-confirm")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().eq_ignore_ascii_case("yes"))
+        .unwrap_or(false)
+}
+
+fn consent_required() -> axum::response::Response {
+    json_error(
+        StatusCode::PRECONDITION_REQUIRED,
+        "This action starts an installer or sign-in flow and needs explicit confirmation (header `X-Mirk-Confirm: yes`)",
+    )
+}
+
 async fn install_provider_handler(
     AxumPath(provider_id): AxumPath<String>,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    if !consent_given(&headers) {
+        return consent_required();
+    }
     let Some(pid) = ProviderId::from_slug(&provider_id) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -903,7 +1836,11 @@ async fn install_provider_handler(
 async fn login_provider_handler(
     AxumPath(provider_id): AxumPath<String>,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    if !consent_given(&headers) {
+        return consent_required();
+    }
     let Some(pid) = ProviderId::from_slug(&provider_id) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -993,22 +1930,32 @@ async fn create_folder_handler(
             .into_response();
     };
 
+    if clean_name.chars().count() > 200 || clean_name.chars().any(char::is_control) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid folder name");
+    }
+
     let resolved_dir = match working_dir {
-        Some(ref wd) => {
-            if !is_path_hygienic(wd) {
-                return (
+        Some(ref wd) => match paths::validate_user_dir(wd, &state.allowed_roots) {
+            Ok(canon) => Some(canon.to_string_lossy().to_string()),
+            Err(why) => {
+                return json_error(
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "Invalid directory path" })),
-                )
-                    .into_response();
+                    &format!("Invalid directory path: {why}"),
+                );
             }
-            Some(wd.clone())
-        }
+        },
         None => {
             let home = std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
+            // the name becomes a directory: it must be a single plain segment
+            if clean_name.contains(['/', '\\']) || clean_name == "." || clean_name == ".." {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Folder name must not contain path separators",
+                );
+            }
             let ws_dir = home.join(".mirk").join("workspaces").join(&clean_name);
             let _ = std::fs::create_dir_all(&ws_dir);
             Some(ws_dir.to_string_lossy().to_string())
@@ -1020,11 +1967,7 @@ async fn create_folder_handler(
         .upsert_project_folder(&clean_name, resolved_dir.as_deref())
     {
         Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => internal_error("Creating the folder", &err),
     }
 }
 
@@ -1172,8 +2115,9 @@ async fn route_preview_handler(
         .unwrap_or_default();
 
     let routing = if !active_models.is_empty() {
-        let mut allowed_slugs: HashSet<String> =
-            active_models.iter().map(|m| m.slug.clone()).collect();
+        // Enabled + available + router-runnable models; a pinned one is always included.
+        let mut allowed_slugs =
+            state.chat_allowed_slugs(&active_models, body.model_override.as_deref(), &|_| false);
         if let Some(ref pinned) = body.model_override {
             if !pinned.is_empty() && pinned != "auto" && allowed_slugs.contains(pinned) {
                 let mut single = HashSet::new();
@@ -1209,12 +2153,45 @@ async fn route_preview_handler(
     )
 }
 
-async fn list_threads_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let threads = state.store.list_threads().unwrap_or_default();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "threads": threads })),
-    )
+/// Threads per page unless the client asks for another size.
+const THREAD_PAGE_DEFAULT: usize = 200;
+
+#[derive(Deserialize)]
+struct ListThreadsQuery {
+    limit: Option<usize>,
+    /// Cursor: `updated_at` + `before_id` of the last thread of the previous page.
+    before: Option<String>,
+    before_id: Option<String>,
+    /// Case-insensitive title / folder search.
+    q: Option<String>,
+}
+
+async fn list_threads_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ListThreadsQuery>,
+) -> impl IntoResponse {
+    let cursor = q.before.map(|updated_at| ThreadCursor {
+        updated_at,
+        // Without a tie-break id every thread at that exact instant is returned again: harmless.
+        thread_id: q.before_id.unwrap_or_else(|| "\u{10FFFF}".to_string()),
+    });
+    let limit = q.limit.unwrap_or(THREAD_PAGE_DEFAULT).clamp(1, 1000);
+    match state
+        .store
+        .list_threads_page(limit, cursor.as_ref(), q.q.as_deref())
+    {
+        Ok(page) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "threads": page.threads,
+                "total": page.total,
+                "has_more": page.next_cursor.is_some(),
+                "next_cursor": page.next_cursor,
+            })),
+        )
+            .into_response(),
+        Err(err) => internal_error("Listing threads", &err),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1228,7 +2205,7 @@ async fn create_thread_handler(
     State(state): State<AppState>,
     Json(body): Json<CreateThreadBody>,
 ) -> impl IntoResponse {
-    let id = format!("th-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let id = new_id("th");
     let folder = body
         .folder
         .filter(|s| !s.trim().is_empty())
@@ -1237,10 +2214,36 @@ async fn create_thread_handler(
         .title
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "New chat".to_string());
-    let working_dir = body
-        .working_dir
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| state.store.get_folder_working_dir(&folder).ok().flatten());
+    if folder.chars().count() > 200 || title.chars().count() > 500 {
+        return json_error(StatusCode::BAD_REQUEST, "Folder or title is too long");
+    }
+    let folder_dir = state.store.get_folder_working_dir(&folder).ok().flatten();
+    let working_dir = match body.working_dir.filter(|s| !s.trim().is_empty()) {
+        // The studio echoes the folder's own, already stored directory (it may come from an
+        // imported transcript and not exist on this machine): accept that after a lexical
+        // check. Any other directory must pass the full validation.
+        Some(wd) if folder_dir.as_deref() == Some(wd.trim()) => {
+            match paths::check_path_lexically(&wd) {
+                Ok(()) => Some(wd.trim().to_string()),
+                Err(why) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("Invalid working_dir: {why}"),
+                    );
+                }
+            }
+        }
+        Some(wd) => match paths::validate_user_dir(&wd, &state.allowed_roots) {
+            Ok(canon) => Some(canon.to_string_lossy().to_string()),
+            Err(why) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Invalid working_dir: {why}"),
+                );
+            }
+        },
+        None => folder_dir,
+    };
 
     match state.store.create_thread_full(
         &id,
@@ -1253,11 +2256,7 @@ async fn create_thread_handler(
         0,
     ) {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => internal_error("Creating the thread", &err),
     }
 }
 
@@ -1295,11 +2294,14 @@ async fn delete_thread_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    let _ = state.store.delete_thread(&thread_id);
+    if let Err(err) = state.store.delete_thread(&thread_id) {
+        return internal_error("Deleting the thread", &err);
+    }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "deleted": thread_id })),
     )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1323,6 +2325,12 @@ async fn post_thread_message_handler(
         )
             .into_response();
     };
+    if body.prompt.trim().is_empty() || body.prompt.chars().count() > MAX_PROMPT_CHARS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("prompt must be 1-{MAX_PROMPT_CHARS} characters"),
+        );
+    }
 
     let prior_messages = state.store.list_messages(&thread_id).unwrap_or_default();
     if prior_messages.is_empty() || (thread.title == "New chat" || thread.title == "Yeni Sohbet") {
@@ -1333,7 +2341,7 @@ async fn post_thread_message_handler(
     }
 
     let user_msg = ChatMessageRecord {
-        message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+        message_id: new_id("m"),
         thread_id: thread_id.clone(),
         seq: 0,
         role: "user".to_string(),
@@ -1354,7 +2362,7 @@ async fn post_thread_message_handler(
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
 
     // Check if session is currently locked (`EXECUTING`, `VERIFYING`, `WAITING_APPROVAL`)
-    let tid = format!("t-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let tid = new_id("t");
     if let Ok(ServerWsEvent::DispatchResult {
         outcome: DispatchOutcome::Queued { command, .. },
         ..
@@ -1417,7 +2425,7 @@ async fn post_thread_message_handler(
         );
 
         let guide_msg = ChatMessageRecord {
-            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            message_id: new_id("m"),
             thread_id: thread_id.clone(),
             seq: 0,
             role: "assistant".to_string(),
@@ -1456,25 +2464,33 @@ async fn post_thread_message_handler(
 
     let limit_status = state.model_limit_status(&providers);
     let is_exhausted = |slug: &str| limit_status.get(slug).map(|s| s.exhausted).unwrap_or(false);
-    let mut allowed_slugs: HashSet<String> = active_models
-        .iter()
-        .filter(|m| !is_exhausted(&m.slug))
-        .map(|m| m.slug.clone())
-        .collect();
+    // Enabled + available + router-runnable (API-only models are not runnable through the
+    // chat path yet); a pinned model is forced in when it is runnable and not exhausted.
+    let mut allowed_slugs = state.chat_allowed_slugs(
+        &active_models,
+        body.model_override.as_deref(),
+        &is_exhausted,
+    );
     if allowed_slugs.is_empty() {
         // Every model is at its limit: still try (limits may have reset meanwhile)
-        allowed_slugs = active_models.iter().map(|m| m.slug.clone()).collect();
+        allowed_slugs = state.chat_allowed_slugs(&active_models, None, &|_| false);
     }
     let mut pinned_fallback_note: Option<String> = None;
     if let Some(ref pinned) = body.model_override {
         if !pinned.is_empty() && pinned != "auto" {
-            if allowed_slugs.contains(pinned) {
+            if allowed_slugs.contains(pinned) && !is_exhausted(pinned) {
                 let mut single = HashSet::new();
                 single.insert(pinned.clone());
                 allowed_slugs = single;
             } else if is_exhausted(pinned) {
                 pinned_fallback_note = Some(
                     "The selected model hit its limit; switched to automatic selection".to_string(),
+                );
+            } else {
+                // Gone from the provider's list, API-only (no chat path yet) or not connected.
+                pinned_fallback_note = Some(
+                    "The selected model is not available right now; switched to automatic selection"
+                        .to_string(),
                 );
             }
         }
@@ -1492,7 +2508,7 @@ async fn post_thread_message_handler(
         )
     });
 
-    let chosen_spec = routing
+    let Some(chosen_spec) = routing
         .as_ref()
         .and_then(|rt| {
             active_models
@@ -1503,21 +2519,35 @@ async fn post_thread_message_handler(
             body.model_override
                 .as_ref()
                 .filter(|_| pinned_fallback_note.is_none())
-                .and_then(|ov| active_models.iter().find(|m| &m.slug == ov))
+                .and_then(|ov| {
+                    active_models
+                        .iter()
+                        .find(|m| &m.slug == ov && router_runnable(m))
+                })
         })
         .or_else(|| {
             active_models
                 .iter()
                 .find(|m| allowed_slugs.contains(&m.slug))
         })
-        .unwrap_or(&active_models[0])
-        .clone();
+        .or_else(|| active_models.iter().find(|m| router_runnable(m)))
+        .cloned()
+    else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "No model is available");
+    };
 
-    let chosen_provider = providers
+    // The router may name a model whose provider is no longer ready (override / allow-list
+    // paths): answer with an error instead of panicking the request task.
+    let Some(chosen_provider) = providers
         .iter()
         .find(|p| p.provider_id == chosen_spec.provider_id && p.ready)
-        .expect("chosen_spec comes from ready providers")
-        .clone();
+        .cloned()
+    else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The selected model's provider is not connected; pick another model",
+        );
+    };
 
     let chosen_effort = routing
         .as_ref()
@@ -1581,7 +2611,7 @@ async fn post_thread_message_handler(
         );
 
         let gate_tasks = vec![ThreadTaskItem {
-            task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            task_id: new_id("tsk"),
             thread_id: thread_id.clone(),
             step_index: 1,
             title: body.prompt.chars().take(72).collect(),
@@ -1592,7 +2622,7 @@ async fn post_thread_message_handler(
         let _ = state.store.replace_thread_tasks(&thread_id, &gate_tasks);
 
         let gate_msg = ChatMessageRecord {
-            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            message_id: new_id("m"),
             thread_id: thread_id.clone(),
             seq: 0,
             role: "assistant".to_string(),
@@ -1646,17 +2676,20 @@ async fn post_thread_message_handler(
         progress_pct: 55,
     });
 
+    // Imported threads carry a directory read from a transcript: only use it when it is a
+    // clean, existing absolute directory; otherwise fall back to the daemon's directory.
     let working_dir = thread
         .working_dir
         .as_deref()
-        .map(PathBuf::from)
+        .and_then(paths::usable_existing_dir)
         .or_else(|| {
             state
                 .store
                 .get_folder_working_dir(&thread.folder)
                 .ok()
                 .flatten()
-                .map(PathBuf::from)
+                .as_deref()
+                .and_then(paths::usable_existing_dir)
         })
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
@@ -1806,7 +2839,7 @@ async fn post_thread_message_handler(
         .unwrap_or_default();
     let next_step = existing_tasks.len() + 1;
     existing_tasks.push(ThreadTaskItem {
-        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        task_id: new_id("tsk"),
         thread_id: thread_id.clone(),
         step_index: next_step,
         title: body.prompt.chars().take(72).collect(),
@@ -1819,7 +2852,7 @@ async fn post_thread_message_handler(
         .replace_thread_tasks(&thread_id, &existing_tasks);
 
     let assistant_msg = ChatMessageRecord {
-        message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+        message_id: new_id("m"),
         thread_id: thread_id.clone(),
         seq: 0,
         role: "assistant".to_string(),
@@ -1900,62 +2933,75 @@ fn turns_since_last_claude_reply(
 }
 
 /// Largest accepted Claude export upload (the ZIP from Claude's 'Export data' e-mail).
-const CLAUDE_EXPORT_MAX_BYTES: usize = 1024 * 1024 * 1024;
+const CLAUDE_EXPORT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-fn persist_imported_session(store: &MirkStore, sess: ImportedAgentSession) -> Option<String> {
-    // Sessions Mirk itself created (Claude turns of Mirk threads) are not separate chats
-    if store
-        .is_external_session_linked(&sess.external_session_id)
-        .unwrap_or(false)
-    {
-        return None;
+/// Largest accepted JSON body of a single uploaded transcript (a long Claude Code session alone
+/// is >1 MB; the generic 2 MiB limit rejected real files).
+const IMPORT_RAW_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+impl ImportTally {
+    fn record(&mut self, outcome: Option<ImportOutcome>) {
+        let Some(o) = outcome else { return };
+        if o.skipped_reason.is_some() {
+            self.skipped_deleted_or_linked += 1;
+        } else if o.created {
+            self.created += 1;
+            self.messages_added += o.appended;
+        } else if o.appended + o.updated > 0 {
+            self.updated += 1;
+            self.messages_added += o.appended;
+        } else {
+            self.unchanged += 1;
+        }
     }
-    let tid = format!(
-        "th-ext-{}",
-        sess.external_session_id
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '-')
-            .take(20)
-            .collect::<String>()
-    );
-    let existed = store.get_thread(&tid).ok().flatten().is_some();
-    let _ = store.create_thread_full(
-        &tid,
-        &sess.folder,
-        sess.working_dir.as_deref(),
-        &sess.title,
-        sess.source.as_str(),
-        Some(&sess.external_session_id),
-        sess.resume_cmd.as_deref(),
-        sess.subagent_count,
-    );
-    if existed {
-        return None;
-    }
-    for turn in sess.turns {
-        let _ = store.append_message(&ChatMessageRecord {
-            message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
-            thread_id: tid.clone(),
-            seq: 0,
-            role: turn.role,
-            content: turn.content,
-            model_slug: None,
+}
+
+/// Creates or refreshes the thread of an imported provider session (idempotent, atomic).
+/// `force` is for explicit user uploads: it also revives sessions the user deleted before.
+fn persist_imported_session(
+    store: &MirkStore,
+    mut sess: ImportedAgentSession,
+    force: bool,
+) -> Option<ImportOutcome> {
+    sess.assign_missing_keys();
+    let reason = format!("Imported from {} local history", sess.source.display_name());
+    let messages = sess
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(i, turn)| ImportedMessageInput {
+            message_id: new_id("m"),
+            key: turn.key.clone().unwrap_or_else(|| format!("pos:{i}")),
+            role: turn.role.clone(),
+            content: turn.content.clone(),
             model_name: turn
                 .model_hint
+                .clone()
                 .or_else(|| Some(sess.source.display_name().to_string())),
-            effort: None,
-            selection_reason: Some(format!(
-                "Imported from {} local history",
-                sess.source.display_name()
-            )),
-            saved_tokens_pct: None,
-            code_diff: None,
-            handoff: None,
-            needs_approval: false,
-            created_at: turn.timestamp.unwrap_or_else(|| Utc::now().to_rfc3339()),
-        });
+            created_at: turn.timestamp.as_deref().and_then(normalize_timestamp),
+        })
+        .collect();
+    let input = ImportedThreadInput {
+        thread_id: sess.stable_thread_id(),
+        folder: sess.folder.clone(),
+        working_dir: sess.working_dir.clone(),
+        title: sess.title.clone(),
+        source_agent: sess.source.as_str().to_string(),
+        external_session_id: sess.external_session_id.clone(),
+        resume_cmd: sess.resume_cmd.clone(),
+        subagent_count: sess.subagent_count,
+        selection_reason: reason,
+        default_model_name: sess.source.display_name().to_string(),
+        messages,
+        force,
+    };
+    match store.upsert_imported_session(&input) {
+        Ok(o) => Some(o),
+        Err(err) => {
+            warn!(session = %sess.external_session_id, error = %err, "importing a session failed");
+            None
+        }
     }
-    Some(tid)
 }
 
 #[derive(Deserialize)]
@@ -1968,37 +3014,66 @@ async fn scan_external_sessions_handler(
     State(state): State<AppState>,
     Json(body): Json<ScanExternalBody>,
 ) -> impl IntoResponse {
-    let mut imported_count = 0usize;
-
-    if let Some(ref custom_path) = body.path {
-        if !is_path_hygienic(custom_path) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Unhygienic scan path" })),
-            )
-                .into_response();
-        }
+    let store = state.store.clone();
+    let tally = if let Some(ref custom_path) = body.path {
+        let canon = match paths::validate_user_dir(custom_path, &state.allowed_roots) {
+            Ok(c) => c,
+            Err(why) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Invalid scan path: {why}"),
+                );
+            }
+        };
         let src = body.source.unwrap_or(ExternalAgentSource::ClaudeCode);
-        let found = scan_external_transcript_directory(Path::new(custom_path), src);
-        for sess in found {
-            if persist_imported_session(&state.store, sess).is_some() {
-                imported_count += 1;
+        // directory walking, parsing and storing are blocking work
+        tokio::task::spawn_blocking(move || {
+            let prefs = store.provider_preferences().unwrap_or_default();
+            let mut tally = ImportTally::default();
+            if !history_source_allowed(src.as_str(), &prefs) {
+                tally.skipped_disconnected += 1;
+                return tally;
             }
-        }
+            let (found, scan) =
+                scan_external_transcript_directory_with_report(&canon, src, usize::MAX);
+            tally.scan = scan;
+            for sess in found {
+                tally.record(persist_imported_session(&store, sess, false));
+            }
+            tally
+        })
+        .await
     } else {
-        for sess in discover_default_local_agent_sessions() {
-            if persist_imported_session(&state.store, sess).is_some() {
-                imported_count += 1;
-            }
-        }
-    }
+        // Respects the per-company connection switches (a disconnected company's history stays out).
+        tokio::task::spawn_blocking(move || import_local_sessions_report(&store, None)).await
+    };
+    let Ok(tally) = tally else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Scan task failed");
+    };
 
-    let threads = state.store.list_threads().unwrap_or_default();
+    let page = state
+        .store
+        .list_threads_page(THREAD_PAGE_DEFAULT, None, None)
+        .ok();
+    let (threads, total, next_cursor) = match page {
+        Some(p) => (p.threads, p.total, p.next_cursor),
+        None => (Vec::new(), 0, None),
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "imported_count": imported_count,
+            // `imported_count` keeps its old meaning (new threads); `updated_count` counts
+            // existing threads that gained messages.
+            "imported_count": tally.created,
+            "updated_count": tally.updated,
+            "unchanged_count": tally.unchanged,
+            "skipped_deleted_count": tally.skipped_deleted_or_linked,
+            "skipped_disconnected_count": tally.skipped_disconnected,
+            "messages_added": tally.messages_added,
+            "scan": tally.scan,
             "threads": threads,
+            "total_threads": total,
+            "next_cursor": next_cursor,
         })),
     )
         .into_response()
@@ -2016,34 +3091,45 @@ async fn import_raw_external_session_handler(
     State(state): State<AppState>,
     Json(body): Json<ImportRawSessionBody>,
 ) -> impl IntoResponse {
-    let Some(sess) = parse_raw_transcript_payload(
-        &body.filename,
-        &body.content,
-        body.folder.as_deref(),
-        body.source,
-    ) else {
+    let store = state.store.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        let sessions = parse_raw_transcript_payload_all(
+            &body.filename,
+            &body.content,
+            body.folder.as_deref(),
+            body.source,
+        );
+        let total = sessions.len();
+        let mut tally = ImportTally::default();
+        let mut first_tid: Option<String> = None;
+        for sess in sessions {
+            let outcome = persist_imported_session(&store, sess, true);
+            if first_tid.is_none() {
+                first_tid = outcome.as_ref().and_then(|o| o.thread_id.clone());
+            }
+            tally.record(outcome);
+        }
+        (total, first_tid, tally)
+    })
+    .await;
+    let Ok((total, first_tid, tally)) = job else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Import task failed");
+    };
+    let Some(thread_id) = first_tid else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Could not parse the chat file (expected .jsonl or .json)" })),
+            Json(serde_json::json!({ "error": "Could not parse the chat file (expected .jsonl or .json with at least one non-empty conversation)" })),
         )
             .into_response();
     };
-
-    let created_tid = persist_imported_session(&state.store, sess.clone()).unwrap_or_else(|| {
-        format!(
-            "th-ext-{}",
-            sess.external_session_id
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-')
-                .take(16)
-                .collect::<String>()
-        )
-    });
     let threads = state.store.list_threads().unwrap_or_default();
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
-            "thread_id": created_tid,
+            "thread_id": thread_id,
+            "conversations": total,
+            "imported_count": tally.created,
+            "updated_count": tally.updated,
             "threads": threads,
         })),
     )
@@ -2064,24 +3150,27 @@ async fn import_claude_export_handler(
             .into_response();
     }
     let store = state.store.clone();
-    let job = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize)> {
+    let job = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, ImportTally)> {
         let sessions = parse_claude_export_bytes(&body)?;
         let total = sessions.len();
-        let imported = sessions
-            .into_iter()
-            .filter(|s| persist_imported_session(&store, s.clone()).is_some())
-            .count();
-        Ok((total, imported))
+        let mut tally = ImportTally::default();
+        for s in sessions {
+            // An explicit upload: revives conversations deleted earlier and updates grown ones.
+            tally.record(persist_imported_session(&store, s, true));
+        }
+        Ok((total, tally))
     })
     .await;
     match job {
-        Ok(Ok((total, imported))) => {
+        Ok(Ok((total, tally))) => {
+            let imported = tally.created;
             let threads = state.store.list_threads().unwrap_or_default();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "total": total,
                     "imported_count": imported,
+                    "updated_count": tally.updated,
                     "threads": threads,
                 })),
             )
@@ -2128,7 +3217,8 @@ async fn open_thread_in_claude_handler(
             .ok()
             .flatten()
     });
-    let outcome = open_claude_session_in_desktop(&sid, working_dir.as_deref().map(Path::new)).await;
+    let usable_dir = working_dir.as_deref().and_then(paths::usable_existing_dir);
+    let outcome = open_claude_session_in_desktop(&sid, usable_dir.as_deref()).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({ "outcome": outcome })),
@@ -2179,7 +3269,12 @@ async fn handoff_thread_handler(
         });
     let profile = classify_task(&cont_prompt, 4_200);
 
-    let mut connected = state.store.enabled_model_slugs().unwrap_or_default();
+    // Same slug space as the router's live catalog; a manually pinned target is forced in.
+    let pinned_target = body
+        .target_model_slug
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "auto");
+    let mut connected = state.routing_connected_slugs(pinned_target);
     let mut excluded_engines = HashSet::new();
 
     let is_auto_target = body
@@ -2215,11 +3310,8 @@ async fn handoff_thread_handler(
             RoutingMode::CriticalCode,
             4.0,
             &excluded_engines,
-            if connected.is_empty() {
-                None
-            } else {
-                Some(&connected)
-            },
+            // An empty set means "nothing eligible", never "no filter".
+            Some(&connected),
             None,
         )
     });
@@ -2241,7 +3333,7 @@ async fn handoff_thread_handler(
         .map(|r| r.selected_effort.label().to_string())
         .unwrap_or_else(|| "High".to_string());
 
-    let h_tid = format!("ho-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let h_tid = new_id("ho");
     if let Ok(ServerWsEvent::DispatchResult {
         outcome: DispatchOutcome::Transitioned { .. },
         ..
@@ -2320,7 +3412,7 @@ async fn handoff_thread_handler(
     }
 
     let handoff_msg = ChatMessageRecord {
-        message_id: format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]),
+        message_id: new_id("m"),
         thread_id: thread_id.clone(),
         seq: 0,
         role: "assistant".to_string(),
@@ -2367,7 +3459,7 @@ async fn handoff_thread_handler(
     }
     let next_idx = tasks.len() + 1;
     tasks.push(ThreadTaskItem {
-        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        task_id: new_id("tsk"),
         thread_id: thread_id.clone(),
         step_index: next_idx,
         title: format!("{from_label} → {chosen_name} StateCapsule handoff and verification"),
@@ -2419,7 +3511,7 @@ async fn add_thread_task_handler(
         .unwrap_or_default();
     let next_idx = current.len() + 1;
     current.push(ThreadTaskItem {
-        task_id: format!("tsk-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        task_id: new_id("tsk"),
         thread_id: thread_id.clone(),
         step_index: next_idx,
         title: body.title,
@@ -2494,10 +3586,28 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
         .lock()
         .map(|r| r.benchlm_catalog.clone())
         .unwrap_or_default();
+    // Where each score comes from: an exact BenchLM match, or the penalised "unrated" prior
+    // (no BenchLM entry for this model: the number is a placeholder, not a measurement).
+    let models: Vec<serde_json::Value> = models
+        .iter()
+        .map(|m| {
+            let mut v = serde_json::to_value(m).unwrap_or(serde_json::Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                let src = if m.evidence == mirk_core::EvidenceConfidence::Unrated {
+                    "unrated_prior"
+                } else {
+                    "benchlm"
+                };
+                o.insert("score_source".into(), serde_json::json!(src));
+            }
+            v
+        })
+        .collect();
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "attribution": BENCHLM_ATTRIBUTION,
+            "score_source": "benchlm_exact_match",
             "count": models.len(),
             "models": models,
         })),
@@ -2507,14 +3617,15 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
 async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse {
     let syncer = BenchLmSyncClient::default();
     let snap = syncer
-        .load_or_sync(Path::new(".mirk/benchlm_snapshot.json"), true)
+        .load_or_sync(&default_benchlm_cache_path(), true)
         .await;
     let count = snap.models.len();
     let _ = state.store.ensure_catalog_connections_seeded(&snap.models);
     if let Ok(mut bench_ref) = state.benchlm_reference.lock() {
         *bench_ref = snap.models;
     }
-    let _ = refresh_live_providers_and_router(&state).await;
+    // Explicit sync: also force live model discovery (bridge limits it to 1 per 10 s).
+    let refreshed = state.refresh_providers_forced().await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -2522,6 +3633,7 @@ async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse
             "attribution": snap.attribution,
             "source_last_updated": snap.source_last_updated,
             "count": count,
+            "discovery": discovery_summary(&refreshed.reports),
         })),
     )
 }
@@ -2584,11 +3696,7 @@ async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoRespon
             Json(serde_json::json!({ "sessions": list })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => internal_error("Listing sessions", &err),
     }
 }
 
@@ -2596,13 +3704,25 @@ async fn get_session_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    if !valid_ident(&session_id) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid session id");
+    }
     match state.store.get_or_create_session(&session_id) {
-        Ok(machine) => (StatusCode::OK, Json(machine)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(machine) => {
+            let mut body = serde_json::to_value(&machine).unwrap_or_default();
+            // While a human decision is pending, hand out the single-use nonce that the
+            // approval must echo (it is bound to this very `transition_seq`).
+            if let Some(nonce) = state.issue_approval_nonce(&session_id) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "approval_nonce".to_string(),
+                        serde_json::Value::String(nonce),
+                    );
+                }
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(err) => internal_error("Reading the session", &err),
     }
 }
 
@@ -2620,9 +3740,7 @@ async fn post_command_handler(
     State(state): State<AppState>,
     Json(body): Json<RestSubmitBody>,
 ) -> impl IntoResponse {
-    let task_id = body
-        .task_id
-        .unwrap_or_else(|| format!("task-{}", &Uuid::new_v4().to_string()[..8]));
+    let task_id = body.task_id.unwrap_or_else(|| new_id("task"));
     let origin = body.origin.unwrap_or(ClientOrigin::Cli);
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
     let req_approval = body.requires_approval_on_commit.unwrap_or(false);
@@ -2644,59 +3762,156 @@ async fn post_command_handler(
     }
 }
 
+/// Who is calling? Browser traffic (Studio) carries `Origin`/`Sec-Fetch-*`; scripts do not.
+/// This replaces any `origin` a client claims inside an event.
+fn origin_from_headers(headers: &HeaderMap) -> ClientOrigin {
+    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+        ClientOrigin::DesktopStudio
+    } else {
+        ClientOrigin::Cli
+    }
+}
+
+fn external_event_status(err: &ExternalEventError) -> StatusCode {
+    match err {
+        ExternalEventError::Forbidden(_) => StatusCode::FORBIDDEN,
+        ExternalEventError::ApprovalNonce(_) => StatusCode::PRECONDITION_REQUIRED,
+        ExternalEventError::State(_) => StatusCode::CONFLICT,
+    }
+}
+
+/// Splits the optional `nonce` out of a client event payload (the `SessionEvent` type has
+/// no such field, so it travels next to it and is removed before parsing).
+fn split_nonce(mut raw: serde_json::Value) -> (serde_json::Value, Option<String>) {
+    let nonce = raw
+        .as_object_mut()
+        .and_then(|o| o.remove("nonce"))
+        .and_then(|v| v.as_str().map(ToString::to_string));
+    (raw, nonce)
+}
+
 async fn post_event_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<AppState>,
-    Json(event): Json<SessionEvent>,
+    headers: HeaderMap,
+    Json(raw): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    match state.handle_apply_event(&session_id, event) {
+    let (raw, nonce) = split_nonce(raw);
+    let event: SessionEvent = match serde_json::from_value(raw) {
+        Ok(e) => e,
+        Err(err) => {
+            return json_error(StatusCode::BAD_REQUEST, &format!("Invalid event: {err}"));
+        }
+    };
+    match state.handle_external_event(
+        &session_id,
+        event,
+        nonce.as_deref(),
+        origin_from_headers(&headers),
+    ) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => json_error(external_event_status(&err), &err.to_string()),
+    }
+}
+
+/// Browsers carry the token in a `mirk.token.<t>` sub-protocol; the handshake must echo
+/// exactly that protocol back or the browser drops the connection.
+fn with_token_protocol(ws: WebSocketUpgrade, headers: &HeaderMap) -> WebSocketUpgrade {
+    let ws = ws
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES);
+    match auth::ws_protocol_token(headers) {
+        Some((full, _)) => ws.protocols([full]),
+        None => ws,
     }
 }
 
 async fn ws_client_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_client_ws(socket, state))
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(permit) = state.client_ws.try_acquire() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many WebSocket connections",
+        );
+    };
+    let origin = origin_from_headers(&headers);
+    with_token_protocol(ws, &headers)
+        .on_upgrade(move |socket| handle_client_ws(socket, state, origin, permit))
 }
 
-async fn handle_client_ws(socket: WebSocket, state: AppState) {
+/// Extracts `nonce` / `agent_id` that travel next to the typed request.
+fn split_ws_extras(raw: &mut serde_json::Value) -> (Option<String>, Option<String>) {
+    let Some(obj) = raw.as_object_mut() else {
+        return (None, None);
+    };
+    let as_string = |v: serde_json::Value| v.as_str().map(ToString::to_string);
+    let top = obj.remove("nonce").and_then(as_string);
+    let inner = obj
+        .get_mut("event")
+        .and_then(|e| e.as_object_mut())
+        .and_then(|e| e.remove("nonce"))
+        .and_then(as_string);
+    let agent = obj.remove("agent_id").and_then(as_string);
+    (top.or(inner), agent)
+}
+
+async fn handle_client_ws(
+    socket: WebSocket,
+    state: AppState,
+    origin: ClientOrigin,
+    _permit: auth::ConnectionPermit,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ServerWsEvent>();
+    let (direct_tx, mut direct_rx) = mpsc::channel::<ServerWsEvent>(WS_OUTBOUND_QUEUE);
     let mut bcast_rx = state.events_tx.subscribe();
+    let mut shutdown_send = state.shutdown_tx.subscribe();
+    let mut shutdown_read = state.shutdown_tx.subscribe();
     let subscribed_session = Arc::new(Mutex::new(None::<String>));
     let sub_reader = Arc::clone(&subscribed_session);
 
     let send_task = tokio::spawn(async move {
         loop {
             let outbound = tokio::select! {
-                Some(msg) = direct_rx.recv() => msg,
-                Ok(bmsg) = bcast_rx.recv() => {
-                    let filter_sid = sub_reader.lock().ok().and_then(|g| g.clone());
-                    let matches_sub = match (&filter_sid, &bmsg) {
-                        (None, _) => true,
-                        (Some(sid), ServerWsEvent::StateTransitioned { session_id, .. })
-                        | (Some(sid), ServerWsEvent::DispatchResult { session_id, .. })
-                        | (Some(sid), ServerWsEvent::AgentStreamChunk { session_id, .. })
-                        | (Some(sid), ServerWsEvent::AgentStageActivity { session_id, .. })
-                        | (Some(sid), ServerWsEvent::ArbiterEvaluated { session_id, .. })
-                        | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. }) => {
-                            sid == session_id
+                msg = direct_rx.recv() => match msg {
+                    Some(m) => m,
+                    None => break,
+                },
+                b = bcast_rx.recv() => match b {
+                    Ok(bmsg) => {
+                        let filter_sid = sub_reader.lock().ok().and_then(|g| g.clone());
+                        let matches_sub = match (&filter_sid, &bmsg) {
+                            (None, _) => true,
+                            (Some(sid), ServerWsEvent::StateTransitioned { session_id, .. })
+                            | (Some(sid), ServerWsEvent::DispatchResult { session_id, .. })
+                            | (Some(sid), ServerWsEvent::AgentStreamChunk { session_id, .. })
+                            | (Some(sid), ServerWsEvent::AgentStageActivity { session_id, .. })
+                            | (Some(sid), ServerWsEvent::ArbiterEvaluated { session_id, .. })
+                            | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. }) => {
+                                sid == session_id
+                            }
+                            _ => true,
+                        };
+                        if !matches_sub {
+                            continue;
                         }
-                        _ => true,
-                    };
-                    if !matches_sub {
-                        continue;
+                        bmsg
                     }
-                    bmsg
+                    // a slow client missed events: say so instead of silently losing them
+                    Err(broadcast::error::RecvError::Lagged(missed)) => ServerWsEvent::Error {
+                        code: "EVENTS_LAGGED".to_string(),
+                        message: format!(
+                            "{missed} events were dropped because this client reads too slowly; re-subscribe to resync"
+                        ),
+                    },
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = shutdown_send.changed() => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
                 }
-                else => break,
             };
 
             if let Ok(json) = serde_json::to_string(&outbound) {
@@ -2707,47 +3922,100 @@ async fn handle_client_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    // coarse per-connection flood guard: at most 100 requests per second
+    let mut window_start = Instant::now();
+    let mut window_count = 0u32;
+
+    loop {
+        let frame = tokio::select! {
+            f = ws_rx.next() => match f {
+                Some(Ok(frame)) => frame,
+                _ => break,
+            },
+            _ = shutdown_read.changed() => break,
+        };
         let Message::Text(text) = frame else {
             continue;
         };
-        let req = match serde_json::from_str::<ClientWsRequest>(&text) {
+        if window_start.elapsed() >= Duration::from_secs(1) {
+            window_start = Instant::now();
+            window_count = 0;
+        }
+        window_count += 1;
+        if window_count > 100 {
+            let _ = direct_tx
+                .send(ServerWsEvent::Error {
+                    code: "RATE_LIMITED".to_string(),
+                    message: "Too many messages".to_string(),
+                })
+                .await;
+            continue;
+        }
+        let mut raw = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = direct_tx
+                    .send(ServerWsEvent::Error {
+                        code: "INVALID_JSON".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+                continue;
+            }
+        };
+        let (nonce, agent_id) = split_ws_extras(&mut raw);
+        let req = match serde_json::from_value::<ClientWsRequest>(raw) {
             Ok(r) => r,
             Err(err) => {
-                let _ = direct_tx.send(ServerWsEvent::Error {
-                    code: "INVALID_JSON".to_string(),
-                    message: err.to_string(),
-                });
+                let _ = direct_tx
+                    .send(ServerWsEvent::Error {
+                        code: "INVALID_JSON".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
                 continue;
             }
         };
 
         match req {
             ClientWsRequest::Ping => {
-                let _ = direct_tx.send(ServerWsEvent::Pong);
+                let _ = direct_tx.send(ServerWsEvent::Pong).await;
             }
             ClientWsRequest::Subscribe { session_id, .. } => {
+                if !valid_ident(&session_id) {
+                    let _ = direct_tx
+                        .send(ServerWsEvent::Error {
+                            code: "INVALID_SESSION_ID".to_string(),
+                            message: "session_id must be 1-128 characters of [A-Za-z0-9._:-]"
+                                .to_string(),
+                        })
+                        .await;
+                    continue;
+                }
                 if let Ok(mut guard) = subscribed_session.lock() {
                     *guard = Some(session_id.clone());
                 }
                 if let Ok(machine) = state.store.get_or_create_session(&session_id) {
-                    let _ = direct_tx.send(ServerWsEvent::SessionSnapshot {
-                        session_id,
-                        state: machine.state,
-                        transition_seq: machine.transition_seq,
-                        pending_queue: machine.pending_queue.into_iter().collect(),
-                        last_arbiter_score: machine.last_arbiter_score,
-                    });
+                    let _ = direct_tx
+                        .send(ServerWsEvent::SessionSnapshot {
+                            session_id,
+                            state: machine.state,
+                            transition_seq: machine.transition_seq,
+                            pending_queue: machine.pending_queue.into_iter().collect(),
+                            last_arbiter_score: machine.last_arbiter_score,
+                        })
+                        .await;
                 }
             }
             ClientWsRequest::SubmitTask {
                 session_id,
                 task_id,
                 prompt,
-                origin,
                 mode,
                 requires_approval_on_commit,
+                ..
             } => {
+                // the origin is a property of the connection, not of what the client claims
                 if let Err(err) = state.handle_submit_task(
                     &session_id,
                     &task_id,
@@ -2756,18 +4024,29 @@ async fn handle_client_ws(socket: WebSocket, state: AppState) {
                     mode,
                     requires_approval_on_commit,
                 ) {
-                    let _ = direct_tx.send(ServerWsEvent::Error {
-                        code: "SUBMIT_ERROR".to_string(),
-                        message: err.to_string(),
-                    });
+                    let _ = direct_tx
+                        .send(ServerWsEvent::Error {
+                            code: "SUBMIT_ERROR".to_string(),
+                            message: err.to_string(),
+                        })
+                        .await;
                 }
             }
             ClientWsRequest::ApplyEvent { session_id, event } => {
-                if let Err(err) = state.handle_apply_event(&session_id, event) {
-                    let _ = direct_tx.send(ServerWsEvent::Error {
-                        code: "STATE_VIOLATION".to_string(),
-                        message: err.to_string(),
-                    });
+                if let Err(err) =
+                    state.handle_external_event(&session_id, event, nonce.as_deref(), origin)
+                {
+                    let code = match err {
+                        ExternalEventError::Forbidden(_) => "EVENT_FORBIDDEN",
+                        ExternalEventError::ApprovalNonce(_) => "APPROVAL_NONCE_REQUIRED",
+                        ExternalEventError::State(_) => "STATE_VIOLATION",
+                    };
+                    let _ = direct_tx
+                        .send(ServerWsEvent::Error {
+                            code: code.to_string(),
+                            message: err.to_string(),
+                        })
+                        .await;
                 }
             }
             ClientWsRequest::DispatchToBridge {
@@ -2778,18 +4057,21 @@ async fn handle_client_ws(socket: WebSocket, state: AppState) {
                 prompt_or_cmd,
                 verify_cmd,
             } => {
-                if let Err(err) = state.dispatch_job_to_bridge(
+                if let Err(err) = state.dispatch_job_to_agent(
                     &session_id,
                     &job_id,
                     engine,
                     &working_dir,
                     &prompt_or_cmd,
                     verify_cmd,
+                    agent_id.as_deref(),
                 ) {
-                    let _ = direct_tx.send(ServerWsEvent::Error {
-                        code: "BRIDGE_DISPATCH_ERROR".to_string(),
-                        message: err.to_string(),
-                    });
+                    let _ = direct_tx
+                        .send(ServerWsEvent::Error {
+                            code: "BRIDGE_DISPATCH_ERROR".to_string(),
+                            message: err.to_string(),
+                        })
+                        .await;
                 }
             }
         }
@@ -2801,16 +4083,45 @@ async fn handle_client_ws(socket: WebSocket, state: AppState) {
 async fn ws_agent_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_agent_ws(socket, state))
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(permit) = state.agent_ws.try_acquire() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many bridge agent connections",
+        );
+    };
+    with_token_protocol(ws, &headers)
+        .on_upgrade(move |socket| handle_agent_ws(socket, state, permit))
 }
 
-async fn handle_agent_ws(socket: WebSocket, state: AppState) {
+/// Free-text fields an agent reports about itself end up in `/health` and the logs.
+fn clean_agent_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+async fn handle_agent_ws(socket: WebSocket, state: AppState, _permit: auth::ConnectionPermit) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ServerToAgentCommand>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ServerToAgentCommand>(64);
+    let conn_id = new_id("conn");
+    let mut shutdown_write = state.shutdown_tx.subscribe();
+    let mut shutdown_read = state.shutdown_tx.subscribe();
 
     let writer = tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
+        let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+        keepalive.tick().await;
+        loop {
+            let cmd = tokio::select! {
+                c = cmd_rx.recv() => match c {
+                    Some(c) => c,
+                    None => break,
+                },
+                _ = keepalive.tick() => ServerToAgentCommand::Ping,
+                _ = shutdown_write.changed() => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
+            };
             if let Ok(json) = serde_json::to_string(&cmd) {
                 if ws_tx.send(Message::Text(json)).await.is_err() {
                     break;
@@ -2820,13 +4131,27 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
     });
 
     let mut registered_id: Option<String> = None;
+    // an agent that neither answers pings nor sends output for this long is dead
+    const IDLE_LIMIT: Duration = Duration::from_secs(120);
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let frame = tokio::select! {
+            f = tokio::time::timeout(IDLE_LIMIT, ws_rx.next()) => match f {
+                Ok(Some(Ok(frame))) => frame,
+                Ok(_) => break,
+                Err(_) => {
+                    warn!("bridge agent connection idle for {IDLE_LIMIT:?}; closing");
+                    break;
+                }
+            },
+            _ = shutdown_read.changed() => break,
+        };
         let Message::Text(text) = frame else {
             continue;
         };
+        // never log frame contents: they can carry prompts, commands and code
         let Ok(msg) = serde_json::from_str::<AgentWsMessage>(&text) else {
-            warn!("Malformed AgentWsMessage: {text}");
+            warn!(bytes = text.len(), "Malformed AgentWsMessage");
             continue;
         };
 
@@ -2838,24 +4163,57 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
                 default_shell,
                 detected_clis,
             } => {
-                info!("Bridge agent `{agent_id}` ({os}/{arch}, shell={default_shell}) connected");
-                registered_id = Some(agent_id.clone());
-                if let Ok(mut guard) = state.agents.lock() {
-                    guard.insert(
-                        agent_id.clone(),
-                        RegisteredAgentHandle {
-                            info: ConnectedAgentInfo {
-                                agent_id: agent_id.clone(),
-                                os,
-                                arch,
-                                default_shell,
-                                detected_clis,
-                            },
-                            tx: cmd_tx.clone(),
-                        },
-                    );
+                if registered_id.is_some() {
+                    continue;
                 }
-                let _ = cmd_tx.send(ServerToAgentCommand::Registered { agent_id });
+                if !auth::is_valid_agent_id(&agent_id) {
+                    warn!("bridge agent sent an invalid agent id; closing");
+                    break;
+                }
+                let info = ConnectedAgentInfo {
+                    agent_id: agent_id.clone(),
+                    os: clean_agent_text(&os),
+                    arch: clean_agent_text(&arch),
+                    default_shell: clean_agent_text(&default_shell),
+                    detected_clis: detected_clis
+                        .iter()
+                        .take(32)
+                        .map(|c| clean_agent_text(c))
+                        .collect(),
+                };
+                // An id that is held by a live connection cannot be taken over.
+                let inserted = match state.agents.lock() {
+                    Ok(mut guard) => {
+                        let taken = guard
+                            .get(&agent_id)
+                            .map(|h| !h.tx.is_closed())
+                            .unwrap_or(false);
+                        if !taken {
+                            guard.insert(
+                                agent_id.clone(),
+                                RegisteredAgentHandle {
+                                    conn_id: conn_id.clone(),
+                                    info: info.clone(),
+                                    tx: cmd_tx.clone(),
+                                },
+                            );
+                        }
+                        !taken
+                    }
+                    Err(_) => false,
+                };
+                if !inserted {
+                    warn!(agent = %agent_id, "rejected duplicate registration of a connected agent id");
+                    break;
+                }
+                info!(
+                    "Bridge agent `{agent_id}` ({}/{}, shell={}) connected",
+                    info.os, info.arch, info.default_shell
+                );
+                registered_id = Some(agent_id.clone());
+                let _ = cmd_tx
+                    .send(ServerToAgentCommand::Registered { agent_id })
+                    .await;
             }
             AgentWsMessage::Heartbeat { .. } => {}
             AgentWsMessage::StreamChunk {
@@ -2864,6 +4222,12 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
                 stream,
                 line,
             } => {
+                if registered_id.is_none() || !state.job_belongs_to(&conn_id, &session_id, &job_id)
+                {
+                    warn!("dropped stream chunk for a job that is not assigned to this agent");
+                    continue;
+                }
+                let line: String = line.chars().take(16 * 1024).collect();
                 let _ = state.events_tx.send(ServerWsEvent::AgentStreamChunk {
                     session_id,
                     job_id,
@@ -2873,91 +4237,26 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
             }
             AgentWsMessage::JobCompleted {
                 session_id,
+                job_id,
                 exec_exit_code,
                 verify_exit_code,
                 output_digest,
                 touched_files,
-                ..
             } => {
-                let _ = state.handle_apply_event(
+                if registered_id.is_none() {
+                    warn!("ignored JobCompleted from an unregistered connection");
+                    continue;
+                }
+                if let Err(why) = state.complete_job(
+                    &conn_id,
                     &session_id,
-                    SessionEvent::ExecutionFinished {
-                        exit_code: exec_exit_code,
-                        output_digest,
-                        touched_files,
-                    },
-                );
-
-                let overall_exit = if exec_exit_code != 0 {
-                    exec_exit_code
-                } else {
-                    verify_exit_code
-                };
-
-                let arbiter_report = MirkArbiter::evaluate(&ArbiterInput {
-                    state_invariants_intact: true,
-                    step_budget_satisfied: true,
-                    loaded_skill_schemas: 3,
-                    token_compression_ratio: 0.75,
-                    verification_exit_code: overall_exit,
-                    linter_warnings: 0,
-                    router_feasible_and_optimal: true,
-                    safety_and_path_hygiene_ok: true,
-                });
-                let _ = state
-                    .store
-                    .record_arbiter_audit(&session_id, &arbiter_report);
-                let _ = state.events_tx.send(ServerWsEvent::ArbiterEvaluated {
-                    session_id: session_id.clone(),
-                    report: arbiter_report.clone(),
-                });
-
-                if arbiter_report.passed {
-                    if let Ok(mut cb_map) = state.breakers.lock() {
-                        cb_map
-                            .entry(session_id.clone())
-                            .or_default()
-                            .record_success();
-                    }
-                    let _ = state.handle_apply_event(
-                        &session_id,
-                        SessionEvent::VerificationPassed {
-                            arbiter_score: arbiter_report.total_score,
-                            needs_human_approval: false,
-                            summary: format!(
-                                "Bridge execution & verification passed ({:.1}/100)",
-                                arbiter_report.total_score
-                            ),
-                        },
-                    );
-                } else {
-                    let decision = state
-                        .breakers
-                        .lock()
-                        .map(|mut map| {
-                            map.entry(session_id.clone()).or_default().record_failure(
-                                EngineId::ClaudeCode,
-                                &format!("EXIT_{overall_exit}"),
-                                &arbiter_report.findings.join("; "),
-                                &[EngineId::Gemini, EngineId::Codex],
-                            )
-                        })
-                        .unwrap_or(BreakerDecision::HaltAndAwaitApproval {
-                            consecutive_failures: 2,
-                            error_fingerprint: "err".to_string(),
-                            reason: "Breaker lock fallback".to_string(),
-                        });
-
-                    let tripped = !matches!(decision, BreakerDecision::RetryCurrentEngine { .. });
-                    let _ = state.handle_apply_event(
-                        &session_id,
-                        SessionEvent::VerificationFailed {
-                            error_code: format!("EXIT_{overall_exit}"),
-                            error_message: format!("{decision:?}"),
-                            circuit_tripped: tripped,
-                            escalate_to_approval: tripped,
-                        },
-                    );
+                    &job_id,
+                    exec_exit_code,
+                    verify_exit_code,
+                    output_digest,
+                    touched_files,
+                ) {
+                    warn!(job = %job_id, "rejected JobCompleted: {why}");
                 }
             }
         }
@@ -2965,9 +4264,16 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState) {
 
     if let Some(id) = registered_id {
         if let Ok(mut guard) = state.agents.lock() {
-            guard.remove(&id);
+            if guard
+                .get(&id)
+                .map(|h| h.conn_id == conn_id)
+                .unwrap_or(false)
+            {
+                guard.remove(&id);
+            }
         }
     }
+    state.orphan_jobs_of_connection(&conn_id);
     writer.abort();
 }
 
@@ -3107,5 +4413,327 @@ mod claude_link_tests {
             msg("assistant", "imported", None, Some("claude-opus-4")),
         ];
         assert!(turns_since_last_claude_reply(&imported, &slugs).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn state(mode: DaemonMode) -> AppState {
+        AppState::new(mode, MirkStore::open_in_memory().unwrap())
+    }
+
+    #[test]
+    fn idents_are_bounded_and_plain() {
+        assert!(valid_ident("sess-th-0123456789abcdef"));
+        assert!(valid_ident("a.b_c:d-e"));
+        assert!(!valid_ident(""));
+        assert!(!valid_ident("has space"));
+        assert!(!valid_ident("../x"));
+        assert!(!valid_ident(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn generated_ids_carry_the_full_uuid() {
+        let id = new_id("th");
+        assert_eq!(id.len(), "th-".len() + 32);
+        assert_ne!(new_id("th"), id);
+    }
+
+    #[test]
+    fn bind_policy_allows_network_only_for_hub() {
+        let lan: SocketAddr = "0.0.0.0:7420".parse().unwrap();
+        let lo: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+        let lo6: SocketAddr = "[::1]:7420".parse().unwrap();
+        assert!(validate_bind(DaemonMode::Local, lan).is_err());
+        assert!(validate_bind(DaemonMode::Local, "192.168.1.5:7420".parse().unwrap()).is_err());
+        assert!(validate_bind(DaemonMode::Local, lo).is_ok());
+        assert!(validate_bind(DaemonMode::Local, lo6).is_ok());
+        assert!(validate_bind(DaemonMode::Hub, lan).is_ok());
+    }
+
+    #[test]
+    fn with_token_rejects_weak_tokens() {
+        let store = MirkStore::open_in_memory().unwrap();
+        assert!(AppState::with_token(DaemonMode::Hub, store.clone(), "short".into()).is_err());
+        assert!(AppState::with_token(DaemonMode::Hub, store, "a".repeat(32)).is_ok());
+    }
+
+    #[test]
+    fn nonce_is_split_from_event_payloads() {
+        let (raw, nonce) = split_nonce(
+            serde_json::json!({"type":"approve_action","approver":"x","origin":"cli","nonce":"n1"}),
+        );
+        assert_eq!(nonce.as_deref(), Some("n1"));
+        assert!(raw.get("nonce").is_none());
+        let ev: SessionEvent = serde_json::from_value(raw).unwrap();
+        assert!(matches!(ev, SessionEvent::ApproveAction { .. }));
+    }
+
+    #[test]
+    fn labels_lose_control_characters_and_are_bounded() {
+        assert_eq!(sanitize_label("  Bob\n\u{7}  ", 64), "Bob");
+        assert_eq!(sanitize_label(&"x".repeat(500), 10).len(), 10);
+    }
+
+    #[test]
+    fn only_safe_events_pass_the_external_gate() {
+        let st = state(DaemonMode::Local);
+        for evt in [
+            SessionEvent::PlanReady {
+                selected_engine: EngineId::ClaudeCode,
+                recommended_skills: vec![],
+                skills_need_confirm: false,
+            },
+            SessionEvent::ExecutionFinished {
+                exit_code: 0,
+                output_digest: String::new(),
+                touched_files: vec![],
+            },
+            SessionEvent::VerificationPassed {
+                arbiter_score: 100.0,
+                needs_human_approval: false,
+                summary: String::new(),
+            },
+            SessionEvent::VerificationFailed {
+                error_code: String::new(),
+                error_message: String::new(),
+                circuit_tripped: false,
+                escalate_to_approval: false,
+            },
+            SessionEvent::SubmitTask {
+                task_id: "t".into(),
+                prompt: "p".into(),
+                origin: ClientOrigin::Cli,
+                requires_approval_on_commit: false,
+            },
+        ] {
+            let err = st
+                .handle_external_event("s1", evt, None, ClientOrigin::Cli)
+                .unwrap_err();
+            assert!(matches!(err, ExternalEventError::Forbidden(_)), "{err}");
+        }
+        // invalid session ids never reach the store
+        assert!(st
+            .handle_external_event("bad id", SessionEvent::ResetToIdle, None, ClientOrigin::Cli)
+            .is_err());
+    }
+
+    #[test]
+    fn approval_nonce_is_only_issued_while_waiting_and_is_stable() {
+        let st = state(DaemonMode::Local);
+        st.handle_submit_task(
+            "s-n",
+            "t1",
+            "x",
+            ClientOrigin::Cli,
+            RoutingMode::Balanced,
+            true,
+        )
+        .unwrap();
+        assert!(st.issue_approval_nonce("s-n").is_none());
+        for evt in [
+            SessionEvent::PlanReady {
+                selected_engine: EngineId::ClaudeCode,
+                recommended_skills: vec![],
+                skills_need_confirm: false,
+            },
+            SessionEvent::ExecutionFinished {
+                exit_code: 0,
+                output_digest: String::new(),
+                touched_files: vec![],
+            },
+            SessionEvent::VerificationPassed {
+                arbiter_score: 99.0,
+                needs_human_approval: false,
+                summary: String::new(),
+            },
+        ] {
+            st.handle_apply_event("s-n", evt).unwrap();
+        }
+        let a = st.issue_approval_nonce("s-n").unwrap();
+        assert_eq!(a, st.issue_approval_nonce("s-n").unwrap());
+        assert!(auth::is_valid_token_format(&a));
+    }
+
+    #[test]
+    fn consent_header_parsing() {
+        let mut h = HeaderMap::new();
+        assert!(!consent_given(&h));
+        h.insert("x-mirk-confirm", "no".parse().unwrap());
+        assert!(!consent_given(&h));
+        h.insert("x-mirk-confirm", "Yes".parse().unwrap());
+        assert!(consent_given(&h));
+    }
+
+    #[test]
+    fn auth_applies_to_api_and_ws_only() {
+        assert!(path_requires_auth("/api/v1/threads"));
+        assert!(path_requires_auth("/ws/client"));
+        assert!(!path_requires_auth("/"));
+        assert!(!path_requires_auth("/app.js"));
+        assert!(!path_requires_auth("/health"));
+    }
+
+    #[test]
+    fn long_running_routes_get_longer_timeouts() {
+        assert!(request_timeout("/api/v1/threads/x/messages") > request_timeout("/api/v1/threads"));
+        assert!(request_timeout("/api/v1/providers/probe") > Duration::from_secs(300));
+        assert!(request_timeout("/ws/client") < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn origin_is_derived_from_browser_headers() {
+        let mut h = HeaderMap::new();
+        assert_eq!(origin_from_headers(&h), ClientOrigin::Cli);
+        h.insert(header::ORIGIN, "http://127.0.0.1:7420".parse().unwrap());
+        assert_eq!(origin_from_headers(&h), ClientOrigin::DesktopStudio);
+    }
+}
+
+#[cfg(test)]
+mod history_import_tests {
+    use super::*;
+    use mirk_bridge::ImportedTurn;
+
+    fn turn(key: &str, role: &str, text: &str, ts: &str) -> ImportedTurn {
+        ImportedTurn {
+            role: role.to_string(),
+            content: text.to_string(),
+            model_hint: None,
+            tool_actions: vec![],
+            timestamp: Some(ts.to_string()),
+            key: Some(key.to_string()),
+        }
+    }
+
+    fn session(id: &str, turns: Vec<ImportedTurn>) -> ImportedAgentSession {
+        ImportedAgentSession {
+            source: ExternalAgentSource::CodexCli,
+            external_session_id: id.to_string(),
+            folder: "proj".to_string(),
+            working_dir: None,
+            title: "T".to_string(),
+            resume_cmd: None,
+            subagent_count: 0,
+            touched_files: vec![],
+            turns,
+            transcript_path: String::new(),
+            bad_lines: 0,
+        }
+    }
+
+    // R10 at the server level: a session continued in the terminal is refreshed, not frozen.
+    #[test]
+    fn rescan_picks_up_new_turns_of_a_grown_session() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let two = session(
+            "rollout-2025-05-07T10-aaa",
+            vec![
+                turn("1", "user", "q1", "2024-01-01T00:00:00Z"),
+                turn("2", "assistant", "a1", "2024-01-01T00:00:05Z"),
+            ],
+        );
+        let first = persist_imported_session(&store, two.clone(), false).unwrap();
+        assert!(first.created);
+        let mut four = two;
+        four.turns
+            .push(turn("3", "user", "q2", "2024-01-02T00:00:00Z"));
+        four.turns
+            .push(turn("4", "assistant", "a2", "2024-01-02T00:00:09Z"));
+        let second = persist_imported_session(&store, four.clone(), false).unwrap();
+        assert!(!second.created);
+        assert_eq!(second.appended, 2);
+        let tid = second.thread_id.unwrap();
+        assert_eq!(store.list_messages(&tid).unwrap().len(), 4);
+        assert_eq!(
+            store.get_thread(&tid).unwrap().unwrap().updated_at,
+            "2024-01-02T00:00:09+00:00"
+        );
+        // A third scan with nothing new changes nothing.
+        let third = persist_imported_session(&store, four, false).unwrap();
+        assert_eq!((third.appended, third.updated), (0, 0));
+    }
+
+    // R5: same-day sessions with a long common id prefix are two threads.
+    #[test]
+    fn long_common_prefix_ids_make_separate_threads() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let a = session(
+            "rollout-2025-05-07T10-11-22-aaaa",
+            vec![turn("1", "user", "a", "2025-05-07T10:00:00Z")],
+        );
+        let b = session(
+            "rollout-2025-05-07T17-33-44-bbbb",
+            vec![turn("1", "user", "b", "2025-05-07T17:00:00Z")],
+        );
+        persist_imported_session(&store, a, false).unwrap();
+        persist_imported_session(&store, b, false).unwrap();
+        assert_eq!(store.list_threads().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deleted_history_stays_deleted_but_an_upload_revives_it() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let s = session(
+            "sess-del",
+            vec![turn("1", "user", "x", "2025-01-01T00:00:00Z")],
+        );
+        let o = persist_imported_session(&store, s.clone(), false).unwrap();
+        store.delete_thread(&o.thread_id.unwrap()).unwrap();
+        let again = persist_imported_session(&store, s.clone(), false).unwrap();
+        assert_eq!(again.skipped_reason.as_deref(), Some("deleted"));
+        assert!(store.list_threads().unwrap().is_empty());
+        let forced = persist_imported_session(&store, s, true).unwrap();
+        assert!(forced.created);
+    }
+
+    #[test]
+    fn sync_respects_disconnected_providers() {
+        use std::sync::Mutex;
+        static ENV: Mutex<()> = Mutex::new(());
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("mirk-sync-{}", Uuid::new_v4().simple()));
+        let proj = home.join(".claude/projects/-w-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("11111111-2222-4333-8444-555555555555.jsonl"),
+            r#"{"type":"user","uuid":"u1","cwd":"/w/app","message":{"content":"hello"}}"#,
+        )
+        .unwrap();
+        // Synthetic home only: never read the developer's real histories.
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+                .iter()
+                .map(|k| (*k, std::env::var_os(k)))
+                .collect();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("USERPROFILE", &home);
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        std::env::set_var("CODEX_HOME", home.join(".codex"));
+
+        let store = MirkStore::open_in_memory().unwrap();
+        store.set_provider_enabled("claude_code", false).unwrap();
+        let off = import_local_sessions_report(&store, None);
+        let off_threads = store.list_threads().unwrap().len();
+        store.set_provider_enabled("claude_code", true).unwrap();
+        let on = import_local_sessions_report(&store, None);
+        let on_threads = store.list_threads().unwrap().len();
+        let again = import_local_sessions_report(&store, None);
+
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(off.created, 0);
+        assert_eq!(off.skipped_disconnected, 1);
+        assert_eq!(off_threads, 0);
+        assert_eq!(on.created, 1);
+        assert_eq!(on_threads, 1);
+        assert_eq!((again.created, again.unchanged), (0, 1));
     }
 }

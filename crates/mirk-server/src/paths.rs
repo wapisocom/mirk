@@ -1,0 +1,189 @@
+//! Validation of user supplied directories (`working_dir`, scan paths).
+
+use mirk_bridge::is_path_hygienic;
+use std::path::{Path, PathBuf};
+
+const MAX_PATH_LEN: usize = 4096;
+
+/// `true` when any path segment (either separator style) is `..`.
+pub fn has_parent_segment(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Lexical checks that need no filesystem access (also valid for paths that live on
+/// a remote bridge agent): bounded length, no control characters, no `..`, hygienic.
+pub fn check_path_lexically(raw: &str) -> Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("Path is empty".into());
+    }
+    if raw.len() > MAX_PATH_LEN {
+        return Err("Path is too long".into());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("Path contains control characters".into());
+    }
+    if has_parent_segment(raw) {
+        return Err("Path must not contain `..` segments".into());
+    }
+    if !is_path_hygienic(raw) {
+        return Err("Path failed the hygiene check".into());
+    }
+    Ok(())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Directories the daemon may be pointed at: the user's home, the daemon's working
+/// directory and anything listed in `MIRK_ALLOWED_ROOTS` (platform path list).
+/// Filesystem roots are never accepted as a root.
+pub fn default_allowed_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(h) = home_dir() {
+        roots.push(h);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Some(extra) = std::env::var_os("MIRK_ALLOWED_ROOTS") {
+        roots.extend(std::env::split_paths(&extra));
+    }
+    roots
+        .into_iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .filter(|r| r.parent().is_some())
+        .collect()
+}
+
+/// Credential stores that must never be handed to a model or imported from.
+fn is_sensitive(canon: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let Ok(home) = home.canonicalize() else {
+        return false;
+    };
+    // the daemon's own per-folder workspaces live under ~/.mirk/workspaces
+    if canon.starts_with(home.join(".mirk").join("workspaces")) {
+        return false;
+    }
+    for sub in [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".config/gcloud",
+        ".mirk",
+    ] {
+        if canon.starts_with(home.join(sub)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a directory supplied by an API client: lexically clean, absolute, exists,
+/// is a directory, and (after symlink resolution) lives under one of `roots` and outside
+/// credential stores. Returns the canonical path.
+pub fn validate_user_dir(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    check_path_lexically(raw)?;
+    let p = Path::new(raw.trim());
+    if !p.is_absolute() {
+        return Err("Path must be absolute".into());
+    }
+    let canon = p
+        .canonicalize()
+        .map_err(|_| "Directory does not exist or is not accessible".to_string())?;
+    if !canon.is_dir() {
+        return Err("Path is not a directory".into());
+    }
+    if !roots.iter().any(|r| canon.starts_with(r)) {
+        return Err(
+            "Directory is outside the allowed roots (your home folder, the daemon's working directory or MIRK_ALLOWED_ROOTS)"
+                .into(),
+        );
+    }
+    if is_sensitive(&canon, home_dir().as_deref()) {
+        return Err("Directory holds credentials and cannot be used".into());
+    }
+    Ok(canon)
+}
+
+/// Light check for a directory that is about to be *used* (e.g. as a chat turn's cwd):
+/// lexically clean, absolute and an existing directory.
+pub fn usable_existing_dir(raw: &str) -> Option<PathBuf> {
+    check_path_lexically(raw).ok()?;
+    let p = PathBuf::from(raw.trim());
+    (p.is_absolute() && p.is_dir()).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mirk-paths-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn parent_segments_are_rejected_in_raw_input() {
+        assert!(has_parent_segment("/home/u/../../etc"));
+        assert!(has_parent_segment("C:\\Users\\u\\..\\x"));
+        assert!(!has_parent_segment("/home/u/..hidden/x"));
+        assert!(check_path_lexically("/home/u/../../etc").is_err());
+        assert!(check_path_lexically("").is_err());
+        assert!(check_path_lexically("/a\0b").is_err());
+    }
+
+    #[test]
+    fn only_directories_under_allowed_roots_are_accepted() {
+        let root = tmp();
+        let inside = root.join("proj");
+        std::fs::create_dir_all(&inside).unwrap();
+        let roots = vec![root.clone()];
+        assert_eq!(
+            validate_user_dir(inside.to_str().unwrap(), &roots).unwrap(),
+            inside
+        );
+        // outside the root
+        let other = tmp();
+        assert!(validate_user_dir(other.to_str().unwrap(), &roots).is_err());
+        // traversal
+        let sneaky = format!("{}/proj/../../../etc", root.display());
+        assert!(validate_user_dir(&sneaky, &roots).is_err());
+        // not a directory / missing / relative
+        std::fs::write(root.join("f.txt"), "x").unwrap();
+        assert!(validate_user_dir(root.join("f.txt").to_str().unwrap(), &roots).is_err());
+        assert!(validate_user_dir(root.join("missing").to_str().unwrap(), &roots).is_err());
+        assert!(validate_user_dir("relative/dir", &roots).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_the_allowed_roots() {
+        let root = tmp();
+        let outside = tmp();
+        let link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(validate_user_dir(link.to_str().unwrap(), std::slice::from_ref(&root)).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn filesystem_root_is_never_an_allowed_root() {
+        for r in default_allowed_roots() {
+            assert!(r.parent().is_some(), "{r:?}");
+        }
+    }
+}

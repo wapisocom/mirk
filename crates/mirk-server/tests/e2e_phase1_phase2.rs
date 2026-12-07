@@ -1,5 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
-use mirk_bridge::{run_bridge_connection_once, BridgeConfig};
+use mirk_bridge::{run_bridge_connection_with_token, BridgeConfig};
 use mirk_core::{
     protocol::{ClientWsRequest, ServerWsEvent},
     ClientOrigin, EngineId, RoutingMode, SessionEvent, SessionState,
@@ -8,7 +8,34 @@ use mirk_server::{spawn_server, AppState, DaemonMode};
 use mirk_store::MirkStore;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+
+type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a WebSocket with the daemon's bearer token.
+async fn ws_connect(url: &str, token: &str) -> Ws {
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    connect_async(req).await.unwrap().0
+}
+
+/// HTTP client that always presents the token.
+fn http_client(token: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
 
 /// Phase 1 Validation Test:
 /// Verifies that on a single `session_id` over live WebSocket connections (PC Studio + Mobile),
@@ -19,13 +46,14 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 async fn phase1_websocket_hub_enforces_state_machine_and_fifo_lock() {
     let store = MirkStore::open_in_memory().unwrap();
     let app_state = AppState::new(DaemonMode::Local, store.clone());
-    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
+    let token = app_state.auth_token().to_string();
+    let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state.clone())
         .await
         .unwrap();
 
     let ws_url = format!("ws://{addr}/ws/client");
-    let (mut pc_ws, _) = connect_async(&ws_url).await.unwrap();
-    let (mut mobile_ws, _) = connect_async(&ws_url).await.unwrap();
+    let mut pc_ws = ws_connect(&ws_url, &token).await;
+    let mut mobile_ws = ws_connect(&ws_url, &token).await;
 
     // Subscribe both PC and Mobile to `sess-phase1`
     for (ws, origin) in [
@@ -62,7 +90,7 @@ async fn phase1_websocket_hub_enforces_state_machine_and_fifo_lock() {
         SessionState::Planning
     );
 
-    // Advance PLANNING -> EXECUTING
+    // Advance PLANNING -> EXECUTING. PlanReady is a daemon-internal fact: clients cannot send it.
     let plan_ready = ClientWsRequest::ApplyEvent {
         session_id: "sess-phase1".to_string(),
         event: SessionEvent::PlanReady {
@@ -76,6 +104,21 @@ async fn phase1_websocket_hub_enforces_state_machine_and_fifo_lock() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        store.get_or_create_session("sess-phase1").unwrap().state,
+        SessionState::Planning,
+        "a client must not be able to push the session into EXECUTING"
+    );
+    app_state
+        .handle_apply_event(
+            "sess-phase1",
+            SessionEvent::PlanReady {
+                selected_engine: EngineId::ClaudeCode,
+                recommended_skills: vec![],
+                skills_need_confirm: false,
+            },
+        )
+        .unwrap();
     assert_eq!(
         store.get_or_create_session("sess-phase1").unwrap().state,
         SessionState::Executing
@@ -122,6 +165,7 @@ async fn phase1_websocket_hub_enforces_state_machine_and_fifo_lock() {
     assert_eq!(mid_snapshot.pending_queue[1].task_id, "task-3-cli");
 
     // 4. Complete properly via VERIFYING (Arbiter 98.0 >= 95.0) -> auto-pops `task-2-mobile` first!
+    // Execution and verification results are produced by the daemon itself (internal path).
     for evt in [
         SessionEvent::ExecutionFinished {
             exit_code: 0,
@@ -134,17 +178,7 @@ async fn phase1_websocket_hub_enforces_state_machine_and_fifo_lock() {
             summary: "Verified".to_string(),
         },
     ] {
-        pc_ws
-            .send(Message::Text(
-                serde_json::to_string(&ClientWsRequest::ApplyEvent {
-                    session_id: "sess-phase1".to_string(),
-                    event: evt,
-                })
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        app_state.handle_apply_event("sess-phase1", evt).unwrap();
     }
 
     let after_drain = store.get_or_create_session("sess-phase1").unwrap();
@@ -183,17 +217,19 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
 
     let store = MirkStore::open_in_memory().unwrap();
     let app_state = AppState::new(DaemonMode::Hub, store.clone());
+    let token = app_state.auth_token().to_string();
     let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state.clone())
         .await
         .unwrap();
 
-    // Start outbound `mirk-bridge` agent connecting to Hub
+    // Start outbound `mirk-bridge` agent connecting to Hub (Authorization: Bearer)
     let bridge_cfg = BridgeConfig {
         agent_id: "win-mac-linux-node-1".to_string(),
         hub_ws_url: format!("ws://{addr}/ws/agent"),
     };
+    let bridge_token = token.clone();
     let bridge_handle = tokio::spawn(async move {
-        let _ = run_bridge_connection_once(&bridge_cfg).await;
+        let _ = run_bridge_connection_with_token(&bridge_cfg, Some(&bridge_token)).await;
     });
 
     // Wait briefly for agent registration
@@ -201,9 +237,7 @@ async fn phase2_local_bridge_triggers_claude_cli_and_streams_live_output() {
     assert_eq!(app_state.connected_agents().len(), 1);
 
     // Connect watcher client on `/ws/client`
-    let (mut client_ws, _) = connect_async(format!("ws://{addr}/ws/client"))
-        .await
-        .unwrap();
+    let mut client_ws = ws_connect(&format!("ws://{addr}/ws/client"), &token).await;
     client_ws
         .send(Message::Text(
             serde_json::to_string(&ClientWsRequest::Subscribe {
@@ -338,17 +372,16 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
     std::env::set_var("MIRK_GEMINI_BIN", &mock_gemini);
 
     let store = MirkStore::open_in_memory().unwrap();
-    let app_state = AppState::new(DaemonMode::Local, store.clone());
+    let app_state = AppState::new(DaemonMode::Local, store.clone()).with_allowed_root(&temp_dir);
+    let token = app_state.auth_token().to_string();
     let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
         .await
         .unwrap();
 
     let base = format!("http://{addr}");
-    let http = reqwest::Client::new();
+    let http = http_client(&token);
 
-    let (mut studio_ws, _) = connect_async(format!("ws://{addr}/ws/client"))
-        .await
-        .unwrap();
+    let mut studio_ws = ws_connect(&format!("ws://{addr}/ws/client"), &token).await;
 
     // 1. Verify zero legacy sample seed threads exist
     let threads_json: serde_json::Value = http
@@ -501,13 +534,24 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
         1
     );
 
-    // Approve inline -> unlocks WAITING_APPROVAL -> COMPLETED and drains queued command into PLANNING
+    // Approve inline -> unlocks WAITING_APPROVAL -> COMPLETED and drains queued command into PLANNING.
+    // The approval needs the single-use nonce the daemon issues for this very approval.
     let sess_id = format!("sess-{tid}");
+    let sess_json: serde_json::Value = http
+        .get(format!("{base}/api/v1/sessions/{sess_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nonce = sess_json["approval_nonce"].as_str().unwrap().to_string();
     http.post(format!("{base}/api/v1/sessions/{sess_id}/events"))
         .json(&serde_json::json!({
             "type": "approve_action",
             "approver": "M. Y.",
-            "origin": "desktop_studio"
+            "origin": "desktop_studio",
+            "nonce": nonce
         }))
         .send()
         .await
@@ -559,13 +603,14 @@ async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
     .unwrap();
 
     let store = MirkStore::open_in_memory().unwrap();
-    let app_state = AppState::new(DaemonMode::Local, store);
+    let app_state = AppState::new(DaemonMode::Local, store).with_allowed_root(&temp_dir);
+    let token = app_state.auth_token().to_string();
     let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
         .await
         .unwrap();
 
     let base = format!("http://{addr}");
-    let http = reqwest::Client::new();
+    let http = http_client(&token);
 
     // 1. Scan temporary Claude Code JSONL directory -> imports `billing-service` thread with real `working_dir`
     let scan_resp: serde_json::Value = http
@@ -625,6 +670,7 @@ async fn phase6_external_jsonl_import_and_cross_agent_handoff_e2e() {
 async fn claude_app_export_upload_imports_chats_once() {
     let store = MirkStore::open_in_memory().unwrap();
     let app_state = AppState::new(DaemonMode::Local, store.clone());
+    let token = app_state.auth_token().to_string();
     let (addr, server_handle) = spawn_server("127.0.0.1:0".parse().unwrap(), app_state)
         .await
         .unwrap();
@@ -634,7 +680,7 @@ async fn claude_app_export_upload_imports_chats_once() {
           {"sender":"human","text":"Plan a trip","content":[{"type":"text","text":"Plan a trip"}]},
           {"sender":"assistant","text":"","content":[{"type":"text","text":"Day 1: museums"}]}
         ]}]"#;
-    let client = reqwest::Client::new();
+    let client = http_client(&token);
     let url = format!("http://{addr}/api/v1/import/claude-export");
 
     let first: serde_json::Value = client

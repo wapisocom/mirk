@@ -1,6 +1,7 @@
-use anyhow::{Context, Result};
+mod session_client;
+
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use futures_util::{SinkExt, StreamExt};
 use mirk_adapters::{
     build_dynamic_schemas_for_selection, generate_devsly_pkce_challenge, BenchLmSyncClient,
     BENCHLM_ATTRIBUTION,
@@ -10,18 +11,41 @@ use mirk_bridge::{
     run_persistent_tunnel, BridgeConfig, ShellDialect,
 };
 use mirk_core::{
-    arbiter::{ArbiterInput, MirkArbiter, MIN_ARBITER_SCORE},
-    classify_task, pack_context_within_budget,
-    protocol::{ClientWsRequest, ServerWsEvent},
-    ClientOrigin, ContextFileInput, RoutingMode, SessionEvent, SkillEngine, SmartRouter,
-    WorkflowBlueprint,
+    arbiter::MIN_ARBITER_SCORE, classify_task, pack_context_within_budget, ContextFileInput,
+    RoutingMode, SkillEngine, SmartRouter, WorkflowBlueprint,
 };
-use mirk_server::{spawn_server, AppState, DaemonMode};
+use mirk_server::{
+    default_agent_id_path, default_benchlm_cache_path, default_token_path, default_user_db_path,
+    evaluate_measured, load_or_create_agent_id, load_or_create_token, read_client_token,
+    self_check_inputs, shutdown_signal, spawn_server_with_shutdown, validate_bind, AppState,
+    DaemonMode,
+};
 use mirk_store::MirkStore;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+fn parse_budget_usd(raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("`{raw}` is not a number"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err("must be a finite number greater than 0".to_string())
+    }
+}
+
+fn parse_step_budget(raw: &str) -> Result<usize, String> {
+    let v: usize = raw
+        .parse()
+        .map_err(|_| format!("`{raw}` is not a whole number"))?;
+    if (1..=10_000_000).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be between 1 and 10000000".to_string())
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,7 +110,7 @@ enum Commands {
     Studio {
         #[arg(long, default_value = "127.0.0.1:7420", env = "MIRK_BIND")]
         bind: SocketAddr,
-        #[arg(long)]
+        #[arg(long, env = "MIRK_DB_PATH")]
         db: Option<PathBuf>,
         #[arg(long)]
         no_open: bool,
@@ -97,8 +121,12 @@ enum Commands {
         mode: ServerModeArg,
         #[arg(long, default_value = "127.0.0.1:7420", env = "MIRK_BIND")]
         bind: SocketAddr,
-        #[arg(long, default_value = ".mirk/mirk.db", env = "MIRK_DB_PATH")]
-        db: PathBuf,
+        /// Database file (default: ~/.mirk/mirk.db)
+        #[arg(long, env = "MIRK_DB_PATH")]
+        db: Option<PathBuf>,
+        /// Access token (24-256 chars of [A-Za-z0-9._~-]); default: random, kept in ~/.mirk/token
+        #[arg(long, env = "MIRK_HUB_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
     /// Connect this machine (Windows/macOS/Linux) to a Mirk Hub via outbound WebSocket tunnel
     Agent {
@@ -108,15 +136,20 @@ enum Commands {
             env = "MIRK_HUB_WS"
         )]
         hub: String,
-        #[arg(long, default_value = "workstation-local")]
-        id: String,
+        /// Stable agent id (default: random id generated once and kept in ~/.mirk/agent_id)
+        #[arg(long)]
+        id: Option<String>,
+        /// Hub access token (default: $MIRK_TOKEN, else ~/.mirk/token for a hub on this machine)
+        #[arg(long, env = "MIRK_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
     /// Inspect 8-axis BenchLM model capabilities, 90% intervals, context windows, and pricing
     Models,
     /// Synchronize live model rankings and pricing from `https://benchlm.ai` (24h cached)
     BenchSync {
-        #[arg(long, default_value = ".mirk/benchlm_snapshot.json")]
-        cache: PathBuf,
+        /// Snapshot file (default: ~/.mirk/benchlm_snapshot.json)
+        #[arg(long)]
+        cache: Option<PathBuf>,
         #[arg(long)]
         force: bool,
     },
@@ -125,7 +158,7 @@ enum Commands {
         prompt: String,
         #[arg(long, value_enum, default_value = "balanced")]
         mode: ModePreset,
-        #[arg(long, default_value_t = 2.0)]
+        #[arg(long, default_value_t = 2.0, value_parser = parse_budget_usd)]
         budget_usd: f64,
     },
     /// Compile and preview multi-node Workflow DAG with per-step BenchLM model routing
@@ -135,7 +168,7 @@ enum Commands {
     /// Run the 5-stage Ultra Token Compressor on a file or directory under a strict B_step token budget
     Compress {
         target: PathBuf,
-        #[arg(long, default_value_t = 1600)]
+        #[arg(long, default_value_t = 1600, value_parser = parse_step_budget)]
         step_budget: usize,
     },
     /// Normalize any Windows/GitBash/WSL/POSIX path and quote safely for target shell
@@ -148,10 +181,14 @@ enum Commands {
     Session {
         #[arg(long, default_value = "http://127.0.0.1:7420", env = "MIRK_SERVER_URL")]
         server: String,
+        /// Access token (default: $MIRK_TOKEN, else ~/.mirk/token written by the daemon)
+        #[arg(long, env = "MIRK_TOKEN", hide_env_values = true)]
+        token: Option<String>,
         #[command(subcommand)]
         action: SessionAction,
     },
-    /// Run the deterministic 100-Point Arbiter (`Hakem >= 95.0`) self-verification suite
+    /// Self-check of Mirk's own invariants with the 100-point Arbiter rubric. This is NOT an
+    /// audit of your project: only dimensions that can really be measured are scored.
     Audit,
 }
 
@@ -178,13 +215,19 @@ enum SessionAction {
     },
 }
 
-fn default_user_db_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".mirk")
-        .join("mirk.db")
+/// Token from `--token`/`MIRK_TOKEN`, else the file the local daemon wrote.
+fn resolve_client_token(explicit: Option<String>) -> Option<String> {
+    explicit
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(read_client_token)
+}
+
+fn announce_token_location() {
+    println!(
+        "  Access   : token required for /api and /ws (file: {})",
+        default_token_path().display()
+    );
 }
 
 fn open_native_desktop_window(url: &str) {
@@ -225,7 +268,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Studio {
-        bind: "127.0.0.1:7420".parse().expect("valid default bind"),
+        bind: SocketAddr::from(([127, 0, 0, 1], 7420)),
         db: None,
         no_open: false,
     });
@@ -233,52 +276,95 @@ async fn main() -> Result<()> {
     match command {
         Commands::Studio { bind, db, no_open } => {
             let url = format!("http://{bind}");
-            if std::net::TcpStream::connect_timeout(&bind, std::time::Duration::from_millis(180))
-                .is_ok()
-            {
+            // A bare TCP connect only proves that *something* listens: ask /health.
+            if session_client::is_mirk_running(&url).await {
                 println!("Mirk is already running -> opening window: {url}");
                 if !no_open {
                     open_native_desktop_window(&url);
                 }
                 return Ok(());
             }
+            if std::net::TcpStream::connect_timeout(&bind, std::time::Duration::from_millis(180))
+                .is_ok()
+            {
+                bail!("{bind} is in use by another program (it does not answer like Mirk). Stop it or pick another address with --bind.");
+            }
 
+            validate_bind(DaemonMode::Local, bind)?;
+            let token = load_or_create_token(&default_token_path())?;
             let db_path = db.unwrap_or_else(default_user_db_path);
             let store = MirkStore::open(&db_path)?;
-            let state = AppState::new(DaemonMode::Local, store);
-            let (addr, handle) = spawn_server(bind, state).await?;
+            let state = AppState::with_token(DaemonMode::Local, store.clone(), token)?;
+            let (addr, handle) = spawn_server_with_shutdown(bind, state, shutdown_signal()).await?;
             let live_url = format!("http://{addr}");
             println!("Mirk workspace ready: {live_url}");
             println!("  Database : {}", db_path.display());
+            announce_token_location();
             println!("  Press Ctrl+C to stop");
             if !no_open {
                 open_native_desktop_window(&live_url);
             }
             handle.await??;
+            // last handle: closing it lets SQLite fold the WAL back into the database file
+            drop(store);
+            println!("Mirk stopped.");
         }
 
-        Commands::Daemon { mode, bind, db } => {
+        Commands::Daemon {
+            mode,
+            bind,
+            db,
+            token,
+        } => {
             let dm = match mode {
                 ServerModeArg::Local => DaemonMode::Local,
                 ServerModeArg::Hub => DaemonMode::Hub,
             };
-            let store = MirkStore::open(&db)?;
-            let state = AppState::new(dm, store);
-            let (addr, handle) = spawn_server(bind, state).await?;
+            validate_bind(dm, bind)?;
+            let token = match token {
+                Some(t) => t,
+                None => load_or_create_token(&default_token_path())?,
+            };
+            let db_path = db.unwrap_or_else(default_user_db_path);
+            let store = MirkStore::open(&db_path)?;
+            let state = AppState::with_token(dm, store.clone(), token)?;
+            let (addr, handle) = spawn_server_with_shutdown(bind, state, shutdown_signal()).await?;
             println!("Mirk daemon ({dm:?}) active on http://{addr}");
             println!("  Client WS : ws://{addr}/ws/client");
             println!("  Agent WS  : ws://{addr}/ws/agent");
+            println!("  Database  : {}", db_path.display());
+            announce_token_location();
+            if dm == DaemonMode::Hub && !addr.ip().is_loopback() {
+                eprintln!("WARNING: the hub listens on a network address over plain HTTP/WS. Put it behind a TLS reverse proxy (wss://) before exposing it.");
+            }
             handle.await??;
+            drop(store);
+            println!("Mirk daemon stopped.");
         }
 
-        Commands::Agent { hub, id } => {
+        Commands::Agent { hub, id, token } => {
+            let token = resolve_client_token(token).or_else(mirk_bridge::agent_token_from_env);
+            let Some(token) = token else {
+                bail!("An access token is required: pass --token, set MIRK_TOKEN, or run the hub on this machine so ~/.mirk/token exists.");
+            };
+            let id = match id {
+                Some(id) => id,
+                None => load_or_create_agent_id(&default_agent_id_path())?,
+            };
+            if !mirk_server::auth::is_valid_agent_id(&id) {
+                bail!("Agent id must be 1-64 characters of [A-Za-z0-9._-]");
+            }
+            // wss:// (or loopback ws://) only; the token travels as `Authorization: Bearer`
+            // and never appears in the URL, the logs or this banner.
+            mirk_bridge::validate_hub_url(&hub, true)?;
+            std::env::set_var(mirk_bridge::AGENT_TOKEN_ENV, &token);
             let clis = discover_installed_clis();
             println!(
                 "Starting Mirk Local Bridge `{id}` ({}/{}, shell={:?}, tools={:?}) -> {hub}",
                 std::env::consts::OS,
                 std::env::consts::ARCH,
                 ShellDialect::detect_host_default(),
-                clis
+                clis,
             );
             run_persistent_tunnel(BridgeConfig {
                 agent_id: id,
@@ -320,6 +406,7 @@ async fn main() -> Result<()> {
 
         Commands::BenchSync { cache, force } => {
             let syncer = BenchLmSyncClient::default();
+            let cache = cache.unwrap_or_else(default_benchlm_cache_path);
             let snap = syncer.load_or_sync(&cache, force).await;
             println!(
                 "Synced {} BenchLM model profiles (source updated: {}, {})",
@@ -337,7 +424,7 @@ async fn main() -> Result<()> {
             let profile = classify_task(&prompt, 4_800);
             let mut router = SmartRouter::new();
             let cached_snap = BenchLmSyncClient::default()
-                .load_or_sync(Path::new(".mirk/benchlm_snapshot.json"), false)
+                .load_or_sync(&default_benchlm_cache_path(), false)
                 .await;
             router.replace_benchlm_catalog(cached_snap.models);
 
@@ -489,15 +576,16 @@ async fn main() -> Result<()> {
             println!("Hygienic  : {hygienic}");
         }
 
-        Commands::Session { server, action } => {
-            let http = reqwest::Client::new();
+        Commands::Session {
+            server,
+            token,
+            action,
+        } => {
+            let token = resolve_client_token(token);
+            let token = token.as_deref();
             match action {
                 SessionAction::Status { session_id } => {
-                    let url = format!(
-                        "{}/api/v1/sessions/{session_id}",
-                        server.trim_end_matches('/')
-                    );
-                    let val: serde_json::Value = http.get(url).send().await?.json().await?;
+                    let val = session_client::session_status(&server, token, &session_id).await?;
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 }
                 SessionAction::Send {
@@ -506,90 +594,68 @@ async fn main() -> Result<()> {
                     mode,
                     require_approval,
                 } => {
-                    let url = format!(
-                        "{}/api/v1/sessions/{session_id}/commands",
-                        server.trim_end_matches('/')
-                    );
-                    let mode_val: RoutingMode = mode.into();
-                    let resp: serde_json::Value = http
-                        .post(url)
-                        .json(&serde_json::json!({
-                            "prompt": prompt,
-                            "origin": ClientOrigin::Cli,
-                            "mode": mode_val,
-                            "requires_approval_on_commit": require_approval,
-                        }))
-                        .send()
-                        .await?
-                        .json()
-                        .await?;
+                    let resp = session_client::session_send(
+                        &server,
+                        token,
+                        &session_id,
+                        &prompt,
+                        mode.into(),
+                        require_approval,
+                    )
+                    .await?;
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                 }
                 SessionAction::Approve {
                     session_id,
                     approver,
                 } => {
-                    let url = format!(
-                        "{}/api/v1/sessions/{session_id}/events",
-                        server.trim_end_matches('/')
-                    );
-                    let evt = SessionEvent::ApproveAction {
-                        approver,
-                        origin: ClientOrigin::Cli,
-                    };
-                    let resp: serde_json::Value =
-                        http.post(url).json(&evt).send().await?.json().await?;
+                    let resp =
+                        session_client::session_approve(&server, token, &session_id, &approver)
+                            .await?;
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                 }
                 SessionAction::Watch { session_id } => {
-                    let ws_base = server
-                        .trim_end_matches('/')
-                        .replacen("http://", "ws://", 1)
-                        .replacen("https://", "wss://", 1);
-                    let ws_url = format!("{ws_base}/ws/client");
-                    let (mut stream, _) = connect_async(&ws_url).await?;
-                    let sub = ClientWsRequest::Subscribe {
-                        session_id: session_id.clone(),
-                        origin: ClientOrigin::Cli,
-                    };
-                    stream
-                        .send(Message::Text(serde_json::to_string(&sub)?))
-                        .await?;
-                    println!("Watching live session `{session_id}` on {ws_url}...");
-                    while let Some(Ok(Message::Text(txt))) = stream.next().await {
-                        if let Ok(evt) = serde_json::from_str::<ServerWsEvent>(&txt) {
-                            println!("{evt:?}");
-                        } else {
-                            println!("{txt}");
-                        }
-                    }
+                    session_client::watch_session(
+                        &server,
+                        token,
+                        &session_id,
+                        None,
+                        |line| println!("{line}"),
+                        async {
+                            let _ = tokio::signal::ctrl_c().await;
+                        },
+                    )
+                    .await?;
                 }
             }
         }
 
         Commands::Audit => {
-            let report = MirkArbiter::evaluate(&ArbiterInput {
-                state_invariants_intact: true,
-                step_budget_satisfied: true,
-                loaded_skill_schemas: 3,
-                token_compression_ratio: 0.85,
-                verification_exit_code: 0,
-                linter_warnings: 0,
-                router_feasible_and_optimal: true,
-                safety_and_path_hygiene_ok: true,
-            });
-            println!("=== MIRK 100-POINT ARBITER (HAKEM) REPORT ===");
+            // Every input below is measured by exercising the real components; dimensions
+            // that cannot be measured here (tests, linter) are reported as NOT MEASURED and
+            // excluded from the score instead of being granted for free.
+            let measured = evaluate_measured(&self_check_inputs());
+            let report = &measured.report;
+            println!("=== MIRK 100-POINT ARBITER (HAKEM): SELF-CHECK ===");
+            println!("Scope: Mirk's own invariants only. This is not an audit of your project.");
             for d in &report.dimensions {
                 println!(
-                    "  - {:<36}: {:>5.1} / {:>5.1}",
+                    "  - {:<48}: {:>5.1} / {:>5.1}",
                     d.name, d.earned, d.max_points
                 );
             }
+            for f in &report.findings {
+                println!("  ! {f}");
+            }
             println!(
-                "TOTAL SCORE: {:.2} / 100.00 (Minimum Required: {:.1}) -> {}",
+                "SCORE (measured dimensions only): {:.2} / 100.00 (Minimum Required: {:.1}) -> {}",
                 report.total_score,
                 MIN_ARBITER_SCORE,
-                if report.passed { "PASSED" } else { "REJECTED" }
+                if report.passed {
+                    "SELF-CHECK PASSED"
+                } else {
+                    "SELF-CHECK REJECTED"
+                }
             );
             if !report.passed {
                 std::process::exit(1);
@@ -600,10 +666,32 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+const MAX_SOURCE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SOURCE_FILES: usize = 5_000;
+const MAX_WALK_DEPTH: usize = 32;
+
+/// Collects source files under `target`. Symlinks are never followed (no loops, no escapes),
+/// huge files and huge trees are bounded, and unreadable files are reported on stderr.
 fn collect_source_files(target: &Path) -> Result<Vec<ContextFileInput>> {
     let mut files = Vec::new();
-    if target.is_file() {
-        let content = std::fs::read_to_string(target)?;
+    let meta = std::fs::symlink_metadata(target)
+        .with_context(|| format!("Cannot read {}", target.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "{} is a symbolic link; pass the real path",
+            target.display()
+        );
+    }
+    if meta.is_file() {
+        if meta.len() > MAX_SOURCE_FILE_BYTES {
+            bail!(
+                "{} is larger than {} bytes",
+                target.display(),
+                MAX_SOURCE_FILE_BYTES
+            );
+        }
+        let content = std::fs::read_to_string(target)
+            .with_context(|| format!("Cannot read {}", target.display()))?;
         files.push(ContextFileInput {
             path: target.display().to_string(),
             full_content: content,
@@ -613,8 +701,16 @@ fn collect_source_files(target: &Path) -> Result<Vec<ContextFileInput>> {
         return Ok(files);
     }
 
-    fn walk(dir: &Path, acc: &mut Vec<ContextFileInput>) -> Result<()> {
+    fn walk(dir: &Path, depth: usize, acc: &mut Vec<ContextFileInput>) -> Result<()> {
+        if depth > MAX_WALK_DEPTH {
+            eprintln!("skipped {} (directory nesting too deep)", dir.display());
+            return Ok(());
+        }
         for entry in std::fs::read_dir(dir)? {
+            if acc.len() >= MAX_SOURCE_FILES {
+                eprintln!("stopped after {MAX_SOURCE_FILES} files");
+                return Ok(());
+            }
             let entry = entry?;
             let p = entry.path();
             let name = entry.file_name();
@@ -622,26 +718,128 @@ fn collect_source_files(target: &Path) -> Result<Vec<ContextFileInput>> {
             if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
                 continue;
             }
-            if p.is_dir() {
-                walk(&p, acc)?;
-            } else if matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("rs" | "ts" | "tsx" | "js" | "py" | "go" | "php" | "sql" | "md")
-            ) {
-                if let Ok(content) = std::fs::read_to_string(&p) {
-                    let rel = 1.0 / (1.0 + acc.len() as f64 * 0.15);
-                    acc.push(ContextFileInput {
-                        path: p.display().to_string(),
-                        full_content: content,
-                        git_diff: None,
-                        relevance: rel,
-                    });
+            // `DirEntry::file_type` does not follow symlinks
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                walk(&p, depth + 1, acc)?;
+            } else if ft.is_file()
+                && matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("rs" | "ts" | "tsx" | "js" | "py" | "go" | "php" | "sql" | "md")
+                )
+            {
+                if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_SOURCE_FILE_BYTES {
+                    eprintln!(
+                        "skipped {} (larger than {MAX_SOURCE_FILE_BYTES} bytes)",
+                        p.display()
+                    );
+                    continue;
+                }
+                match std::fs::read_to_string(&p) {
+                    Ok(content) => {
+                        let rel = 1.0 / (1.0 + acc.len() as f64 * 0.15);
+                        acc.push(ContextFileInput {
+                            path: p.display().to_string(),
+                            full_content: content,
+                            git_diff: None,
+                            relevance: rel,
+                        });
+                    }
+                    Err(e) => eprintln!("skipped {}: {e}", p.display()),
                 }
             }
         }
         Ok(())
     }
 
-    walk(target, &mut files)?;
+    walk(target, 0, &mut files)?;
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mirk-cli-{}", uuid_like()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn uuid_like() -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{n}-{}", std::process::id())
+    }
+
+    #[test]
+    fn budget_arguments_are_validated() {
+        assert!(parse_budget_usd("2.5").is_ok());
+        for bad in ["0", "-1", "NaN", "inf", "abc"] {
+            assert!(parse_budget_usd(bad).is_err(), "{bad}");
+        }
+        assert!(parse_step_budget("1600").is_ok());
+        for bad in ["0", "-5", "x", "99999999999"] {
+            assert!(parse_step_budget(bad).is_err(), "{bad}");
+        }
+        assert!(Cli::try_parse_from(["mirk", "route", "x", "--budget-usd", "NaN"]).is_err());
+        assert!(Cli::try_parse_from(["mirk", "compress", ".", "--step-budget", "0"]).is_err());
+    }
+
+    #[test]
+    fn agent_hub_url_policy_is_enforced_before_connecting() {
+        assert!(mirk_bridge::validate_hub_url("ws://127.0.0.1:7420/ws/agent", true).is_ok());
+        assert!(mirk_bridge::validate_hub_url("wss://hub.example/ws/agent", true).is_ok());
+        assert!(mirk_bridge::validate_hub_url("ws://hub.example/ws/agent", true).is_err());
+        assert!(mirk_bridge::validate_hub_url("wss://hub.example/ws/agent", false).is_err());
+    }
+
+    #[test]
+    fn collecting_sources_skips_symlinks_and_big_files() {
+        let d = tmp();
+        std::fs::write(d.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(
+            d.join("big.rs"),
+            vec![b'x'; (MAX_SOURCE_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            // a directory loop and an escape link must not be followed
+            std::os::unix::fs::symlink(&d, d.join("loop")).unwrap();
+            std::os::unix::fs::symlink("/etc", d.join("etc-link")).unwrap();
+        }
+        let files = collect_source_files(&d).unwrap();
+        assert_eq!(
+            files.len(),
+            1,
+            "{:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        assert!(files[0].path.ends_with("a.rs"));
+        #[cfg(unix)]
+        assert!(collect_source_files(&d.join("loop")).is_err());
+        assert!(collect_source_files(&d.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn explicit_token_wins_and_blank_tokens_are_ignored() {
+        assert_eq!(
+            resolve_client_token(Some("  abc  ".into())).as_deref(),
+            Some("abc")
+        );
+        // blank falls through to env/file lookup, never to an empty string
+        assert_ne!(
+            resolve_client_token(Some("   ".into())).as_deref(),
+            Some("")
+        );
+    }
 }
