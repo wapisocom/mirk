@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
 ### Added
 - CI workflow (`ci.yml`) on pull requests and pushes: rustfmt, clippy `-D warnings`, `cargo test --locked`
   on Linux/macOS/Windows, UI syntax check, cargo-audit, cargo-deny, gitleaks.
@@ -63,4 +65,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/wapisocom/mirk/compare/v0.3.1...v0.4.0

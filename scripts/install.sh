@@ -10,7 +10,7 @@ set -euo pipefail
 
 REPO="wapisocom/mirk"
 # Keep in sync with the workspace version in Cargo.toml (bumped at release time).
-MIRK_VERSION="${MIRK_VERSION:-v0.3.1}"
+MIRK_VERSION="${MIRK_VERSION:-v0.4.0}"
 INSTALL_DIR="${MIRK_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
 ASSUME_YES=0
@@ -40,7 +40,7 @@ done
 
 case "$MIRK_VERSION" in
   v[0-9]*) ;;
-  *) echo "Version must be a release tag such as v0.3.1 (got: $MIRK_VERSION)" >&2; exit 2 ;;
+  *) echo "Version must be a release tag such as v0.4.0 (got: $MIRK_VERSION)" >&2; exit 2 ;;
 esac
 
 echo "==> Installing Mirk ${MIRK_VERSION} (macOS / Linux)"

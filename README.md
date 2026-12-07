@@ -125,14 +125,14 @@ Recommended (download, read, then run):
 
 ```bash
 # macOS / Linux
-curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.3.1/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.4.0/scripts/install.sh
 less install.sh
 bash install.sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-Invoke-WebRequest https://raw.githubusercontent.com/wapisocom/mirk/v0.3.1/scripts/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/wapisocom/mirk/v0.4.0/scripts/install.ps1 -OutFile install.ps1
 notepad install.ps1
 .\install.ps1
 ```
@@ -140,11 +140,11 @@ notepad install.ps1
 One-liners pinned to the same tag (only if you trust the repository and the tag):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.3.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.4.0/scripts/install.sh | bash
 ```
 
 ```powershell
-irm https://raw.githubusercontent.com/wapisocom/mirk/v0.3.1/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/wapisocom/mirk/v0.4.0/scripts/install.ps1 | iex
 ```
 
 Options: `--version <tag>`, `--from-source`, `--yes` (`-Version`, `-FromSource`, `-Yes` on Windows).
