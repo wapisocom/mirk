@@ -10,6 +10,9 @@ use std::collections::HashSet;
 
 use crate::devsly_mcp::{build_dynamic_schemas_for_selection, DynamicMcpToolSchema};
 
+/// Exit code recorded when the executor itself failed (command not found convention).
+const EXECUTOR_FAILURE_EXIT_CODE: i32 = 127;
+
 #[derive(Debug, Clone)]
 pub struct ExecutionAttemptOutput {
     pub exec_exit_code: i32,
@@ -82,7 +85,71 @@ impl StepOrchestrator {
         }
     }
 
+    /// Runs the closed loop. If anything fails after the session was submitted (executor error,
+    /// store error, ...) the session is driven to a terminal/awaiting state on a best-effort
+    /// basis instead of being left stuck in `EXECUTING`/`VERIFYING`; the original error is still
+    /// returned to the caller.
     pub fn execute_verified_task(
+        &mut self,
+        job: OrchestratorJobRequest,
+        executor: &dyn StepExecutor,
+    ) -> Result<OrchestrationSummary> {
+        let session_id = job.session_id.clone();
+        match self.run_verified_task(job, executor) {
+            Ok(summary) => Ok(summary),
+            Err(err) => {
+                self.fail_closed(&session_id, &format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Best-effort recovery: moves a session that is mid-flight (`EXECUTING`, `VERIFYING`,
+    /// `WAITING_SKILL_CONFIRM`) into `FAILED` through legal transitions only.
+    fn fail_closed(&self, session_id: &str, reason: &str) {
+        let Ok(machine) = self.store.get_or_create_session(session_id) else {
+            return;
+        };
+        let mut state = machine.state;
+        if state == SessionState::WaitingSkillConfirm {
+            if self
+                .store
+                .apply_event(session_id, SessionEvent::RejectSkills)
+                .is_err()
+            {
+                return;
+            }
+            state = SessionState::Executing;
+        }
+        if state == SessionState::Executing
+            && self
+                .store
+                .apply_event(
+                    session_id,
+                    SessionEvent::ExecutionFinished {
+                        exit_code: EXECUTOR_FAILURE_EXIT_CODE,
+                        output_digest: "sha256:error".to_string(),
+                        touched_files: Vec::new(),
+                    },
+                )
+                .is_ok()
+        {
+            state = SessionState::Verifying;
+        }
+        if state == SessionState::Verifying {
+            let _ = self.store.apply_event(
+                session_id,
+                SessionEvent::VerificationFailed {
+                    error_code: "ORCHESTRATOR_ERROR".to_string(),
+                    error_message: reason.chars().take(300).collect(),
+                    circuit_tripped: true,
+                    escalate_to_approval: false,
+                },
+            );
+        }
+    }
+
+    fn run_verified_task(
         &mut self,
         job: OrchestratorJobRequest,
         executor: &dyn StepExecutor,
@@ -177,13 +244,26 @@ impl StepOrchestrator {
 
         loop {
             attempts_executed += 1;
-            let out = executor.run_attempt(
+            // An executor failure is a failed attempt (routed through the circuit breaker), not a
+            // reason to abandon the session mid-state.
+            let out = match executor.run_attempt(
                 attempts_executed,
                 current_engine,
                 &current_model_slug,
                 &effective_prompt,
                 &dynamic_tools,
-            )?;
+            ) {
+                Ok(out) => out,
+                Err(err) => ExecutionAttemptOutput {
+                    exec_exit_code: EXECUTOR_FAILURE_EXIT_CODE,
+                    verify_exit_code: EXECUTOR_FAILURE_EXIT_CODE,
+                    linter_warnings: 0,
+                    error_code: Some("EXECUTOR_ERROR".to_string()),
+                    error_message: Some(format!("{err:#}")),
+                    output_digest: "sha256:error".to_string(),
+                    touched_files: Vec::new(),
+                },
+            };
 
             // Mandatory transition: EXECUTING -> VERIFYING
             let _ = self.store.apply_event(
@@ -455,5 +535,77 @@ mod tests {
         assert!(summary.failover_triggered);
         assert_eq!(summary.final_engine, EngineId::Codex);
         assert_eq!(summary.final_state, SessionState::WaitingApproval);
+    }
+
+    struct AlwaysErrExecutor;
+    impl StepExecutor for AlwaysErrExecutor {
+        fn run_attempt(
+            &self,
+            _attempt_no: u32,
+            _engine: EngineId,
+            _model_slug: &str,
+            _effective_prompt: &str,
+            _loaded_tools: &[DynamicMcpToolSchema],
+        ) -> Result<ExecutionAttemptOutput> {
+            Err(anyhow::anyhow!("bridge unreachable"))
+        }
+    }
+
+    #[test]
+    fn executor_errors_never_leave_the_session_stuck_in_executing() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let mut orch = StepOrchestrator::new(store);
+        let result = orch.execute_verified_task(
+            OrchestratorJobRequest {
+                session_id: "sess-err".to_string(),
+                task_id: "t-err".to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                origin: ClientOrigin::Cli,
+                mode: RoutingMode::CriticalCode,
+                step_token_budget: 1800,
+                context_files: vec![],
+            },
+            &AlwaysErrExecutor,
+        );
+        // The breaker handles the failures: the loop ends in a gated state, not an Err.
+        let state = match result {
+            Ok(summary) => summary.final_state,
+            Err(_) => orch.store.get_or_create_session("sess-err").unwrap().state,
+        };
+        assert_ne!(state, SessionState::Executing);
+        assert_ne!(state, SessionState::Verifying);
+        assert_ne!(state, SessionState::Planning);
+        assert!(matches!(
+            state,
+            SessionState::WaitingApproval | SessionState::Failed
+        ));
+    }
+
+    #[test]
+    fn fail_closed_recovers_a_session_stranded_in_executing() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let orch = StepOrchestrator::new(store);
+        orch.store
+            .submit_command("sess-x", "t", "do it", ClientOrigin::Cli, false)
+            .unwrap();
+        orch.store
+            .apply_event(
+                "sess-x",
+                SessionEvent::PlanReady {
+                    selected_engine: EngineId::ClaudeCode,
+                    recommended_skills: vec![],
+                    skills_need_confirm: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            orch.store.get_or_create_session("sess-x").unwrap().state,
+            SessionState::Executing
+        );
+        orch.fail_closed("sess-x", "store write failed");
+        assert_eq!(
+            orch.store.get_or_create_session("sess-x").unwrap().state,
+            SessionState::Failed
+        );
     }
 }

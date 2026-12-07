@@ -64,11 +64,6 @@ pub fn build_anthropic_payload(req: &UnifiedSdkRequest) -> serde_json::Value {
                 "text": req.canonical_system_prefix,
                 "cache_control": { "type": "ephemeral" }
             },
-            {
-                "type": "text",
-                "text": req.packed_context,
-                "cache_control": { "type": "ephemeral" }
-            }
         ],
         "messages": [
             {
@@ -77,6 +72,17 @@ pub fn build_anthropic_payload(req: &UnifiedSdkRequest) -> serde_json::Value {
             }
         ]
     });
+
+    // The API rejects empty text blocks (HTTP 400), so only add the context block when non-empty.
+    if !req.packed_context.trim().is_empty() {
+        if let Some(system) = body["system"].as_array_mut() {
+            system.push(serde_json::json!({
+                "type": "text",
+                "text": req.packed_context,
+                "cache_control": { "type": "ephemeral" }
+            }));
+        }
+    }
 
     if !tools_json.is_empty() {
         body["tools"] = serde_json::Value::Array(tools_json);
@@ -158,6 +164,23 @@ pub fn build_openai_compatible_payload(req: &UnifiedSdkRequest) -> serde_json::V
         body["tools"] = serde_json::Value::Array(tools_json);
     }
     body
+}
+
+const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
+
+/// Rejects model ids that could alter the request path (`../`, `?`, `#`, `/`, whitespace, ...).
+fn validate_model_id(model_id: &str) -> Result<()> {
+    let ok = !model_id.is_empty()
+        && model_id.len() <= 128
+        && model_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        && !model_id.contains("..");
+    if ok {
+        Ok(())
+    } else {
+        anyhow::bail!("Invalid model id `{model_id}`: only [A-Za-z0-9._:-] is allowed")
+    }
 }
 
 /// Multi-provider HTTP SDK dispatcher supporting Anthropic, Gemini, OpenAI/DeepSeek/OpenRouter, and local Ollama.
@@ -244,23 +267,42 @@ impl MultiProviderSdkDispatcher {
         })
     }
 
+    /// Builds the Gemini `generateContent` request. The API key travels in the `x-goog-api-key`
+    /// header (never in the URL query string) and the model id is validated before it is placed
+    /// into the URL path.
+    fn build_gemini_request(
+        &self,
+        base: &str,
+        req: &UnifiedSdkRequest,
+        api_key: &str,
+    ) -> Result<reqwest::Request> {
+        validate_model_id(&req.model_id)?;
+        let url = format!("{base}/v1beta/models/{}:generateContent", req.model_id);
+        let body = build_gemini_payload(req);
+        self.http
+            .post(url)
+            .header("x-goog-api-key", api_key)
+            .json(&body)
+            .build()
+            .map_err(|e| anyhow::anyhow!(e.without_url()))
+    }
+
     async fn call_gemini(&self, req: &UnifiedSdkRequest) -> Result<UnifiedSdkResponse> {
         let api_key =
             std::env::var("GEMINI_API_KEY").context("GEMINI_API_KEY is not configured")?;
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={api_key}",
-            req.model_id
-        );
-        let body = build_gemini_payload(req);
+        let request = self.build_gemini_request(GEMINI_API_BASE, req, &api_key)?;
+        // `without_url()` keeps the request URL (and anything secret that might ever end up in it)
+        // out of the error chain that reaches logs and the UI.
         let resp: serde_json::Value = self
             .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
+            .execute(request)
+            .await
+            .map_err(|e| e.without_url())?
+            .error_for_status()
+            .map_err(|e| e.without_url())?
             .json()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())?;
 
         let mut text = String::new();
         let mut tool_calls = Vec::new();
@@ -424,5 +466,63 @@ mod tests {
 
         let oai = build_openai_compatible_payload(&req);
         assert_eq!(oai["tools"][0]["function"]["name"], "devsly__http_headers");
+    }
+
+    #[test]
+    fn anthropic_payload_omits_empty_context_block() {
+        let mut req = sample_gemini_request("claude-x");
+        req.packed_context = "  ".to_string();
+        let body = build_anthropic_payload(&req);
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
+        req.packed_context = "ctx".to_string();
+        let body = build_anthropic_payload(&req);
+        assert_eq!(body["system"].as_array().unwrap().len(), 2);
+    }
+
+    fn sample_gemini_request(model_id: &str) -> UnifiedSdkRequest {
+        UnifiedSdkRequest {
+            engine: EngineId::Gemini,
+            model_id: model_id.to_string(),
+            canonical_system_prefix: "p".to_string(),
+            packed_context: "c".to_string(),
+            user_prompt: "u".to_string(),
+            tools: vec![],
+            max_output_tokens: 16,
+        }
+    }
+
+    #[test]
+    fn gemini_api_key_goes_in_header_not_url() {
+        let dispatcher = MultiProviderSdkDispatcher::new();
+        let request = dispatcher
+            .build_gemini_request(
+                GEMINI_API_BASE,
+                &sample_gemini_request("gemini-2.5-pro"),
+                "SECRET-KEY-123",
+            )
+            .unwrap();
+        assert!(!request.url().as_str().contains("SECRET-KEY-123"));
+        assert!(request.url().query().is_none());
+        assert_eq!(
+            request.url().path(),
+            "/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+        assert_eq!(
+            request.headers().get("x-goog-api-key").unwrap(),
+            "SECRET-KEY-123"
+        );
+    }
+
+    #[test]
+    fn gemini_rejects_model_ids_that_could_alter_the_url_path() {
+        let dispatcher = MultiProviderSdkDispatcher::new();
+        for bad in ["../v1/secrets", "a?key=x", "a/b", "", "m#frag", "a b"] {
+            assert!(
+                dispatcher
+                    .build_gemini_request(GEMINI_API_BASE, &sample_gemini_request(bad), "k")
+                    .is_err(),
+                "model id `{bad}` must be rejected"
+            );
+        }
     }
 }

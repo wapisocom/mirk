@@ -1,8 +1,16 @@
+use crate::model_discovery::{
+    credentials_from_env, discoverer_for, discovery_http_client_with, ollama_base_from_host,
+    DiscoveredModel, DiscoveryErrorKind, DiscoveryOutcome, ModelDiscovery, ModelSource,
+    OllamaDiscovery, ProviderCredentials, RunnableVia,
+};
 use anyhow::{Context, Result};
-use mirk_core::{BenchLmModelProfile, CapabilityScores, EngineId, EvidenceConfidence};
+use mirk_core::{
+    build_routing_profile, build_routing_profiles, embedded_benchlm_catalog, match_live_model,
+    BenchLmModelProfile, EngineId, LiveModelSpec, UNRATED_PRIOR,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
@@ -46,7 +54,9 @@ impl ProviderId {
         match s.trim().to_lowercase().as_str() {
             "antigravity" | "agy" => Some(Self::Antigravity),
             "claude_code" | "claude" | "anthropic" => Some(Self::ClaudeCode),
-            "openai_codex" | "codex" | "openai" | "chatgpt" => Some(Self::OpenAiCodex),
+            "openai_codex" | "open_ai_codex" | "codex" | "openai" | "chatgpt" => {
+                Some(Self::OpenAiCodex)
+            }
             "google_gemini" | "gemini" | "google" => Some(Self::GoogleGemini),
             "ollama_local" | "ollama" | "local" => Some(Self::OllamaLocal),
             _ => None,
@@ -102,6 +112,8 @@ impl ProviderId {
     }
 }
 
+/// A model a provider can run. Scores are `None` unless an EXACT BenchLM match supplied them
+/// (see [`apply_benchlm_scores`]); nothing here is estimated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderModelSpec {
     pub slug: String,
@@ -109,45 +121,198 @@ pub struct ProviderModelSpec {
     pub name: String,
     pub provider_id: ProviderId,
     pub company: String,
-    pub overall_score: f64,
-    pub coding_score: f64,
-    pub reasoning_score: f64,
+    #[serde(default)]
+    pub overall_score: Option<f64>,
+    #[serde(default)]
+    pub coding_score: Option<f64>,
+    #[serde(default)]
+    pub reasoning_score: Option<f64>,
     pub context_window_tokens: usize,
     pub supports_effort: bool,
+    /// Where the entry came from (live / cli_cache / alias / last_good / fallback).
+    #[serde(default)]
+    pub source: ModelSource,
+    /// Through which path a chat with this model can run.
+    #[serde(default)]
+    pub runnable_via: RunnableVia,
+    /// Slug of the exactly matching BenchLM entry, if any.
+    #[serde(default)]
+    pub benchlm_match: Option<String>,
+    #[serde(default)]
+    pub deprecated: bool,
+    /// Dated snapshot of a model that also has an undated alias (off by default).
+    #[serde(default)]
+    pub snapshot: bool,
+    /// Listed from a cache that is older than its refresh interval.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 impl ProviderModelSpec {
-    pub fn to_benchlm_profile(&self) -> BenchLmModelProfile {
+    /// `true` when the entry comes from a live listing; fallbacks/aliases are "not live".
+    pub fn is_live(&self) -> bool {
+        self.source.is_live()
+    }
+
+    /// Whether the user's on/off switch should start enabled for a newly seen model.
+    pub fn default_enabled(&self) -> bool {
+        !self.deprecated && !self.snapshot
+    }
+
+    /// Provider-independent description used for BenchLM matching and routing profiles.
+    pub fn to_live_spec(&self) -> LiveModelSpec {
         let is_local = self.provider_id == ProviderId::OllamaLocal;
-        BenchLmModelProfile {
+        LiveModelSpec {
             slug: self.slug.clone(),
+            api_model_id: self.api_model_id.clone(),
             name: self.name.clone(),
             creator: self.company.clone(),
             engine_family: self.provider_id.engine_family(),
-            api_model_id: self.api_model_id.clone(),
-            overall_score: self.overall_score,
-            interval_90: Some((self.overall_score - 1.2, self.overall_score + 1.2)),
-            evidence: EvidenceConfidence::Supported,
-            categories: CapabilityScores {
-                agentic: Some(self.coding_score),
-                coding: Some(self.coding_score),
-                reasoning: Some(self.reasoning_score),
-                multimodal_grounded: Some((self.overall_score - 2.0).clamp(60.0, 99.0)),
-                knowledge: Some(self.overall_score),
-                multilingual: Some((self.overall_score - 1.0).clamp(65.0, 99.0)),
-                instruction_following: Some(self.coding_score),
-                math: Some(self.reasoning_score),
-            },
-            context_window_tokens: self.context_window_tokens,
-            input_price_per_m: if is_local { 0.0 } else { 1.0 },
-            cached_input_price_per_m: if is_local { 0.0 } else { 0.15 },
-            output_price_per_m: if is_local { 0.0 } else { 4.0 },
-            elo: Some(1380.0 + self.overall_score * 1.5),
-            tokens_per_sec: Some(if is_local { 65.0 } else { 95.0 }),
-            benchmark_latency_sec: Some(1.2),
-            open_weight: is_local,
+            context_window_tokens: (self.context_window_tokens > 0)
+                .then_some(self.context_window_tokens),
+            is_local,
             supports_local_bridge: true,
-            status_current: true,
+        }
+    }
+
+    /// Routing profile for this model using the embedded BenchLM catalog: an exact match
+    /// copies the BenchLM evidence, otherwise the model is `Unrated` (penalised prior, no
+    /// invented price / Elo / throughput). Prefer [`build_provider_routing_profiles`] with the
+    /// freshest catalog when routing several models at once.
+    pub fn to_benchlm_profile(&self) -> BenchLmModelProfile {
+        build_routing_profile(
+            &self.to_live_spec(),
+            &embedded_benchlm_catalog(),
+            UNRATED_PRIOR,
+            (3.0, 15.0),
+        )
+    }
+}
+
+/// Routing profiles for `models` against `catalog`, with per-provider priors for unrated models.
+pub fn build_provider_routing_profiles(
+    models: &[ProviderModelSpec],
+    catalog: &[BenchLmModelProfile],
+) -> Vec<BenchLmModelProfile> {
+    let specs: Vec<LiveModelSpec> = models.iter().map(ProviderModelSpec::to_live_spec).collect();
+    build_routing_profiles(&specs, catalog)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Fills `overall/coding/reasoning` and `benchlm_match` from an EXACT BenchLM match; models
+/// without a match keep `None` scores. No fuzzy matching.
+pub fn apply_benchlm_scores(models: &mut [ProviderModelSpec], catalog: &[BenchLmModelProfile]) {
+    for m in models {
+        match match_live_model(&m.api_model_id, &m.name, catalog) {
+            Some(b) => {
+                m.overall_score = Some(b.overall_score);
+                m.coding_score = b.categories.coding;
+                m.reasoning_score = b.categories.reasoning;
+                m.benchlm_match = Some(b.slug.clone());
+            }
+            None => {
+                m.overall_score = None;
+                m.coding_score = None;
+                m.reasoning_score = None;
+                m.benchlm_match = None;
+            }
+        }
+    }
+}
+
+fn slug_for(provider: ProviderId, api_id: &str) -> String {
+    let body: String = api_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let body = body.trim_matches('-').to_string();
+    let prefix = match provider {
+        ProviderId::ClaudeCode => "claude-",
+        ProviderId::OpenAiCodex => "codex-",
+        ProviderId::GoogleGemini => "gemini-",
+        ProviderId::OllamaLocal => "ollama-",
+        ProviderId::Antigravity => "agy-",
+    };
+    if body.starts_with(prefix) {
+        body
+    } else {
+        format!("{prefix}{body}")
+    }
+}
+
+/// Converts discovery results into model specs (unique slugs, no scores).
+pub fn specs_from_discovered(
+    provider: ProviderId,
+    models: &[DiscoveredModel],
+) -> Vec<ProviderModelSpec> {
+    let default_ctx = match provider {
+        ProviderId::ClaudeCode | ProviderId::OpenAiCodex => 200_000,
+        _ => 128_000,
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(models.len());
+    for m in models {
+        let base = m
+            .slug_hint
+            .clone()
+            .unwrap_or_else(|| slug_for(provider, &m.api_model_id));
+        let mut slug = base.clone();
+        let mut n = 2;
+        while !seen.insert(slug.clone()) {
+            slug = format!("{base}-{n}");
+            n += 1;
+        }
+        out.push(ProviderModelSpec {
+            slug,
+            api_model_id: m.api_model_id.clone(),
+            name: m.display_name.clone(),
+            provider_id: provider,
+            company: provider.company_name().to_string(),
+            overall_score: None,
+            coding_score: None,
+            reasoning_score: None,
+            context_window_tokens: m.context_window_tokens.unwrap_or(default_ctx),
+            supports_effort: m.supports_thinking.unwrap_or(false),
+            source: m.source,
+            runnable_via: m.runnable_via,
+            benchlm_match: None,
+            deprecated: m.deprecated,
+            snapshot: m.snapshot,
+            stale: m.stale,
+        });
+    }
+    out
+}
+
+/// How a provider's model list was obtained (safe to send to the UI: no credentials).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderDiscoveryInfo {
+    pub source: ModelSource,
+    /// `false` for static fallbacks / aliases: the UI shows "not live".
+    pub live: bool,
+    pub stale: bool,
+    pub error_kind: Option<DiscoveryErrorKind>,
+    pub fetched_at: Option<String>,
+    pub count: usize,
+}
+
+impl ProviderDiscoveryInfo {
+    pub fn from_outcome(o: &DiscoveryOutcome) -> Self {
+        Self {
+            source: o.source,
+            live: o.source.is_live() && o.error.is_none(),
+            stale: o.stale,
+            error_kind: o.error,
+            fetched_at: Some(o.fetched_at.to_rfc3339()),
+            count: o.models.len(),
         }
     }
 }
@@ -170,6 +335,13 @@ pub struct ProviderProbeReport {
     /// Installed desktop (GUI) app of this company, if detected (e.g. Claude for Windows).
     #[serde(default)]
     pub desktop_app: Option<String>,
+    /// How `models` was obtained. Never contains credentials.
+    #[serde(default)]
+    pub discovery: Option<ProviderDiscoveryInfo>,
+    /// An API key for this provider is present in the environment (the key itself is never
+    /// exposed).
+    #[serde(default)]
+    pub has_api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,14 +636,59 @@ fn display_path(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
-fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg(arg)
-        .stdin(Stdio::null())
+/// Runs a short-lived probe command with a hard wall-clock limit (the child is killed on
+/// timeout) so a hung CLI cannot stall provider probing.
+fn probe_output_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(o) = stdout.as_mut() {
+            let _ = o.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some(std::process::Output {
+        status,
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    })
+}
+
+fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg(arg);
     apply_no_window_std(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = probe_output_with_timeout(cmd, Duration::from_secs(4))?;
     if !out.status.success() {
         return None;
     }
@@ -482,324 +699,89 @@ fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn discover_claude_custom_models(home: &Path) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    let settings = home.join(".claude").join("settings.json");
-    if let Ok(raw) = std::fs::read_to_string(settings) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(m) = val.get("model").and_then(Value::as_str) {
-                if !m.trim().is_empty() {
-                    found.insert(m.trim().to_string());
-                }
-            }
+/// `read_quick_version` on the blocking thread pool, so probing never stalls the async runtime.
+async fn quick_version_async(bin: Option<PathBuf>) -> Option<String> {
+    let bin = bin?;
+    tokio::task::spawn_blocking(move || read_quick_version(&bin, "--version"))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Reads the top-level `model = "..."` key of a Codex `config.toml`. Only an exact `model` key
+/// outside any `[table]` counts: `model_reasoning_effort`, `model_provider`, `model_context_window`
+/// and keys inside `[profiles.x]` must not be mistaken for the model name.
+pub(crate) fn parse_codex_top_level_model(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            // First table header: everything after it is not top level.
+            return None;
         }
-    }
-    found.into_iter().collect()
-}
-
-fn build_claude_models(home: &Path) -> Vec<ProviderModelSpec> {
-    let mut specs = vec![
-        ProviderModelSpec {
-            slug: "claude-opus-4-6".to_string(),
-            api_model_id: "claude-opus-4-6".to_string(),
-            name: "Claude Opus 4.6".to_string(),
-            provider_id: ProviderId::ClaudeCode,
-            company: "Claude".to_string(),
-            overall_score: 94.8,
-            coding_score: 96.2,
-            reasoning_score: 95.8,
-            context_window_tokens: 1_000_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "claude-sonnet-4-6".to_string(),
-            api_model_id: "claude-sonnet-4-6".to_string(),
-            name: "Claude Sonnet 4.6".to_string(),
-            provider_id: ProviderId::ClaudeCode,
-            company: "Claude".to_string(),
-            overall_score: 92.6,
-            coding_score: 94.5,
-            reasoning_score: 92.0,
-            context_window_tokens: 1_000_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "claude-haiku-4-5".to_string(),
-            api_model_id: "claude-haiku-4-5-20251001".to_string(),
-            name: "Claude Haiku 4.5".to_string(),
-            provider_id: ProviderId::ClaudeCode,
-            company: "Claude".to_string(),
-            overall_score: 84.5,
-            coding_score: 86.0,
-            reasoning_score: 82.5,
-            context_window_tokens: 200_000,
-            supports_effort: false,
-        },
-    ];
-
-    for custom in discover_claude_custom_models(home) {
-        if !specs
-            .iter()
-            .any(|s| s.api_model_id == custom || s.slug == custom)
-        {
-            specs.insert(
-                0,
-                ProviderModelSpec {
-                    slug: format!("claude-{}", custom.replace(['/', ':', ' '], "-")),
-                    api_model_id: custom.clone(),
-                    name: format!("Claude ({custom})"),
-                    provider_id: ProviderId::ClaudeCode,
-                    company: "Claude".to_string(),
-                    overall_score: 93.0,
-                    coding_score: 94.0,
-                    reasoning_score: 93.0,
-                    context_window_tokens: 200_000,
-                    supports_effort: true,
-                },
-            );
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
         }
-    }
-    specs
-}
-
-fn build_antigravity_models() -> Vec<ProviderModelSpec> {
-    vec![
-        ProviderModelSpec {
-            slug: "agy-gemini-3-1-pro-high".to_string(),
-            api_model_id: "gemini-3.1-pro-preview".to_string(),
-            name: "Gemini 3.1 Pro (High)".to_string(),
-            provider_id: ProviderId::Antigravity,
-            company: "Antigravity".to_string(),
-            overall_score: 94.4,
-            coding_score: 95.0,
-            reasoning_score: 95.6,
-            context_window_tokens: 1_000_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "agy-gemini-3-1-pro-low".to_string(),
-            api_model_id: "gemini-2.5-pro".to_string(),
-            name: "Gemini 3.1 Pro (Low)".to_string(),
-            provider_id: ProviderId::Antigravity,
-            company: "Antigravity".to_string(),
-            overall_score: 90.2,
-            coding_score: 91.0,
-            reasoning_score: 90.0,
-            context_window_tokens: 1_000_000,
-            supports_effort: false,
-        },
-        ProviderModelSpec {
-            slug: "agy-gemini-3-flash".to_string(),
-            api_model_id: "gemini-2.5-flash".to_string(),
-            name: "Gemini 3 Flash".to_string(),
-            provider_id: ProviderId::Antigravity,
-            company: "Antigravity".to_string(),
-            overall_score: 86.8,
-            coding_score: 87.5,
-            reasoning_score: 85.4,
-            context_window_tokens: 1_000_000,
-            supports_effort: false,
-        },
-        ProviderModelSpec {
-            slug: "agy-claude-sonnet-4-6".to_string(),
-            api_model_id: "claude-sonnet-4-6".to_string(),
-            name: "Claude Sonnet 4.6 (Thinking)".to_string(),
-            provider_id: ProviderId::Antigravity,
-            company: "Antigravity".to_string(),
-            overall_score: 93.2,
-            coding_score: 94.8,
-            reasoning_score: 93.0,
-            context_window_tokens: 200_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "agy-claude-opus-4-6".to_string(),
-            api_model_id: "claude-opus-4-6".to_string(),
-            name: "Claude Opus 4.6 (Thinking)".to_string(),
-            provider_id: ProviderId::Antigravity,
-            company: "Antigravity".to_string(),
-            overall_score: 95.0,
-            coding_score: 96.4,
-            reasoning_score: 96.0,
-            context_window_tokens: 200_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "agy-gpt-oss-120b".to_string(),
-            api_model_id: "gpt-oss-120b".to_string(),
-            name: "GPT-OSS 120B (Medium)".to_string(),
-            provider_id: ProviderId::Antigravity,
-            company: "Antigravity".to_string(),
-            overall_score: 85.0,
-            coding_score: 86.2,
-            reasoning_score: 84.8,
-            context_window_tokens: 128_000,
-            supports_effort: false,
-        },
-    ]
-}
-
-fn build_codex_models(home: &Path) -> Vec<ProviderModelSpec> {
-    let mut specs = vec![
-        ProviderModelSpec {
-            slug: "codex-gpt-5-4".to_string(),
-            api_model_id: "gpt-5.4".to_string(),
-            name: "GPT-5.4".to_string(),
-            provider_id: ProviderId::OpenAiCodex,
-            company: "OpenAI".to_string(),
-            overall_score: 94.1,
-            coding_score: 95.1,
-            reasoning_score: 95.0,
-            context_window_tokens: 400_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "codex-gpt-5-3".to_string(),
-            api_model_id: "gpt-5.3-codex".to_string(),
-            name: "GPT-5.3 Codex".to_string(),
-            provider_id: ProviderId::OpenAiCodex,
-            company: "OpenAI".to_string(),
-            overall_score: 93.4,
-            coding_score: 95.8,
-            reasoning_score: 93.2,
-            context_window_tokens: 400_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "codex-mini-latest".to_string(),
-            api_model_id: "codex-mini-latest".to_string(),
-            name: "Codex Mini (Fast)".to_string(),
-            provider_id: ProviderId::OpenAiCodex,
-            company: "OpenAI".to_string(),
-            overall_score: 85.4,
-            coding_score: 88.0,
-            reasoning_score: 84.0,
-            context_window_tokens: 200_000,
-            supports_effort: false,
-        },
-    ];
-
-    let cfg_path = home.join(".codex").join("config.toml");
-    if let Ok(raw) = std::fs::read_to_string(cfg_path) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("model") {
-                if let Some((_, val)) = rest.split_once('=') {
-                    let m = val.trim().trim_matches('"').trim_matches('\'');
-                    if !m.is_empty() && !specs.iter().any(|s| s.api_model_id == m) {
-                        specs.insert(
-                            0,
-                            ProviderModelSpec {
-                                slug: format!("codex-{}", m.replace(['/', ':', ' '], "-")),
-                                api_model_id: m.to_string(),
-                                name: format!("OpenAI ({m})"),
-                                provider_id: ProviderId::OpenAiCodex,
-                                company: "OpenAI".to_string(),
-                                overall_score: 93.5,
-                                coding_score: 95.0,
-                                reasoning_score: 93.5,
-                                context_window_tokens: 200_000,
-                                supports_effort: true,
-                            },
-                        );
-                    }
-                }
-            }
+        let val = val.trim();
+        let value = if let Some(rest) = val.strip_prefix('"') {
+            rest.split('"').next()?
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            rest.split('\'').next()?
+        } else {
+            // bare value: drop a trailing comment
+            val.split('#').next()?.trim()
+        };
+        let value = value.trim();
+        if !value.is_empty() && value.len() <= 128 && !value.starts_with('-') {
+            return Some(value.to_string());
         }
+        return None;
     }
-    specs
+    None
 }
 
-fn build_gemini_models() -> Vec<ProviderModelSpec> {
-    vec![
-        ProviderModelSpec {
-            slug: "gemini-3-1-pro".to_string(),
-            api_model_id: "gemini-3.1-pro-preview".to_string(),
-            name: "Gemini 3.1 Pro".to_string(),
-            provider_id: ProviderId::GoogleGemini,
-            company: "Gemini".to_string(),
-            overall_score: 94.2,
-            coding_score: 94.8,
-            reasoning_score: 95.4,
-            context_window_tokens: 1_000_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "gemini-2-5-pro".to_string(),
-            api_model_id: "gemini-2.5-pro".to_string(),
-            name: "Gemini 2.5 Pro".to_string(),
-            provider_id: ProviderId::GoogleGemini,
-            company: "Gemini".to_string(),
-            overall_score: 91.5,
-            coding_score: 92.2,
-            reasoning_score: 92.8,
-            context_window_tokens: 1_000_000,
-            supports_effort: true,
-        },
-        ProviderModelSpec {
-            slug: "gemini-2-5-flash".to_string(),
-            api_model_id: "gemini-2.5-flash".to_string(),
-            name: "Gemini 2.5 Flash".to_string(),
-            provider_id: ProviderId::GoogleGemini,
-            company: "Gemini".to_string(),
-            overall_score: 86.4,
-            coding_score: 87.2,
-            reasoning_score: 85.8,
-            context_window_tokens: 1_000_000,
-            supports_effort: false,
-        },
-    ]
-}
-
-async fn probe_ollama_models_live() -> (bool, Vec<ProviderModelSpec>) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(320))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return (false, Vec::new()),
+/// Quick Ollama liveness + model list for callers that did not pass discovery results
+/// (short timeout; honours `OLLAMA_HOST`). Returns `(daemon_alive, models)`.
+async fn probe_ollama_models_quick() -> (bool, Vec<ProviderModelSpec>) {
+    let creds = credentials_from_env();
+    let d = OllamaDiscovery {
+        base: ollama_base_from_host(creds.ollama_host.as_deref()),
     };
-
-    let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await else {
-        return (false, Vec::new());
-    };
-    if !resp.status().is_success() {
-        return (false, Vec::new());
+    let client =
+        discovery_http_client_with(Duration::from_millis(400), Duration::from_millis(1500));
+    match d.discover_live(&client).await {
+        Ok(models) => (
+            true,
+            specs_from_discovered(ProviderId::OllamaLocal, &models),
+        ),
+        Err(_) => (false, Vec::new()),
     }
-    let Ok(json) = resp.json::<Value>().await else {
-        return (true, Vec::new());
-    };
+}
 
-    let mut models = Vec::new();
-    if let Some(arr) = json.get("models").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                let clean_slug = format!(
-                    "ollama-{}",
-                    name.chars()
-                        .map(|c| if c.is_ascii_alphanumeric() {
-                            c.to_ascii_lowercase()
-                        } else {
-                            '-'
-                        })
-                        .collect::<String>()
-                );
-                models.push(ProviderModelSpec {
-                    slug: clean_slug,
-                    api_model_id: name.to_string(),
-                    name: name.to_string(),
-                    provider_id: ProviderId::OllamaLocal,
-                    company: "Ollama".to_string(),
-                    overall_score: 81.5,
-                    coding_score: 83.0,
-                    reasoning_score: 80.0,
-                    context_window_tokens: 128_000,
-                    supports_effort: false,
-                });
-            }
+/// Models for one provider: discovery result when supplied, otherwise the offline list
+/// (CLI cache / aliases / static fallback, no network). Scores come only from an exact
+/// BenchLM match against the embedded catalog.
+fn models_for(
+    provider: ProviderId,
+    discovered: &HashMap<ProviderId, DiscoveryOutcome>,
+    creds: &ProviderCredentials,
+    home: &Path,
+) -> (Vec<ProviderModelSpec>, Option<ProviderDiscoveryInfo>) {
+    let (found, info) = match discovered.get(&provider) {
+        Some(o) => (
+            o.models.clone(),
+            Some(ProviderDiscoveryInfo::from_outcome(o)),
+        ),
+        None => {
+            let offline = discoverer_for(provider, creds).offline_models(home);
+            (offline, None)
         }
-    }
-    (true, models)
+    };
+    let mut specs = specs_from_discovered(provider, &found);
+    apply_benchlm_scores(&mut specs, &embedded_benchlm_catalog());
+    (specs, info)
 }
 
 /// Positive `claude auth status` results are cached briefly so the frequent provider probes
@@ -1104,7 +1086,20 @@ fn check_gemini_auth(home: &Path) -> (bool, String) {
 pub async fn probe_all_providers(
     saved_prefs: &std::collections::HashMap<String, bool>,
 ) -> Vec<ProviderProbeReport> {
+    probe_all_providers_with_discovery(saved_prefs, &HashMap::new()).await
+}
+
+/// Like [`probe_all_providers`], but model lists come from `discovered` (see
+/// `model_discovery::DiscoveryService`). A provider missing from the map gets its offline
+/// list (CLI cache / aliases / static fallback); Ollama then falls back to a quick local probe.
+/// Authentication status is still read from the CLIs' own files; API keys are only checked for
+/// presence (`has_api_key`).
+pub async fn probe_all_providers_with_discovery(
+    saved_prefs: &std::collections::HashMap<String, bool>,
+    discovered: &HashMap<ProviderId, DiscoveryOutcome>,
+) -> Vec<ProviderProbeReport> {
     let home = user_home_dir();
+    let creds = credentials_from_env();
     let mut reports = Vec::with_capacity(5);
 
     // 1. Antigravity
@@ -1117,6 +1112,7 @@ pub async fn probe_all_providers(
             .copied()
             .unwrap_or(default_on);
         let ready = enabled && installed && authenticated;
+        let (ag_models, ag_info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
         reports.push(ProviderProbeReport {
             provider_id: ProviderId::Antigravity,
             company_name: ProviderId::Antigravity.company_name().to_string(),
@@ -1126,14 +1122,14 @@ pub async fn probe_all_providers(
             enabled,
             ready,
             binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: bin
-                .as_deref()
-                .and_then(|b| read_quick_version(b, "--version")),
+            version: quick_version_async(bin.clone()).await,
             auth_detail: detail,
             install_hint: "Install Antigravity Desktop / AGY CLI".to_string(),
             login_hint: "Open the Antigravity app and sign in with your Google account".to_string(),
-            models: build_antigravity_models(),
+            models: ag_models,
             desktop_app: app.as_deref().map(display_path),
+            discovery: ag_info,
+            has_api_key: false,
         });
     }
 
@@ -1151,7 +1147,10 @@ pub async fn probe_all_providers(
         let desktop_app = detect_desktop_app(&["Claude"], &app_extra);
         let installed = bin.is_some();
         let (mut authenticated, mut detail) = if installed {
-            check_claude_auth(&home, bin.as_deref())
+            let (home_c, bin_c) = (home.clone(), bin.clone());
+            tokio::task::spawn_blocking(move || check_claude_auth(&home_c, bin_c.as_deref()))
+                .await
+                .unwrap_or_else(|_| (false, "Claude Code probe failed".to_string()))
         } else if desktop_app.is_some() {
             (
                 false,
@@ -1176,6 +1175,7 @@ pub async fn probe_all_providers(
             .copied()
             .unwrap_or(default_on);
         let ready = enabled && installed && authenticated;
+        let (cl_models, cl_info) = models_for(ProviderId::ClaudeCode, discovered, &creds, &home);
         reports.push(ProviderProbeReport {
             provider_id: ProviderId::ClaudeCode,
             company_name: ProviderId::ClaudeCode.company_name().to_string(),
@@ -1185,14 +1185,14 @@ pub async fn probe_all_providers(
             enabled,
             ready,
             binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: bin
-                .as_deref()
-                .and_then(|b| read_quick_version(b, "--version")),
+            version: quick_version_async(bin.clone()).await,
             auth_detail: detail,
             install_hint: "Official installer: claude.ai/install (no Node.js needed)".to_string(),
             login_hint: "claude auth login (browser OAuth · no API key needed)".to_string(),
-            models: build_claude_models(&home),
+            models: cl_models,
             desktop_app: desktop_app.as_deref().map(display_path),
+            discovery: cl_info,
+            has_api_key: creds.has_api_key(ProviderId::ClaudeCode),
         });
     }
 
@@ -1229,6 +1229,7 @@ pub async fn probe_all_providers(
             .copied()
             .unwrap_or(default_on);
         let ready = enabled && installed && authenticated;
+        let (cx_models, cx_info) = models_for(ProviderId::OpenAiCodex, discovered, &creds, &home);
         reports.push(ProviderProbeReport {
             provider_id: ProviderId::OpenAiCodex,
             company_name: ProviderId::OpenAiCodex.company_name().to_string(),
@@ -1238,14 +1239,14 @@ pub async fn probe_all_providers(
             enabled,
             ready,
             binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: bin
-                .as_deref()
-                .and_then(|b| read_quick_version(b, "--version")),
+            version: quick_version_async(bin.clone()).await,
             auth_detail: detail,
             install_hint: "npm install -g @openai/codex".to_string(),
             login_hint: "codex login (ChatGPT account OAuth · no API key needed)".to_string(),
-            models: build_codex_models(&home),
+            models: cx_models,
             desktop_app: desktop_app.as_deref().map(display_path),
+            discovery: cx_info,
+            has_api_key: creds.has_api_key(ProviderId::OpenAiCodex),
         });
     }
 
@@ -1283,6 +1284,7 @@ pub async fn probe_all_providers(
             .copied()
             .unwrap_or(default_on);
         let ready = enabled && installed && authenticated;
+        let (gm_models, gm_info) = models_for(ProviderId::GoogleGemini, discovered, &creds, &home);
         reports.push(ProviderProbeReport {
             provider_id: ProviderId::GoogleGemini,
             company_name: ProviderId::GoogleGemini.company_name().to_string(),
@@ -1292,14 +1294,14 @@ pub async fn probe_all_providers(
             enabled,
             ready,
             binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: bin
-                .as_deref()
-                .and_then(|b| read_quick_version(b, "--version")),
+            version: quick_version_async(bin.clone()).await,
             auth_detail: detail,
             install_hint: "npm install -g @google/gemini-cli".to_string(),
             login_hint: "Sign in from the browser with Google OAuth".to_string(),
-            models: build_gemini_models(),
+            models: gm_models,
             desktop_app: desktop_app.as_deref().map(display_path),
+            discovery: gm_info,
+            has_api_key: creds.has_api_key(ProviderId::GoogleGemini),
         });
     }
 
@@ -1310,7 +1312,16 @@ pub async fn probe_all_providers(
             extra.push(PathBuf::from(c));
         }
         let bin = locate_sdk_binary(&["ollama"], &extra);
-        let (daemon_alive, live_models) = probe_ollama_models_live().await;
+        let (daemon_alive, live_models, ol_info) = match discovered.get(&ProviderId::OllamaLocal) {
+            Some(o) => {
+                let (m, info) = models_for(ProviderId::OllamaLocal, discovered, &creds, &home);
+                (o.error.is_none(), m, info)
+            }
+            None => {
+                let (alive, m) = probe_ollama_models_quick().await;
+                (alive, m, None)
+            }
+        };
         let installed = bin.is_some() || daemon_alive;
         let authenticated = daemon_alive && !live_models.is_empty();
         let detail = if authenticated {
@@ -1341,14 +1352,14 @@ pub async fn probe_all_providers(
             enabled,
             ready,
             binary_path: bin.as_ref().map(|p| p.to_string_lossy().to_string()),
-            version: bin
-                .as_deref()
-                .and_then(|b| read_quick_version(b, "--version")),
+            version: quick_version_async(bin.clone()).await,
             auth_detail: detail,
             install_hint: "winget install Ollama.Ollama".to_string(),
             login_hint: "ollama pull qwen2.5-coder:7b".to_string(),
             models: live_models,
             desktop_app: None,
+            discovery: ol_info,
+            has_api_key: false,
         });
     }
 
@@ -1409,9 +1420,10 @@ pub async fn install_provider_sdk(provider: ProviderId) -> Result<SdkActionOutco
                 .stderr(Stdio::piped());
             apply_no_window_tokio(&mut cmd);
 
-            let out = cmd
-                .output()
+            cmd.kill_on_drop(true);
+            let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
                 .await
+                .map_err(|_| anyhow::anyhow!("npm install -g {pkg} timed out after 600s"))?
                 .with_context(|| format!("Failed running npm install -g {pkg}"))?;
             if out.status.success() {
                 Ok(SdkActionOutcome {
@@ -1593,6 +1605,67 @@ fn is_safe_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Wall-clock limit for one non-interactive CLI chat turn.
+const CLI_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Model ids come from catalogs / user config and end up as CLI arguments: refuse anything that
+/// could be parsed as a flag or split into several arguments.
+fn ensure_safe_model_id(model_id: &str) -> Result<()> {
+    let ok = !model_id.is_empty()
+        && model_id.len() <= 128
+        && !model_id.starts_with('-')
+        && !model_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "Refusing unsafe model id `{}`",
+            model_id.chars().take(40).collect::<String>()
+        )
+    }
+}
+
+/// Runs `cmd` to completion with a hard time limit and an optional stdin payload.
+/// The child is `kill_on_drop`, so a timeout (which drops the wait future) kills it.
+async fn run_cli_with_timeout(
+    mut cmd: Command,
+    stdin_payload: Option<&str>,
+    timeout: Duration,
+    what: &str,
+) -> Result<std::process::Output> {
+    cmd.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    apply_no_window_tokio(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not run {what}"))?;
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = payload.as_bytes().to_vec();
+            // Written from a task so a child that never reads cannot deadlock us.
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&bytes).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res.with_context(|| format!("{what} did not finish")),
+        Err(_) => anyhow::bail!(
+            "{what} timed out after {}s and was stopped",
+            timeout.as_secs()
+        ),
+    }
+}
+
 /// One non-interactive Claude Code turn (`claude -p`). The prompt goes through stdin, so
 /// long histories never hit command-line length limits or `.cmd` argument parsing and
 /// the text doesn't show up in process listings.
@@ -1604,29 +1677,15 @@ async fn run_claude_print(
     prompt: &str,
     resume_id: Option<&str>,
 ) -> Result<(String, Option<String>, bool, String)> {
+    ensure_safe_model_id(model_id)?;
     let mut cmd = Command::new(bin);
     cmd.args(["-p", "--model", model_id, "--output-format", "json"]);
     if let Some(id) = resume_id.filter(|id| is_safe_session_id(id)) {
         cmd.args(["--resume", id]);
     }
-    cmd.current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_no_window_tokio(&mut cmd);
-    let mut child = cmd.spawn().context("Could not run the Claude Code SDK")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .context("Could not send the prompt to Claude Code")?;
-        drop(stdin);
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .context("Claude Code SDK did not finish")?;
+    cmd.current_dir(dir);
+    let out =
+        run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Claude Code SDK").await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let session_id = claude_session_id_from_output(&stdout);
@@ -1821,37 +1880,70 @@ fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> S
 }
 
 /// Extracts real `git diff` from `working_dir` if files were genuinely modified.
+///
+/// The repository is untrusted input: repo-configured helpers (`core.fsmonitor`, external diff
+/// drivers, `textconv`) are disabled, the call is time-limited, and every returned line is run
+/// through the secret redactor.
 pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
     if !working_dir.is_dir() {
         return None;
     }
     let mut cmd = Command::new("git");
-    cmd.args(["diff", "--no-color", "--unified=3"])
-        .current_dir(working_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=3",
+    ])
+    .current_dir(working_dir)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
-    let out = cmd.output().await.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    parse_git_diff_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Turns unified `git diff` text into a [`RealGitDiff`]. Hunk bodies are told apart from file
+/// headers by position (headers only occur between `diff --git` and the first `@@`), so removed
+/// lines such as `-- sql comment` and added `++ x` lines are counted correctly.
+fn parse_git_diff_output(raw: &str) -> Option<RealGitDiff> {
     let mut file_path = String::from("workspace");
     let mut additions = 0usize;
     let mut deletions = 0usize;
     let mut lines = Vec::new();
+    let mut in_hunk = false;
 
     for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            if file_path == "workspace" {
-                file_path = rest.trim().to_string();
-            }
+        if line.starts_with("diff --git") {
+            in_hunk = false;
             continue;
         }
-        if line.starts_with("diff --git") || line.starts_with("index ") || line.starts_with("--- ")
-        {
-            continue;
+        if !in_hunk {
+            if line.starts_with("@@") {
+                in_hunk = true;
+            } else {
+                if let Some(rest) = line.strip_prefix("+++ ") {
+                    if file_path == "workspace" && rest != "/dev/null" {
+                        // `b/<path>`, or the bare path with `diff.noprefix`.
+                        let p = rest.trim();
+                        file_path = p.strip_prefix("b/").unwrap_or(p).to_string();
+                    }
+                }
+                continue;
+            }
         }
         if line.starts_with('+') {
             additions += 1;
@@ -1859,7 +1951,7 @@ pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
             deletions += 1;
         }
         if lines.len() < 36 {
-            lines.push(line.to_string());
+            lines.push(redact_sensitive_text(line));
         }
     }
 
@@ -1868,7 +1960,7 @@ pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
     }
 
     Some(RealGitDiff {
-        file_path,
+        file_path: redact_sensitive_text(&file_path),
         additions,
         deletions,
         lines,
@@ -1952,7 +2044,10 @@ pub async fn execute_provider_chat_turn(
                 .timeout(Duration::from_secs(180))
                 .build()?;
             let resp = client
-                .post("http://127.0.0.1:11434/api/chat")
+                .post(format!(
+                    "{}/api/chat",
+                    ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref())
+                ))
                 .json(&serde_json::json!({
                     "model": model.api_model_id,
                     "messages": msgs,
@@ -2040,22 +2135,27 @@ pub async fn execute_provider_chat_turn(
                 .or_else(|| locate_sdk_binary(&["codex"], &extra))
                 .context("OpenAI Codex SDK binary not found")?;
 
+            ensure_safe_model_id(&model.api_model_id)?;
             let mut cmd = Command::new(&bin);
+            // `-` makes `codex exec` read the prompt from stdin: it stays out of the process
+            // list and can never be parsed as a flag.
             cmd.args([
                 "exec",
                 "--skip-git-repo-check",
                 "-m",
                 &model.api_model_id,
-                &contextual_prompt,
+                "-",
             ])
-            .current_dir(&safe_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .current_dir(&safe_dir);
             let _ = effort;
-            apply_no_window_tokio(&mut cmd);
 
-            let out = cmd.output().await.context("Could not run the Codex SDK")?;
+            let out = run_cli_with_timeout(
+                cmd,
+                Some(&contextual_prompt),
+                CLI_TURN_TIMEOUT,
+                "the Codex SDK",
+            )
+            .await?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if !out.status.success() && stdout.is_empty() {
@@ -2078,15 +2178,18 @@ pub async fn execute_provider_chat_turn(
                 .or_else(|| locate_sdk_binary(&["gemini"], &extra))
                 .context("Google Gemini CLI not found")?;
 
+            ensure_safe_model_id(&model.api_model_id)?;
             let mut cmd = Command::new(&bin);
-            cmd.args(["-p", &contextual_prompt, "-m", &model.api_model_id])
-                .current_dir(&safe_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            apply_no_window_tokio(&mut cmd);
+            // `--prompt=<text>` keeps the text bound to the flag, so a prompt starting with `-`
+            // can't inject other options.
+            cmd.args([
+                format!("--prompt={contextual_prompt}"),
+                "-m".to_string(),
+                model.api_model_id.clone(),
+            ])
+            .current_dir(&safe_dir);
 
-            let out = cmd.output().await.context("Could not run the Gemini CLI")?;
+            let out = run_cli_with_timeout(cmd, None, CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if !out.status.success() && stdout.is_empty() {
@@ -2124,14 +2227,16 @@ pub async fn execute_provider_chat_turn(
                 }
             }
             if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
+                ensure_safe_model_id(&model.api_model_id)?;
                 let mut cmd = Command::new(&gemini_bin);
-                cmd.args(["-p", &contextual_prompt, "-m", &model.api_model_id])
-                    .current_dir(&safe_dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                apply_no_window_tokio(&mut cmd);
-                let out = cmd.output().await?;
+                cmd.args([
+                    format!("--prompt={contextual_prompt}"),
+                    "-m".to_string(),
+                    model.api_model_id.clone(),
+                ])
+                .current_dir(&safe_dir);
+                let out =
+                    run_cli_with_timeout(cmd, None, CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !stdout.is_empty() {
                     let git_diff = extract_real_git_diff(&safe_dir).await;
@@ -2202,11 +2307,17 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             name: "Claude Test".to_string(),
             provider_id: ProviderId::ClaudeCode,
             company: "Anthropic".to_string(),
-            overall_score: 90.0,
-            coding_score: 90.0,
-            reasoning_score: 90.0,
+            overall_score: None,
+            coding_score: None,
+            reasoning_score: None,
             context_window_tokens: 200_000,
             supports_effort: false,
+            source: ModelSource::Alias,
+            runnable_via: RunnableVia::Cli,
+            benchlm_match: None,
+            deprecated: false,
+            snapshot: false,
+            stale: false,
         };
         let rep = ProviderProbeReport {
             provider_id: ProviderId::ClaudeCode,
@@ -2223,6 +2334,8 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             login_hint: String::new(),
             models: vec![model.clone()],
             desktop_app: None,
+            discovery: None,
+            has_api_key: false,
         };
         (rep, model)
     }
@@ -2298,5 +2411,227 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
         assert!(!is_safe_session_id("a b"));
         assert!(!is_safe_session_id("--dangerously-skip-permissions x"));
         assert!(!is_safe_session_id("id;rm"));
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn codex_config_only_yields_the_top_level_model_key() {
+        let raw = r#"
+model_reasoning_effort = "high"
+model_provider = "openai"
+model_context_window = 200000
+model = "gpt-5-codex"   # comment
+
+[profiles.fast]
+model = "gpt-mini"
+"#;
+        assert_eq!(
+            parse_codex_top_level_model(raw).as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // The old parser turned this into a bogus `OpenAI (high)` model.
+        let only_effort = "model_reasoning_effort = \"high\"\nmodel_provider = \"openai\"\n";
+        assert_eq!(parse_codex_top_level_model(only_effort), None);
+
+        // `model` only inside a table is not a top-level model.
+        assert_eq!(
+            parse_codex_top_level_model("[profiles.x]\nmodel = \"y\"\n"),
+            None
+        );
+        assert_eq!(parse_codex_top_level_model("model = '--oops'\n"), None);
+        assert_eq!(
+            parse_codex_top_level_model("model = 'single'\n").as_deref(),
+            Some("single")
+        );
+    }
+
+    #[test]
+    fn codex_models_list_has_no_bogus_entries_from_config() {
+        let home = std::env::temp_dir().join(format!("mirk-codex-home-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex").join("config.toml"),
+            "model_reasoning_effort = \"high\"\nmodel_provider = \"openai\"\n",
+        )
+        .unwrap();
+        let specs = specs_from_discovered(
+            ProviderId::OpenAiCodex,
+            &crate::model_discovery::codex_offline_models(&home),
+        );
+        assert!(specs
+            .iter()
+            .all(|s| s.api_model_id != "high" && s.api_model_id != "openai"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn git_diff_counts_dash_dash_lines_and_redacts_secrets() {
+        let diff = "diff --git a/q.sql b/q.sql\nindex 1..2 100644\n--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n--- removed sql comment\n+++ added plus plus\n keep\n+API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345\n";
+        let d = parse_git_diff_output(diff).unwrap();
+        assert_eq!(d.file_path, "q.sql");
+        // "--- removed ..." and "+++ added ..." are body lines inside the hunk.
+        assert_eq!(d.deletions, 1);
+        assert_eq!(d.additions, 2);
+        let joined = d.lines.join("\n");
+        assert!(
+            !joined.contains("sk-abcdefghijklmnopqrstuvwxyz012345"),
+            "{joined}"
+        );
+
+        // `diff.noprefix` output.
+        let noprefix = "diff --git x/y.rs x/y.rs\n--- x/y.rs\n+++ x/y.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(parse_git_diff_output(noprefix).unwrap().file_path, "x/y.rs");
+        assert!(parse_git_diff_output("").is_none());
+    }
+
+    #[test]
+    fn model_ids_that_look_like_flags_are_rejected() {
+        assert!(ensure_safe_model_id("gpt-5-codex").is_ok());
+        assert!(ensure_safe_model_id("claude-sonnet-4-5").is_ok());
+        assert!(ensure_safe_model_id("--dangerously-bypass-approvals-and-sandbox").is_err());
+        assert!(ensure_safe_model_id("a b").is_err());
+        assert!(ensure_safe_model_id("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_cli_is_stopped_after_the_time_limit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let err = run_cli_with_timeout(cmd, None, Duration::from_millis(300), "the test CLI")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompt_reaches_the_cli_on_stdin_not_argv() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat; echo \"argc=$#\""]);
+        let out = run_cli_with_timeout(
+            cmd,
+            Some("--dangerously-bypass-approvals-and-sandbox"),
+            Duration::from_secs(10),
+            "the test CLI",
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("--dangerously-bypass-approvals-and-sandbox"));
+        assert!(text.contains("argc=0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_gives_up_on_a_hung_binary() {
+        let dir = std::env::temp_dir().join(format!("mirk-ver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hung.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--version");
+        let started = Instant::now();
+        assert!(probe_output_with_timeout(cmd, Duration::from_millis(300)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod discovery_integration_tests {
+    use super::*;
+    use crate::model_discovery::{antigravity_fallback_models, gemini_fallback_models};
+    use mirk_core::EvidenceConfidence;
+
+    #[test]
+    fn fallback_specs_carry_no_invented_scores_and_are_flagged_not_live() {
+        for (p, list) in [
+            (ProviderId::GoogleGemini, gemini_fallback_models()),
+            (ProviderId::Antigravity, antigravity_fallback_models()),
+        ] {
+            let specs = specs_from_discovered(p, &list);
+            assert!(!specs.is_empty());
+            let slugs: HashSet<_> = specs.iter().map(|s| s.slug.clone()).collect();
+            assert_eq!(slugs.len(), specs.len(), "slugs must be unique");
+            for s in &specs {
+                assert!(
+                    s.overall_score.is_none()
+                        && s.coding_score.is_none()
+                        && s.reasoning_score.is_none()
+                );
+                assert!(!s.is_live());
+            }
+        }
+    }
+
+    #[test]
+    fn unmatched_models_become_unrated_profiles_without_invented_numbers() {
+        let specs = specs_from_discovered(
+            ProviderId::OllamaLocal,
+            &[DiscoveredModel::new(
+                "qwen2.5-coder:7b",
+                "qwen2.5-coder:7b",
+                ModelSource::Live,
+                RunnableVia::Both,
+            )],
+        );
+        let p = specs[0].to_benchlm_profile();
+        assert_eq!(p.evidence, EvidenceConfidence::Unrated);
+        assert!(p.elo.is_none() && p.tokens_per_sec.is_none() && p.interval_90.is_none());
+        assert_eq!(p.input_price_per_m, 0.0);
+        assert_eq!(p.slug, "ollama-qwen2-5-coder-7b");
+    }
+
+    #[test]
+    fn exact_benchlm_match_supplies_scores_and_nothing_else_does() {
+        let cat = embedded_benchlm_catalog();
+        let first = &cat[0];
+        let mut specs = specs_from_discovered(
+            ProviderId::ClaudeCode,
+            &[
+                DiscoveredModel::new(&first.slug, "x", ModelSource::Live, RunnableVia::Api),
+                DiscoveredModel::new(
+                    &format!("{}-zz", first.slug),
+                    "y",
+                    ModelSource::Live,
+                    RunnableVia::Api,
+                ),
+            ],
+        );
+        apply_benchlm_scores(&mut specs, &cat);
+        assert_eq!(specs[0].overall_score, Some(first.overall_score));
+        assert_eq!(specs[0].benchlm_match.as_deref(), Some(first.slug.as_str()));
+        assert!(specs[1].overall_score.is_none() && specs[1].benchlm_match.is_none());
+        let profiles = build_provider_routing_profiles(&specs, &cat);
+        assert_eq!(profiles[0].evidence, first.evidence);
+        assert_eq!(profiles[1].evidence, EvidenceConfidence::Unrated);
+    }
+
+    #[tokio::test]
+    async fn probe_without_discovery_uses_offline_lists_and_reports_no_key_material() {
+        let reports = probe_all_providers(&HashMap::new()).await;
+        for r in &reports {
+            assert!(r
+                .models
+                .iter()
+                .all(|m| m.overall_score.is_none() || m.benchlm_match.is_some()));
+            let json = serde_json::to_string(r).unwrap();
+            assert!(!json.to_lowercase().contains("api_key\":\""));
+        }
+        let gemini = reports
+            .iter()
+            .find(|r| r.provider_id == ProviderId::GoogleGemini)
+            .unwrap();
+        assert!(gemini.models.iter().all(|m| !m.is_live()));
     }
 }

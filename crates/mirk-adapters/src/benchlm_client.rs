@@ -33,6 +33,10 @@ pub struct BenchLmSnapshot {
     pub source_last_updated: String,
     pub synced_at: DateTime<Utc>,
     pub models: Vec<BenchLmModelProfile>,
+    /// `true` when this snapshot is NOT backed by a successful live sync (the embedded fallback,
+    /// or a cache that could not be refreshed). Never persisted as `true`.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 impl BenchLmSnapshot {
@@ -42,12 +46,51 @@ impl BenchLmSnapshot {
             source_last_updated: "December 4, 2026".to_string(),
             synced_at: Utc::now(),
             models: embedded_benchlm_catalog(),
+            stale: true,
         }
     }
 
     pub fn is_fresh_within_24h(&self) -> bool {
-        Utc::now().signed_duration_since(self.synced_at) < Duration::hours(24)
+        !self.stale && Utc::now().signed_duration_since(self.synced_at) < Duration::hours(24)
     }
+}
+
+/// Writes `snapshot` to `cache_file` via a temp file in the same directory followed by an atomic
+/// rename, so a crash or concurrent reader never observes a half-written (corrupt) cache.
+fn write_cache_atomically(cache_file: &Path, snapshot: &BenchLmSnapshot) -> Result<()> {
+    use std::io::Write;
+    let parent = cache_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let json = serde_json::to_string_pretty(snapshot)?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        cache_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("benchlm"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| -> Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, cache_file)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Synchronizes live 8-axis model benchmarks, 90% confidence intervals, context windows,
@@ -56,6 +99,8 @@ impl BenchLmSnapshot {
 pub struct BenchLmSyncClient {
     http: reqwest::Client,
     api_key: Option<String>,
+    leaderboard_url: String,
+    pricing_url: String,
 }
 
 impl Default for BenchLmSyncClient {
@@ -68,11 +113,27 @@ impl BenchLmSyncClient {
     pub fn new(api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("mirk-router/0.1 (+https://github.com/wapisocom/mirk)")
-            .connect_timeout(std::time::Duration::from_millis(1500))
-            .timeout(std::time::Duration::from_millis(2500))
+            .connect_timeout(std::time::Duration::from_millis(3000))
+            .timeout(std::time::Duration::from_millis(6000))
             .build()
             .unwrap_or_default();
-        Self { http, api_key }
+        Self {
+            http,
+            api_key,
+            leaderboard_url: BENCHLM_LEADERBOARD_URL.to_string(),
+            pricing_url: BENCHLM_PRICING_URL.to_string(),
+        }
+    }
+
+    /// Overrides the leaderboard/pricing endpoints (mirrors, tests).
+    pub fn with_endpoints(
+        mut self,
+        leaderboard_url: impl Into<String>,
+        pricing_url: impl Into<String>,
+    ) -> Self {
+        self.leaderboard_url = leaderboard_url.into();
+        self.pricing_url = pricing_url.into();
+        self
     }
 
     /// Loads cached snapshot if `< 24h` old; otherwise fetches live from `benchlm.ai` and updates cache.
@@ -90,18 +151,16 @@ impl BenchLmSyncClient {
 
         match self.fetch_live_snapshot().await {
             Ok(snap) => {
-                if let Some(parent) = cache_file.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(json) = serde_json::to_string_pretty(&snap) {
-                    let _ = std::fs::write(cache_file, json);
-                }
+                // Best effort: a failed cache write must never break the sync result.
+                let _ = write_cache_atomically(cache_file, &snap);
                 snap
             }
             Err(_) => {
                 if let Ok(raw) = std::fs::read_to_string(cache_file) {
-                    if let Ok(snap) = serde_json::from_str::<BenchLmSnapshot>(&raw) {
+                    if let Ok(mut snap) = serde_json::from_str::<BenchLmSnapshot>(&raw) {
                         if !snap.models.is_empty() {
+                            // Served past its freshness window because the live sync failed.
+                            snap.stale = true;
                             return snap;
                         }
                     }
@@ -112,7 +171,7 @@ impl BenchLmSyncClient {
     }
 
     pub async fn fetch_live_snapshot(&self) -> Result<BenchLmSnapshot> {
-        let mut lb_req = self.http.get(BENCHLM_LEADERBOARD_URL);
+        let mut lb_req = self.http.get(&self.leaderboard_url);
         if let Some(ref key) = self.api_key {
             lb_req = lb_req.bearer_auth(key);
         }
@@ -124,7 +183,7 @@ impl BenchLmSyncClient {
             .text()
             .await?;
 
-        let pricing_text = match self.http.get(BENCHLM_PRICING_URL).send().await {
+        let pricing_text = match self.http.get(&self.pricing_url).send().await {
             Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
             _ => None,
         };
@@ -138,6 +197,11 @@ impl BenchLmSyncClient {
     ) -> Result<BenchLmSnapshot> {
         let lb: BenchLmLeaderboardPayload = serde_json::from_str(leaderboard_json)
             .context("Failed to parse BenchLM leaderboard JSON")?;
+        // An empty/garbage leaderboard must never overwrite a good cache (the local Ollama
+        // profile appended below would otherwise make the empty result look valid).
+        if lb.models.is_empty() {
+            anyhow::bail!("BenchLM leaderboard response contained no models");
+        }
 
         let mut price_map: HashMap<String, PricingRow> = HashMap::new();
         if let Some(pjson) = pricing_json {
@@ -189,6 +253,7 @@ impl BenchLmSyncClient {
                 .unwrap_or_else(|| Utc::now().date_naive().to_string()),
             synced_at: Utc::now(),
             models,
+            stale: false,
         })
     }
 }
@@ -247,5 +312,109 @@ mod tests {
         assert_eq!(m.output_price_per_m, 38.0);
         assert_eq!(m.context_window_tokens, 1_000_000);
         assert_eq!(m.categories.coding, Some(92.3));
+    }
+
+    #[test]
+    fn empty_leaderboard_is_rejected_instead_of_becoming_a_local_only_catalog() {
+        let err = BenchLmSyncClient::parse_and_merge(r#"{"lastUpdated":"x","models":[]}"#, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("no models"));
+    }
+
+    #[test]
+    fn atomic_cache_write_roundtrips_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("mirk-benchlm-{}", uuid::Uuid::new_v4()));
+        let cache = dir.join("snap.json");
+        let snap = BenchLmSnapshot::embedded_default();
+        write_cache_atomically(&cache, &snap).unwrap();
+        // Overwrite works too.
+        write_cache_atomically(&cache, &snap).unwrap();
+        let back: BenchLmSnapshot =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(back.models.len(), snap.models.len());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serves `body` with `status` to every connection on a loopback port.
+    async fn spawn_static_server(status: u16, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn temp_cache_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("mirk-benchlm-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn empty_live_response_does_not_overwrite_good_cache_and_is_marked_stale() {
+        let dir = temp_cache_dir();
+        let cache = dir.join("snap.json");
+        let mut old = BenchLmSnapshot::embedded_default();
+        old.stale = false;
+        old.synced_at = Utc::now() - Duration::hours(48);
+        old.source_last_updated = "cached-marker".to_string();
+        write_cache_atomically(&cache, &old).unwrap();
+
+        let base = spawn_static_server(200, r#"{"lastUpdated":"x","models":[]}"#).await;
+        let client = BenchLmSyncClient::new(None)
+            .with_endpoints(format!("{base}/lb"), format!("{base}/pricing"));
+        let snap = client.load_or_sync(&cache, false).await;
+
+        assert!(
+            snap.stale,
+            "fallback to an expired cache must be flagged stale"
+        );
+        assert_eq!(snap.source_last_updated, "cached-marker");
+        let on_disk: BenchLmSnapshot =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(on_disk.source_last_updated, "cached-marker");
+        assert!(!on_disk.stale);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn valid_live_response_is_cached_and_not_stale() {
+        let dir = temp_cache_dir();
+        let cache = dir.join("snap.json");
+        let base = spawn_static_server(
+            200,
+            r#"{"lastUpdated":"live-marker","models":[{"rank":1,"model":"Claude X","creator":"Anthropic","sourceType":"Proprietary","overallScore":90.0,"interval90":[80.0,95.0],"categoryScores":{}}]}"#,
+        )
+        .await;
+        let client = BenchLmSyncClient::new(None)
+            .with_endpoints(format!("{base}/lb"), format!("{base}/pricing"));
+        let snap = client.load_or_sync(&cache, true).await;
+        assert!(!snap.stale);
+        assert_eq!(snap.source_last_updated, "live-marker");
+        let on_disk: BenchLmSnapshot =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(on_disk.source_last_updated, "live-marker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

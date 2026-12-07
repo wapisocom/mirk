@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{Cursor, Read};
 
-/// Upper bound for the decompressed `conversations.json` (protects against zip bombs).
-const MAX_CONVERSATIONS_JSON_BYTES: u64 = 1024 * 1024 * 1024;
+/// Upper bound for the decompressed `conversations.json` (protects against zip bombs and
+/// keeps the in-memory parse, which needs several times this size, within sane RAM).
+pub const MAX_CONVERSATIONS_JSON_BYTES: u64 = 128 * 1024 * 1024;
 /// Very long single messages (pasted logs, files) are clipped to keep the UI responsive.
 const MAX_MESSAGE_CHARS: usize = 60_000;
 
@@ -27,11 +28,13 @@ struct ExportConversation {
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
-    chat_messages: Vec<ExportMessage>,
+    chat_messages: Vec<TolerantMessage>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ExportMessage {
+    #[serde(default)]
+    uuid: Option<String>,
     #[serde(default)]
     sender: String,
     #[serde(default)]
@@ -60,11 +63,26 @@ struct ExportAttachment {
     file_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum ExportPayload {
-    Many(Vec<ExportConversation>),
-    One(Box<ExportConversation>),
+/// A single message that deserializes to `None` instead of failing the whole conversation.
+#[derive(Debug)]
+struct TolerantMessage(Option<ExportMessage>);
+
+impl<'de> Deserialize<'de> for TolerantMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(serde_json::from_value(value).ok()))
+    }
+}
+
+/// A conversation that deserializes to `None` instead of failing when its shape is unexpected.
+struct TolerantConversation(Option<ExportConversation>);
+
+impl<'de> Deserialize<'de> for TolerantConversation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Only this single element is buffered as a generic value, then dropped.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(serde_json::from_value(value).ok()))
+    }
 }
 
 /// Parses an uploaded Claude export: either the ZIP archive as downloaded from the
@@ -94,21 +112,44 @@ fn read_conversations_json_from_zip(bytes: &[u8]) -> Result<String> {
         })
         .context("conversations.json was not found in the ZIP. Use the archive from Claude's 'Export data' e-mail.")?;
     let entry = archive.by_index(index)?;
+    if entry.size() > MAX_CONVERSATIONS_JSON_BYTES {
+        anyhow::bail!(
+            "conversations.json is {} bytes when extracted; the import limit is {MAX_CONVERSATIONS_JSON_BYTES} bytes",
+            entry.size()
+        );
+    }
+    // The declared size can lie (zip bombs): enforce the cap while reading and fail loudly
+    // instead of silently truncating into invalid JSON.
     let mut out = String::new();
     entry
-        .take(MAX_CONVERSATIONS_JSON_BYTES)
+        .take(MAX_CONVERSATIONS_JSON_BYTES + 1)
         .read_to_string(&mut out)
         .context("conversations.json could not be read as UTF-8 text")?;
+    if out.len() as u64 > MAX_CONVERSATIONS_JSON_BYTES {
+        anyhow::bail!(
+            "conversations.json exceeds the import limit of {MAX_CONVERSATIONS_JSON_BYTES} bytes"
+        );
+    }
     Ok(out)
 }
 
 /// Parses the `conversations.json` text of a Claude export.
 pub fn parse_claude_export_json(text: &str) -> Result<Vec<ImportedAgentSession>> {
-    let payload: ExportPayload = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .context("This JSON is not a Claude conversations export (expected `chat_messages`)")?;
-    let conversations = match payload {
-        ExportPayload::Many(v) => v,
-        ExportPayload::One(c) => vec![*c],
+    const NOT_AN_EXPORT: &str =
+        "This JSON is not a Claude conversations export (expected `chat_messages`)";
+    let body = text.trim_start_matches('\u{feff}');
+    // Parse conversation by conversation so one malformed entry does not reject the whole file
+    // (and without ever building a generic JSON tree for the full, possibly huge, document).
+    let conversations: Vec<ExportConversation> = if body.trim_start().starts_with('[') {
+        let items: Vec<TolerantConversation> = serde_json::from_str(body).context(NOT_AN_EXPORT)?;
+        let total = items.len();
+        let parsed: Vec<ExportConversation> = items.into_iter().filter_map(|t| t.0).collect();
+        if parsed.is_empty() && total > 0 {
+            anyhow::bail!(NOT_AN_EXPORT);
+        }
+        parsed
+    } else {
+        vec![serde_json::from_str(body).context(NOT_AN_EXPORT)?]
     };
     Ok(conversations
         .into_iter()
@@ -157,6 +198,7 @@ fn conversation_to_session(conv: ExportConversation) -> Option<ImportedAgentSess
     let turns: Vec<ImportedTurn> = conv
         .chat_messages
         .iter()
+        .filter_map(|m| m.0.as_ref())
         .filter_map(|m| {
             let role = match m.sender.as_str() {
                 "human" | "user" => "user",
@@ -173,6 +215,11 @@ fn conversation_to_session(conv: ExportConversation) -> Option<ImportedAgentSess
                 model_hint: (role == "assistant").then(|| "Claude".to_string()),
                 tool_actions: Vec::new(),
                 timestamp: m.created_at.clone().or_else(|| conv.created_at.clone()),
+                key: m
+                    .uuid
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| format!("ca:{}", u.trim())),
             })
         })
         .collect();
@@ -212,6 +259,7 @@ fn conversation_to_session(conv: ExportConversation) -> Option<ImportedAgentSess
         touched_files: Vec::new(),
         turns,
         transcript_path: "claude-export:conversations.json".to_string(),
+        bad_lines: 0,
     })
 }
 
@@ -279,5 +327,37 @@ mod tests {
     fn rejects_unrelated_files() {
         assert!(parse_claude_export_bytes(b"{\"hello\": 1}").is_err());
         assert!(parse_claude_export_bytes(&[0xff, 0xfe, 0x00]).is_err());
+    }
+
+    #[test]
+    fn one_malformed_conversation_does_not_reject_the_whole_export() {
+        let json = r#"[
+            {"uuid": 42, "chat_messages": "broken"},
+            {"uuid": "ok-1", "name": "fine", "chat_messages": [{"sender": "human", "text": "hello"}]}
+        ]"#;
+        let sessions = parse_claude_export_json(json).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "fine");
+        // But an array where nothing is a conversation is still an error.
+        assert!(parse_claude_export_json(r#"[{"a":1},{"b":2}]"#).is_err());
+    }
+
+    #[test]
+    fn oversized_zip_entries_are_rejected_with_a_clear_error() {
+        // Highly compressible payload just over the limit: rejected from the declared size.
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("conversations.json", opts).unwrap();
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..(MAX_CONVERSATIONS_JSON_BYTES / (1024 * 1024) + 1) {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let err = parse_claude_export_bytes(buf.get_ref()).unwrap_err();
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
     }
 }

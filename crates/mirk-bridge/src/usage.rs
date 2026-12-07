@@ -400,9 +400,18 @@ async fn fetch_gemini_usage(home: &Path) -> ProviderUsage {
 /// Fetches real usage information for every ready provider.
 pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<ProviderUsage> {
     let home = home_dir();
+    let network_checks =
+        !network_usage_checks_disabled(std::env::var("MIRK_USAGE_CHECKS").ok().as_deref());
     let mut out = Vec::new();
     for rep in reports.iter().filter(|r| r.ready) {
         let u = match rep.provider_id {
+            // These two read another tool's OAuth token and call an undocumented provider
+            // endpoint with it; `MIRK_USAGE_CHECKS=off` switches that off entirely.
+            ProviderId::ClaudeCode | ProviderId::GoogleGemini if !network_checks => {
+                let mut u = ProviderUsage::empty(rep.provider_id, "disabled");
+                u.note = Some("Usage checks are disabled (MIRK_USAGE_CHECKS=off)".to_string());
+                u
+            }
             ProviderId::ClaudeCode => fetch_claude_usage(&home).await,
             ProviderId::OpenAiCodex => fetch_codex_usage(&home),
             ProviderId::GoogleGemini => fetch_gemini_usage(&home).await,
@@ -424,6 +433,17 @@ pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<Provid
 }
 
 /* --------------------------- Runtime detection --------------------------- */
+
+/// `MIRK_USAGE_CHECKS=off|0|false|no|disabled` opts out of the network usage checks that reuse
+/// the Claude / Gemini CLI OAuth tokens.
+fn network_usage_checks_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no" | "disabled"
+        )
+    })
+}
 
 /// Detects a usage-limit / quota error in SDK output. Returns the reset time (unix seconds)
 /// when it can be parsed, otherwise `now + 1h`.
@@ -618,5 +638,14 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert!(b[0].1.abs() < f64::EPSILON);
         assert!((b[1].1 - 62.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_checks_can_be_disabled_by_env_value() {
+        assert!(network_usage_checks_disabled(Some("off")));
+        assert!(network_usage_checks_disabled(Some(" FALSE ")));
+        assert!(network_usage_checks_disabled(Some("0")));
+        assert!(!network_usage_checks_disabled(Some("on")));
+        assert!(!network_usage_checks_disabled(None));
     }
 }
