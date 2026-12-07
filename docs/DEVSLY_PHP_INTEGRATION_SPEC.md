@@ -1,5 +1,11 @@
 # Devsly (`devsly.io`) PHP Backend & MCP Integration Specification for Mirk
 
+> **STATUS: PROPOSAL, NOT IMPLEMENTED.** This is a blueprint for a Devsly-side backend (`/api/v1/mirk/*`) and
+> for a Mirk integration that does not exist yet. In Mirk v0.3.x the Devsly MCP client, OAuth 2.1/PKCE flow
+> (no callback, token exchange or storage), device-auth login, federated telemetry and the "16-tool" catalog
+> are **stubs or unused code**; the app only builds an authorization URL. Claims about "live" tools, tool counts
+> and endpoints describe the intended design and were not verified against the running service.
+
 > **Target Platform:** `https://devsly.io` (PHP 8.3+ Backend + MySQL/PostgreSQL + Hosted MCP `https://devsly.io/mcp`)  
 > **Integration Goal:** Seamless account linking, live 16-tool MCP orchestration, federated $R_{\text{hist}}(s, c_T)$ skill telemetry, bidirectional AI Stack / Workflow sync, and Mobile Approval Relay.
 

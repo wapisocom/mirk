@@ -1,0 +1,126 @@
+name: Release
+
+# Releases are cut ONLY from version tags and only after the full CI gate passes.
+# workflow_dispatch builds the binaries as artifacts for inspection but never publishes.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: CI gate (fmt, clippy, test, audit, deny, secret scan)
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      checks: write
+
+  build:
+    name: Build (${{ matrix.target_label }})
+    needs: ci
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            target_label: windows-x64
+            exe: ".exe"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            target_label: macos-arm64
+            exe: ""
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            target_label: linux-x64
+            exe: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          crate_version="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "v${crate_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${crate_version}" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (locked)
+        run: cargo build --release --locked -p mirk-cli --target ${{ matrix.target }}
+
+      - name: Stage assets
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/mirk${{ matrix.exe }}" \
+             "dist/mirk-${{ matrix.target }}${{ matrix.exe }}"
+          # Mirk-Studio is a real native window only on Windows (wry/tao). On other
+          # platforms the binary just starts the daemon and opens a browser, so it is
+          # not published as a separate asset.
+          if [ "${{ matrix.target_label }}" = "windows-x64" ]; then
+            cp "target/${{ matrix.target }}/release/Mirk-Studio.exe" "dist/Mirk-Studio-Windows-x64.exe"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target_label }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, provenance, release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # create the GitHub release
+      id-token: write        # keyless provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum * | tee SHA256SUMS
+          # SHA256SUMS must not list itself
+          sed -i '/ SHA256SUMS$/d' SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true

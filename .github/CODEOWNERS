@@ -1,0 +1,10 @@
+# Template: replace <OWNER> with a real GitHub user or team (e.g. @your-org/maintainers)
+# before enabling "Require review from Code Owners" in branch protection.
+# Pattern syntax: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+#
+# *                       <OWNER>
+# /.github/               <OWNER>
+# /scripts/               <OWNER>
+# /SECURITY.md            <OWNER>
+# /crates/mirk-server/    <OWNER>
+# /crates/mirk-bridge/    <OWNER>

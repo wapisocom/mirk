@@ -1,38 +1,61 @@
 # Security & Privacy
 
-Mirk is a local-first desktop app. Your chats, project paths and provider sessions stay on
-your computer. This document explains what Mirk stores, what leaves your machine, and how
-to report a vulnerability.
+Mirk is a local-first app (pre-1.0). Your chats, project paths and provider sessions are kept on
+your computer. This document describes what Mirk stores, what leaves your machine, the
+**current security limitations**, and how to report a vulnerability. It is written to match
+the code; where a protection is planned but not implemented it says so.
+
+> **Read the limitations first:** hub mode, the agent tunnel and the approval events have
+> no authentication or signatures yet (see [Known limitations](#known-limitations)). Use
+> Mirk in its default local mode on `127.0.0.1` only.
 
 ## What stays on your computer
 
 | Data | Where | Notes |
 | --- | --- | --- |
-| Chat history, tasks, imported sessions | `~/.mirk/mirk.db` (SQLite) | Only readable by your user account (0600 on macOS/Linux, profile ACLs on Windows). Deleted rows are zeroed (`secure_delete`) and the WAL is truncated after deletions. |
+| Chat history, tasks, imported sessions | SQLite database. Mirk Studio (`mirk` / `mirk studio`) uses `~/.mirk/mirk.db`. The `mirkd` / `mirk daemon` commands default to **`./.mirk/mirk.db` relative to the current working directory** unless `--db` / `MIRK_DB_PATH` is set. | File permissions are restricted to your user on macOS/Linux (0600/0700); on Windows the file inherits the profile ACLs. Deleted rows are zeroed (`secure_delete`) and the WAL is truncated after deletions. Note: deleting a chat currently removes the chat record but may leave its session/queue/transition rows in the database. |
 | WebView data (Windows) | `%LOCALAPPDATA%\MirkStudio\WebView2` | Theme and UI preferences only. |
 | Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads or logs these tokens. It reads them only to check sign-in status and limits. |
 
 - **Disconnecting a provider** removes every chat history imported from it from the Mirk
   database. The original files of that tool are not touched.
-- **Secrets are redacted before storage.** Imported transcripts and SDK replies go through
-  a redactor that removes API keys and tokens (OpenAI/Anthropic `sk-…`, GitHub, GitLab,
-  Slack, npm, Hugging Face, PyPI, Stripe, AWS key ids, Google OAuth tokens, JWTs),
+- **A best-effort redactor runs on imported transcripts and provider replies before they
+  are stored.** It targets common API keys and tokens (OpenAI/Anthropic `sk-…`, GitHub,
+  GitLab, Slack, npm, Hugging Face, PyPI, Stripe, AWS key ids, Google OAuth tokens, JWTs),
   `password=` / `api_key:` style values, `Authorization: Bearer|Basic` credentials and PEM
-  private keys.
+  private keys. **It is not exhaustive.** Known gaps: credentials inside URLs
+  (`postgres://user:pass@host`), `Cookie:` headers, some unquoted passwords and some
+  `sk-` tokens without digits. Output streamed through the agent tunnel and daemon logs is
+  not guaranteed to be redacted. Do not paste secrets into chats.
 
 ## What leaves your computer
 
 Mirk itself has no telemetry, analytics or crash reporting, and the UI loads no
-third-party fonts, scripts or images. The only outbound connections are:
+third-party fonts, scripts or images. The outbound connections made by the code are:
 
 - **The AI provider you chose to run a prompt with**, through that provider's own official
-  CLI/SDK and your own account (no API keys are stored by Mirk).
-- **Usage-limit checks** sent to the same provider's servers (e.g. Anthropic, Google) with
-  the token that provider's CLI already holds.
-- **BenchLM.ai** public model-benchmark data (no user data is sent).
+  CLI and your own account (no API keys are stored by Mirk). Direct SDK/HTTP dispatch to
+  `api.anthropic.com`, `generativelanguage.googleapis.com` and `api.openai.com` exists in
+  the code but is not used by the running app.
+- **Usage-limit checks.** Using the OAuth access token already held by Claude Code or the
+  Gemini CLI, Mirk calls **undocumented, internal provider endpoints**
+  (`api.anthropic.com/api/oauth/usage`, `cloudcode-pa.googleapis.com/v1internal`). These
+  may break or be restricted by the providers' terms; the token is sent only to that
+  provider's own host.
+- **BenchLM.ai** (`benchlm.ai/api/data/leaderboard` and `/pricing`) public benchmark data
+  (no user data is sent).
+- **GitHub** (`github.com/wapisocom/mirk`): the local download endpoint for the Windows
+  app redirects your browser to the GitHub Releases page when no local copy is found. The
+  BenchLM client also sends `github.com/wapisocom/mirk` in its User-Agent string.
+- **Devsly** (`devsly.io`): the *Devsly connect* action only builds an OAuth authorization
+  URL and opens it in your browser; the OAuth flow is not completed and no tokens are
+  stored. No Devsly MCP/API traffic is sent by the app.
 - **The official Claude Code installer** (`https://claude.ai/install.ps1` / `install.sh`),
-  only when you click *Install Claude Code*.
+  only when you click *Install Claude Code*. It runs without Mirk verifying a checksum or
+  signature; review it before use.
 - **Ollama** on `127.0.0.1:11434`, if installed.
+- Pointers to vendor download pages (Ollama, Node.js, Antigravity) are links shown or
+  opened in your browser, not requests made by Mirk.
 
 ## Claude app chats
 
@@ -45,26 +68,54 @@ desktop app with *Open in Claude* (`claude --desktop --resume <session>`).
 
 ## Local server hardening
 
-The desktop window talks to a small server that only listens on `127.0.0.1`. It:
+The Studio window talks to a small server. **By default it listens on `127.0.0.1:7420`, but
+the bind address is configurable (`--bind` / `MIRK_BIND`) and Mirk does not stop you from
+binding it to a non-loopback address; do not do this.** In local mode it:
 
 - rejects requests whose `Host` is not a loopback name (blocks DNS-rebinding attacks),
 - rejects cross-origin and cross-site requests, including WebSocket upgrades, so web pages
   you visit in a browser cannot read or control Mirk,
 - sends a strict Content-Security-Policy and `nosniff`, `X-Frame-Options: DENY`,
-  `Referrer-Policy: no-referrer` and cross-origin isolation headers.
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy` and
+  `Cross-Origin-Resource-Policy` headers (COEP is not sent).
 
-The Windows window only displays the local app; links to other sites open in your default
-browser, and `file:` / `javascript:` navigations are refused. Developer tools are disabled
-in release builds.
+These checks rely on request headers and run only in **local mode**. There is no
+per-session token yet, so any process on your machine (and, if you changed the bind
+address, a host that can spoof the `Host` header) can talk to the API.
+
+The native Windows window only displays the local app; links to other sites open in your
+default browser, and `file:` / `javascript:` navigations are refused. Developer tools are
+disabled in release builds. On macOS and Linux the `Mirk-Studio` binary only starts the
+daemon and opens your default browser. `apps/studio/src-tauri/tauri.conf.json` is an unused
+scaffold; no Tauri build is produced.
 
 ## Publishing this repository
 
-The repository contains no credentials. `.gitignore` excludes databases (`*.db*`), `.env`
-files and the `.mirk/` folder, and CI runs a secret scan on every push. Test fixtures only
-contain obviously fake tokens.
+The repository is intended to contain no credentials. `.gitignore` excludes databases
+(`*.db*`), `.env` files and the `.mirk/` folder, and CI runs a gitleaks secret scan on pull
+requests and pushes to `main` and before every release. Test fixtures only contain
+obviously fake tokens (allow-listed in `.gitleaks.toml` for source files only).
+
+Release hygiene: CI runs `cargo fmt`, `clippy -D warnings`, the test suite, `cargo audit`
+and `cargo deny`; releases are built from version tags with `--locked`, ship a
+`SHA256SUMS` file and a GitHub build-provenance attestation. Binaries are **not**
+code-signed. Installers are pinned to a release tag and verify checksums (see README).
 
 ## Known limitations
 
+- **Hub mode (`mirkd --mode hub`), `/ws/agent` and `mirk agent` have no authentication and no
+  TLS requirement.** Anyone who can reach a hub can register as an agent and can send
+  commands (including a verification shell command) that a connected agent executes with
+  that user's privileges. Run only in local mode, on loopback; do not expose a hub or
+  connect `mirk agent` to one you do not fully control.
+- **Approval is not cryptographically signed.** Approval and verification events are
+  accepted from clients as plain messages; the "arbiter" score and human-approval gate are
+  not a security boundary. `mirk audit` uses placeholder inputs and is a demo.
+- **The CLI-spawned child processes have no timeout** yet; a hung provider CLI can leave a
+  session stuck in `EXECUTING`.
+- Prompts are passed to provider CLIs as command-line arguments in some paths, so they
+  may be visible to other local users via the process list.
+- Path hygiene checks are lexical and not a sandbox.
 - Other programs running under **your own user account** can reach `127.0.0.1` like any
   local app; protect your account with a password and keep your OS up to date.
 - Provider tokens are stored by the providers' own tools, not by Mirk.
@@ -74,5 +125,14 @@ contain obviously fake tokens.
 ## Reporting a vulnerability
 
 Please open a private security advisory on GitHub
-(**Security → Report a vulnerability**) instead of a public issue. We aim to respond
-within a few days.
+(**Security → Report a vulnerability** in this repository) instead of a public issue. Include
+the affected version/tag, steps to reproduce and impact. Do not include real credentials.
+
+- **Supported versions:** only the latest released `0.x` version receives fixes (pre-1.0).
+- **Response:** this is a volunteer-maintained project. We aim to acknowledge reports
+  within about 7 days and to agree a disclosure timeline with you; there is no guaranteed
+  SLA and no bug bounty.
+- **Disclosure:** please allow a reasonable time to fix before public disclosure; credit is
+  given in the release notes unless you prefer otherwise.
+- No PGP key or dedicated security e-mail address is published; use the GitHub advisory
+  channel.
