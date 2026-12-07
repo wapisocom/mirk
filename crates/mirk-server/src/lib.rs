@@ -3316,8 +3316,11 @@ async fn run_chat_message(
         SessionEvent::ExecutionFinished {
             exit_code: 0,
             output_digest: format!(
-                "sha256:{:x}",
+                "sha256:{}",
                 Sha256::digest(assistant_msg.content.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
             ),
             touched_files: assistant_msg
                 .code_diff
