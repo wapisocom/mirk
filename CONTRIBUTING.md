@@ -33,6 +33,8 @@ Keep `Cargo.lock` committed and builds `--locked`.
 - Documentation must describe what is implemented. Mark anything not yet working as planned.
   Do not add self-assigned scores.
 - Update `CHANGELOG.md` for user-visible changes.
+- All Markdown files in this repository are written in English. Do not add Turkish (or any other
+  non-English) `.md` files; keep working notes and analysis reports out of the repository.
 
 ## Pull requests
 
