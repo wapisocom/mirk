@@ -681,7 +681,19 @@ pub fn run_blocking_with(
     cwd: Option<&Path>,
     envs: &[(&str, Option<&str>)],
 ) -> Result<CliRun, RunError> {
-    use std::io::Read;
+    run_blocking_with_input(bin, args, timeout, cwd, envs, None)
+}
+
+/// Like [`run_blocking_with`], but writes `input` to the child's stdin and then closes it.
+pub fn run_blocking_with_input(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    envs: &[(&str, Option<&str>)],
+    input: Option<&str>,
+) -> Result<CliRun, RunError> {
+    use std::io::{Read, Write};
     let mut cmd = cli_std_command(bin, args)?;
     for (k, v) in envs {
         match v {
@@ -692,11 +704,23 @@ pub fn run_blocking_with(
     if let Some(d) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(d);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     apply_no_window_std(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = text.as_bytes().to_vec();
+        // Written from a thread so a child that does not read cannot block the timeout loop;
+        // dropping the handle closes stdin.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let out_t = std::thread::spawn(move || {

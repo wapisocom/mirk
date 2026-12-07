@@ -1056,7 +1056,7 @@ function renderModelList() {
       }
       const tip = exhausted
         ? `${st.reason || "Limit reached"}${st.resets_at ? ` · resets ${formatResetTime(st.resets_at)}` : ""}`
-        : m.api_model_id;
+        : [m.api_model_id, m.description].filter(Boolean).join(" · ");
       html += `
         <button type="button" class="popover-item ${
           state.modelOverride === m.slug ? "is-selected" : ""

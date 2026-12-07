@@ -147,6 +147,12 @@ pub struct ProviderModelSpec {
     /// Listed from a cache that is older than its refresh interval.
     #[serde(default)]
     pub stale: bool,
+    /// Effort levels the provider itself reported (lowercase); empty when not reported.
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    /// One-line description from the provider (e.g. Claude Code's model menu).
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 impl ProviderModelSpec {
@@ -164,7 +170,12 @@ impl ProviderModelSpec {
             && match self.provider_id {
                 ProviderId::OpenAiCodex => true,
                 ProviderId::ClaudeCode => {
-                    level != EffortLevel::Max || self.api_model_id.contains("opus")
+                    if self.effort_levels.is_empty() {
+                        level != EffortLevel::Max || self.api_model_id.contains("opus")
+                    } else {
+                        let want = level.label().to_ascii_lowercase();
+                        self.effort_levels.contains(&want)
+                    }
                 }
                 ProviderId::OllamaLocal => {
                     is_gpt_oss(&self.api_model_id) && level != EffortLevel::Max
@@ -317,9 +328,9 @@ pub fn specs_from_discovered(
             reasoning_score: None,
             context_window_tokens: m.context_window_tokens.unwrap_or(default_ctx),
             supports_effort: match provider {
-                ProviderId::ClaudeCode | ProviderId::OpenAiCodex => {
-                    m.supports_thinking == Some(true)
-                }
+                // Only what Claude Code itself reported: an unverified alias never enables it.
+                ProviderId::ClaudeCode => m.supports_effort == Some(true),
+                ProviderId::OpenAiCodex => m.supports_thinking == Some(true),
                 ProviderId::OllamaLocal => is_gpt_oss(&m.api_model_id),
                 // Gemini's headless CLI exposes no per-turn effort option. Model-level
                 // thinking support alone does not make it controllable from this CLI.
@@ -331,6 +342,8 @@ pub fn specs_from_discovered(
             deprecated: m.deprecated,
             snapshot: m.snapshot,
             stale: m.stale,
+            effort_levels: m.effort_levels.clone(),
+            description: m.description.clone(),
         });
     }
     out
@@ -655,14 +668,13 @@ async fn detect_effort_flag(
     } else {
         let path = bin.to_owned();
         let detected = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(path);
-            let flag = if provider == ProviderId::ClaudeCode {
-                "--effort"
+            let (args, flag): (&[&str], &str) = if provider == ProviderId::ClaudeCode {
+                (&["--help"], "--effort")
             } else {
-                cmd.arg("exec");
-                "--config"
+                (&["exec", "--help"], "--config")
             };
-            cmd.arg("--help");
+            // Same launcher as real runs, so a Windows `.cmd` shim is probed correctly.
+            let mut cmd = crate::sdk_bin::cli_std_command(&path, args).ok()?;
             apply_no_window_std(&mut cmd);
             let output = probe_output_with_timeout(cmd, Duration::from_secs(4))?;
             output.status.success().then(|| {
@@ -2013,6 +2025,8 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             deprecated: false,
             snapshot: false,
             stale: false,
+            effort_levels: Vec::new(),
+            description: None,
         };
         let rep = ProviderProbeReport {
             provider_id: ProviderId::ClaudeCode,
@@ -2378,6 +2392,8 @@ model = "gpt-mini"
             deprecated: false,
             snapshot: false,
             stale: false,
+            effort_levels: Vec::new(),
+            description: None,
         };
         let rep = ProviderProbeReport {
             provider_id: ProviderId::GoogleGemini,

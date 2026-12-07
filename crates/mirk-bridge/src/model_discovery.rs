@@ -141,6 +141,15 @@ pub struct DiscoveredModel {
     /// Stable slug to use instead of the derived one (static lists with duplicate api ids).
     #[serde(default)]
     pub slug_hint: Option<String>,
+    /// Effort control, only when the provider itself reported it (`None` = not verified).
+    #[serde(default)]
+    pub supports_effort: Option<bool>,
+    /// Effort levels the provider reported for this model (lowercase), empty when unknown.
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    /// One-line description the provider shows for this model.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 impl DiscoveredModel {
@@ -157,6 +166,9 @@ impl DiscoveredModel {
             source,
             runnable_via: via,
             slug_hint: None,
+            supports_effort: None,
+            effort_levels: Vec::new(),
+            description: None,
         }
     }
 
@@ -853,9 +865,9 @@ pub fn claude_offline_models(home: &Path) -> Vec<DiscoveredModel> {
         }
     }
     for (id, name, thinking) in [
-        ("opus", "Claude Opus (latest)", true),
-        ("sonnet", "Claude Sonnet (latest)", true),
-        ("haiku", "Claude Haiku (latest)", false),
+        ("opus", "Claude Opus", true),
+        ("sonnet", "Claude Sonnet", true),
+        ("haiku", "Claude Haiku", false),
     ] {
         let mut d = DiscoveredModel::new(id, name, ModelSource::Alias, RunnableVia::Cli);
         d.supports_thinking = Some(thinking);
@@ -1632,6 +1644,8 @@ fn cli_fingerprint(provider: ProviderId, key_fp: Option<u64>) -> u64 {
     let env = crate::auth_detect::AuthEnv::real(&home);
     let bin = crate::providers::provider_cli_binary_quick(provider);
     let mut parts: Vec<String> = vec![
+        // Bumped when the shape of discovered lists changes, so cached lists are rebuilt.
+        "discovery-v2".to_string(),
         bin.as_ref()
             .map(|b| b.to_string_lossy().to_string())
             .unwrap_or_default(),
@@ -1871,6 +1885,12 @@ pub async fn claude_aliases_from_cli(
     bin: &Path,
     home: &Path,
 ) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
+    // The model menu the CLI itself shows (`/model`), with real names and versions.
+    if let Ok(list) = claude_models_from_initialize(bin, home).await {
+        if !list.is_empty() {
+            return Ok(Some(list));
+        }
+    }
     let run = run_cli_discovery(bin, &["--help"], CLAUDE_HELP_TIMEOUT).await?;
     let parsed = parse_claude_help_aliases(&format!("{}\n{}", run.stdout, run.stderr));
     if parsed.is_empty() {
@@ -1893,7 +1913,7 @@ pub async fn claude_aliases_from_cli(
         }
         let mut d = DiscoveredModel::new(
             &id,
-            &format!("Claude {cap} (latest)"),
+            &format!("Claude {cap}"),
             ModelSource::Alias,
             RunnableVia::Cli,
         );
@@ -1901,6 +1921,135 @@ pub async fn claude_aliases_from_cli(
         out.push(d);
     }
     Ok(Some(out))
+}
+
+const CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The control request the Agent SDK sends first. The CLI answers with its model menu and exits
+/// when stdin closes; no conversation turn is started.
+const CLAUDE_INITIALIZE_REQUEST: &str =
+    "{\"type\":\"control_request\",\"request_id\":\"mirk-models\",\"request\":{\"subtype\":\"initialize\"}}\n";
+
+/// Asks the installed Claude Code for the same model list its `/model` menu shows.
+pub async fn claude_models_from_initialize(
+    bin: &Path,
+    home: &Path,
+) -> Result<Vec<DiscoveredModel>, DiscoveryError> {
+    let bin = bin.to_path_buf();
+    let cwd = crate::sdk_bin::user_home_dir();
+    let run = tokio::task::spawn_blocking(move || {
+        crate::sdk_bin::run_blocking_with_input(
+            &bin,
+            &[
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            CLAUDE_INIT_TIMEOUT,
+            Some(&cwd),
+            &[("NO_BROWSER", Some("true"))],
+            Some(CLAUDE_INITIALIZE_REQUEST),
+        )
+    })
+    .await
+    .map_err(|_| DiscoveryError::Network("cli task failed".to_string()))?
+    .map_err(|e| DiscoveryError::Network(e.to_string()))?;
+    let mut list = parse_claude_initialize_models(&run.stdout)?;
+    // A model pinned in settings.json that the menu does not list stays selectable.
+    for pinned in claude_offline_models(home)
+        .into_iter()
+        .filter(|m| m.source == ModelSource::CliCache)
+    {
+        if !list.iter().any(|m| m.api_model_id == pinned.api_model_id) {
+            list.push(pinned);
+        }
+    }
+    Ok(list)
+}
+
+/// Reads the `models` array of the CLI's `initialize` control response. The entry `default`
+/// only points at another listed model and is skipped; aliases resolve to their full model id,
+/// so each model appears once under its real name (e.g. "Opus 5.5", `claude-opus-5-5`).
+pub fn parse_claude_initialize_models(
+    stdout: &str,
+) -> Result<Vec<DiscoveredModel>, DiscoveryError> {
+    let models = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .find(|v| v.get("type").and_then(Value::as_str) == Some("control_response"))
+        .and_then(|v| v.pointer("/response/response/models").cloned())
+        .and_then(|m| m.as_array().cloned())
+        .ok_or_else(|| DiscoveryError::Parse("no model list in the CLI response".to_string()))?;
+    let mut out: Vec<DiscoveredModel> = Vec::new();
+    for item in &models {
+        let value = item
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if value.is_empty() || value == "default" {
+            continue;
+        }
+        let resolved = item
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| validate_cli_model_id(r));
+        let id = match resolved {
+            Some(r) => r,
+            None if validate_cli_model_id(value) => value,
+            None => continue,
+        };
+        if out.iter().any(|m| m.api_model_id == id) {
+            continue;
+        }
+        let name = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.len() <= 80)
+            .map(|n| {
+                if n.to_ascii_lowercase().starts_with("claude") {
+                    n.to_string()
+                } else {
+                    format!("Claude {n}")
+                }
+            })
+            .unwrap_or_else(|| id.to_string());
+        let mut d = DiscoveredModel::new(id, &name, ModelSource::CliCache, RunnableVia::Cli);
+        d.description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|t| t.chars().take(160).collect());
+        let effort = item.get("supportsEffort").and_then(Value::as_bool) == Some(true);
+        d.supports_effort = Some(effort);
+        if effort {
+            d.effort_levels = item
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|l| l.len() <= 12 && l.chars().all(|c| c.is_ascii_lowercase()))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        d.supports_thinking = item
+            .get("supportsAdaptiveThinking")
+            .and_then(Value::as_bool);
+        out.push(d);
+    }
+    if out.is_empty() {
+        return Err(DiscoveryError::Parse(
+            "the CLI listed no models".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2720,7 +2869,8 @@ mod tests {
             .models
             .iter()
             .any(|m| m.api_model_id == "claude-live-1" && m.source == ModelSource::Live));
-        assert!(o.models.iter().any(|m| m.api_model_id == "opus"));
+        // Either the bare alias (no CLI here) or the CLI's resolved id (`claude-opus-…`).
+        assert!(o.models.iter().any(|m| m.api_model_id.contains("opus")));
         assert_eq!(
             svc.last_good(ProviderId::ClaudeCode).unwrap().len(),
             o.models.len()
@@ -3093,6 +3243,61 @@ mod cli_listing_tests {
                 assert_eq!(m.display_name, "Gemini 2.5 Pro");
             }
         }
+    }
+
+    #[test]
+    fn claude_initialize_menu_gives_real_names_and_verified_effort() {
+        let stdout = concat!(
+            "{\"type\":\"active_goal\"}\n",
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"mirk-models\",\"response\":{\"models\":[",
+            "{\"value\":\"default\",\"resolvedModel\":\"claude-sonnet-5-5\",\"displayName\":\"Default (recommended)\"},",
+            "{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-5\",\"displayName\":\"Opus 5.5\",\"description\":\"Best for everyday, complex tasks\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"supportsAdaptiveThinking\":true},",
+            "{\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-5-5\",\"displayName\":\"Sonnet 5.5\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"high\"]},",
+            "{\"value\":\"claude-haiku-4-5-20251001\",\"resolvedModel\":\"claude-haiku-4-5-20251001\",\"displayName\":\"Haiku 4.5\",\"overflow\":true},",
+            "{\"value\":\"--evil\",\"resolvedModel\":\"--evil\",\"displayName\":\"x\"}",
+            "]}}}\n"
+        );
+        let list = parse_claude_initialize_models(stdout).unwrap();
+        let ids: Vec<&str> = list.iter().map(|m| m.api_model_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-4-5-20251001"
+            ]
+        );
+        assert_eq!(list[0].display_name, "Claude Opus 5.5");
+        assert!(list.iter().all(|m| !m.display_name.contains("latest")));
+        assert_eq!(list[0].supports_effort, Some(true));
+        assert_eq!(list[0].effort_levels.len(), 5);
+        assert_eq!(list[1].effort_levels, ["low", "high"]);
+        // Not reported by the CLI -> effort stays off.
+        assert_eq!(list[2].supports_effort, Some(false));
+        assert!(list[2].effort_levels.is_empty());
+
+        let specs = crate::providers::specs_from_discovered(ProviderId::ClaudeCode, &list);
+        assert!(specs[0].supports_effort && !specs[2].supports_effort);
+        use mirk_core::router::EffortLevel;
+        assert!(specs[1]
+            .chat_effort(Some(EffortLevel::Medium), None)
+            .is_err());
+        assert_eq!(
+            specs[1].chat_effort(Some(EffortLevel::High), None).unwrap(),
+            Some(EffortLevel::High)
+        );
+        assert!(parse_claude_initialize_models("{\"type\":\"result\"}").is_err());
+    }
+
+    #[test]
+    fn unverified_claude_aliases_never_enable_effort() {
+        let home = std::env::temp_dir().join(format!("mirk-alias-effort-{}", uuid::Uuid::new_v4()));
+        let specs = crate::providers::specs_from_discovered(
+            ProviderId::ClaudeCode,
+            &claude_offline_models(&home),
+        );
+        assert!(specs.iter().all(|s| !s.supports_effort));
+        assert!(specs.iter().all(|s| !s.name.contains("latest")));
     }
 
     #[test]
