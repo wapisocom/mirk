@@ -113,8 +113,10 @@ jobs:
           done
           if [ "$ok" != 1 ]; then echo "mirkd did not become healthy"; cat "$RUNNER_TEMP/mirkd.log"; exit 1; fi
           cat "$RUNNER_TEMP/health.json"; echo
-          curl -fsS http://127.0.0.1:7420/ | grep -qi "<html" || { echo "Studio index missing"; exit 1; }
-          curl -fsS http://127.0.0.1:7420/app.js | grep -q "export\|import" || { echo "app.js missing"; exit 1; }
+          curl -fsS http://127.0.0.1:7420/ -o "$RUNNER_TEMP/index.html"
+          grep -qi "<html" "$RUNNER_TEMP/index.html" || { echo "Studio index missing"; exit 1; }
+          curl -fsS http://127.0.0.1:7420/app.js -o "$RUNNER_TEMP/app.js"
+          grep -q "import" "$RUNNER_TEMP/app.js" || { echo "app.js missing"; exit 1; }
           kill "$pid" || true
       - name: Studio window starts (informational)
         continue-on-error: true
