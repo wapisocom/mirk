@@ -126,13 +126,9 @@
                 <span id="history-count" class="history-count" aria-label="Number of chats"></span>
               </div>
               <div class="history-actions">
-                <button id="sync-external-btn" type="button" class="hist-icon-btn" title="Sync chat history from Claude Code, Codex, Gemini, Antigravity and Cursor on this computer" aria-label="Sync chat history">
+                <button id="sync-external-btn" type="button" class="hist-icon-btn" title="Auto-sync chat history across Claude, Codex, Gemini, Antigravity, Cursor, Ollama and Cloud" aria-label="Sync chat history">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
                 </button>
-                <button id="upload-transcript-btn" type="button" class="hist-icon-btn" title="Import a chat file: .jsonl, .json or a Claude export .zip" aria-label="Import a chat file">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                </button>
-                <input id="upload-transcript-input" type="file" accept=".jsonl,.json,.zip" hidden aria-label="Import chat file" tabindex="-1" />
               </div>
             </div>
             <button id="sync-status-line" type="button" class="sync-status-line" aria-expanded="false" aria-controls="history-sources-panel">
@@ -211,6 +207,11 @@
                       <span id="effort-pill-label">Effort: Auto</span>
                     </button>
 
+                    <button id="arbiter-pill-btn" type="button" class="selector-pill" aria-haspopup="true" aria-expanded="false" aria-controls="arbiter-popover" title="Read-only Judge / Arbiter review mode">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+                      <span id="arbiter-pill-label">Judge: Auto</span>
+                    </button>
+
                     <div id="model-popover" class="popover-menu model-popover-menu" role="group" aria-label="Model"></div>
 
                     <div id="effort-popover" class="popover-menu" style="left:150px;min-width:195px;" role="group" aria-label="Effort">
@@ -219,6 +220,12 @@
                       <button type="button" class="popover-item" data-effort="medium"><span>Medium</span><span style="color:var(--text-muted);font-size:11px;">Balanced</span></button>
                       <button type="button" class="popover-item" data-effort="high"><span>High</span><span style="color:var(--text-muted);font-size:11px;">Deep analysis</span></button>
                       <button type="button" class="popover-item" data-effort="max"><span>Max</span><span style="color:var(--text-muted);font-size:11px;">Architecture / critical</span></button>
+                    </div>
+
+                    <div id="arbiter-popover" class="popover-menu arbiter-popover-menu" role="group" aria-label="Judge review">
+                      <button type="button" class="popover-item" data-arbiter="auto"><span>✦ Auto</span><span style="color:var(--text-muted);font-size:11px;">Security, algorithms &amp; diffs</span></button>
+                      <button type="button" class="popover-item" data-arbiter="always"><span>Every turn</span><span style="color:var(--text-muted);font-size:11px;">Always run judge</span></button>
+                      <button type="button" class="popover-item" data-arbiter="off"><span>Off</span><span style="color:var(--text-muted);font-size:11px;">No extra review call</span></button>
                     </div>
                   </div>
 

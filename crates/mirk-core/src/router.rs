@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::benchlm::{
-    compute_benchlm_capability_score, embedded_benchlm_catalog, BenchLmModelProfile,
-    EvidenceConfidence, RankedModelCandidate,
+    compute_benchlm_capability_score, embedded_benchlm_catalog, infer_lineage_capability_prior,
+    parse_model_lineage, BenchLmModelProfile, CapabilityScores, EvidenceConfidence,
+    RankedModelCandidate,
 };
 
 /// Candidate AI execution engine families $M$.
@@ -30,7 +31,7 @@ impl EngineId {
 }
 
 /// Reasoning & token effort tier automatically selected alongside the model $(m^*, e^*)$.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
     Low,
@@ -87,6 +88,7 @@ impl EffortLevel {
 #[serde(rename_all = "snake_case")]
 pub enum TaskCategory {
     Architecture,
+    Algorithms,
     ComplexCode,
     FastEdit,
     Debugging,
@@ -95,11 +97,13 @@ pub enum TaskCategory {
     Boilerplate,
     DevOpsNetwork,
     FrontendUi,
+    GraphicsVisual,
 }
 
 impl TaskCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Architecture,
+        Self::Algorithms,
         Self::ComplexCode,
         Self::FastEdit,
         Self::Debugging,
@@ -108,7 +112,87 @@ impl TaskCategory {
         Self::Boilerplate,
         Self::DevOpsNetwork,
         Self::FrontendUi,
+        Self::GraphicsVisual,
     ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Architecture => "Architecture",
+            Self::Algorithms => "Algorithms & Optimization",
+            Self::ComplexCode => "Complex Software",
+            Self::FastEdit => "Simple Coding",
+            Self::Debugging => "Debugging",
+            Self::LogAnalysis => "Log Analysis",
+            Self::SecurityAudit => "Security Scan & Fix",
+            Self::Boilerplate => "Boilerplate & Quick Edit",
+            Self::DevOpsNetwork => "DevOps & Network",
+            Self::FrontendUi => "Frontend & UI",
+            Self::GraphicsVisual => "Graphics & Visual Drawing",
+        }
+    }
+}
+
+/// Functional specialization tier inferred from a model's canonical family/name so the background
+/// Auto-Router can match tasks to specialists (e.g. Sonnet for everyday coding, Gemini Neon for
+/// graphics/drawing, Opus for security, Opus/Carbon for algorithms, and Fable reserved as Judge)
+/// while degrading cleanly whenever any of those models are absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelArchetype {
+    /// Dedicated judge / advisor tier (e.g. Claude Fable): reserved for read-only Arbiter review
+    /// rather than primary code writing whenever another worker model is available.
+    ArbiterJudge,
+    /// Frontier deep-reasoning, security & algorithmic specialists (e.g. Claude Opus, Gemini Carbon, GPT Astra, o3, R1).
+    FrontierReasoning,
+    /// Visual, drawing, SVG/Canvas, spatial & multimodal specialists (e.g. Gemini Neon).
+    VisualMultimodal,
+    /// Everyday software engineering & clean fast coding (e.g. Claude Sonnet, GPT Sol/Terra, Codex, Gemini Pro, Qwen Coder).
+    BalancedCoder,
+    /// High-speed lightweight tier (e.g. Haiku, Gemini Hydrogen/Flash, mini/lite).
+    FastLightweight,
+    /// Unclassified / custom model: routed purely by BenchLM evidence or neutral prior.
+    General,
+}
+
+impl ModelArchetype {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ArbiterJudge => "Judge / Arbiter",
+            Self::FrontierReasoning => "Deep Reasoning & Security",
+            Self::VisualMultimodal => "Graphics & Visual",
+            Self::BalancedCoder => "Everyday Coding",
+            Self::FastLightweight => "Fast & Lightweight",
+            Self::General => "General",
+        }
+    }
+}
+
+/// Controls when Mirk invokes a secondary read-only LLM Judge (`Hakem`) after the primary worker finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ArbiterMode {
+    /// Smart default: invokes the LLM Judge on security audits, algorithms, architecture,
+    /// high-complexity code, or whenever the worker modified files (`git diff` present).
+    #[default]
+    Auto,
+    /// Invokes the read-only LLM Judge on every turn whenever a judge model is connected.
+    Always,
+    /// Skips the secondary LLM call; uses only the zero-token deterministic `MirkArbiter`.
+    Off,
+}
+
+/// Selected read-only Judge (`Hakem`) model paired alongside the primary worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArbiterCandidate {
+    pub slug: String,
+    pub name: String,
+    pub creator: String,
+    pub engine_family: EngineId,
+    pub archetype: ModelArchetype,
+    /// `true` when `ArbiterMode::Auto` will invoke this judge even before seeing a `git diff`
+    /// (e.g. security, algorithms, architecture, or high-complexity code).
+    pub will_invoke_on_prompt: bool,
+    pub role_reason: String,
 }
 
 /// User-selectable Simplex weight presets $(w_1, w_2, w_3, w_4)$ with $\sum w_i = 1$.
@@ -206,10 +290,35 @@ pub(crate) fn cmp_asc(a: f64, b: f64) -> std::cmp::Ordering {
     key(a).total_cmp(&key(b))
 }
 
+/// Total-order comparator for `Iterator::max_by`; NaN maps to `NEG_INFINITY` so it can never win.
+pub(crate) fn cmp_max_score(a: f64, b: f64) -> std::cmp::Ordering {
+    let key = |x: f64| if x.is_nan() { f64::NEG_INFINITY } else { x };
+    key(a).total_cmp(&key(b))
+}
+
 /// Keywords (ASCII) that are matched as a word *prefix* because the source language (Turkish)
 /// is agglutinative: `hata` must match `hatası`, `analiz` must match `analizi`.
-const PREFIX_MATCH_STEMS: [&str; 8] = [
-    "mimari", "dosya", "hata", "selam", "merhaba", "nedir", "analiz", "canliya",
+const PREFIX_MATCH_STEMS: &[&str] = &[
+    "mimari",
+    "dosya",
+    "hata",
+    "selam",
+    "merhaba",
+    "nedir",
+    "analiz",
+    "canliya",
+    "algoritma",
+    "grafik",
+    "cizim",
+    "guvenlik",
+    "zafiyet",
+    "tarama",
+    "optimiz",
+    "basit",
+    "kucuk",
+    "sema",
+    "diyagram",
+    "animasyon",
 ];
 
 /// Inflections accepted after an English keyword (`fix` -> `fixed`, `log` -> `logging`).
@@ -335,6 +444,228 @@ fn needs_human_approval(lower: &str, words: &[&str]) -> bool {
     pipes_to_shell || lower.contains("of=/dev/") || lower.contains("> /dev/sd")
 }
 
+const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
+    (
+        TaskCategory::SecurityAudit,
+        &[
+            "security",
+            "vulnerability",
+            "ssrf",
+            "xss",
+            "csrf",
+            "rce",
+            "sql injection",
+            "injection",
+            "sanitize",
+            "redaction",
+            "cve",
+            "pentest",
+            "exploit",
+            "hardening",
+            "csp",
+            "cors",
+            "privilege",
+            "auth",
+            "authentication",
+            "authorization",
+            "güvenlik",
+            "guvenlik",
+            "zafiyet",
+            "tarama",
+            "sızıntı",
+        ],
+    ),
+    (
+        TaskCategory::Algorithms,
+        &[
+            "algorithm",
+            "data structure",
+            "dynamic programming",
+            "graph theory",
+            "shortest path",
+            "dijkstra",
+            "astar",
+            "binary search",
+            "trie",
+            "heap",
+            "quicksort",
+            "mergesort",
+            "knapsack",
+            "np hard",
+            "heuristic",
+            "bayesian",
+            "markov",
+            "matrix",
+            "linear algebra",
+            "big o",
+            "time complexity",
+            "space complexity",
+            "optimization",
+            "optimize",
+            "lock free",
+            "consensus",
+            "raft",
+            "paxos",
+            "algoritma",
+            "veri yapısı",
+            "dinamik programlama",
+            "optimiz",
+            "karmaşıklık",
+            "formül",
+            "matematik",
+        ],
+    ),
+    (
+        TaskCategory::GraphicsVisual,
+        &[
+            "draw",
+            "drawing",
+            "svg",
+            "canvas",
+            "webgl",
+            "threejs",
+            "shader",
+            "chart",
+            "diagram",
+            "plot",
+            "illustration",
+            "icon",
+            "logo",
+            "animation",
+            "animate",
+            "graphic",
+            "visual",
+            "sprite",
+            "wireframe",
+            "mockup",
+            "gradient",
+            "çiz",
+            "çizim",
+            "cizim",
+            "grafik",
+            "görsel",
+            "ikon",
+            "animasyon",
+            "şema",
+            "sema",
+            "diyagram",
+        ],
+    ),
+    (
+        TaskCategory::Architecture,
+        &[
+            "mimari",
+            "architecture",
+            "state machine",
+            "design system",
+            "schema",
+            "rfc",
+            "distributed",
+            "microservice",
+        ],
+    ),
+    (
+        TaskCategory::Debugging,
+        &[
+            "bug",
+            "panic",
+            "error",
+            "failing test",
+            "hata",
+            "fix",
+            "debug",
+            "regression",
+            "crash",
+        ],
+    ),
+    (
+        TaskCategory::FrontendUi,
+        &[
+            "ui",
+            "css",
+            "landing",
+            "component",
+            "layout",
+            "tasarım",
+            "arayüz",
+            "responsive",
+            "modal",
+            "navbar",
+            "tailwind",
+        ],
+    ),
+    (
+        TaskCategory::DevOpsNetwork,
+        &[
+            "dns", "whois", "webhook", "port", "docker", "nginx", "ssl", "header", "ip",
+        ],
+    ),
+    (
+        TaskCategory::LogAnalysis,
+        &[
+            "log",
+            "stacktrace",
+            "stack trace",
+            "trace",
+            "stdout",
+            "stderr",
+            "crash dump",
+            "log analiz",
+        ],
+    ),
+    (
+        TaskCategory::Boilerplate,
+        &[
+            "boilerplate",
+            "getter",
+            "setter",
+            "comment",
+            "docstring",
+            "rename",
+            "format",
+            "merhaba",
+            "selam",
+            "nedir",
+        ],
+    ),
+    (
+        TaskCategory::FastEdit,
+        &[
+            "simple",
+            "basic",
+            "quick",
+            "small",
+            "helper",
+            "utility",
+            "snippet",
+            "basit",
+            "küçük",
+            "kucuk",
+            "ufak",
+            "kısa",
+            "hızlıca",
+        ],
+    ),
+];
+
+/// Returns all task categories with $\ge 1$ word-boundary keyword hit in `prompt`, ordered by
+/// priority (tie-breaker) with their distinct hit counts.
+pub fn score_task_categories(prompt: &str) -> Vec<(TaskCategory, usize)> {
+    let lower = prompt.to_lowercase();
+    let words = tokenize_words(&lower);
+    CATEGORY_KEYWORDS
+        .iter()
+        .map(|(cat, kws)| (*cat, count_keywords(&words, kws)))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+pub(crate) fn count_prompt_keywords(prompt: &str, kws: &[&str]) -> usize {
+    let lower = prompt.to_lowercase();
+    let words = tokenize_words(&lower);
+    count_keywords(&words, kws)
+}
+
 /// Zero-LLM-token deterministic lexical & structural task analyzer.
 ///
 /// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
@@ -351,93 +682,7 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     let requires_human_approval = needs_human_approval(&lower, &words);
 
     // Score every category by number of distinct keyword hits; ties resolve by priority order.
-    let scored: [(TaskCategory, &[&str]); 7] = [
-        (
-            TaskCategory::Architecture,
-            &[
-                "mimari",
-                "architecture",
-                "state machine",
-                "design system",
-                "schema",
-                "rfc",
-            ],
-        ),
-        (
-            TaskCategory::SecurityAudit,
-            &[
-                "security",
-                "vulnerability",
-                "ssrf",
-                "xss",
-                "sql injection",
-                "auth",
-                "authentication",
-                "authorization",
-                "güvenlik",
-            ],
-        ),
-        (
-            TaskCategory::Debugging,
-            &[
-                "bug",
-                "panic",
-                "error",
-                "failing test",
-                "hata",
-                "fix",
-                "debug",
-            ],
-        ),
-        (
-            TaskCategory::FrontendUi,
-            &[
-                "ui",
-                "css",
-                "landing",
-                "component",
-                "layout",
-                "tasarım",
-                "arayüz",
-                "responsive",
-            ],
-        ),
-        (
-            TaskCategory::DevOpsNetwork,
-            &[
-                "dns", "whois", "webhook", "port", "docker", "nginx", "ssl", "header", "ip",
-            ],
-        ),
-        (
-            TaskCategory::LogAnalysis,
-            &[
-                "log",
-                "stacktrace",
-                "stack trace",
-                "trace",
-                "stdout",
-                "stderr",
-                "crash dump",
-                "log analiz",
-            ],
-        ),
-        (
-            TaskCategory::Boilerplate,
-            &[
-                "boilerplate",
-                "getter",
-                "setter",
-                "comment",
-                "docstring",
-                "rename",
-                "format",
-                "merhaba",
-                "selam",
-                "nedir",
-            ],
-        ),
-    ];
-    let best = scored
+    let best = CATEGORY_KEYWORDS
         .iter()
         .map(|(cat, kws)| (*cat, count_keywords(&words, kws)))
         .filter(|(_, n)| *n > 0)
@@ -446,18 +691,19 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         .rev()
         .max_by_key(|(_, n)| *n);
 
+    let word_count = prompt.split_whitespace().count();
     let category = if let Some((cat, _)) = best {
         cat
-    } else if prompt.split_whitespace().count() <= 10 && !requires_local_access {
+    } else if word_count <= 14 && !requires_local_access {
         TaskCategory::FastEdit
     } else {
         TaskCategory::ComplexCode
     };
 
-    let word_count = prompt.split_whitespace().count();
     let base_cat_weight = match category {
-        TaskCategory::Architecture | TaskCategory::SecurityAudit => 0.58,
+        TaskCategory::Architecture | TaskCategory::SecurityAudit | TaskCategory::Algorithms => 0.58,
         TaskCategory::ComplexCode | TaskCategory::Debugging => 0.46,
+        TaskCategory::GraphicsVisual => 0.40,
         TaskCategory::FrontendUi | TaskCategory::DevOpsNetwork => 0.36,
         TaskCategory::LogAnalysis => 0.30,
         TaskCategory::FastEdit | TaskCategory::Boilerplate => 0.12,
@@ -581,6 +827,8 @@ pub struct RoutingDecision {
     pub selected_engine: EngineId,
     pub selected_model_slug: String,
     pub selected_model_name: String,
+    #[serde(default = "default_general_archetype")]
+    pub selected_model_archetype: ModelArchetype,
     pub selected_effort: EffortLevel,
     pub thinking_budget_tokens: usize,
     pub selection_reason: String,
@@ -589,12 +837,687 @@ pub struct RoutingDecision {
     pub mode: RoutingMode,
     pub task_category: TaskCategory,
     pub requires_local_access: bool,
+    #[serde(default)]
+    pub recommended_arbiter: Option<ArbiterCandidate>,
     pub rankings: Vec<CandidateScore>,
     pub model_rankings: Vec<RankedModelCandidate>,
 }
 
-/// Bayesian + BenchLM 8-Axis Tensor Smart Router computing joint $(m^*, e^*) = \arg\max U(m, e, T)$
-/// strictly across the models connected by the user.
+fn default_general_archetype() -> ModelArchetype {
+    ModelArchetype::General
+}
+
+fn model_identity_tokens(model: &BenchLmModelProfile) -> Vec<String> {
+    let combined =
+        format!("{} {} {}", model.slug, model.api_model_id, model.name).to_ascii_lowercase();
+    combined
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn has_tok(tokens: &[String], needle: &str) -> bool {
+    tokens.iter().any(|t| t == needle)
+}
+
+/// Live empirical distribution statistics computed dynamically over the current model population
+/// $\mathcal{M}$ so thresholds, effort curves, latency normalization, Pareto frontiers, and
+/// specialist affinities automatically self-revise whenever new models arrive.
+#[derive(Debug, Clone)]
+pub struct CatalogCalibration {
+    pub score_q30: f64,
+    pub score_q50: f64,
+    pub score_q75: f64,
+    pub score_max: f64,
+    pub reasoning_q78: f64,
+    pub coding_q40: f64,
+    pub axis_median: [f64; 8],
+    pub axis_max: [f64; 8],
+    pub paid_out_price_median: f64,
+    pub tps_median: f64,
+    pub latency_half_sat_ms: f64,
+    /// Tracks `(vendor_stem, series_stem) -> max_generation` across active connected models so an
+    /// older generation (e.g. `opus-5.5`) automatically yields its specialist prior when a newer
+    /// generation (`opus-6.0`) connects.
+    pub latest_generation_by_series: HashMap<(String, String), f64>,
+}
+
+fn sorted_quantile(sorted: &[f64], q: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - (lo as f64);
+    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
+}
+
+fn vec_quantile(mut vals: Vec<f64>, q: f64, default: f64) -> f64 {
+    vals.retain(|v| v.is_finite());
+    if vals.is_empty() {
+        return default;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    sorted_quantile(&vals, q).unwrap_or(default)
+}
+
+fn reasoning_composite(cats: &CapabilityScores, fallback: f64) -> f64 {
+    let r = cats.reasoning.unwrap_or(fallback);
+    let m = cats.math.unwrap_or(r);
+    let a = cats.agentic.unwrap_or(fallback);
+    0.45 * r + 0.30 * m + 0.25 * a
+}
+
+fn coding_composite(cats: &CapabilityScores, fallback: f64) -> f64 {
+    let c = cats.coding.unwrap_or(fallback);
+    let i = cats.instruction_following.unwrap_or(fallback);
+    0.62 * c + 0.38 * i
+}
+
+impl CatalogCalibration {
+    pub fn from_population(
+        active_models: &[&BenchLmModelProfile],
+        reference_catalog: &[BenchLmModelProfile],
+    ) -> Self {
+        let mut latest_generation_by_series: HashMap<(String, String), f64> = HashMap::new();
+        for m in active_models {
+            let lin = parse_model_lineage(&m.slug, &m.api_model_id, &m.name);
+            if let (Some(v), Some(s), Some(gen)) =
+                (lin.vendor_stem, lin.series_stem, lin.generation)
+            {
+                latest_generation_by_series
+                    .entry((v, s))
+                    .and_modify(|cur| {
+                        if gen > *cur {
+                            *cur = gen;
+                        }
+                    })
+                    .or_insert(gen);
+            }
+        }
+
+        let active_rated: Vec<&BenchLmModelProfile> = active_models
+            .iter()
+            .copied()
+            .filter(|m| m.evidence != EvidenceConfidence::Unrated)
+            .collect();
+        let stat_pool: Vec<&BenchLmModelProfile> = if active_rated.len() >= 3 {
+            active_rated
+        } else {
+            let mut combined = active_rated;
+            for r in reference_catalog {
+                if r.evidence != EvidenceConfidence::Unrated
+                    && !combined.iter().any(|x| x.slug == r.slug)
+                {
+                    combined.push(r);
+                }
+            }
+            combined
+        };
+
+        let scores: Vec<f64> = stat_pool.iter().map(|m| m.overall_score).collect();
+        let score_q30 = vec_quantile(scores.clone(), 0.30, 76.0);
+        let score_q50 = vec_quantile(scores.clone(), 0.50, 82.0);
+        let score_q75 = vec_quantile(scores.clone(), 0.75, 89.0);
+        let score_max = vec_quantile(scores, 1.0, 93.0);
+
+        let reas_vals: Vec<f64> = stat_pool
+            .iter()
+            .map(|m| reasoning_composite(&m.categories, m.overall_score))
+            .collect();
+        let reasoning_q78 = vec_quantile(reas_vals, 0.78, 89.5);
+
+        let code_vals: Vec<f64> = stat_pool
+            .iter()
+            .map(|m| coding_composite(&m.categories, m.overall_score))
+            .collect();
+        let coding_q40 = vec_quantile(code_vals, 0.40, 78.0);
+
+        let mut axis_median = [80.0; 8];
+        let mut axis_max = [92.0; 8];
+        for d in 0..8 {
+            let col: Vec<f64> = stat_pool
+                .iter()
+                .filter_map(|m| m.categories.as_array()[d])
+                .collect();
+            axis_median[d] = vec_quantile(col.clone(), 0.50, score_q50);
+            axis_max[d] = vec_quantile(col, 1.0, score_max);
+        }
+
+        let paid_prices: Vec<f64> = active_models
+            .iter()
+            .copied()
+            .chain(stat_pool.iter().copied())
+            .map(|m| m.output_price_per_m)
+            .filter(|p| *p > 0.0 && p.is_finite())
+            .collect();
+        let paid_out_price_median = vec_quantile(paid_prices, 0.50, 12.0).max(0.5);
+
+        let tps_vals: Vec<f64> = active_models
+            .iter()
+            .copied()
+            .chain(stat_pool.iter().copied())
+            .filter_map(|m| m.tokens_per_sec)
+            .filter(|t| *t > 0.0 && t.is_finite())
+            .collect();
+        let tps_median = vec_quantile(tps_vals, 0.50, 110.0).max(20.0);
+
+        let lat_vals: Vec<f64> = active_models
+            .iter()
+            .copied()
+            .chain(stat_pool.iter().copied())
+            .map(|m| m.estimated_step_latency_ms(600))
+            .collect();
+        let latency_half_sat_ms = vec_quantile(lat_vals, 0.50, 6_500.0).clamp(2_500.0, 18_000.0);
+
+        Self {
+            score_q30,
+            score_q50,
+            score_q75,
+            score_max,
+            reasoning_q78,
+            coding_q40,
+            axis_median,
+            axis_max,
+            paid_out_price_median,
+            tps_median,
+            latency_half_sat_ms,
+            latest_generation_by_series,
+        }
+    }
+
+    pub fn is_superseded(&self, model: &BenchLmModelProfile) -> bool {
+        let lin = parse_model_lineage(&model.slug, &model.api_model_id, &model.name);
+        if let (Some(v), Some(s), Some(gen)) = (lin.vendor_stem, lin.series_stem, lin.generation) {
+            if let Some(&latest) = self.latest_generation_by_series.get(&(v, s)) {
+                return latest > gen + 0.05;
+            }
+        }
+        false
+    }
+}
+
+/// Infers a model's functional specialization tier from its 8-axis capability tensor (relative to
+/// live population quantiles) AND its family lineage tokens, without hardcoding fixed versions.
+pub fn infer_model_archetype(model: &BenchLmModelProfile) -> ModelArchetype {
+    let tokens = model_identity_tokens(model);
+    let default_ref = embedded_benchlm_catalog();
+    let cal = CatalogCalibration::from_population(&[model], &default_ref);
+    infer_archetype_calibrated(model, &tokens, &cal)
+}
+
+fn infer_archetype_calibrated(
+    model: &BenchLmModelProfile,
+    tokens: &[String],
+    cal: &CatalogCalibration,
+) -> ModelArchetype {
+    // 1. Dedicated Judge / Verifier / Arbiter tier
+    if ["fable", "arbiter", "judge", "verifier", "critic"]
+        .iter()
+        .any(|k| has_tok(tokens, k))
+    {
+        return ModelArchetype::ArbiterJudge;
+    }
+
+    // 2. Visual / Multimodal specialist: explicit visual token OR dominant multimodal BenchLM axis
+    if [
+        "neon", "prism", "vision", "pixtral", "molmo", "imagen", "vl",
+    ]
+    .iter()
+    .any(|k| has_tok(tokens, k))
+    {
+        return ModelArchetype::VisualMultimodal;
+    }
+    if model.evidence != EvidenceConfidence::Unrated {
+        if let Some(mm) = model.categories.multimodal_grounded {
+            let reas = model.categories.reasoning.unwrap_or(model.overall_score);
+            if mm >= (cal.axis_median[3] + 4.0).max(85.0) && mm >= reas + 2.0 {
+                return ModelArchetype::VisualMultimodal;
+            }
+        }
+    }
+
+    let lineage = parse_model_lineage(&model.slug, &model.api_model_id, &model.name);
+
+    // 3. Fast & Lightweight tier: lexical indicator, small parameter tag (<= 9B), or low-cost fast quantile
+    if [
+        "haiku", "hydrogen", "flash", "lite", "nano", "micro", "tiny",
+    ]
+    .iter()
+    .any(|k| has_tok(tokens, k))
+    {
+        return ModelArchetype::FastLightweight;
+    }
+    if has_tok(tokens, "mini") {
+        if has_tok(tokens, "o3")
+            || has_tok(tokens, "o4")
+            || has_tok(tokens, "o5")
+            || lineage.series_stem.as_deref() == Some("o")
+            || has_tok(tokens, "codex")
+        {
+            return ModelArchetype::BalancedCoder;
+        }
+        return ModelArchetype::FastLightweight;
+    }
+    if lineage.param_billions.is_some_and(|b| b <= 9.0) {
+        return ModelArchetype::FastLightweight;
+    }
+    if model.evidence != EvidenceConfidence::Unrated {
+        let fast_tps = model
+            .tokens_per_sec
+            .is_some_and(|t| t >= 1.25 * cal.tps_median);
+        let cheap_out = model.output_price_per_m > 0.0
+            && model.output_price_per_m <= 0.40 * cal.paid_out_price_median;
+        if model.overall_score < cal.score_q30 && (fast_tps || cheap_out) {
+            return ModelArchetype::FastLightweight;
+        }
+    }
+
+    // 4. Frontier Deep-Reasoning tier: lexical indicator OR top-quantile reasoning-math-agentic tensor
+    if [
+        "opus", "carbon", "astra", "titan", "ultra", "reasoner", "thinking", "qwq", "o1", "o3",
+        "o4", "o5", "r1", "r2",
+    ]
+    .iter()
+    .any(|k| has_tok(tokens, k))
+        || matches!(lineage.series_stem.as_deref(), Some("o" | "r"))
+    {
+        return ModelArchetype::FrontierReasoning;
+    }
+    if model.evidence != EvidenceConfidence::Unrated {
+        let r_comp = reasoning_composite(&model.categories, model.overall_score);
+        let premium_or_heavy = model.output_price_per_m >= 0.80 * cal.paid_out_price_median
+            || (model.open_weight && r_comp >= cal.score_q75);
+        if r_comp >= cal.reasoning_q78.max(89.5) && premium_or_heavy {
+            return ModelArchetype::FrontierReasoning;
+        }
+    }
+
+    // 5. Everyday Software & Coding tier: lexical indicator OR strong coding/instruction tensor
+    if [
+        "sonnet",
+        "sol",
+        "terra",
+        "luna",
+        "argon",
+        "codex",
+        "coder",
+        "codestral",
+        "devstral",
+    ]
+    .iter()
+    .any(|k| has_tok(tokens, k))
+        || (has_tok(tokens, "gemini") && has_tok(tokens, "pro"))
+        || has_tok(tokens, "gpt")
+    {
+        return ModelArchetype::BalancedCoder;
+    }
+    if model.evidence != EvidenceConfidence::Unrated {
+        let c_comp = coding_composite(&model.categories, model.overall_score);
+        if c_comp >= cal.coding_q40 {
+            return ModelArchetype::BalancedCoder;
+        }
+    }
+
+    ModelArchetype::General
+}
+
+/// Computes the adaptive routing capability baseline in `[0, 1]` for `model` on `task`:
+/// - Rated BenchLM models use their exact 8-axis LCB.
+/// - Unrated models first attempt **generational lineage transfer** from their closest rated family
+///   predecessor in `reference_catalog` (so `claude-sonnet-6-0` or `claude-opus-6-0` inherits its
+///   8-axis shape + generational lift on Day 0!), falling back to population-calibrated quantile priors.
+fn effective_routing_lcb_calibrated(
+    model: &BenchLmModelProfile,
+    archetype: ModelArchetype,
+    bench_lcb: f64,
+    task: &TaskProfile,
+    mode: RoutingMode,
+    cal: &CatalogCalibration,
+    reference_catalog: &[BenchLmModelProfile],
+) -> f64 {
+    if model.evidence != EvidenceConfidence::Unrated {
+        return bench_lcb;
+    }
+    if let Some((inherited_cats, inherited_overall)) =
+        infer_lineage_capability_prior(model, reference_catalog)
+    {
+        let mut proxy = model.clone();
+        proxy.categories = inherited_cats;
+        proxy.overall_score = inherited_overall;
+        proxy.evidence = EvidenceConfidence::Estimated;
+        let lineage_lcb = compute_benchlm_capability_score(&proxy, task, mode);
+        return lineage_lcb.max(bench_lcb);
+    }
+    match archetype {
+        ModelArchetype::ArbiterJudge => bench_lcb.max((cal.score_max / 100.0 - 0.04).max(0.86)),
+        ModelArchetype::FrontierReasoning => {
+            bench_lcb.max((cal.score_q75 / 100.0 - 0.03).max(0.83))
+        }
+        ModelArchetype::VisualMultimodal => bench_lcb.max((cal.score_q75 / 100.0 - 0.02).max(0.84)),
+        ModelArchetype::BalancedCoder => bench_lcb.max((cal.score_q50 / 100.0 - 0.03).max(0.77)),
+        ModelArchetype::FastLightweight => bench_lcb.max((cal.score_q30 / 100.0 - 0.05).max(0.68)),
+        ModelArchetype::General => bench_lcb,
+    }
+}
+
+/// Decides whether the secondary read-only LLM Judge (`Hakem`) should run for a completed turn.
+pub fn should_invoke_arbiter(mode: ArbiterMode, task: &TaskProfile, has_git_diff: bool) -> bool {
+    match mode {
+        ArbiterMode::Off => false,
+        ArbiterMode::Always => true,
+        ArbiterMode::Auto => {
+            has_git_diff
+                || matches!(
+                    task.category,
+                    TaskCategory::SecurityAudit
+                        | TaskCategory::Algorithms
+                        | TaskCategory::Architecture
+                )
+                || (matches!(
+                    task.category,
+                    TaskCategory::ComplexCode | TaskCategory::Debugging
+                ) && task.complexity >= 0.58)
+        }
+    }
+}
+
+/// Task-specific axis composite in `[0, 100]` measuring a model's pure benchmark strength on `task`
+/// so newly arrived frontier models can automatically overtake legacy specialists regardless of name.
+fn category_benchmark_strength(
+    model: &BenchLmModelProfile,
+    task: &TaskProfile,
+    cal: &CatalogCalibration,
+    reference_catalog: &[BenchLmModelProfile],
+) -> Option<f64> {
+    let (cats, base) = if model.evidence != EvidenceConfidence::Unrated {
+        (model.categories, model.overall_score)
+    } else {
+        infer_lineage_capability_prior(model, reference_catalog)?
+    };
+    let code = cats.coding.unwrap_or(base);
+    let reas = cats.reasoning.unwrap_or(base);
+    let ag = cats.agentic.unwrap_or(base);
+    let mm = cats.multimodal_grounded.unwrap_or(base * 0.92);
+    let inst = cats.instruction_following.unwrap_or(base);
+    let math = cats.math.unwrap_or(reas);
+
+    let speed_ratio =
+        (model.tokens_per_sec.unwrap_or(cal.tps_median) / cal.tps_median).clamp(0.5, 2.0);
+    let cost_eff = if model.output_price_per_m <= 0.0 {
+        94.0
+    } else {
+        (92.0 - 10.0 * (model.output_price_per_m / cal.paid_out_price_median).ln())
+            .clamp(65.0, 98.0)
+    };
+    let eff_score = (0.55 * cost_eff + 0.45 * (75.0 + 14.0 * speed_ratio)).clamp(60.0, 99.0);
+
+    let s = match task.category {
+        TaskCategory::GraphicsVisual => 0.55 * mm + 0.30 * code + 0.15 * reas,
+        TaskCategory::SecurityAudit => 0.35 * code + 0.35 * reas + 0.30 * ag,
+        TaskCategory::Algorithms => 0.38 * math + 0.34 * reas + 0.28 * code,
+        TaskCategory::Architecture => 0.40 * reas + 0.32 * code + 0.28 * ag,
+        TaskCategory::FastEdit | TaskCategory::Boilerplate => {
+            0.46 * code + 0.32 * inst + 0.22 * eff_score
+        }
+        TaskCategory::FrontendUi => 0.42 * code + 0.34 * mm + 0.24 * inst,
+        TaskCategory::ComplexCode | TaskCategory::Debugging => {
+            0.44 * code + 0.32 * reas + 0.24 * ag
+        }
+        TaskCategory::DevOpsNetwork | TaskCategory::LogAnalysis => {
+            0.36 * ag + 0.34 * reas + 0.30 * code
+        }
+    };
+    Some(s.clamp(1.0, 100.0))
+}
+
+/// Self-calibrating specialist affinity combining:
+/// 1. Archetype & lineage role specialization (automatically attenuated by 75% when a newer
+///    generation of the same model series is connected!),
+/// 2. **Dynamic Frontier Breakthrough Gain** $\Gamma_{\text{takeover}}$ so any newly released model
+///    with superior BenchLM capability axes automatically overtakes older specialists without name
+///    hardcoding,
+/// 3. **Online Empirical Bayes Revision** $\Delta_{\text{emp}}$ from real `95+` Arbiter verdicts.
+#[allow(clippy::too_many_arguments)]
+fn adaptive_specialist_affinity(
+    model: &BenchLmModelProfile,
+    archetype: ModelArchetype,
+    tokens: &[String],
+    task: &TaskProfile,
+    mode: RoutingMode,
+    cal: &CatalogCalibration,
+    reference_catalog: &[BenchLmModelProfile],
+    empirical_outcome: Option<(f64, f64)>,
+) -> f64 {
+    let is_sonnet = has_tok(tokens, "sonnet");
+    let is_opus = has_tok(tokens, "opus");
+    let is_carbon = has_tok(tokens, "carbon");
+    let is_neon = has_tok(tokens, "neon");
+    let is_argon = has_tok(tokens, "argon");
+    let is_gemini = model.engine_family == EngineId::Gemini || has_tok(tokens, "gemini");
+
+    let mut role_prior = match task.category {
+        TaskCategory::FastEdit | TaskCategory::Boilerplate => {
+            if is_sonnet {
+                0.24
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.15
+            } else if archetype == ModelArchetype::FastLightweight {
+                if task.category == TaskCategory::Boilerplate {
+                    0.12
+                } else {
+                    0.09
+                }
+            } else if archetype == ModelArchetype::VisualMultimodal {
+                0.04
+            } else if archetype == ModelArchetype::FrontierReasoning {
+                0.01
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::GraphicsVisual => {
+            if is_neon {
+                0.28
+            } else if archetype == ModelArchetype::VisualMultimodal {
+                0.24
+            } else if is_argon
+                || (is_gemini
+                    && matches!(
+                        archetype,
+                        ModelArchetype::BalancedCoder | ModelArchetype::FrontierReasoning
+                    ))
+            {
+                0.18
+            } else if is_gemini {
+                0.14
+            } else if is_sonnet || archetype == ModelArchetype::BalancedCoder {
+                0.13
+            } else if archetype == ModelArchetype::FrontierReasoning {
+                0.07
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::SecurityAudit => {
+            if is_opus {
+                0.34
+            } else if is_carbon {
+                0.24
+            } else if archetype == ModelArchetype::FrontierReasoning {
+                0.19
+            } else if is_neon || archetype == ModelArchetype::VisualMultimodal {
+                0.12
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.08
+            } else if archetype == ModelArchetype::FastLightweight || model.open_weight {
+                -0.06
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::Algorithms => {
+            if is_opus || is_carbon {
+                0.28
+            } else if archetype == ModelArchetype::FrontierReasoning {
+                0.21
+            } else if is_neon || archetype == ModelArchetype::VisualMultimodal {
+                0.14
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.08
+            } else if archetype == ModelArchetype::FastLightweight || model.open_weight {
+                -0.06
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::Architecture => {
+            if is_opus || is_carbon {
+                0.25
+            } else if archetype == ModelArchetype::FrontierReasoning {
+                0.21
+            } else if is_neon || archetype == ModelArchetype::VisualMultimodal {
+                0.14
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.10
+            } else if archetype == ModelArchetype::FastLightweight {
+                -0.04
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::FrontendUi => {
+            if is_neon || archetype == ModelArchetype::VisualMultimodal {
+                0.20
+            } else if is_sonnet {
+                0.19
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.14
+            } else if archetype == ModelArchetype::FrontierReasoning {
+                0.10
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::ComplexCode | TaskCategory::Debugging => {
+            if matches!(mode, RoutingMode::CriticalCode) || task.complexity >= 0.56 {
+                if is_opus || is_carbon {
+                    0.24
+                } else if archetype == ModelArchetype::FrontierReasoning {
+                    0.21
+                } else if is_sonnet || is_neon {
+                    0.13
+                } else if archetype == ModelArchetype::BalancedCoder {
+                    0.11
+                } else {
+                    0.0
+                }
+            } else if is_sonnet {
+                0.20
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.15
+            } else if is_opus
+                || is_carbon
+                || is_neon
+                || archetype == ModelArchetype::FrontierReasoning
+            {
+                0.12
+            } else {
+                0.0
+            }
+        }
+        TaskCategory::DevOpsNetwork | TaskCategory::LogAnalysis => {
+            if is_sonnet {
+                0.18
+            } else if archetype == ModelArchetype::BalancedCoder {
+                0.14
+            } else if archetype == ModelArchetype::FrontierReasoning
+                || (archetype == ModelArchetype::FastLightweight
+                    && task.category == TaskCategory::LogAnalysis)
+            {
+                0.10
+            } else {
+                0.0
+            }
+        }
+    };
+
+    // 1. Generational Supersession: if a newer version of this exact model family is connected
+    //    (e.g. `claude-sonnet-6-0` alongside `claude-sonnet-5-5`), attenuate the older release!
+    if role_prior > 0.0 && cal.is_superseded(model) {
+        role_prior *= 0.25;
+    }
+
+    // 2. Dynamic Frontier Takeover: when a new model pushes the category capability frontier past
+    //    the live population's non-judge 82nd-percentile anchor, its continuous benchmark advantage
+    //    overrides legacy name priors automatically.
+    let takeover_gain =
+        if let Some(strength) = category_benchmark_strength(model, task, cal, reference_catalog) {
+            let base_floor = match task.category {
+                TaskCategory::SecurityAudit
+                | TaskCategory::Algorithms
+                | TaskCategory::Architecture => 93.0,
+                TaskCategory::GraphicsVisual => 91.5,
+                TaskCategory::FastEdit | TaskCategory::Boilerplate => 90.5,
+                _ => 92.0,
+            };
+            let peer_strengths: Vec<f64> = reference_catalog
+                .iter()
+                .filter(|m| {
+                    m.slug != model.slug
+                        && m.evidence != EvidenceConfidence::Unrated
+                        && !model_identity_tokens(m).iter().any(|t| t == "fable")
+                })
+                .filter_map(|m| category_benchmark_strength(m, task, cal, reference_catalog))
+                .collect();
+            let pop_q82 = vec_quantile(peer_strengths, 0.82, base_floor);
+            let anchor = pop_q82.max(base_floor).min(98.5);
+            if strength > anchor {
+                let denom = (100.0 - anchor).max(1.5);
+                let norm_excess = ((strength - anchor) / denom).clamp(0.0, 1.0);
+                0.36 * norm_excess.powf(0.85)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+    // 3. Online Empirical Bayes Revision from real Mirk 95+ Arbiter outcomes
+    let empirical_shift = match empirical_outcome {
+        Some((succ, fail)) if (succ + fail) > 0.0 => {
+            let n = succ + fail;
+            let mean = (succ / n).clamp(0.0, 1.0);
+            let confidence = n / (n + 2.5);
+            0.38 * confidence * (mean - 0.82)
+        }
+        _ => 0.0,
+    };
+
+    let combined = role_prior + takeover_gain + empirical_shift;
+
+    if matches!(
+        mode,
+        RoutingMode::EconomyUltraToken | RoutingMode::HyperSpeed
+    ) && !matches!(
+        task.category,
+        TaskCategory::SecurityAudit | TaskCategory::Algorithms
+    ) && combined > 0.0
+    {
+        combined * 0.35
+    } else {
+        combined
+    }
+}
+
+/// Bayesian + BenchLM 8-Axis Self-Calibrating Tensor Smart Router computing joint
+/// $(m^*, e^*) = \arg\max U(m, e, T)$ strictly across connected models, automatically adapting its
+/// mathematical quantiles, archetypes, effort curves, and specialist affinities as new models arrive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartRouter {
     pub benchlm_catalog: Vec<BenchLmModelProfile>,
@@ -646,6 +1569,10 @@ impl SmartRouter {
         self.benchlm_catalog = models;
     }
 
+    pub fn catalog(&self) -> &[BenchLmModelProfile] {
+        &self.benchlm_catalog
+    }
+
     /// Removes every catalog model for which `belongs_to_provider` is true (provider
     /// disconnected / key removed). Returns how many were removed.
     pub fn remove_models_where<F>(&mut self, belongs_to_provider: F) -> usize
@@ -677,24 +1604,55 @@ impl SmartRouter {
             .insert(engine);
     }
 
-    /// Computes optimal `EffortLevel` for `(model, task, mode)`:
-    /// - Simple/fast tasks automatically use `Low` or `Medium` to avoid burning thinking tokens.
-    /// - High-complexity tasks use `High` or `Max`—and if the connected model has a lower raw
-    ///   capability score (< 84), Effort automatically steps up to compensate and maintain quality!
+    /// Computes optimal `EffortLevel` for `(model, task, mode)` using live population quantiles
+    /// so compensatory effort boosts automatically shift upward as future model baselines rise.
     pub fn optimal_effort_for_model(
         model: &BenchLmModelProfile,
         task: &TaskProfile,
         mode: RoutingMode,
         effort_override: Option<EffortLevel>,
     ) -> EffortLevel {
+        let default_ref = embedded_benchlm_catalog();
+        let cal = CatalogCalibration::from_population(&[model], &default_ref);
+        Self::optimal_effort_calibrated(model, task, mode, effort_override, &cal, &default_ref)
+    }
+
+    fn optimal_effort_calibrated(
+        model: &BenchLmModelProfile,
+        task: &TaskProfile,
+        mode: RoutingMode,
+        effort_override: Option<EffortLevel>,
+        cal: &CatalogCalibration,
+        reference_catalog: &[BenchLmModelProfile],
+    ) -> EffortLevel {
         if let Some(fixed) = effort_override {
             return fixed;
         }
 
-        // Compensatory boost when routing onto a smaller/cheaper connected model
-        let model_gap_boost = if model.overall_score < 76.0 && task.complexity >= 0.35 {
+        let tokens = model_identity_tokens(model);
+        let archetype = infer_archetype_calibrated(model, &tokens, cal);
+        let effective_score = if model.evidence == EvidenceConfidence::Unrated
+            && archetype != ModelArchetype::General
+        {
+            effective_routing_lcb_calibrated(
+                model,
+                archetype,
+                model.overall_score / 100.0,
+                task,
+                mode,
+                cal,
+                reference_catalog,
+            ) * 100.0
+        } else {
+            model.overall_score
+        };
+
+        // Population-quantile compensatory effort step-up (replaces static 76.0 / 86.0 constants!)
+        let low_tier_cut = cal.score_q30.clamp(70.0, 90.0);
+        let mid_tier_cut = cal.score_q75.clamp(80.0, 95.0);
+        let model_gap_boost = if effective_score < low_tier_cut && task.complexity >= 0.35 {
             0.18
-        } else if model.overall_score < 86.0 && task.complexity >= 0.45 {
+        } else if effective_score < mid_tier_cut && task.complexity >= 0.45 {
             0.10
         } else {
             0.0
@@ -720,6 +1678,173 @@ impl SmartRouter {
         }
     }
 
+    fn reference_pool(&self) -> Vec<BenchLmModelProfile> {
+        let mut pool = self.benchlm_catalog.clone();
+        for emb in embedded_benchlm_catalog() {
+            if !pool.iter().any(|m| m.slug == emb.slug) {
+                pool.push(emb);
+            }
+        }
+        pool
+    }
+
+    fn is_empirically_proven(&self, slug: &str, category: TaskCategory) -> bool {
+        if let Some(&(succ, fail)) = self.model_outcomes.get(&(slug.to_string(), category)) {
+            let n = succ + fail;
+            return n >= 1.8 && (succ / n) >= 0.90;
+        }
+        false
+    }
+
+    /// Picks the best available read-only Judge (`Hakem`) model for a turn completed (or about to
+    /// be run) by `worker_slug`, dynamically calibrated over the live connected population.
+    pub fn select_arbiter(
+        &self,
+        task: &TaskProfile,
+        worker_slug: &str,
+        eligible_slugs: Option<&HashSet<String>>,
+        excluded: &HashSet<EngineId>,
+        allow_self_or_peer_fallback: bool,
+    ) -> Option<ArbiterCandidate> {
+        let active_refs: Vec<&BenchLmModelProfile> = self
+            .benchlm_catalog
+            .iter()
+            .filter(|m| {
+                m.status_current
+                    && !excluded.contains(&m.engine_family)
+                    && eligible_slugs
+                        .map(|set| set.contains(&m.slug))
+                        .unwrap_or(true)
+            })
+            .collect();
+
+        if active_refs.is_empty() {
+            return None;
+        }
+
+        let ref_pool = self.reference_pool();
+        let cal = CatalogCalibration::from_population(&active_refs, &ref_pool);
+        let pool: Vec<(&BenchLmModelProfile, ModelArchetype)> = active_refs
+            .iter()
+            .map(|m| {
+                let toks = model_identity_tokens(m);
+                (*m, infer_archetype_calibrated(m, &toks, &cal))
+            })
+            .collect();
+
+        let worker_entry = self
+            .benchlm_catalog
+            .iter()
+            .find(|m| m.slug == worker_slug)
+            .map(|m| {
+                let toks = model_identity_tokens(m);
+                (m, infer_archetype_calibrated(m, &toks, &cal))
+            });
+        let worker_engine = worker_entry.map(|(m, _)| m.engine_family);
+        let worker_arch = worker_entry
+            .map(|(_, a)| a)
+            .unwrap_or(ModelArchetype::General);
+        let judge_score = |m: &BenchLmModelProfile, a: ModelArchetype| -> f64 {
+            let base = effective_routing_lcb_calibrated(
+                m,
+                a,
+                compute_benchlm_capability_score(m, task, RoutingMode::CriticalCode),
+                task,
+                RoutingMode::CriticalCode,
+                &cal,
+                &ref_pool,
+            );
+            // Newer generation of a judge/frontier family supersedes older releases cleanly
+            if cal.is_superseded(m) {
+                base - 0.06
+            } else {
+                base
+            }
+        };
+        let worker_q = worker_entry.map(|(m, a)| judge_score(m, a)).unwrap_or(0.0);
+
+        let will_invoke_on_prompt = should_invoke_arbiter(ArbiterMode::Auto, task, false);
+        let build =
+            |m: &BenchLmModelProfile, archetype: ModelArchetype, reason: &str| ArbiterCandidate {
+                slug: m.slug.clone(),
+                name: m.name.clone(),
+                creator: m.creator.clone(),
+                engine_family: m.engine_family,
+                archetype,
+                will_invoke_on_prompt,
+                role_reason: reason.to_string(),
+            };
+
+        // 1. Dedicated Judge (e.g. Fable or any future ArbiterJudge model)
+        if let Some((m, a)) = pool
+            .iter()
+            .filter(|(m, a)| m.slug != worker_slug && *a == ModelArchetype::ArbiterJudge)
+            .max_by(|(ma, aa), (mb, ab)| cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab)))
+        {
+            return Some(build(
+                m,
+                *a,
+                "Dedicated Arbiter (reserved from code writing)",
+            ));
+        }
+
+        // 2. Independent Frontier Reasoning Judge (data-driven or lexical frontier tier)
+        if let Some((m, a)) = pool
+            .iter()
+            .filter(|(m, a)| m.slug != worker_slug && *a == ModelArchetype::FrontierReasoning)
+            .max_by(|(ma, aa), (mb, ab)| {
+                let cross_a = usize::from(worker_engine.is_some_and(|we| ma.engine_family != we));
+                let cross_b = usize::from(worker_engine.is_some_and(|we| mb.engine_family != we));
+                cross_a
+                    .cmp(&cross_b)
+                    .then_with(|| cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab)))
+            })
+        {
+            return Some(build(m, *a, "Frontier fallback Arbiter"));
+        }
+
+        // 3. Stronger tier model when worker was everyday/lightweight
+        if !matches!(
+            worker_arch,
+            ModelArchetype::FrontierReasoning | ModelArchetype::ArbiterJudge
+        ) {
+            if let Some((m, a)) = pool
+                .iter()
+                .filter(|(m, a)| {
+                    m.slug != worker_slug
+                        && matches!(
+                            *a,
+                            ModelArchetype::VisualMultimodal | ModelArchetype::BalancedCoder
+                        )
+                        && judge_score(m, *a) >= worker_q + 0.03
+                })
+                .max_by(|(ma, aa), (mb, ab)| {
+                    cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab))
+                })
+            {
+                return Some(build(m, *a, "Higher-tier fallback Arbiter"));
+            }
+        }
+
+        // 4. Explicit `Always` mode fallback
+        if allow_self_or_peer_fallback {
+            if let Some((m, a)) = pool
+                .iter()
+                .filter(|(m, a)| m.slug != worker_slug && *a != ModelArchetype::FastLightweight)
+                .max_by(|(ma, aa), (mb, ab)| {
+                    cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab))
+                })
+            {
+                return Some(build(m, *a, "Peer review Arbiter"));
+            }
+            if let Some((m, a)) = pool.iter().find(|(m, _)| m.slug == worker_slug) {
+                return Some(build(m, *a, "Self-review Arbiter (only model connected)"));
+            }
+        }
+
+        None
+    }
+
     pub fn route(
         &self,
         session_id: &str,
@@ -739,8 +1864,9 @@ impl SmartRouter {
         )
     }
 
-    /// Evaluates joint $(m^*, e^*)$ strictly over `connected_slugs` (if `Some`, only user-connected
-    /// models are eligible!).
+    /// Evaluates joint $(m^*, e^*)$ strictly over `connected_slugs`, dynamically calibrating all
+    /// mathematical quantiles, archetypes, effort curves, Pareto frontiers, and Empirical Bayes
+    /// posteriors over the live model population.
     #[allow(clippy::too_many_arguments)]
     pub fn route_with_connections(
         &self,
@@ -768,37 +1894,83 @@ impl SmartRouter {
             })
             .collect();
 
-        // No "empty intersection -> whole catalog" fallback: a model the user switched off
-        // (or one that is not connected) must never be selected. Nothing eligible -> `None`.
         if active_models.is_empty() {
             return None;
         }
 
-        // Check whether ANY connected model supports local bridge if local access is needed;
-        // if user only connected API models, degrade gracefully instead of returning empty!
-        let any_connected_has_bridge = active_models.iter().any(|m| m.supports_local_bridge);
+        let ref_pool = self.reference_pool();
+        let cal = CatalogCalibration::from_population(&active_models, &ref_pool);
 
-        let mut max_feasible_bench_score = 0.0_f64;
-        let mut max_feasible_step_cost = 0.0_f64;
+        let model_meta: Vec<(&BenchLmModelProfile, Vec<String>, ModelArchetype)> = active_models
+            .iter()
+            .map(|m| {
+                let toks = model_identity_tokens(m);
+                let arch = infer_archetype_calibrated(m, &toks, &cal);
+                (*m, toks, arch)
+            })
+            .collect();
 
-        for model in &active_models {
-            let effort = Self::optimal_effort_for_model(model, task, mode, effort_override);
+        let any_worker_has_bridge = model_meta
+            .iter()
+            .any(|(m, _, arch)| *arch != ModelArchetype::ArbiterJudge && m.supports_local_bridge);
+        let any_connected_has_bridge = if any_worker_has_bridge {
+            true
+        } else {
+            active_models.iter().any(|m| m.supports_local_bridge)
+        };
+
+        let base_feasible = |model: &BenchLmModelProfile, effort: EffortLevel| -> bool {
             let eff_out_tokens =
                 ((task.estimated_output_tokens as f64) * effort.token_multiplier()) as usize;
             let total_tokens = task.estimated_cached_input_tokens
                 + task.estimated_fresh_input_tokens
                 + eff_out_tokens;
-
             let fits_ctx = (total_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
             let local_ok = !task.requires_local_access
                 || !any_connected_has_bridge
                 || model.supports_local_bridge;
+            fits_ctx && local_ok
+        };
 
-            if fits_ctx && local_ok {
-                let s = compute_benchlm_capability_score(model, task, mode);
+        let non_arbiter_feasible_exists = model_meta.iter().any(|(m, _, arch)| {
+            *arch != ModelArchetype::ArbiterJudge
+                && base_feasible(
+                    m,
+                    Self::optimal_effort_calibrated(
+                        m,
+                        task,
+                        mode,
+                        effort_override,
+                        &cal,
+                        &ref_pool,
+                    ),
+                )
+        });
+
+        let mut max_feasible_bench_score = 0.0_f64;
+        let mut max_feasible_step_cost = 0.0_f64;
+
+        for (model, _, arch) in &model_meta {
+            let reserved_judge =
+                non_arbiter_feasible_exists && *arch == ModelArchetype::ArbiterJudge;
+            let effort = Self::optimal_effort_calibrated(
+                model,
+                task,
+                mode,
+                effort_override,
+                &cal,
+                &ref_pool,
+            );
+            if !reserved_judge && base_feasible(model, effort) {
+                let raw_lcb = compute_benchlm_capability_score(model, task, mode);
+                let s = effective_routing_lcb_calibrated(
+                    model, *arch, raw_lcb, task, mode, &cal, &ref_pool,
+                );
                 if s > max_feasible_bench_score {
                     max_feasible_bench_score = s;
                 }
+                let eff_out_tokens =
+                    ((task.estimated_output_tokens as f64) * effort.token_multiplier()) as usize;
                 let step_cost = (task.estimated_cached_input_tokens as f64 / 1_000_000.0)
                     * model.cached_input_price_per_m
                     + (task.estimated_fresh_input_tokens as f64 / 1_000_000.0)
@@ -812,40 +1984,45 @@ impl SmartRouter {
 
         let mut model_rankings: Vec<RankedModelCandidate> = Vec::with_capacity(active_models.len());
         let mut model_efforts: HashMap<String, EffortLevel> = HashMap::new();
+        let mut model_archetypes: HashMap<String, ModelArchetype> = HashMap::new();
 
-        for model in &active_models {
-            let effort = Self::optimal_effort_for_model(model, task, mode, effort_override);
+        for (model, toks, arch) in &model_meta {
+            let effort = Self::optimal_effort_calibrated(
+                model,
+                task,
+                mode,
+                effort_override,
+                &cal,
+                &ref_pool,
+            );
             model_efforts.insert(model.slug.clone(), effort);
+            model_archetypes.insert(model.slug.clone(), *arch);
 
             let eff_out_tokens =
                 ((task.estimated_output_tokens as f64) * effort.token_multiplier()) as usize;
-            let total_tokens = task.estimated_cached_input_tokens
-                + task.estimated_fresh_input_tokens
-                + eff_out_tokens;
-
-            let fits_ctx = (total_tokens as f64) <= (model.context_window_tokens as f64 * 0.85);
-            let local_ok = !task.requires_local_access
-                || !any_connected_has_bridge
-                || model.supports_local_bridge;
-            let feasible = fits_ctx && local_ok;
+            let reserved_judge =
+                non_arbiter_feasible_exists && *arch == ModelArchetype::ArbiterJudge;
+            let feasible = !reserved_judge && base_feasible(model, effort);
 
             let bench_lcb = compute_benchlm_capability_score(model, task, mode);
+            let routing_lcb = effective_routing_lcb_calibrated(
+                model, *arch, bench_lcb, task, mode, &cal, &ref_pool,
+            );
 
-            // Effort-adjusted effective quality: matching effort to task complexity lifts reasoning quality
             let effort_alignment_lift = match effort {
                 EffortLevel::Low => 0.0,
                 EffortLevel::Medium => 0.015 * task.complexity,
                 EffortLevel::High => 0.035 * task.complexity,
                 EffortLevel::Max => 0.055 * task.complexity,
             };
-            let eff_bench = (bench_lcb + effort_alignment_lift).clamp(0.0, 0.995);
+            let eff_bench = (routing_lcb + effort_alignment_lift).clamp(0.0, 0.995);
 
             let n0 = model.prior_strength();
-            let (emp_succ, emp_fail) = self
+            let emp_pair = self
                 .model_outcomes
                 .get(&(model.slug.clone(), task.category))
-                .copied()
-                .unwrap_or((0.0, 0.0));
+                .copied();
+            let (emp_succ, emp_fail) = emp_pair.unwrap_or((0.0, 0.0));
             let blended_q = ((n0 * eff_bench) + emp_succ) / (n0 + emp_succ + emp_fail);
 
             let is_warm = warm_set
@@ -879,25 +2056,33 @@ impl SmartRouter {
             let c_budget_ratio = cost_usd / budget;
             let c_cost_norm = c_rate_ratio.max(c_budget_ratio).clamp(0.0, 1.0);
 
+            // Population-calibrated half-saturation latency normalization
             let est_latency_ms = model.estimated_step_latency_ms(eff_out_tokens);
-            let l_latency_norm = est_latency_ms / (est_latency_ms + 8_000.0);
+            let l_latency_norm = est_latency_ms / (est_latency_ms + cal.latency_half_sat_ms);
 
             let retains_90pct = feasible
                 && max_feasible_bench_score > 0.0
-                && bench_lcb >= 0.90 * max_feasible_bench_score;
+                && routing_lcb >= 0.90 * max_feasible_bench_score;
 
+            // Population-calibrated Pareto price cut (adapts automatically as API token pricing shifts!)
             let pareto_bonus = if retains_90pct
                 && matches!(mode, RoutingMode::Balanced | RoutingMode::EconomyUltraToken)
                 && task.complexity < 0.72
-                && model.output_price_per_m <= 12.0
+                && model.output_price_per_m <= cal.paid_out_price_median
             {
                 0.035
             } else {
                 0.0
             };
 
+            let specialist_bonus = adaptive_specialist_affinity(
+                model, *arch, toks, task, mode, &cal, &ref_pool, emp_pair,
+            );
+
             let utility = if feasible {
-                w1 * blended_q + w2 * f_ctx - w3 * c_cost_norm - w4 * l_latency_norm + pareto_bonus
+                w1 * blended_q + w2 * f_ctx - w3 * c_cost_norm - w4 * l_latency_norm
+                    + pareto_bonus
+                    + specialist_bonus
             } else {
                 f64::NEG_INFINITY
             };
@@ -931,7 +2116,6 @@ impl SmartRouter {
             }
         }
 
-        // Deterministic order: utility, then larger context window, then slug.
         model_rankings.sort_by(|a, b| {
             cmp_desc(a.utility, b.utility)
                 .then_with(|| b.context_window_tokens.cmp(&a.context_window_tokens))
@@ -952,6 +2136,10 @@ impl SmartRouter {
                     .get(&best_in_family.slug)
                     .copied()
                     .unwrap_or(EffortLevel::Medium);
+                let arch = model_archetypes
+                    .get(&best_in_family.slug)
+                    .copied()
+                    .unwrap_or(ModelArchetype::General);
                 let f_ctx = if task.requires_local_access {
                     if best_in_family.feasible {
                         1.0
@@ -963,9 +2151,13 @@ impl SmartRouter {
                 };
                 let c_cost_norm = (best_in_family.estimated_cost_usd / budget).clamp(0.0, 1.0);
                 let l_latency_norm = best_in_family.estimated_latency_ms
-                    / (best_in_family.estimated_latency_ms + 8_000.0);
+                    / (best_in_family.estimated_latency_ms + cal.latency_half_sat_ms);
                 let rationale = if !best_in_family.feasible {
-                    "Excluded: local bridge or context window requirement unmet".to_string()
+                    if arch == ModelArchetype::ArbiterJudge && non_arbiter_feasible_exists {
+                        "Reserved as read-only Arbiter (Judge)".to_string()
+                    } else {
+                        "Excluded: local bridge or context window requirement unmet".to_string()
+                    }
                 } else {
                     format!(
                         "{} (Effort: {}) | U={:.4} [LCB={:.1}, ${:.5}]",
@@ -996,29 +2188,59 @@ impl SmartRouter {
 
         rankings.sort_by(|a, b| cmp_desc(a.utility, b.utility));
 
-        // Auto never prefers an unrated (no BenchLM evidence) model while a rated feasible one
-        // exists. A model the user pinned is the only connected slug, so it still runs.
-        let rated_feasible_exists = model_rankings
-            .iter()
-            .any(|m| m.feasible && m.evidence != EvidenceConfidence::Unrated);
+        // Auto prefers BenchLM-rated, recognized-lineage, or empirically-proven (>=90% Arbiter pass)
+        // models over untested unrated unknown models. Once a new unrated model proves itself via
+        // Arbiter-verified turns, it graduates automatically into the trusted routing pool!
+        let trusted_feasible_exists = model_rankings.iter().any(|m| {
+            let arch = model_archetypes
+                .get(&m.slug)
+                .copied()
+                .unwrap_or(ModelArchetype::General);
+            m.feasible
+                && (m.evidence != EvidenceConfidence::Unrated
+                    || arch != ModelArchetype::General
+                    || self.is_empirically_proven(&m.slug, task.category))
+        });
         let top_model = model_rankings.iter().find(|m| {
-            m.feasible && (!rated_feasible_exists || m.evidence != EvidenceConfidence::Unrated)
+            let arch = model_archetypes
+                .get(&m.slug)
+                .copied()
+                .unwrap_or(ModelArchetype::General);
+            m.feasible
+                && (!trusted_feasible_exists
+                    || m.evidence != EvidenceConfidence::Unrated
+                    || arch != ModelArchetype::General
+                    || self.is_empirically_proven(&m.slug, task.category))
         })?;
         let selected_effort = model_efforts
             .get(&top_model.slug)
             .copied()
             .unwrap_or(EffortLevel::Medium);
+        let selected_archetype = model_archetypes
+            .get(&top_model.slug)
+            .copied()
+            .unwrap_or(ModelArchetype::General);
+
+        let recommended_arbiter =
+            self.select_arbiter(task, &top_model.slug, connected_slugs, excluded, false);
 
         let connected_count = active_models.len();
         let mut selection_reason = format!(
-            "Picked {} for the {:?} task from {} connected models (score {:.1}, ${:.4}) with {} effort.",
-            top_model.name,
+            "Auto-routed {} ({:?}) to {} [{}] from {} connected models ({} effort).",
+            task.category.label(),
             task.category,
+            top_model.name,
+            selected_archetype.label(),
             connected_count,
-            top_model.benchlm_lcb_score * 100.0,
-            top_model.estimated_cost_usd,
             selected_effort.label()
         );
+        if let Some(ref judge) = recommended_arbiter {
+            if judge.will_invoke_on_prompt {
+                selection_reason.push_str(&format!(" Arbiter: {}.", judge.name));
+            } else {
+                selection_reason.push_str(&format!(" Arbiter on standby: {}.", judge.name));
+            }
+        }
         if top_model.evidence == EvidenceConfidence::Unrated {
             selection_reason
                 .push_str(" No BenchLM score for this model - a neutral prior was used.");
@@ -1028,6 +2250,7 @@ impl SmartRouter {
             selected_engine: top_model.engine_family,
             selected_model_slug: top_model.slug.clone(),
             selected_model_name: top_model.name.clone(),
+            selected_model_archetype: selected_archetype,
             selected_effort,
             thinking_budget_tokens: selected_effort.thinking_budget_tokens(),
             selection_reason,
@@ -1036,11 +2259,15 @@ impl SmartRouter {
             mode,
             task_category: task.category,
             requires_local_access: task.requires_local_access,
+            recommended_arbiter,
             rankings,
             model_rankings,
         })
     }
 
+    /// Updates both engine-level and per-model Empirical Bayes posteriors with exponential decay
+    /// (`DECAY = 0.96`) so live 95+ Arbiter feedback continuously revises model selection as
+    /// models improve, degrade, or newly enter the workspace.
     pub fn record_outcome(
         &mut self,
         engine: EngineId,
@@ -1053,14 +2280,18 @@ impl SmartRouter {
             post.update(passed, arbiter_score_100 / 100.0);
         }
         if let Some(slug) = model_slug {
+            const MODEL_DECAY: f64 = 0.96;
             let entry = self
                 .model_outcomes
                 .entry((slug.to_string(), category))
                 .or_insert((0.0, 0.0));
+            let s = (arbiter_score_100 / 100.0).clamp(0.0, 1.0);
             if passed {
-                entry.0 += (arbiter_score_100 / 100.0).clamp(0.0, 1.0);
+                entry.0 = entry.0 * MODEL_DECAY + s;
+                entry.1 *= MODEL_DECAY;
             } else {
-                entry.1 += 1.0;
+                entry.0 *= MODEL_DECAY;
+                entry.1 = entry.1 * MODEL_DECAY + 1.0;
             }
         }
     }
@@ -1086,8 +2317,21 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(decision.selected_engine, EngineId::ClaudeCode);
-        assert_eq!(decision.selected_model_slug, "claude-fable-5-2");
+        assert!(matches!(
+            decision.selected_engine,
+            EngineId::ClaudeCode | EngineId::Codex
+        ));
+        assert_ne!(
+            decision.selected_model_slug, "claude-fable-5-2",
+            "Fable must be reserved for Arbiter review when other local-bridge workers exist"
+        );
+        assert_eq!(
+            decision
+                .recommended_arbiter
+                .as_ref()
+                .map(|a| a.slug.as_str()),
+            Some("claude-fable-5-2")
+        );
         assert!(matches!(
             decision.selected_effort,
             EffortLevel::High | EffortLevel::Max
@@ -1354,5 +2598,464 @@ mod tests {
         w.sort_by(|a, b| cmp_asc(*a, *b));
         assert_eq!(w[0], 1.0);
         assert!(w[2].is_nan());
+    }
+
+    #[test]
+    fn specialist_auto_router_assigns_sonnet_neon_opus_carbon_and_reserves_fable_as_arbiter() {
+        let mut router = SmartRouter::new();
+        // Simulate live CLI connections where every provider has local bridge capability
+        let mut live_catalog = embedded_benchlm_catalog();
+        for m in &mut live_catalog {
+            m.supports_local_bridge = true;
+        }
+        router.set_connected_catalog(live_catalog);
+
+        // 1. Simple software / everyday coding -> Sonnet (Fable on standby as Arbiter)
+        let simple_code = classify_task(
+            "Kullanıcı listesini filtreleyen basit bir TypeScript yardımcı fonksiyonu yaz",
+            1_200,
+        );
+        assert_eq!(simple_code.category, TaskCategory::FastEdit);
+        let d_simple = router
+            .route(
+                "s1",
+                &simple_code,
+                RoutingMode::Balanced,
+                3.0,
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(d_simple.selected_model_slug, "claude-sonnet-5-5");
+        assert_eq!(
+            d_simple
+                .recommended_arbiter
+                .as_ref()
+                .map(|a| a.slug.as_str()),
+            Some("claude-fable-5-2")
+        );
+
+        // 2. Graphics / drawing / SVG / canvas -> Gemini 4 Neon
+        let graphics = classify_task(
+            "SVG ve canvas kullanarak interaktif bir ağ topolojisi grafiği çiz",
+            1_500,
+        );
+        assert_eq!(graphics.category, TaskCategory::GraphicsVisual);
+        let d_gfx = router
+            .route("s1", &graphics, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_gfx.selected_model_slug, "gemini-4-neon");
+
+        // 3. Security scan & fix -> Claude Opus, with Fable automatically invoked as Arbiter
+        let security = classify_task(
+            "Sunucudaki auth modülünde güvenlik taraması yap ve XSS zafiyetlerini düzelt",
+            3_500,
+        );
+        assert_eq!(security.category, TaskCategory::SecurityAudit);
+        let d_sec = router
+            .route("s1", &security, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_sec.selected_model_slug, "claude-opus-5-5");
+        let sec_judge = d_sec.recommended_arbiter.expect("Fable should judge");
+        assert_eq!(sec_judge.slug, "claude-fable-5-2");
+        assert!(sec_judge.will_invoke_on_prompt);
+
+        // 4. Algorithms & optimization -> Opus or Gemini 4 Carbon (never Fable or lightweight)
+        let algo = classify_task(
+            "Negatif döngüleri yakalayan en kısa yol graf algoritmasını ve zaman karmaşıklığını optimize et",
+            3_000,
+        );
+        assert_eq!(algo.category, TaskCategory::Algorithms);
+        let d_algo = router
+            .route("s1", &algo, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert!(
+            matches!(
+                d_algo.selected_model_slug.as_str(),
+                "gemini-4-carbon" | "claude-opus-5-5"
+            ),
+            "got {}",
+            d_algo.selected_model_slug
+        );
+        assert_eq!(
+            d_algo.recommended_arbiter.as_ref().map(|a| a.slug.as_str()),
+            Some("claude-fable-5-2")
+        );
+    }
+
+    #[test]
+    fn specialist_auto_router_degrades_gracefully_when_preferred_models_are_missing_or_aliases() {
+        // Case A: Bare CLI aliases (`fable`, `opus`, `sonnet`, `haiku`) with Unrated BenchLM scores
+        let mk_alias = |id: &str| {
+            crate::benchlm::build_routing_profile(
+                &crate::benchlm::LiveModelSpec {
+                    slug: format!("claude-code-{id}"),
+                    api_model_id: id.to_string(),
+                    name: format!("Claude {id}"),
+                    creator: "Anthropic".to_string(),
+                    engine_family: EngineId::ClaudeCode,
+                    context_window_tokens: Some(200_000),
+                    is_local: false,
+                    supports_local_bridge: true,
+                },
+                &embedded_benchlm_catalog(),
+                60.0,
+                (3.0, 15.0),
+            )
+        };
+        let mut alias_router = SmartRouter::new();
+        alias_router.set_connected_catalog(vec![
+            mk_alias("fable"),
+            mk_alias("opus"),
+            mk_alias("sonnet"),
+            mk_alias("haiku"),
+        ]);
+
+        let simple = classify_task("Write a simple helper function to parse dates", 800);
+        let d_simple = alias_router
+            .route("s", &simple, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_simple.selected_model_slug, "claude-code-sonnet");
+
+        let sec = classify_task("Run a security vulnerability audit on auth headers", 2_000);
+        let d_sec = alias_router
+            .route("s", &sec, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_sec.selected_model_slug, "claude-code-opus");
+        assert_eq!(
+            d_sec.recommended_arbiter.as_ref().map(|a| a.slug.as_str()),
+            Some("claude-code-fable")
+        );
+
+        // Graphics task when Gemini Neon is NOT connected -> gracefully falls back to Claude!
+        let gfx = classify_task("Draw an SVG network topology diagram", 1_000);
+        let d_gfx = alias_router
+            .route("s", &gfx, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_gfx.selected_model_slug, "claude-code-sonnet");
+
+        // Case B: Fable is NOT connected -> Frontier model (Opus) acts as fallback Arbiter for Sonnet
+        let no_fable: HashSet<String> = [
+            "claude-code-opus".to_string(),
+            "claude-code-sonnet".to_string(),
+        ]
+        .into();
+        let d_nf = alias_router
+            .route_with_connections(
+                "s",
+                &simple,
+                RoutingMode::Balanced,
+                2.0,
+                &HashSet::new(),
+                Some(&no_fable),
+                None,
+            )
+            .unwrap();
+        assert_eq!(d_nf.selected_model_slug, "claude-code-sonnet");
+        assert_eq!(
+            d_nf.recommended_arbiter.as_ref().map(|a| a.slug.as_str()),
+            Some("claude-code-opus")
+        );
+
+        // Case C: ONLY Fable is connected -> Fable steps in rather than stranding the user
+        let only_fable: HashSet<String> = ["claude-code-fable".to_string()].into();
+        let d_only = alias_router
+            .route_with_connections(
+                "s",
+                &simple,
+                RoutingMode::Balanced,
+                2.0,
+                &HashSet::new(),
+                Some(&only_fable),
+                None,
+            )
+            .unwrap();
+        assert_eq!(d_only.selected_model_slug, "claude-code-fable");
+    }
+
+    #[test]
+    fn next_gen_unrated_models_supersede_older_versions_automatically() {
+        let base_ref = embedded_benchlm_catalog();
+        let mut live_catalog = base_ref.clone();
+        for m in &mut live_catalog {
+            m.supports_local_bridge = true;
+        }
+
+        let mk_next_gen = |id: &str, name: &str, creator: &str, engine: EngineId| {
+            crate::benchlm::build_routing_profile(
+                &crate::benchlm::LiveModelSpec {
+                    slug: id.to_string(),
+                    api_model_id: id.to_string(),
+                    name: name.to_string(),
+                    creator: creator.to_string(),
+                    engine_family: engine,
+                    context_window_tokens: Some(1_000_000),
+                    is_local: false,
+                    supports_local_bridge: true,
+                },
+                &base_ref,
+                60.0,
+                (3.0, 15.0),
+            )
+        };
+
+        // Simulate Day-0 release of next-gen models before BenchLM has published scores for them
+        let sonnet_6 = mk_next_gen(
+            "claude-sonnet-6-0",
+            "Claude Sonnet 6.0",
+            "Anthropic",
+            EngineId::ClaudeCode,
+        );
+        let opus_6 = mk_next_gen(
+            "claude-opus-6-0",
+            "Claude Opus 6.0",
+            "Anthropic",
+            EngineId::ClaudeCode,
+        );
+        let neon_5 = mk_next_gen("gemini-5-neon", "Gemini 5 Neon", "Gemini", EngineId::Gemini);
+        let fable_6 = mk_next_gen(
+            "claude-fable-6-0",
+            "Claude Fable 6.0",
+            "Anthropic",
+            EngineId::ClaudeCode,
+        );
+        assert_eq!(sonnet_6.evidence, EvidenceConfidence::Unrated);
+        assert_eq!(opus_6.evidence, EvidenceConfidence::Unrated);
+        assert_eq!(neon_5.evidence, EvidenceConfidence::Unrated);
+
+        live_catalog.extend([sonnet_6, opus_6, neon_5, fable_6]);
+
+        let mut router = SmartRouter::new();
+        router.set_connected_catalog(live_catalog);
+
+        // 1. Simple coding automatically upgrades from Sonnet 5.5 -> Sonnet 6.0, and Arbiter upgrades to Fable 6.0
+        let simple = classify_task("Write a simple helper utility to format timestamps", 800);
+        let d_simple = router
+            .route("s", &simple, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_simple.selected_model_slug, "claude-sonnet-6-0");
+        assert_eq!(
+            d_simple
+                .recommended_arbiter
+                .as_ref()
+                .map(|a| a.slug.as_str()),
+            Some("claude-fable-6-0")
+        );
+
+        // 2. Security audit automatically upgrades from Opus 5.5 -> Opus 6.0
+        let sec = classify_task(
+            "Run a security vulnerability scan and fix XSS injection issues",
+            2_500,
+        );
+        let d_sec = router
+            .route("s", &sec, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_sec.selected_model_slug, "claude-opus-6-0");
+
+        // 3. Graphics drawing automatically upgrades from Gemini 4 Neon -> Gemini 5 Neon
+        let gfx = classify_task(
+            "Draw an interactive SVG and canvas network topology chart",
+            1_500,
+        );
+        let d_gfx = router
+            .route("s", &gfx, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_gfx.selected_model_slug, "gemini-5-neon");
+    }
+
+    #[test]
+    fn unknown_brand_new_models_self_calibrate_from_benchlm_axes_without_fixed_names() {
+        let mut live_catalog = embedded_benchlm_catalog();
+        for m in &mut live_catalog {
+            m.supports_local_bridge = true;
+        }
+
+        // Completely novel model names with zero legacy keywords (`sonnet`, `opus`, `neon`, `coder`, `reasoner`)
+        let zypher_visual = BenchLmModelProfile {
+            slug: "zypher-omni-x".to_string(),
+            name: "Zypher Omni X".to_string(),
+            creator: "ZypherLabs".to_string(),
+            engine_family: EngineId::Codex,
+            api_model_id: "zypher-omni-x".to_string(),
+            overall_score: 94.5,
+            interval_90: Some((91.5, 97.5)),
+            evidence: EvidenceConfidence::Supported,
+            categories: CapabilityScores {
+                agentic: Some(93.0),
+                coding: Some(94.0),
+                reasoning: Some(93.0),
+                multimodal_grounded: Some(98.0),
+                knowledge: Some(92.0),
+                multilingual: Some(92.0),
+                instruction_following: Some(93.0),
+                math: Some(92.0),
+            },
+            context_window_tokens: 1_500_000,
+            input_price_per_m: 2.5,
+            cached_input_price_per_m: 0.25,
+            output_price_per_m: 12.0,
+            elo: Some(1545.0),
+            tokens_per_sec: Some(125.0),
+            benchmark_latency_sec: Some(45.0),
+            open_weight: false,
+            supports_local_bridge: true,
+            status_current: true,
+        };
+
+        let hyperion_deep = BenchLmModelProfile {
+            slug: "hyperion-x-7".to_string(),
+            name: "Hyperion X7".to_string(),
+            creator: "HyperionAI".to_string(),
+            engine_family: EngineId::Codex,
+            api_model_id: "hyperion-x-7".to_string(),
+            overall_score: 96.8,
+            interval_90: Some((94.0, 99.2)),
+            evidence: EvidenceConfidence::Supported,
+            categories: CapabilityScores {
+                agentic: Some(97.0),
+                coding: Some(98.0),
+                reasoning: Some(99.0),
+                multimodal_grounded: Some(89.0),
+                knowledge: Some(96.0),
+                multilingual: Some(94.0),
+                instruction_following: Some(95.0),
+                math: Some(98.5),
+            },
+            context_window_tokens: 2_000_000,
+            input_price_per_m: 3.5,
+            cached_input_price_per_m: 0.35,
+            output_price_per_m: 18.0,
+            elo: Some(1580.0),
+            tokens_per_sec: Some(115.0),
+            benchmark_latency_sec: Some(55.0),
+            open_weight: false,
+            supports_local_bridge: true,
+            status_current: true,
+        };
+
+        let nova_fast_code = BenchLmModelProfile {
+            slug: "nova-swift-v1".to_string(),
+            name: "Nova Swift v1".to_string(),
+            creator: "NovaOrg".to_string(),
+            engine_family: EngineId::Codex,
+            api_model_id: "nova-swift-v1".to_string(),
+            overall_score: 91.2,
+            interval_90: Some((88.5, 93.9)),
+            evidence: EvidenceConfidence::Supported,
+            categories: CapabilityScores {
+                agentic: Some(91.0),
+                coding: Some(96.5),
+                reasoning: Some(90.0),
+                multimodal_grounded: Some(84.0),
+                knowledge: Some(88.0),
+                multilingual: Some(89.0),
+                instruction_following: Some(96.5),
+                math: Some(90.0),
+            },
+            context_window_tokens: 1_000_000,
+            input_price_per_m: 0.4,
+            cached_input_price_per_m: 0.04,
+            output_price_per_m: 1.8,
+            elo: Some(1525.0),
+            tokens_per_sec: Some(245.0),
+            benchmark_latency_sec: Some(22.0),
+            open_weight: false,
+            supports_local_bridge: true,
+            status_current: true,
+        };
+
+        assert_eq!(
+            infer_model_archetype(&zypher_visual),
+            ModelArchetype::VisualMultimodal
+        );
+        assert_eq!(
+            infer_model_archetype(&hyperion_deep),
+            ModelArchetype::FrontierReasoning
+        );
+        assert_eq!(
+            infer_model_archetype(&nova_fast_code),
+            ModelArchetype::BalancedCoder
+        );
+
+        live_catalog.extend([zypher_visual, hyperion_deep, nova_fast_code]);
+        let mut router = SmartRouter::new();
+        router.set_connected_catalog(live_catalog);
+
+        let gfx = classify_task("Draw an SVG and canvas interactive topology diagram", 1_400);
+        let d_gfx = router
+            .route("s", &gfx, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_gfx.selected_model_slug, "zypher-omni-x");
+
+        let sec = classify_task(
+            "Perform a full security vulnerability audit and fix SSRF/XSS flaws",
+            3_000,
+        );
+        let d_sec = router
+            .route("s", &sec, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_sec.selected_model_slug, "hyperion-x-7");
+
+        let algo = classify_task(
+            "Optimize the dynamic programming shortest-path graph algorithm complexity",
+            2_800,
+        );
+        let d_algo = router
+            .route("s", &algo, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_algo.selected_model_slug, "hyperion-x-7");
+
+        let simple = classify_task("Write a simple utility snippet to trim whitespace", 800);
+        let d_simple = router
+            .route("s", &simple, RoutingMode::Balanced, 3.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_simple.selected_model_slug, "nova-swift-v1");
+    }
+
+    #[test]
+    fn empirical_bayes_arbiter_feedback_demotes_failing_model_and_graduates_proven_unrated_model() {
+        let mut router = SmartRouter::new();
+        let mut sonnet = embedded_benchlm_catalog()
+            .into_iter()
+            .find(|m| m.slug == "claude-sonnet-5-5")
+            .unwrap();
+        sonnet.supports_local_bridge = true;
+
+        // Brand-new custom local model with zero BenchLM rating and generic name
+        let mut custom_local = unrated("custom-enterprise-v1", 256_000, true);
+        custom_local.overall_score = 84.0;
+
+        router.set_connected_catalog(vec![sonnet, custom_local]);
+        let task = classify_task("Write a simple helper function to format dates", 600);
+
+        // Before empirical proof: Auto picks rated Sonnet 5.5 over untested Unrated model
+        let d_initial = router
+            .route("s", &task, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_initial.selected_model_slug, "claude-sonnet-5-5");
+
+        // User pins `custom-enterprise-v1` for 3 turns and it passes Mirk's 95+ Arbiter gate every time,
+        // while `claude-sonnet-5-5` fails Arbiter checks on this workspace category.
+        for _ in 0..3 {
+            router.record_outcome(
+                EngineId::LocalLlm,
+                Some("custom-enterprise-v1"),
+                task.category,
+                true,
+                98.5,
+            );
+            router.record_outcome(
+                EngineId::ClaudeCode,
+                Some("claude-sonnet-5-5"),
+                task.category,
+                false,
+                55.0,
+            );
+        }
+
+        assert!(router.is_empirically_proven("custom-enterprise-v1", task.category));
+        let d_adapted = router
+            .route("s", &task, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(d_adapted.selected_model_slug, "custom-enterprise-v1");
     }
 }

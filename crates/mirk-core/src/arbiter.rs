@@ -155,6 +155,164 @@ impl MirkArbiter {
     }
 }
 
+impl MirkArbiter {
+    /// Evaluates Mirk's own runtime execution, specialist model routing, and inter-agent data-flow
+    /// continuity against the mandatory `MIN_ARBITER_SCORE` (`95.0 / 100.0`) quality gate.
+    pub fn evaluate_turn_quality(metrics: &TurnExecutionMetrics) -> TurnQualityScorecard {
+        let mut findings = Vec::new();
+
+        // 1. Execution & State Continuity (0..100, weight 0.30)
+        let planned = metrics.planned_steps.max(1);
+        let completed = metrics.completed_steps.min(planned);
+        let mut execution_score: f64 = if !metrics.state_invariants_intact {
+            findings.push("Session state-machine invariant violated during turn.".into());
+            0.0
+        } else if completed < planned {
+            let ratio = completed as f64 / planned as f64;
+            findings.push(format!(
+                "Only {completed} of {planned} planned pipeline steps completed."
+            ));
+            (ratio * 85.0).clamp(0.0, 85.0)
+        } else {
+            // Clean recovery via automatic failover deducts 2 pts per failover (1 failover -> 98.0 >= 95.0).
+            (100.0 - (metrics.failover_recoveries as f64 * 2.0)).max(88.0)
+        };
+        if !execution_score.is_finite() {
+            execution_score = 0.0;
+        }
+
+        // 2. Specialist Model Routing & Decomposition Optimality (0..100, weight 0.30)
+        let mut routing_score: f64 = if !metrics.all_steps_feasible {
+            findings.push("One or more steps selected an infeasible model.".into());
+            0.0
+        } else {
+            // Regret penalty: 0 regret on optimal specialist -> 100.0; bounded regret <= 0.05 -> >= 96.0.
+            let regret = if metrics.mean_utility_regret.is_finite() {
+                metrics.mean_utility_regret.max(0.0)
+            } else {
+                1.0
+            };
+            let mut s = (100.0 - regret * 80.0).clamp(60.0, 100.0);
+            if !metrics.arbiter_reservation_respected {
+                s -= 6.0;
+                findings.push(
+                    "Dedicated Judge model was used as primary worker while other workers existed."
+                        .into(),
+                );
+            }
+            if metrics.is_multi_agent && metrics.net_decomposition_gain <= 0.0 {
+                s -= 8.0;
+                findings.push(
+                    "Multi-agent split ran without positive net utility gain over single-agent."
+                        .into(),
+                );
+            }
+            s.clamp(0.0, 100.0)
+        };
+        if !routing_score.is_finite() {
+            routing_score = 0.0;
+        }
+
+        // 3. Inter-Agent Relay Data Flow & Token Budget Continuity (0..100, weight 0.25)
+        let mut data_flow_score: f64 = if !metrics.all_relay_budgets_satisfied {
+            findings.push("Inter-agent relay baton exceeded its allocated token budget.".into());
+            78.0
+        } else {
+            100.0
+        };
+        if metrics.loaded_skill_schemas > 5 {
+            data_flow_score = (data_flow_score - 8.0).max(0.0);
+            findings.push(format!(
+                "Loaded {} MCP tool schemas (> top-5 cap).",
+                metrics.loaded_skill_schemas
+            ));
+        }
+        if metrics.is_multi_agent && !metrics.upstream_contracts_preserved {
+            data_flow_score = (data_flow_score - 15.0).max(0.0);
+            findings
+                .push("Upstream interface contract was dropped between pipeline agents.".into());
+        }
+
+        // 4. Verification, Safety Hygiene & External Judge Alignment (0..100, weight 0.15)
+        let hygiene_base: f64 = if metrics.safety_and_path_hygiene_ok {
+            100.0
+        } else {
+            findings.push("Path validation or secret-redaction hygiene check failed.".into());
+            0.0
+        };
+        let verification_score = match metrics.external_judge_score {
+            Some(js) if js.is_finite() => {
+                let clamped = js.clamp(0.0, 100.0);
+                if clamped < MIN_ARBITER_SCORE {
+                    findings.push(format!(
+                        "Judge score {clamped:.1}/100 is below mandatory {MIN_ARBITER_SCORE:.1}."
+                    ));
+                }
+                hygiene_base.min(clamped)
+            }
+            _ => hygiene_base,
+        };
+
+        let mut total_score = 0.30 * execution_score
+            + 0.30 * routing_score
+            + 0.25 * data_flow_score
+            + 0.15 * verification_score;
+        // Hard safety gate: if external Judge explicitly scored below 95.0 or state/hygiene failed,
+        // composite score cannot mask a sub-95 Judge verdict.
+        if let Some(js) = metrics.external_judge_score.filter(|s| s.is_finite()) {
+            if js < MIN_ARBITER_SCORE {
+                total_score = total_score.min(js.clamp(0.0, 100.0));
+            }
+        }
+        if !metrics.state_invariants_intact || !metrics.safety_and_path_hygiene_ok {
+            total_score = total_score.min(70.0);
+        }
+        total_score = total_score.clamp(0.0, 100.0);
+        let passed = total_score >= MIN_ARBITER_SCORE;
+
+        TurnQualityScorecard {
+            min_required: MIN_ARBITER_SCORE,
+            total_score,
+            passed,
+            execution_score,
+            routing_score,
+            data_flow_score,
+            verification_score,
+            findings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnExecutionMetrics {
+    pub state_invariants_intact: bool,
+    pub planned_steps: usize,
+    pub completed_steps: usize,
+    pub failover_recoveries: usize,
+    pub is_multi_agent: bool,
+    pub all_steps_feasible: bool,
+    pub mean_utility_regret: f64,
+    pub net_decomposition_gain: f64,
+    pub arbiter_reservation_respected: bool,
+    pub all_relay_budgets_satisfied: bool,
+    pub upstream_contracts_preserved: bool,
+    pub loaded_skill_schemas: usize,
+    pub safety_and_path_hygiene_ok: bool,
+    pub external_judge_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnQualityScorecard {
+    pub min_required: f64,
+    pub total_score: f64,
+    pub passed: bool,
+    pub execution_score: f64,
+    pub routing_score: f64,
+    pub data_flow_score: f64,
+    pub verification_score: f64,
+    pub findings: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +344,53 @@ mod tests {
         });
         assert!(!sloppy.passed);
         assert_eq!(sloppy.total_score, 94.0);
+    }
+
+    #[test]
+    fn turn_quality_scorecard_enforces_95_across_execution_routing_and_data_flow() {
+        let clean = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
+            state_invariants_intact: true,
+            planned_steps: 3,
+            completed_steps: 3,
+            failover_recoveries: 0,
+            is_multi_agent: true,
+            all_steps_feasible: true,
+            mean_utility_regret: 0.0,
+            net_decomposition_gain: 0.048,
+            arbiter_reservation_respected: true,
+            all_relay_budgets_satisfied: true,
+            upstream_contracts_preserved: true,
+            loaded_skill_schemas: 2,
+            safety_and_path_hygiene_ok: true,
+            external_judge_score: Some(97.0),
+        });
+        assert!(clean.passed);
+        assert_eq!(clean.min_required, 95.0);
+        assert!(clean.execution_score >= 95.0);
+        assert!(clean.routing_score >= 95.0);
+        assert!(clean.data_flow_score >= 95.0);
+        assert!(clean.total_score >= 95.0);
+
+        let sub_threshold_judge = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
+            external_judge_score: Some(84.0),
+            ..TurnExecutionMetrics {
+                state_invariants_intact: true,
+                planned_steps: 2,
+                completed_steps: 2,
+                failover_recoveries: 0,
+                is_multi_agent: true,
+                all_steps_feasible: true,
+                mean_utility_regret: 0.0,
+                net_decomposition_gain: 0.03,
+                arbiter_reservation_respected: true,
+                all_relay_budgets_satisfied: true,
+                upstream_contracts_preserved: true,
+                loaded_skill_schemas: 2,
+                safety_and_path_hygiene_ok: true,
+                external_judge_score: None,
+            }
+        });
+        assert!(!sub_threshold_judge.passed);
+        assert!(sub_threshold_judge.total_score < 95.0);
     }
 }

@@ -1,6 +1,7 @@
 pub mod arbiter;
 pub mod benchlm;
 pub mod circuit_breaker;
+pub mod decomposition;
 pub mod protocol;
 pub mod router;
 pub mod skills;
@@ -8,18 +9,29 @@ pub mod state_machine;
 pub mod token_engine;
 pub mod workflow;
 
-pub use arbiter::{ArbiterInput, ArbiterReport, MirkArbiter, MIN_ARBITER_SCORE};
+pub use arbiter::{
+    ArbiterInput, ArbiterReport, MirkArbiter, TurnExecutionMetrics, TurnQualityScorecard,
+    MIN_ARBITER_SCORE,
+};
 pub use benchlm::{
     build_routing_profile, build_routing_profiles, compute_benchlm_capability_score,
-    embedded_benchlm_catalog, match_live_model, normalize_model_id, parse_context_window,
-    project_task_to_benchlm_axes, BenchLmLeaderboardPayload, BenchLmLeaderboardRow,
-    BenchLmModelProfile, CapabilityScores, EvidenceConfidence, LiveModelSpec, RankedModelCandidate,
-    UNRATED_PRIOR, UNRATED_PRIOR_DISCOUNT,
+    embedded_benchlm_catalog, infer_lineage_capability_prior, match_live_model, normalize_model_id,
+    parse_context_window, parse_model_lineage, project_task_to_benchlm_axes,
+    BenchLmLeaderboardPayload, BenchLmLeaderboardRow, BenchLmModelProfile, CapabilityScores,
+    EvidenceConfidence, LiveModelSpec, ModelLineageInfo, RankedModelCandidate, UNRATED_PRIOR,
+    UNRATED_PRIOR_DISCOUNT,
 };
 pub use circuit_breaker::{BreakerDecision, CircuitBreaker};
+pub use decomposition::{
+    compile_relay_baton, decompose_and_plan, extract_completed_step_relay,
+    synthesize_multi_agent_reply, CompiledRelayBaton, CompletedStepRelay, DecomposedSubTask,
+    DecompositionPlan, PlannedAgentStep, MAX_PIPELINE_STEPS, MIN_NET_SPLIT_GAIN,
+    RELAY_HANDOFF_PENALTY,
+};
 pub use router::{
-    classify_task, CandidateScore, EffortLevel, EngineId, RoutingDecision, RoutingMode,
-    SmartRouter, TaskCategory, TaskProfile,
+    classify_task, infer_model_archetype, score_task_categories, should_invoke_arbiter,
+    ArbiterCandidate, ArbiterMode, CandidateScore, CatalogCalibration, EffortLevel, EngineId,
+    ModelArchetype, RoutingDecision, RoutingMode, SmartRouter, TaskCategory, TaskProfile,
 };
 pub use skills::{ScoredSkill, SkillEngine, SkillSelectionReport};
 pub use state_machine::{

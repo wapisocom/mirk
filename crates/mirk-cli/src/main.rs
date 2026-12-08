@@ -430,32 +430,74 @@ async fn main() -> Result<()> {
 
             let skills = SkillEngine::with_devsly_catalog();
 
-            let decision = router
-                .route(
-                    "cli-preview",
-                    &profile,
-                    mode.into(),
-                    budget_usd,
-                    &HashSet::new(),
-                )
-                .context("No feasible AI engine found for task")?;
+            let routing_mode: RoutingMode = mode.into();
+            let decomp = mirk_core::decompose_and_plan(
+                &router,
+                "cli-preview",
+                &prompt,
+                4_800,
+                routing_mode,
+                budget_usd,
+                &HashSet::new(),
+                None,
+                None,
+            )
+            .context("No feasible AI engine found for task")?;
+            let decision = &decomp.monolithic_routing;
             let skill_rep = skills.recommend(&prompt, profile.category);
             let dyn_schemas = build_dynamic_schemas_for_selection(&skill_rep);
 
             println!("=== MIRK BENCHLM TENSOR ROUTER & DEVSLY MCP ANALYSIS ===");
             println!(
-                "Category       : {:?} (complexity={:.2}, local_bridge_req={}, approval_gate={})",
+                "Category       : {} ({:?}, complexity={:.2}, local_bridge_req={}, approval_gate={})",
+                profile.category.label(),
                 profile.category,
                 profile.complexity,
                 profile.requires_local_access,
                 profile.requires_human_approval
             );
             println!(
-                "Selected Model : {} [{}] ({})",
-                decision.selected_model_name,
-                decision.selected_model_slug,
-                decision.selected_engine.display_name()
+                "Arbiter Gate   : >= {:.1} / 100.0 (Execution, Model Routing & Relay Continuity)",
+                MIN_ARBITER_SCORE
             );
+            if decomp.is_multi_agent {
+                println!(
+                    "Multi-Agent DAG: {} specialists (ΔU = {:+.4}, handoff cost = -{:.3})",
+                    decomp.steps.len(),
+                    decomp.net_utility_gain,
+                    decomp.handoff_penalty_total
+                );
+                for s in &decomp.steps {
+                    println!(
+                        "  Step {}/{} [{:<24}] -> {:<22} [{}] (w={:.2}, U={:.4}, relay_cap={} tok)",
+                        s.subtask.step_index,
+                        decomp.steps.len(),
+                        s.subtask.profile.category.label(),
+                        s.routing.selected_model_name,
+                        s.routing.selected_effort.label(),
+                        s.subtask.weight,
+                        s.specialist_utility,
+                        s.relay_token_budget
+                    );
+                }
+            } else {
+                println!(
+                    "Selected Model : {} [{}] ({} · {:?})",
+                    decision.selected_model_name,
+                    decision.selected_model_slug,
+                    decision.selected_engine.display_name(),
+                    decision.selected_model_archetype
+                );
+            }
+            if let Some(ref arb) = decomp.recommended_arbiter {
+                println!(
+                    "Judge / Arbiter: {} [{}] ({}) — {}",
+                    arb.name,
+                    arb.slug,
+                    arb.engine_family.display_name(),
+                    arb.role_reason
+                );
+            }
             if let Some(ref val_slug) = decision.value_champion_slug {
                 println!("90% Value Pick : {val_slug} (Cheapest model retaining >=90% frontier capability)");
             }

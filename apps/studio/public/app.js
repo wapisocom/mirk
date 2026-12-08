@@ -24,7 +24,14 @@ const state = {
   benchlmCatalog: [],
   modelOverride: "auto",
   effortOverride: "auto",
+  arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
   livePreviewRouting: null,
+  livePreviewDecomposition: null,
+  livePreviewTaskProfile: null,
+  livePreviewArbiterWillRun: false,
+  liveStagePhase: null,
+  liveStageDetail: null,
+  liveStageModel: null,
   recommendedSkills: [],
   attachedSkills: new Set(),
   workflowData: null,
@@ -95,7 +102,7 @@ function sourceAgentMeta(source = "mirk") {
     case "claude_code":
       return { label: "Claude Code", badge: "Claude", brand: providerBrand("claude") };
     case "claude_app":
-      return { label: "Claude app", badge: "Claude", brand: providerBrand("claude") };
+      return { label: "Claude Desktop", badge: "Claude", brand: providerBrand("claude") };
     case "antigravity":
       return { label: "Antigravity", badge: "AGY", brand: providerBrand("antigravity") };
     case "codex_cli":
@@ -104,6 +111,8 @@ function sourceAgentMeta(source = "mirk") {
       return { label: "Gemini CLI", badge: "Gemini", brand: providerBrand("gemini") };
     case "cursor_ide":
       return { label: "Cursor", badge: "Cursor", brand: providerBrand("cursor") };
+    case "ollama_app":
+      return { label: "Ollama", badge: "Ollama", brand: providerBrand("ollama") };
     default:
       return { label: "Mirk", badge: "Mirk", brand: providerBrand("mirk") };
   }
@@ -239,6 +248,7 @@ function initAriaSync() {
     [
       ["model-popover", "model-pill-btn"],
       ["effort-popover", "effort-pill-btn"],
+      ["arbiter-popover", "arbiter-pill-btn"],
     ].forEach(([popId, btnId]) => {
       const open = document.getElementById(popId)?.classList.contains("is-open");
       document.getElementById(btnId)?.setAttribute("aria-expanded", open ? "true" : "false");
@@ -255,7 +265,7 @@ function initAriaSync() {
   };
   const obs = new MutationObserver(sync);
   document
-    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #ide-root')
+    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #arbiter-popover, #ide-root')
     .forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ["class"] }));
   sync();
 
@@ -758,48 +768,6 @@ function claudeSessionOf(thread) {
   return cmd.startsWith("claude --resume ") ? cmd.slice(16).trim() : "";
 }
 
-/* Official Claude app export (Settings → Privacy → Export data) → Mirk threads */
-async function importClaudeExport(file) {
-  if (!file) return;
-  const okType = /\.(zip|json)$/i.test(file.name || "");
-  if (!okType) {
-    showSdkBanner("Choose the .zip from Claude's export e-mail (or its conversations.json).");
-    return;
-  }
-  const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-  showSdkBanner(`Importing Claude app chats from ${file.name} (${sizeMb} MB)…`);
-  document.querySelectorAll("[data-claude-import-zone]").forEach((z) => z.classList.add("is-busy"));
-  try {
-    const res = await fetch("/api/v1/import/claude-export", {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: file,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showSdkBanner(data.error || "The Claude export could not be imported.");
-      return;
-    }
-    await loadFoldersAndThreads(false);
-    const total = Number(data.total) || 0;
-    const added = Number(data.imported_count) || 0;
-    const refreshed = Number(data.updated_count) || 0;
-    showSdkBanner(
-      added > 0 || refreshed > 0
-        ? `${added} Claude app chats imported${refreshed ? `, ${refreshed} updated` : ""} in the “Claude app” folder (${total} in the export).`
-        : total > 0
-          ? `All ${total} chats in this export are already in Mirk.`
-          : "This export contains no chats."
-    );
-  } catch (_) {
-    showSdkBanner("Could not reach the Mirk service.");
-  } finally {
-    document
-      .querySelectorAll("[data-claude-import-zone]")
-      .forEach((z) => z.classList.remove("is-busy"));
-  }
-}
-
 function renderConnectedDock() {
   const readyCompanies = state.providers.filter((p) => p.ready);
   const sub = document.getElementById("connected-count-sub");
@@ -954,6 +922,29 @@ function isModelSelectable(m) {
   return modelAvailability(m) === "ok";
 }
 
+const TASK_CATEGORY_LABELS = {
+  architecture: "Architecture",
+  security_audit: "Security Scan & Fix",
+  algorithms: "Algorithms",
+  complex_code: "Software Engineering",
+  debugging: "Debugging",
+  graphics_visual: "Graphics & Drawing",
+  frontend_ui: "Frontend UI",
+  dev_ops: "DevOps",
+  fast_edit: "Simple Coding",
+  log_analysis: "Log Analysis",
+  boilerplate: "Boilerplate",
+};
+
+function formatTaskCategory(cat) {
+  return TASK_CATEGORY_LABELS[cat] || "";
+}
+
+function isDedicatedJudgeModel(m) {
+  const key = `${m?.slug || ""} ${m?.api_model_id || ""} ${m?.name || ""}`.toLowerCase();
+  return key.includes("fable");
+}
+
 function discoveryNotice(prov) {
   // An older CLI that cannot list the account's models: the built-in list is shown instead.
   if (prov.model_hint && prov.discovery?.source !== "cli_list") {
@@ -1033,6 +1024,9 @@ function renderModelList() {
       let badges = ["live", "cli_list", "cli_cache"].includes(m.source)
         ? ""
         : `<span class="model-tag ${src[1]}" title="${escapeHtml(src[2])}">${escapeHtml(src[0])}</span>`;
+      if (isDedicatedJudgeModel(m)) {
+        badges += `<span class="model-tag is-judge" title="Reserved as read-only Judge / Arbiter in Auto mode; click to pin directly">Judge</span>`;
+      }
       if (m.deprecated) badges += `<span class="model-tag is-dim">Deprecated</span>`;
       if (m.snapshot) badges += `<span class="model-tag is-dim" title="Dated snapshot of an alias">Snapshot</span>`;
       if (avail === "unavailable") badges += `<span class="model-tag is-error">Unavailable</span>`;
@@ -1276,42 +1270,9 @@ function renderConnectionsModal() {
             }
             ${modelsPreview}
             ${historyHtml ? `<div style="margin-top:6px;">${historyHtml}</div>` : ""}
-            ${
-              p.provider_id === "claude_code"
-                ? `<div class="claude-import-zone" data-claude-import-zone>
-                    <div class="claude-import-text">
-                      <strong>Claude app chats</strong>
-                      <span>Drop the ZIP from Claude → Settings → Privacy → Export data.</span>
-                    </div>
-                    <button type="button" class="selector-pill" data-claude-import-pick>Import ZIP</button>
-                    <input type="file" accept=".zip,.json,application/zip,application/json" hidden data-claude-import-input />
-                  </div>`
-                : ""
-            }
           </div>`;
       })
       .join("");
-
-    list.querySelectorAll("[data-claude-import-zone]").forEach((zone) => {
-      const input = zone.querySelector("[data-claude-import-input]");
-      zone.querySelector("[data-claude-import-pick]")?.addEventListener("click", () => input?.click());
-      input?.addEventListener("change", () => {
-        const f = input.files && input.files[0];
-        input.value = "";
-        importClaudeExport(f);
-      });
-      zone.addEventListener("dragover", (ev) => {
-        ev.preventDefault();
-        zone.classList.add("is-drag");
-      });
-      zone.addEventListener("dragleave", () => zone.classList.remove("is-drag"));
-      zone.addEventListener("drop", (ev) => {
-        ev.preventDefault();
-        zone.classList.remove("is-drag");
-        const f = ev.dataTransfer?.files?.[0];
-        importClaudeExport(f);
-      });
-    });
 
     list.querySelectorAll("[data-toggle-provider]").forEach((sw) => {
       sw.addEventListener("click", async () => {
@@ -1977,7 +1938,12 @@ function renderSyncStatus(mode) {
 /* "C:\\Users\\me\\.claude\\projects" -> "~\\.claude\\projects" (the home part adds nothing). */
 function shortHomePath(p) {
   const path = String(p || "");
-  const m = path.match(/^(.*?)([\\/])(\.(?:claude|codex|gemini)(?:[\\/].*)?)$/);
+  if (path.startsWith("openai-cloud://") || path.startsWith("codex-cloud://")) {
+    return path;
+  }
+  const m = path.match(
+    /^(.*?)([\\/])((?:\.(?:claude|codex|gemini|config|local|cache)|AppData|Library[\\/]Application Support)(?:[\\/].*)?)$/
+  );
   return m ? `~${m[2]}${m[3]}` : path;
 }
 
@@ -2012,13 +1978,10 @@ function renderSourcesPanel() {
     <div class="src-actions">
       <button type="button" class="src-link" data-src-sync>Sync now</button>
       <span aria-hidden="true">·</span>
-      <button type="button" class="src-link" data-src-import title="Claude.ai chats live in the cloud: export them from Claude (Settings → Privacy → Export data) and import the .zip here.">Import file…</button>
+      <span style="font-size:11px;color:var(--text-muted);">Auto-synced (SDK · Desktop · Cloud)</span>
     </div>`;
   panel.querySelector("[data-src-sync]")?.addEventListener("click", () =>
     document.getElementById("sync-external-btn")?.click()
-  );
-  panel.querySelector("[data-src-import]")?.addEventListener("click", () =>
-    document.getElementById("upload-transcript-btn")?.click()
   );
 }
 
@@ -2128,6 +2091,92 @@ async function openThread(threadId) {
 }
 
 /* ---------- Chat rendering ---------- */
+function renderPipelineRelayBar(steps) {
+  if (!Array.isArray(steps) || steps.length < 2) return "";
+  const items = steps
+    .map((st, i) => {
+      const b = providerBrand(st.model_slug || st.model_name || "");
+      const tipParts = [
+        `Step ${st.step_index}: ${st.title || st.category || ""}`,
+        st.effort ? `Effort: ${st.effort}` : "",
+        st.relay_tokens ? `Relayed baton: ${st.relay_tokens} tok` : "",
+        st.failover_from ? `Failover from ${st.failover_from}` : "",
+      ].filter(Boolean);
+      const chip = `<span class="pipeline-step-chip" title="${escapeHtml(tipParts.join(" · "))}">
+        ${b.svg}
+        <span>${escapeHtml(st.model_name || "Specialist")}</span>
+        ${st.category ? `<span class="pipeline-step-role">· ${escapeHtml(st.category)}</span>` : ""}
+      </span>`;
+      return i === 0 ? chip : `<span class="pipeline-relay-arrow" aria-hidden="true">→</span>${chip}`;
+    })
+    .join("");
+  return `<div class="pipeline-relay-bar" role="note" aria-label="Multi-agent specialist relay">${items}</div>`;
+}
+
+function renderArbiterVerdictCard(arb) {
+  if (!arb || typeof arb !== "object") return "";
+  const isInternalOnly = arb.judge_model_slug === "mirk-internal-arbiter";
+  const judgeBrand = isInternalOnly
+    ? providerBrand("mirk")
+    : providerBrand(arb.judge_model_slug || arb.judge_model_name || "");
+  const rawVerdict = String(arb.verdict || "advisory").toLowerCase();
+  let statusCls = "is-advisory";
+  let statusLabel = "Advisory";
+  if (rawVerdict === "approved") {
+    statusCls = "is-approved";
+    statusLabel = "Verified";
+  } else if (rawVerdict === "needs_changes") {
+    statusCls = "is-needs-changes";
+    statusLabel = "Needs review";
+  }
+  const minGate = Number.isFinite(Number(arb.min_required)) ? Math.round(Number(arb.min_required)) : 95;
+  const scoreNum = Number.isFinite(Number(arb.score))
+    ? Math.max(0, Math.min(100, Math.round(Number(arb.score))))
+    : null;
+
+  const subDims = [
+    ["Execution", arb.execution_score],
+    ["Model Routing", arb.routing_score],
+    ["Data Flow", arb.data_flow_score],
+  ]
+    .filter(([, val]) => Number.isFinite(Number(val)))
+    .map(([label, val]) => {
+      const v = Math.round(Number(val));
+      return `<span class="arbiter-dim-pill ${v >= minGate ? "is-pass" : ""}">${escapeHtml(label)} ${v}</span>`;
+    })
+    .join("");
+
+  const issues = Array.isArray(arb.issues) ? arb.issues.filter(Boolean) : [];
+  const issuesHtml = issues.length
+    ? `<ul class="arbiter-issues-list">${issues
+        .map((item) => `<li>${formatInlineMd(escapeHtml(String(item)))}</li>`)
+        .join("")}</ul>`
+    : "";
+  const titleLabel = isInternalOnly
+    ? "Mirk Arbiter · 95+ Self-Check"
+    : `Judge · ${arb.judge_model_name || "Arbiter"}`;
+
+  return `
+    <div class="arbiter-verdict-card ${statusCls}" role="note" aria-label="Judge review by ${escapeHtml(
+      arb.judge_model_name || "Arbiter"
+    )}">
+      <div class="arbiter-verdict-head">
+        <span class="arbiter-judge-chip" title="${escapeHtml(arb.role_reason || "Read-only Judge review")}">
+          ${judgeBrand.svg}
+          <strong>${escapeHtml(titleLabel)}</strong>
+        </span>
+        <span class="arbiter-verdict-badges">
+          ${arb.refinement_applied ? '<span class="arbiter-score-pill" title="Self-healed after Judge feedback">95+ Refined</span>' : ""}
+          <span class="arbiter-status-pill ${statusCls}">${statusLabel}</span>
+          ${scoreNum !== null ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>` : ""}
+        </span>
+      </div>
+      ${subDims ? `<div class="arbiter-subscores">${subDims}</div>` : ""}
+      ${arb.summary ? `<div class="arbiter-summary">${formatInlineMd(escapeHtml(String(arb.summary)))}</div>` : ""}
+      ${issuesHtml}
+    </div>`;
+}
+
 function renderMessages() {
   const col = document.getElementById("chat-messages-column");
   if (!col) return;
@@ -2243,6 +2292,9 @@ function renderMessages() {
           </div>`
         : "";
 
+      const pipelineBarHtml = renderPipelineRelayBar(m.arbiter?.pipeline_steps);
+      const arbiterHtml = renderArbiterVerdictCard(m.arbiter);
+
       const approvalHtml =
         m.needs_approval && state.sessionState === "WAITING_APPROVAL"
           ? `
@@ -2270,12 +2322,14 @@ function renderMessages() {
                 : ""
             }
           </div>
+          ${pipelineBarHtml}
           <div class="ai-prose">${formattedText}</div>
           ${needSdkBtn}
           ${m.model_name === "Mirk" && m.selection_reason === "Project directory unavailable"
             ? '<button type="button" class="selector-pill inline-action" data-reconnect-chat>Choose project directory</button>'
             : ""}
           ${diffHtml}
+          ${arbiterHtml}
           ${approvalHtml}
           <div class="msg-actions">
             <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}<span>Copy</span></button>
@@ -2341,7 +2395,7 @@ function renderMessages() {
   if (scroller) scroller.scrollTop = scroller.scrollHeight;
 }
 
-/* ---------- Live route preview (model + effort) ---------- */
+/* ---------- Live route preview (model + effort + multi-agent DAG + judge) ---------- */
 let previewTimer = null;
 function scheduleLivePreview() {
   if (previewTimer) clearTimeout(previewTimer);
@@ -2351,12 +2405,13 @@ function scheduleLivePreview() {
 async function updateLivePreview() {
   const input = document.getElementById("composer-input");
   const rawVal = input?.value.trim() || "";
-  const prompt = rawVal || "Kod analizi";
+  const prompt = rawVal || "Code analysis";
 
   const body = {
     prompt,
     model_override: state.modelOverride === "auto" ? null : state.modelOverride,
     effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
+    arbiter_mode: state.arbiterMode,
   };
 
   try {
@@ -2368,6 +2423,9 @@ async function updateLivePreview() {
     if (!res.ok) return;
     const data = await res.json();
     state.livePreviewRouting = data.routing;
+    state.livePreviewDecomposition = rawVal ? data.decomposition || null : null;
+    state.livePreviewTaskProfile = data.task_profile || null;
+    state.livePreviewArbiterWillRun = Boolean(data.arbiter_will_run);
     if (Array.isArray(data.active_models)) {
       state.activeModels = data.active_models;
     }
@@ -2382,28 +2440,49 @@ async function updateLivePreview() {
 
 function renderComposerPills() {
   const r = state.livePreviewRouting;
+  const decomp = state.livePreviewDecomposition;
+  const modelPillBtn = document.getElementById("model-pill-btn");
   const modelIconEl = document.getElementById("model-pill-icon");
   const modelLabelEl = document.getElementById("model-pill-label");
   const effortLabelEl = document.getElementById("effort-pill-label");
+  const arbiterPillBtn = document.getElementById("arbiter-pill-btn");
+  const arbiterLabelEl = document.getElementById("arbiter-pill-label");
+
+  const catLabel = formatTaskCategory(state.livePreviewTaskProfile?.category);
 
   if (state.activeModels.length === 0) {
     if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
     if (modelLabelEl) modelLabelEl.textContent = "Connect a provider";
+    if (modelPillBtn) modelPillBtn.title = "Connect an AI provider to route tasks";
   } else if (state.modelOverride !== "auto") {
     const picked = state.activeModels.find((m) => m.slug === state.modelOverride);
     const b = providerBrand(picked?.provider_id || picked?.company || "");
     if (modelIconEl) modelIconEl.innerHTML = b.svg;
     if (modelLabelEl) modelLabelEl.textContent = picked?.name || state.modelOverride;
+    if (modelPillBtn) modelPillBtn.title = `Pinned model: ${picked?.name || state.modelOverride}`;
+  } else if (decomp?.is_multi_agent && Array.isArray(decomp.steps) && decomp.steps.length >= 2) {
+    if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
+    const chainShort = decomp.steps.map((s) => s.routing?.selected_model_name || "Agent").join(" → ");
+    if (modelLabelEl) modelLabelEl.textContent = `Auto · ${decomp.steps.length} Agents`;
+    if (modelPillBtn) {
+      modelPillBtn.title = `Multi-Agent Relay (${chainShort}) — ${decomp.rationale || ""}`;
+    }
   } else if (r) {
     const matched = state.activeModels.find((m) => m.slug === r.selected_model_slug);
     const b = providerBrand(matched?.provider_id || r.selected_model_name);
     if (modelIconEl) modelIconEl.innerHTML = b.svg;
     if (modelLabelEl) modelLabelEl.textContent = `Auto · ${r.selected_model_name}`;
+    if (modelPillBtn) {
+      modelPillBtn.title = [catLabel ? `Detected task: ${catLabel}` : "", r.selection_reason || ""]
+        .filter(Boolean)
+        .join(" — ");
+    }
   } else {
     const first = state.activeModels[0];
     const b = providerBrand(first.provider_id);
     if (modelIconEl) modelIconEl.innerHTML = b.svg;
     if (modelLabelEl) modelLabelEl.textContent = `Auto · ${first.name}`;
+    if (modelPillBtn) modelPillBtn.title = `Auto-routed to ${first.name}`;
   }
 
   if (effortLabelEl) {
@@ -2425,6 +2504,39 @@ function renderComposerPills() {
     }
     document.querySelectorAll("#effort-popover [data-effort]").forEach((button) => {
       button.disabled = unavailable && button.dataset.effort !== "auto";
+      button.classList.toggle("is-selected", button.dataset.effort === state.effortOverride);
+    });
+  }
+
+  if (arbiterLabelEl && arbiterPillBtn) {
+    const arb = r?.recommended_arbiter || null;
+    if (state.arbiterMode === "off") {
+      arbiterLabelEl.textContent = "Judge: Off";
+      arbiterPillBtn.classList.remove("is-armed");
+      arbiterPillBtn.title = "External Judge review is turned off (95+ internal self-check stays active)";
+    } else if (!arb) {
+      arbiterLabelEl.textContent =
+        state.arbiterMode === "always" ? "Judge: Every turn · ≥95" : "Judge: Auto · ≥95";
+      arbiterPillBtn.classList.remove("is-armed");
+      arbiterPillBtn.title =
+        state.activeModels.length <= 1 && state.arbiterMode === "auto"
+          ? "Connect a dedicated Judge (e.g. Claude Fable) or a second model to enable external review (≥95/100 gate)"
+          : "Read-only Judge / Arbiter review (≥95/100 quality gate)";
+    } else if (state.arbiterMode === "always") {
+      arbiterLabelEl.textContent = `Judge: ${arb.name} · ≥95`;
+      arbiterPillBtn.classList.add("is-armed");
+      arbiterPillBtn.title = `${arb.role_reason} — runs a read-only ≥95/100 review on every turn`;
+    } else if (state.livePreviewArbiterWillRun) {
+      arbiterLabelEl.textContent = `Judge: ${arb.name} · ≥95`;
+      arbiterPillBtn.classList.add("is-armed");
+      arbiterPillBtn.title = `${arb.role_reason} — armed for this task (≥95/100 quality gate)`;
+    } else {
+      arbiterLabelEl.textContent = `Judge: Auto · ${arb.name}`;
+      arbiterPillBtn.classList.remove("is-armed");
+      arbiterPillBtn.title = `${arb.role_reason} — stands by unless multi-agent, files change, or task is security/algorithms/architecture (≥95/100 gate)`;
+    }
+    document.querySelectorAll("#arbiter-popover [data-arbiter]").forEach((button) => {
+      button.classList.toggle("is-selected", button.dataset.arbiter === state.arbiterMode);
     });
   }
 }
@@ -2467,14 +2579,33 @@ function pendingReplyHtml() {
   const last = state.messages[state.messages.length - 1];
   if (!state.isSending || !last || last.role !== "user") return "";
   const r = state.livePreviewRouting;
+  if (state.liveStagePhase === "verifying" || state.liveStagePhase === "relaying" || state.liveStagePhase === "refining") {
+    const activeName =
+      state.liveStageModel ||
+      (state.liveStagePhase === "verifying" ? r?.recommended_arbiter?.name || "Judge" : "Specialist");
+    const prefix =
+      state.liveStagePhase === "verifying"
+        ? "Judge · "
+        : state.liveStagePhase === "refining"
+        ? "95+ Refinement · "
+        : "Relay · ";
+    const jb = providerBrand(activeName);
+    const caption = state.liveStageDetail || `${prefix}${activeName} active…`;
+    return `
+      <div class="msg-ai-wrap msg-pending is-new" aria-live="polite">
+        <div class="ai-meta-row"><span class="ai-provider-chip">${jb.svg}${escapeHtml(`${prefix}${activeName}`)}</span></div>
+        <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">${escapeHtml(caption)}</span></div>
+      </div>`;
+  }
   const slug = state.modelOverride !== "auto" ? state.modelOverride : r?.selected_model_slug;
   const model = state.activeModels.find((m) => m.slug === slug);
   const name = model?.name || r?.selected_model_name || "Mirk";
   const b = providerBrand(model?.provider_id || name);
+  const detail = state.liveStageDetail || "Working on it…";
   return `
     <div class="msg-ai-wrap msg-pending is-new" aria-live="polite">
-      <div class="ai-meta-row"><span class="ai-provider-chip">${b.svg}${escapeHtml(name)}</span></div>
-      <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">Working on it…</span></div>
+      <div class="ai-meta-row"><span class="ai-provider-chip">${b.svg}${escapeHtml(state.liveStageModel || name)}</span></div>
+      <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">${escapeHtml(detail)}</span></div>
     </div>`;
 }
 
@@ -2486,6 +2617,9 @@ async function sendPrompt() {
   if (!prompt) return;
 
   state.isSending = true;
+  state.liveStagePhase = null;
+  state.liveStageDetail = null;
+  state.liveStageModel = null;
   document.getElementById("ide-root")?.classList.add("is-working");
   document.getElementById("header-stage-dot")?.classList.add("is-busy");
   document.getElementById("rail-agent-pulse")?.classList.add("is-busy");
@@ -2512,6 +2646,7 @@ async function sendPrompt() {
       prompt,
       model_override: state.modelOverride === "auto" ? null : state.modelOverride,
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
+      arbiter_mode: state.arbiterMode,
       attached_skills: pickedSkills,
     };
     state.attachedSkills.clear();
@@ -2546,6 +2681,9 @@ async function sendPrompt() {
     document.getElementById("header-stage-dot")?.classList.remove("is-busy");
     document.getElementById("rail-agent-pulse")?.classList.remove("is-busy");
     state.isSending = false;
+    state.liveStagePhase = null;
+    state.liveStageDetail = null;
+    state.liveStageModel = null;
     renderMessages();
     updateLivePreview();
   }
@@ -2797,6 +2935,19 @@ function connectWebSocket() {
   ws.addEventListener("message", (ev) => {
     try {
       const msg = JSON.parse(ev.data);
+      if (msg.session_id === state.activeSessionId && msg.event === "agent_stage_activity") {
+        state.liveStagePhase = msg.phase || null;
+        state.liveStageDetail = msg.detail || null;
+        state.liveStageModel = msg.model_name || null;
+        if (state.isSending) renderMessages();
+        if (state.stageTakeover) {
+          const step = msg.phase === "verifying" ? "JUDGE" : String(msg.phase || "LIVE").toUpperCase();
+          setHudStatus(step, msg.detail || `${msg.model_name || "Agent"} active`);
+          if (msg.phase === "verifying") {
+            document.getElementById("snode-sat-verify")?.classList.add("is-firing");
+          }
+        }
+      }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
         updateSessionPill(msg.state);
@@ -3127,7 +3278,11 @@ function bindEvents() {
       if (openPop) {
         openPop.classList.remove("is-open");
         const pill = document.getElementById(
-          openPop.id === "model-popover" ? "model-pill-btn" : "effort-pill-btn"
+          openPop.id === "model-popover"
+            ? "model-pill-btn"
+            : openPop.id === "arbiter-popover"
+            ? "arbiter-pill-btn"
+            : "effort-pill-btn"
         );
         pill?.focus();
         return;
@@ -3186,20 +3341,33 @@ function bindEvents() {
   // Sync: scan this computer's agent histories
   document.getElementById("sync-status-line")?.addEventListener("click", () => toggleSourcesPanel());
   renderSyncStatus();
-  // Pull chats that grew or appeared since the last visit (the service also imports at start).
-  setTimeout(() => {
+  // Automatic zero-export background sync: startup, returning from another app/terminal, and 45s idle loop
+  let lastAutoSyncAt = 0;
+  const triggerQuietAutoSync = (minIntervalMs = 25000) => {
+    if (document.hidden || state.isSending) return;
+    const now = Date.now();
+    if (now - lastAutoSyncAt < minIntervalMs) return;
     const b = document.getElementById("sync-external-btn");
     if (b && !b.disabled) {
+      lastAutoSyncAt = now;
       b.dataset.quiet = "1";
       b.click();
     }
-  }, 1200);
-  document.getElementById("sync-external-btn")?.addEventListener("click", async (ev) => {
+  };
+  setTimeout(() => triggerQuietAutoSync(0), 1200);
+  window.addEventListener("focus", () => triggerQuietAutoSync(20000));
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) triggerQuietAutoSync(20000);
+  });
+  setInterval(() => triggerQuietAutoSync(40000), 45000);
+
+  document.getElementById("sync-external-btn")?.addEventListener("click", async () => {
     const btn = document.getElementById("sync-external-btn");
     if (!btn || btn.disabled) return;
-    // The automatic sync on startup only speaks up when something changed or failed.
+    // Automatic background sync only speaks up when something changed or failed.
     const quiet = btn.dataset.quiet === "1";
     delete btn.dataset.quiet;
+    lastAutoSyncAt = Date.now();
     btn.disabled = true;
     btn.classList.add("is-busy");
     btn.setAttribute("aria-busy", "true");
@@ -3220,7 +3388,7 @@ function bindEvents() {
         const msg = data.error || `Sync failed (HTTP ${res.status}).`;
         saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: msg });
         renderSyncStatus("error");
-        showToast(msg, true);
+        if (!quiet) showToast(msg, true);
         done();
         return;
       }
@@ -3232,7 +3400,7 @@ function bindEvents() {
       if (data.threads?.length > 0 && !state.activeThreadId) {
         await openThread(data.threads[0].thread_id);
       } else if (updated > 0 && state.activeThreadId) {
-        // The open chat may have grown in the terminal: show its new messages.
+        // The open chat may have grown in another app or terminal: show its new messages live.
         await openThread(state.activeThreadId);
       }
       const scan = data.scan || {};
@@ -3262,64 +3430,9 @@ function bindEvents() {
     } catch (_) {
       saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: "Could not reach the Mirk service." });
       renderSyncStatus("error");
-      showToast("Could not reach the Mirk service.", true);
+      if (!quiet) showToast("Could not reach the Mirk service.", true);
     }
     done();
-  });
-
-  // Upload .jsonl / .json Chat Transcript Export directly from disk
-  const uploadInput = document.getElementById("upload-transcript-input");
-  document.getElementById("upload-transcript-btn")?.addEventListener("click", () => {
-    uploadInput?.click();
-  });
-  uploadInput?.addEventListener("change", async (ev) => {
-    const file = ev.target.files?.[0];
-    uploadInput.value = "";
-    if (!file) return;
-    // A Claude export ZIP is binary: it goes to the dedicated endpoint, never through file.text().
-    if (/\.zip$/i.test(file.name || "")) {
-      await importClaudeExport(file);
-      return;
-    }
-    const maxBytes = 64 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      showToast(
-        `${file.name} is ${(file.size / (1024 * 1024)).toFixed(0)} MB; the limit for one transcript is 64 MB.`,
-        true
-      );
-      return;
-    }
-    try {
-      const content = await file.text();
-      const res = await fetch("/api/v1/external-sessions/import-raw", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          filename: file.name,
-          content,
-          folder: state.activeFolder,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const why =
-          res.status === 413
-            ? "the file is too large for the daemon (limit 64 MB)"
-            : data.error || `HTTP ${res.status}`;
-        showToast(`Import failed: ${why}`, true);
-        return;
-      }
-      await loadFoldersAndThreads(false);
-      if (data.thread_id) await openThread(data.thread_id);
-      const n = Number(data.conversations) || 1;
-      showToast(
-        n > 1
-          ? `${n} conversations imported from ${file.name}.`
-          : `Imported ${file.name}.`
-      );
-    } catch (_) {
-      showToast("Import failed: could not read the file or reach the Mirk service.", true);
-    }
   });
 
   document.getElementById("open-in-claude-btn")?.addEventListener("click", async (ev) => {
@@ -3422,10 +3535,12 @@ function bindEvents() {
 
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");
+  const arbiterPop = document.getElementById("arbiter-popover");
 
   document.getElementById("model-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     effortPop?.classList.remove("is-open");
+    arbiterPop?.classList.remove("is-open");
     modelPop?.classList.toggle("is-open");
     if (modelPop?.classList.contains("is-open")) {
       loadUsage(false);
@@ -3436,7 +3551,15 @@ function bindEvents() {
   document.getElementById("effort-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     modelPop?.classList.remove("is-open");
+    arbiterPop?.classList.remove("is-open");
     effortPop?.classList.toggle("is-open");
+  });
+
+  document.getElementById("arbiter-pill-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    modelPop?.classList.remove("is-open");
+    effortPop?.classList.remove("is-open");
+    arbiterPop?.classList.toggle("is-open");
   });
 
   effortPop?.querySelectorAll("[data-effort]").forEach((btn) => {
@@ -3447,9 +3570,23 @@ function bindEvents() {
     });
   });
 
+  arbiterPop?.querySelectorAll("[data-arbiter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-arbiter") || "auto";
+      state.arbiterMode = next;
+      try {
+        localStorage.setItem("mirk-arbiter-mode", next);
+      } catch (_) {}
+      arbiterPop.classList.remove("is-open");
+      renderComposerPills();
+      updateLivePreview();
+    });
+  });
+
   window.addEventListener("click", () => {
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
+    arbiterPop?.classList.remove("is-open");
   });
 
   document.querySelectorAll("[data-dtab]").forEach((btn) => {

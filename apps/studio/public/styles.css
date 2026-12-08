@@ -3461,3 +3461,181 @@ html.theme-anim *::after {
   transition: background-color 320ms ease, color 320ms ease, border-color 320ms ease,
     fill 320ms ease !important;
 }
+
+/* ---------- Auto-Router Judge / Arbiter Pill & Verdict Card ---------- */
+.arbiter-popover-menu {
+  left: min(260px, calc(100% - 246px));
+  min-width: 242px;
+}
+
+.selector-pill.is-armed {
+  border-color: color-mix(in srgb, var(--status-ok) 48%, var(--border-strong));
+  background-color: color-mix(in srgb, var(--status-ok) 10%, var(--bg-elevated));
+}
+
+.model-tag.is-judge {
+  color: var(--status-ok);
+  border-color: color-mix(in srgb, var(--status-ok) 55%, var(--border-subtle));
+  background-color: color-mix(in srgb, var(--status-ok) 10%, transparent);
+}
+
+.arbiter-verdict-card {
+  margin-top: 4px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  border-left-width: 3px;
+  background-color: var(--bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.arbiter-verdict-card.is-approved {
+  border-left-color: var(--status-ok);
+}
+
+.arbiter-verdict-card.is-advisory {
+  border-left-color: var(--status-warn);
+}
+
+.arbiter-verdict-card.is-needs-changes {
+  border-left-color: var(--status-err);
+}
+
+.arbiter-verdict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.arbiter-judge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.arbiter-judge-chip strong {
+  font-weight: 600;
+}
+
+.arbiter-verdict-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.arbiter-status-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.arbiter-status-pill.is-approved {
+  color: var(--status-ok);
+  background-color: color-mix(in srgb, var(--status-ok) 13%, var(--bg-elevated));
+}
+
+.arbiter-status-pill.is-advisory {
+  color: var(--status-warn);
+  background-color: color-mix(in srgb, var(--status-warn) 13%, var(--bg-elevated));
+}
+
+.arbiter-status-pill.is-needs-changes {
+  color: var(--status-err);
+  background-color: color-mix(in srgb, var(--status-err) 13%, var(--bg-elevated));
+}
+
+.arbiter-score-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.arbiter-summary {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.arbiter-issues-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.arbiter-subscores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.arbiter-dim-pill {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.arbiter-dim-pill.is-pass {
+  border-color: color-mix(in srgb, var(--status-ok) 38%, var(--border-subtle));
+}
+
+.pipeline-relay-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background-color: var(--bg-sidebar);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.pipeline-step-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.pipeline-step-role {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.pipeline-relay-arrow {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  user-select: none;
+}
+
+

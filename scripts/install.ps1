@@ -16,7 +16,7 @@
   Do not ask before installing Rust (rustup) when it is missing.
 #>
 param(
-    [string]$Version = $(if ($env:MIRK_VERSION) { $env:MIRK_VERSION } else { "v0.4.0" }),
+    [string]$Version = $(if ($env:MIRK_VERSION) { $env:MIRK_VERSION } else { "v0.5.0" }),
     [switch]$FromSource,
     [switch]$Yes
 )
@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = "wapisocom/mirk"
 
-if ($Version -notmatch '^v\d') { throw "Version must be a release tag such as v0.4.0 (got: $Version)" }
+if ($Version -notmatch '^v\d') { throw "Version must be a release tag such as v0.5.0 (got: $Version)" }
 
 Write-Host "==> Installing Mirk $Version (Windows)" -ForegroundColor Cyan
 

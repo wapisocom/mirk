@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -174,6 +174,52 @@ pub struct HandoffCardData {
     pub touched_files: Vec<String>,
 }
 
+fn default_min_arbiter_gate() -> f64 {
+    mirk_core::MIN_ARBITER_SCORE
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PipelineStepSummary {
+    pub step_index: usize,
+    pub title: String,
+    pub category: String,
+    pub model_slug: String,
+    pub model_name: String,
+    pub effort: String,
+    #[serde(default)]
+    pub relay_tokens: usize,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub failover_from: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArbiterVerdictData {
+    pub judge_model_slug: String,
+    pub judge_model_name: String,
+    /// `"approved"` | `"advisory"` | `"needs_changes"`
+    pub verdict: String,
+    pub score: f64,
+    #[serde(default = "default_min_arbiter_gate")]
+    pub min_required: f64,
+    pub summary: String,
+    #[serde(default)]
+    pub issues: Vec<String>,
+    #[serde(default)]
+    pub role_reason: String,
+    #[serde(default)]
+    pub execution_score: Option<f64>,
+    #[serde(default)]
+    pub routing_score: Option<f64>,
+    #[serde(default)]
+    pub data_flow_score: Option<f64>,
+    #[serde(default)]
+    pub refinement_applied: bool,
+    #[serde(default)]
+    pub pipeline_steps: Vec<PipelineStepSummary>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessageRecord {
     pub message_id: String,
@@ -188,6 +234,8 @@ pub struct ChatMessageRecord {
     pub saved_tokens_pct: Option<f64>,
     pub code_diff: Option<CodeDiffSnippet>,
     pub handoff: Option<HandoffCardData>,
+    #[serde(default)]
+    pub arbiter: Option<ArbiterVerdictData>,
     pub needs_approval: bool,
     pub created_at: String,
 }
@@ -367,6 +415,14 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                     PRIMARY KEY (thread_id, file_path)
                  );",
             )?;
+        }
+        7 => {
+            if !column_exists(&tx, "chat_messages", "arbiter_json")? {
+                tx.execute(
+                    "ALTER TABLE chat_messages ADD COLUMN arbiter_json TEXT NULL",
+                    [],
+                )?;
+            }
         }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
@@ -1653,6 +1709,12 @@ impl MirkStore {
             .map(serde_json::to_string)
             .transpose()
             .context("failed to serialize handoff")?;
+        let arbiter_json = msg
+            .arbiter
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to serialize arbiter")?;
 
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
@@ -1662,8 +1724,9 @@ impl MirkStore {
         tx.execute(
             "INSERT INTO chat_messages (
                 message_id, thread_id, seq, role, content, model_slug, model_name,
-                effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json, needs_approval, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
+                arbiter_json, needs_approval, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 msg.message_id,
                 msg.thread_id,
@@ -1677,6 +1740,7 @@ impl MirkStore {
                 msg.saved_tokens_pct,
                 diff_json,
                 handoff_json,
+                arbiter_json,
                 i32::from(msg.needs_approval),
                 msg.created_at,
             ],
@@ -1697,7 +1761,8 @@ impl MirkStore {
         let guard = self.lock();
         let mut stmt = guard.prepare(
             "SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
-                    effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json, needs_approval, created_at
+                    effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
+                    arbiter_json, needs_approval, created_at
              FROM chat_messages
              WHERE thread_id = ?1
              ORDER BY seq ASC",
@@ -1713,6 +1778,11 @@ impl MirkStore {
                 .map(|s| serde_json::from_str(&s))
                 .transpose()
                 .map_err(|e| json_column_error(11, e))?;
+            let arbiter_str: Option<String> = row.get(12)?;
+            let arbiter = arbiter_str
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| json_column_error(12, e))?;
             Ok(ChatMessageRecord {
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -1726,8 +1796,9 @@ impl MirkStore {
                 saved_tokens_pct: row.get(9)?,
                 code_diff,
                 handoff,
-                needs_approval: row.get::<_, i32>(12)? != 0,
-                created_at: row.get(13)?,
+                arbiter,
+                needs_approval: row.get::<_, i32>(13)? != 0,
+                created_at: row.get(14)?,
             })
         })?;
         let mut out = Vec::new();
@@ -2504,6 +2575,7 @@ mod tests {
                     saved_tokens_pct: None,
                     code_diff: None,
                     handoff: None,
+                    arbiter: None,
                     needs_approval: false,
                     created_at: "2024-01-01T00:00:00+00:00".into(),
                 })
@@ -2605,6 +2677,7 @@ mod tests {
                 saved_tokens_pct: None,
                 code_diff: None,
                 handoff: None,
+                arbiter: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -2653,6 +2726,7 @@ mod tests {
                 saved_tokens_pct: None,
                 code_diff: None,
                 handoff: None,
+                arbiter: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -2707,6 +2781,7 @@ mod tests {
             saved_tokens_pct: None,
             code_diff: None,
             handoff: None,
+            arbiter: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         }

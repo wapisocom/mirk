@@ -185,8 +185,20 @@ pub fn self_check_inputs() -> MeasuredInputs {
     });
     state_ok &= m.state != SessionState::Completed;
 
-    // 2. router produces a feasible selection for a probe task
-    let router_ok = SmartRouter::new()
+    // 2. router & multi-agent decomposer produce feasible specialist selections while reserving Fable as Judge
+    let router = SmartRouter::new();
+    let multi_plan = mirk_core::decompose_and_plan(
+        &router,
+        "self-check",
+        "1. Implement Dijkstra shortest path algorithm\n2. Draw an interactive SVG canvas visualization\n3. Scan for SQL injection vulnerabilities",
+        4_000,
+        RoutingMode::Balanced,
+        5.0,
+        &HashSet::new(),
+        None,
+        None,
+    );
+    let router_ok = router
         .route(
             "self-check",
             &classify_task("refactor a small module", 4_000),
@@ -194,9 +206,43 @@ pub fn self_check_inputs() -> MeasuredInputs {
             5.0,
             &HashSet::new(),
         )
-        .is_some();
+        .is_some()
+        && multi_plan.as_ref().is_some_and(|mp| {
+            mp.is_multi_agent
+                && mp.distinct_model_count >= 2
+                && mp
+                    .steps
+                    .iter()
+                    .all(|s| s.routing.selected_model_slug != "claude-fable-5-2")
+        });
 
-    // 3. token budget packing respects a strict budget; skill schema cap holds
+    // 3. token budget packing & inter-agent relay baton respect strict budgets; skill schema cap holds
+    let relay_budget_ok = multi_plan.as_ref().is_some_and(|mp| {
+        if mp.steps.len() < 2 {
+            return false;
+        }
+        let r1 = mirk_core::extract_completed_step_relay(
+            1,
+            mp.steps.len(),
+            &mp.steps[0].subtask.title,
+            mp.steps[0].subtask.profile.category,
+            &mp.steps[0].routing.selected_model_slug,
+            &mp.steps[0].routing.selected_model_name,
+            "High",
+            "```rust\npub fn shortest_path(n: usize) -> Vec<usize> { vec![0; n] }\n```",
+            Some("src/graph.rs"),
+            None,
+            None,
+        );
+        let baton = mirk_core::compile_relay_baton(
+            "Implement shortest path and SVG chart",
+            &mp.steps[1],
+            mp.steps.len(),
+            &[r1],
+            &[],
+        );
+        baton.budget_satisfied && baton.contracts_preserved
+    });
     let plan = pack_context_within_budget(
         "Mirk Canonical System Prefix v1",
         210,
@@ -221,7 +267,7 @@ pub fn self_check_inputs() -> MeasuredInputs {
 
     MeasuredInputs {
         state_invariants_intact: Some(state_ok),
-        step_budget_satisfied: Some(plan.budget_satisfied),
+        step_budget_satisfied: Some(plan.budget_satisfied && relay_budget_ok),
         loaded_skill_schemas: Some(schemas),
         verification_exit_code: None,
         linter_warnings: None,

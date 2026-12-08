@@ -6,19 +6,19 @@ use sha2::Digest;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// External AI coding tools whose local transcripts Mirk can discover, index, and hand off across.
+/// External AI coding tools whose local and cloud transcripts Mirk can discover, index, and hand off across.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalAgentSource {
     Mirk,
     ClaudeCode,
-    /// Regular chats of the Claude app (claude.ai / Claude Desktop), imported from the
-    /// official data export.
+    /// Regular & Cowork/Code Desktop chats of the Claude app (Claude Desktop / claude.ai).
     ClaudeApp,
     Antigravity,
     CodexCli,
     GeminiCli,
     CursorIde,
+    OllamaApp,
 }
 
 impl ExternalAgentSource {
@@ -31,6 +31,7 @@ impl ExternalAgentSource {
             Self::CodexCli => "codex_cli",
             Self::GeminiCli => "gemini_cli",
             Self::CursorIde => "cursor_ide",
+            Self::OllamaApp => "ollama_app",
         }
     }
 
@@ -43,6 +44,7 @@ impl ExternalAgentSource {
             Self::CodexCli => "Codex CLI",
             Self::GeminiCli => "Gemini CLI",
             Self::CursorIde => "Cursor",
+            Self::OllamaApp => "Ollama",
         }
     }
 }
@@ -1055,6 +1057,53 @@ pub fn parse_generic_agent_jsonl_file(
     parse_generic_agent_jsonl_str(path, &raw, source, default_folder)
 }
 
+fn extract_patch_file_paths(text: &str, out: &mut BTreeSet<String>) {
+    for line in text.lines() {
+        let t = line.trim();
+        for prefix in [
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    out.insert(p.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn extract_tool_paths_from_json(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::Object(map) => {
+            for k in ["file_path", "path", "target_file", "filepath", "filename"] {
+                if let Some(s) = map.get(k).and_then(Value::as_str).map(str::trim) {
+                    if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://") {
+                        out.insert(s.to_string());
+                    }
+                }
+            }
+            for k in ["patch", "diff", "input", "cmd", "command"] {
+                if let Some(s) = map.get(k).and_then(Value::as_str) {
+                    extract_patch_file_paths(s, out);
+                }
+            }
+        }
+        Value::String(s) => {
+            extract_patch_file_paths(s, out);
+            if s.trim_start().starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    extract_tool_paths_from_json(&parsed, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_generic_agent_jsonl_str(
     path: &Path,
     raw: &str,
@@ -1080,7 +1129,10 @@ fn parse_generic_agent_jsonl_str(
 
     let mut folder = default_folder.to_string();
     let mut working_dir: Option<String> = None;
+    let mut current_model: Option<String> = None;
     let mut turns = Vec::new();
+    let mut event_turns: Vec<ImportedTurn> = Vec::new();
+    let mut pending_tools: Vec<String> = Vec::new();
     let mut touched_files = BTreeSet::new();
     let mut subagent_count = 0usize;
     let mut bad_lines = 0usize;
@@ -1093,11 +1145,10 @@ fn parse_generic_agent_jsonl_str(
             continue;
         };
 
-        // Support OpenAI Codex CLI `session_meta` & `response_item` JSONL envelope
+        let outer_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let inner = val.get("payload").unwrap_or(&val);
 
-        let is_meta = val.get("type").and_then(Value::as_str) == Some("session_meta");
-        if is_meta {
+        if outer_type == "session_meta" {
             if let Some(sid) = inner
                 .get("id")
                 .or_else(|| val.get("sessionId"))
@@ -1106,6 +1157,22 @@ fn parse_generic_agent_jsonl_str(
             {
                 session_id = sid.to_string();
                 meta_id_seen = true;
+            }
+            if let Some(m) = inner
+                .get("model")
+                .or_else(|| inner.get("model_provider"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                current_model = Some(m.to_string());
+            }
+        } else if outer_type == "turn_context" {
+            if let Some(m) = inner
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                current_model = Some(m.to_string());
             }
         } else if !meta_id_seen
             && val.get("type").is_none()
@@ -1145,6 +1212,86 @@ fn parse_generic_agent_jsonl_str(
             }
         }
 
+        let line_ts = val
+            .get("timestamp")
+            .or_else(|| inner.get("timestamp"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| session_start.clone());
+
+        // Capture Codex `response_item` tool calls (`function_call`, `custom_tool_call`, `local_shell_call`, `web_search_call`)
+        let inner_type = inner.get("type").and_then(Value::as_str).unwrap_or("");
+        match inner_type {
+            "function_call" | "custom_tool_call" => {
+                let name = inner
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                if name.contains("subagent") || name == "spawn_agent" {
+                    subagent_count += 1;
+                }
+                pending_tools.push(name);
+                if let Some(args) = inner.get("arguments").or_else(|| inner.get("input")) {
+                    extract_tool_paths_from_json(args, &mut touched_files);
+                }
+                continue;
+            }
+            "local_shell_call" => {
+                pending_tools.push("shell".to_string());
+                if let Some(act) = inner.get("action") {
+                    extract_tool_paths_from_json(act, &mut touched_files);
+                }
+                continue;
+            }
+            "web_search_call" => {
+                pending_tools.push("web_search".to_string());
+                continue;
+            }
+            "file_search_call" => {
+                pending_tools.push("file_search".to_string());
+                continue;
+            }
+            _ => {}
+        }
+
+        // Capture Codex `event_msg` (`user_message` / `agent_message`) as fallback when a stream
+        // interrupted before `response_item` flushed or on event-only CLI builds.
+        if outer_type == "event_msg" {
+            let ev_role = match inner_type {
+                "user_message" => Some("user"),
+                "agent_message" => Some("assistant"),
+                _ => None,
+            };
+            if let Some(r) = ev_role {
+                if let Some(msg_txt) = inner
+                    .get("message")
+                    .or_else(|| inner.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    let red = redact_sensitive_text(msg_txt);
+                    let cleaned = red.trim();
+                    if !cleaned.is_empty() && !is_codex_boilerplate(cleaned) {
+                        // Coalesce consecutive identical event_msg notifications
+                        let dup_last = event_turns
+                            .last()
+                            .is_some_and(|prev| prev.role == r && prev.content == cleaned);
+                        if !dup_last {
+                            event_turns.push(ImportedTurn {
+                                role: r.to_string(),
+                                content: cleaned.to_string(),
+                                model_hint: current_model.clone(),
+                                tool_actions: Vec::new(),
+                                timestamp: line_ts,
+                                key: None,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let role = inner
             .get("role")
             .or_else(|| val.get("role"))
@@ -1175,6 +1322,12 @@ fn parse_generic_agent_jsonl_str(
                 {
                     let collected: Vec<String> = arr
                         .iter()
+                        .filter(|p| {
+                            !matches!(
+                                p.get("type").and_then(Value::as_str),
+                                Some("reasoning" | "thinking" | "tool_result")
+                            )
+                        })
                         .filter_map(|p| p.get("text").and_then(Value::as_str))
                         .map(redact_sensitive_text)
                         .collect();
@@ -1182,7 +1335,12 @@ fn parse_generic_agent_jsonl_str(
                 }
             }
 
-            let mut tool_actions = Vec::new();
+            let mut tool_actions = if r == "assistant" {
+                std::mem::take(&mut pending_tools)
+            } else {
+                pending_tools.clear();
+                Vec::new()
+            };
             if let Some(tool) = val.get("tool_name").and_then(Value::as_str) {
                 if tool == "invoke_subagent" {
                     subagent_count += 1;
@@ -1195,6 +1353,12 @@ fn parse_generic_agent_jsonl_str(
 
             let cleaned = text.trim();
             if !cleaned.is_empty() && !is_codex_boilerplate(cleaned) {
+                let item_key = inner
+                    .get("id")
+                    .or_else(|| val.get("uuid"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("{}:{id}", source.as_str()));
                 turns.push(ImportedTurn {
                     role: r.to_string(),
                     content: cleaned.to_string(),
@@ -1202,17 +1366,45 @@ fn parse_generic_agent_jsonl_str(
                         .get("model")
                         .or_else(|| val.get("model"))
                         .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    tool_actions,
-                    timestamp: val
-                        .get("timestamp")
-                        .and_then(Value::as_str)
                         .map(ToString::to_string)
-                        // Old rollouts carry no per-line time: use the session start, not "now".
-                        .or_else(|| session_start.clone()),
-                    key: None,
+                        .or_else(|| (r == "assistant").then(|| current_model.clone()).flatten()),
+                    tool_actions: dedup_keep_order(tool_actions),
+                    timestamp: line_ts,
+                    key: item_key,
                 });
             }
+        }
+    }
+
+    if turns.is_empty() && !event_turns.is_empty() {
+        turns = event_turns;
+    } else if !event_turns.is_empty() {
+        // Recover any trailing interrupted `event_msg` turns not yet committed as `response_item`.
+        for ev in event_turns {
+            let already_have = turns
+                .iter()
+                .any(|t| t.role == ev.role && t.content == ev.content);
+            if !already_have {
+                turns.push(ev);
+            }
+        }
+    }
+
+    if !pending_tools.is_empty() && !turns.is_empty() {
+        let tools = dedup_keep_order(pending_tools);
+        if let Some(last_asst) = turns.iter_mut().rev().find(|t| t.role == "assistant") {
+            let mut merged = std::mem::take(&mut last_asst.tool_actions);
+            merged.extend(tools);
+            last_asst.tool_actions = dedup_keep_order(merged);
+        } else {
+            turns.push(ImportedTurn {
+                role: "assistant".to_string(),
+                content: format!("Tools run: {}", tools.join(", ")),
+                model_hint: current_model,
+                tool_actions: tools,
+                timestamp: session_start,
+                key: None,
+            });
         }
     }
 
@@ -1237,12 +1429,11 @@ fn parse_generic_agent_jsonl_str(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| format!("{} session", source.display_name()));
 
-    // The id comes from the (untrusted) transcript: only embed it into a copy-paste command
-    // when it cannot carry shell metacharacters.
     let resume_cmd = match source {
         _ if !is_safe_resume_id(&session_id) => None,
         ExternalAgentSource::CodexCli => Some(format!("codex resume {session_id}")),
         ExternalAgentSource::ClaudeCode => Some(format!("claude --resume {session_id}")),
+        ExternalAgentSource::GeminiCli => Some(format!("gemini --resume {session_id}")),
         _ => None,
     };
 
@@ -1261,16 +1452,66 @@ fn parse_generic_agent_jsonl_str(
     }))
 }
 
-fn parse_gemini_cli_json_file(path: &Path) -> Option<ImportedAgentSession> {
-    let raw = read_transcript_lossy(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let msgs = val.get("messages")?.as_array()?;
-    let session_start = val
-        .get("startTime")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+/// Loads `~/.gemini/projects.json` (`{"projects": {"/abs/path": "slug"}}`) into `slug -> /abs/path`.
+fn load_gemini_projects_map(gemini_home: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let p = gemini_home.join("projects.json");
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    if let Some(obj) = val.get("projects").and_then(Value::as_object) {
+        for (abs_path, slug_val) in obj {
+            if let Some(slug) = slug_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !abs_path.trim().is_empty() {
+                    map.insert(slug.to_string(), abs_path.trim().to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Resolves `(folder, working_dir)` for a Gemini CLI transcript under `<tmp>/<slug>/chats/session-*`
+/// by checking `<tmp>/<slug>/.project_root` first and `~/.gemini/projects.json` second.
+fn resolve_gemini_project_context(
+    transcript_path: &Path,
+    projects_map: Option<&HashMap<String, String>>,
+) -> (String, Option<String>) {
+    // Walk up 1..=2 directories (`chats/` -> `<slug>/`) looking for `.project_root`.
+    let mut cur = transcript_path.parent();
+    for _ in 0..2 {
+        let Some(dir) = cur else { break };
+        let marker = dir.join(".project_root");
+        if let Ok(root_raw) = std::fs::read_to_string(&marker) {
+            let root = root_raw.trim();
+            if !root.is_empty() {
+                let folder = last_path_segment(root).unwrap_or_else(|| GEMINI_FOLDER.to_string());
+                return (folder, Some(root.to_string()));
+            }
+        }
+        if let Some(slug) = dir.file_name().and_then(|s| s.to_str()) {
+            if let Some(abs) = projects_map.and_then(|m| m.get(slug)) {
+                let folder = last_path_segment(abs).unwrap_or_else(|| GEMINI_FOLDER.to_string());
+                return (folder, Some(abs.clone()));
+            }
+        }
+        cur = dir.parent();
+    }
+    (GEMINI_FOLDER.to_string(), None)
+}
+
+fn gemini_messages_to_turns(
+    msgs: &[Value],
+    session_start: &Option<String>,
+    touched_files: &mut BTreeSet<String>,
+) -> Vec<ImportedTurn> {
     let mut turns = Vec::new();
     let mut pending_tools: Vec<String> = Vec::new();
+    let mut pending_model: Option<String> = None;
+
     for m in msgs {
         let kind = m
             .get("type")
@@ -1288,27 +1529,45 @@ fn parse_gemini_cli_json_file(path: &Path) -> Option<ImportedAgentSession> {
                 c.as_str().map(ToString::to_string).or_else(|| {
                     c.as_array().map(|arr| {
                         arr.iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .filter_map(|p| {
+                                p.as_str().or_else(|| p.get("text").and_then(Value::as_str))
+                            })
                             .collect::<Vec<_>>()
                             .join("\n")
                     })
                 })
             })
             .unwrap_or_default();
-        let mut tool_actions: Vec<String> = m
-            .get("toolCalls")
-            .and_then(Value::as_array)
-            .map(|calls| {
-                calls
-                    .iter()
-                    .filter_map(|c| c.get("name").and_then(Value::as_str))
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+
+        let mut tool_actions: Vec<String> = Vec::new();
+        if let Some(calls) = m.get("toolCalls").and_then(Value::as_array) {
+            for call in calls {
+                if let Some(name) = call
+                    .get("name")
+                    .or_else(|| call.get("displayName"))
+                    .and_then(Value::as_str)
+                {
+                    tool_actions.push(name.to_string());
+                }
+                if let Some(args) = call.get("args").or_else(|| call.get("input")) {
+                    extract_tool_paths_from_json(args, touched_files);
+                }
+            }
+        }
+
+        let model_hint = m
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         if content.trim().is_empty() {
-            // Tool-only model message: fold the tool names into the next answer.
-            pending_tools.append(&mut tool_actions);
+            if role == "assistant" {
+                pending_tools.append(&mut tool_actions);
+                if pending_model.is_none() {
+                    pending_model = model_hint;
+                }
+            }
             continue;
         }
         if role == "assistant" {
@@ -1317,14 +1576,12 @@ fn parse_gemini_cli_json_file(path: &Path) -> Option<ImportedAgentSession> {
             tool_actions = dedup_keep_order(all);
         } else {
             pending_tools.clear();
+            pending_model = None;
         }
         turns.push(ImportedTurn {
             role: role.to_string(),
             content: redact_sensitive_text(content.trim()),
-            model_hint: m
-                .get("model")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
+            model_hint: model_hint.or_else(|| pending_model.take()),
             tool_actions,
             timestamp: m
                 .get("timestamp")
@@ -1338,6 +1595,212 @@ fn parse_gemini_cli_json_file(path: &Path) -> Option<ImportedAgentSession> {
                 .map(|id| format!("gm:{id}")),
         });
     }
+
+    if !pending_tools.is_empty() {
+        let tools = dedup_keep_order(pending_tools);
+        turns.push(ImportedTurn {
+            role: "assistant".to_string(),
+            content: format!("Tools run: {}", tools.join(", ")),
+            model_hint: pending_model,
+            tool_actions: tools,
+            timestamp: session_start.clone(),
+            key: None,
+        });
+    }
+
+    turns
+}
+
+/// Parses a Gemini CLI v0.45–v0.65+ append-only `.jsonl` transcript (`ChatRecordingService` format),
+/// replaying in-place message `id` updates, `$set`/`$patch` metadata updates, and `$rewindTo` rewinds,
+/// while filtering out `kind == "subagent"` internal transcripts.
+pub fn parse_gemini_cli_jsonl_file(path: &Path) -> Result<Option<ImportedAgentSession>> {
+    let raw = read_transcript_lossy(path)
+        .with_context(|| format!("Failed reading Gemini CLI JSONL transcript {:?}", path))?;
+    parse_gemini_cli_jsonl_str(path, &raw, None, true)
+}
+
+fn parse_gemini_cli_jsonl_str(
+    path: &Path,
+    raw: &str,
+    projects_map: Option<&HashMap<String, String>>,
+    from_disk: bool,
+) -> Result<Option<ImportedAgentSession>> {
+    let mut bad_lines = 0usize;
+    let mut session_id: Option<String> = None;
+    let mut session_start: Option<String> = None;
+    let mut summary_title: Option<String> = None;
+    let mut saw_gemini_schema = false;
+
+    // Ordered message timeline supporting O(1) in-place updates when Gemini CLI re-appends an `id`
+    // and clean suffix truncation on `{"$rewindTo": "<messageId>"}`.
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut msg_by_id: HashMap<String, Value> = HashMap::new();
+    let mut anon_counter = 0usize;
+
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            bad_lines += 1;
+            continue;
+        };
+
+        // 1. Rewind operation: `{"$rewindTo": "<messageId>"}` removes `<messageId>` and all later messages.
+        if let Some(rewind_id) = val.get("$rewindTo").and_then(Value::as_str) {
+            saw_gemini_schema = true;
+            if let Some(pos) = ordered_ids.iter().position(|id| id == rewind_id) {
+                for removed in ordered_ids.drain(pos..) {
+                    msg_by_id.remove(&removed);
+                }
+            }
+            continue;
+        }
+
+        // 2. Metadata patch operations: `{"$set": {...}}` / `{"$patch": {...}}`
+        if let Some(set_obj) = val.get("$set").or_else(|| val.get("$patch")) {
+            saw_gemini_schema = true;
+            if let Some(s) = set_obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                summary_title = Some(s.chars().take(80).collect());
+            }
+            continue;
+        }
+
+        // 3. Header / metadata fields (`sessionId`, `projectHash`, `startTime`, `kind`, `summary`)
+        if let Some(kind) = val.get("kind").and_then(Value::as_str) {
+            saw_gemini_schema = true;
+            if kind == "subagent" {
+                return Ok(None);
+            }
+        }
+        if val.get("projectHash").is_some() {
+            saw_gemini_schema = true;
+        }
+        if let Some(sid) = val
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if session_id.is_none() {
+                session_id = Some(sid.to_string());
+            }
+        }
+        if session_start.is_none() {
+            session_start = val
+                .get("startTime")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+        }
+        if let Some(s) = val
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            summary_title = Some(s.chars().take(80).collect());
+        }
+
+        // 4. Message record (`type: "user" | "gemini" | "info" | ...`)
+        if let Some(rec_type) = val.get("type").and_then(Value::as_str) {
+            if matches!(rec_type, "user" | "gemini" | "info" | "warning" | "error") {
+                if rec_type == "gemini" || val.get("toolCalls").is_some() {
+                    saw_gemini_schema = true;
+                }
+                let id = val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        anon_counter += 1;
+                        format!("__anon_{anon_counter}")
+                    });
+                if !msg_by_id.contains_key(&id) {
+                    ordered_ids.push(id.clone());
+                }
+                msg_by_id.insert(id, val);
+            }
+        }
+    }
+
+    if !saw_gemini_schema && msg_by_id.is_empty() {
+        return Ok(None);
+    }
+
+    let timeline: Vec<Value> = ordered_ids
+        .into_iter()
+        .filter_map(|id| msg_by_id.remove(&id))
+        .collect();
+    let mut touched_files = BTreeSet::new();
+    let turns = gemini_messages_to_turns(&timeline, &session_start, &mut touched_files);
+    if turns.is_empty() {
+        return Ok(None);
+    }
+    if turns
+        .iter()
+        .find(|t| t.role == "user")
+        .is_some_and(|t| t.content.starts_with(MIRK_CONTEXT_PROMPT_MARKER))
+    {
+        return Ok(None);
+    }
+
+    let sid = session_id
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "gemini-session".to_string());
+    let (folder, working_dir) = if from_disk {
+        resolve_gemini_project_context(path, projects_map)
+    } else {
+        (GEMINI_FOLDER.to_string(), None)
+    };
+    let title = summary_title
+        .or_else(|| {
+            turns
+                .iter()
+                .find(|t| t.role == "user")
+                .map(|t| title_from_text(&t.content))
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or_else(|| "Gemini CLI session".to_string());
+    let resume_cmd = is_safe_resume_id(&sid).then(|| format!("gemini --resume {sid}"));
+
+    Ok(Some(ImportedAgentSession {
+        source: ExternalAgentSource::GeminiCli,
+        external_session_id: sid,
+        folder,
+        working_dir,
+        title,
+        resume_cmd,
+        subagent_count: 0,
+        touched_files: touched_files.into_iter().collect(),
+        turns,
+        transcript_path: path.to_string_lossy().to_string(),
+        bad_lines,
+    }))
+}
+
+fn parse_gemini_cli_json_file_with_map(
+    path: &Path,
+    projects_map: Option<&HashMap<String, String>>,
+) -> Option<ImportedAgentSession> {
+    let raw = read_transcript_lossy(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val.get("kind").and_then(Value::as_str) == Some("subagent") {
+        return None;
+    }
+    let msgs = val.get("messages")?.as_array()?;
+    let session_start = val
+        .get("startTime")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let mut touched_files = BTreeSet::new();
+    let turns = gemini_messages_to_turns(msgs, &session_start, &mut touched_files);
     if turns.is_empty() {
         return None;
     }
@@ -1358,29 +1821,45 @@ fn parse_gemini_cli_json_file(path: &Path) -> Option<ImportedAgentSession> {
                 .map(ToString::to_string)
         })
         .unwrap_or_else(|| "gemini-session".to_string());
-    let title = turns
-        .iter()
-        .find(|t| t.role == "user")
-        .map(|t| title_from_text(&t.content))
-        .filter(|t| !t.is_empty())
+    let summary = val
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect::<String>());
+    let title = summary
+        .or_else(|| {
+            turns
+                .iter()
+                .find(|t| t.role == "user")
+                .map(|t| title_from_text(&t.content))
+                .filter(|t| !t.is_empty())
+        })
         .unwrap_or_else(|| "Gemini CLI session".to_string());
+    let (folder, working_dir) = resolve_gemini_project_context(path, projects_map);
+    let resume_cmd =
+        is_safe_resume_id(&session_id).then(|| format!("gemini --resume {session_id}"));
     Some(ImportedAgentSession {
         source: ExternalAgentSource::GeminiCli,
         external_session_id: session_id,
-        folder: GEMINI_FOLDER.to_string(),
-        working_dir: None,
+        folder,
+        working_dir,
         title,
-        resume_cmd: None,
+        resume_cmd,
         subagent_count: 0,
-        touched_files: Vec::new(),
+        touched_files: touched_files.into_iter().collect(),
         turns,
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines: 0,
     })
 }
 
-/// Project folder of Gemini CLI sessions: the transcript only carries an opaque `projectHash`
-/// (mapping it to a directory is not verified), so they share one folder.
+#[cfg(test)]
+fn parse_gemini_cli_json_file(path: &Path) -> Option<ImportedAgentSession> {
+    parse_gemini_cli_json_file_with_map(path, None)
+}
+
+/// Default folder label when a Gemini CLI transcript has no `.project_root` or `projects.json` entry.
 const GEMINI_FOLDER: &str = "Gemini CLI";
 
 /// Counters describing one scan, so the UI can say what was (not) imported instead of silently
@@ -1584,10 +2063,29 @@ pub fn scan_external_transcript_directory_with_report(
     }
     report.scanned_files = files.len();
 
+    let gemini_projects_map = if source_hint == ExternalAgentSource::GeminiCli {
+        root.parent().map(load_gemini_projects_map)
+    } else {
+        None
+    };
+
     let mut sessions = Vec::new();
     for (file, mtime) in files {
         let parsed = match source_hint {
             ExternalAgentSource::ClaudeCode => parse_claude_code_jsonl_file(&file).ok().flatten(),
+            ExternalAgentSource::GeminiCli => parse_gemini_cli_jsonl_str(
+                &file,
+                &read_transcript_lossy(&file).unwrap_or_default(),
+                gemini_projects_map.as_ref(),
+                true,
+            )
+            .ok()
+            .flatten()
+            .or_else(|| {
+                parse_generic_agent_jsonl_file(&file, source_hint, default_folder)
+                    .ok()
+                    .flatten()
+            }),
             other => parse_generic_agent_jsonl_file(&file, other, default_folder)
                 .ok()
                 .flatten(),
@@ -1625,8 +2123,1425 @@ fn collect_json_chat_files(dir: &Path, depth: usize, max_depth: usize, out: &mut
     }
 }
 
-/// Automatically discovers local coding agent chat histories on the developer's machine
-/// (macOS, Windows, Linux) across Claude Code, Codex CLI, Gemini CLI, Antigravity, and Cursor IDE.
+fn push_unique_dir(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidate.as_os_str().is_empty() && !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+/// Discovers primary user home plus cross-mounted Windows user profiles when running inside WSL
+/// (`/mnt/c/Users/<Name>`), skipping system/template accounts.
+fn candidate_user_homes(primary_home: &Path) -> Vec<PathBuf> {
+    let mut homes = vec![primary_home.to_path_buf()];
+    let wsl_users = Path::new("/mnt/c/Users");
+    if wsl_users.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(wsl_users) {
+            for e in entries.filter_map(|e| e.ok()) {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if matches!(
+                    name,
+                    "Public" | "Default" | "Default User" | "All Users" | "WDAGUtilityAccount"
+                ) || name.starts_with('.')
+                {
+                    continue;
+                }
+                push_unique_dir(&mut homes, p);
+            }
+        }
+    }
+    homes
+}
+
+fn candidate_roaming_appdatas(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(a) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        push_unique_dir(&mut out, a);
+    }
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        push_unique_dir(&mut out, x);
+    }
+    for h in homes {
+        push_unique_dir(&mut out, h.join("AppData/Roaming"));
+        push_unique_dir(&mut out, h.join("Library/Application Support"));
+        push_unique_dir(&mut out, h.join(".config"));
+    }
+    out
+}
+
+fn candidate_local_appdatas(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(l) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        push_unique_dir(&mut out, l);
+    }
+    if let Some(x) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        push_unique_dir(&mut out, x);
+    }
+    for h in homes {
+        push_unique_dir(&mut out, h.join("AppData/Local"));
+        push_unique_dir(&mut out, h.join("Library/Application Support"));
+        push_unique_dir(&mut out, h.join(".local/share"));
+    }
+    out
+}
+
+/// Expands Windows Store MSIX packaged app roots matching `<LocalAppData>/Packages/<prefix>_*/LocalCache/Roaming/<subpath>`
+/// as well as Claude's newer MSIX `<LocalAppData>/Claude-Data/claude_*` container.
+fn expand_msix_roaming_roots(
+    local_appdatas: &[PathBuf],
+    pkg_prefix: &str,
+    subpath: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for local in local_appdatas {
+        let pkgs = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&pkgs) {
+            for e in entries.filter_map(|e| e.ok()) {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with(pkg_prefix) {
+                        let roaming = p.join("LocalCache/Roaming").join(subpath);
+                        if roaming.exists() {
+                            push_unique_dir(&mut out, roaming);
+                        }
+                        let local_cache = p.join("LocalCache/Local").join(subpath);
+                        if local_cache.exists() {
+                            push_unique_dir(&mut out, local_cache);
+                        }
+                    }
+                }
+            }
+        }
+        if pkg_prefix == "Claude_" {
+            let claude_data = local.join("Claude-Data");
+            if let Ok(entries) = std::fs::read_dir(&claude_data) {
+                for e in entries.filter_map(|e| e.ok()) {
+                    let p = e.path();
+                    if p.is_dir() {
+                        push_unique_dir(&mut out, p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn epoch_to_rfc3339(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return normalize_timestamp(s).or_else(|| Some(s.to_string()));
+    }
+    let n = val.as_i64().or_else(|| val.as_f64().map(|f| f as i64))?;
+    // Distinguish milliseconds (> 10^11) from seconds
+    let (secs, nsecs) = if n > 100_000_000_000 {
+        (n / 1000, ((n % 1000).unsigned_abs() as u32) * 1_000_000)
+    } else if n > 0 {
+        (n, 0)
+    } else {
+        return None;
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nsecs).map(|d| d.to_rfc3339())
+}
+
+fn collect_claude_desktop_manifests(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            // Do not recurse into `<session>/uploads`, `outputs`, `.claude`, or `subagents` when hunting manifests
+            if matches!(
+                name,
+                ".claude" | "uploads" | "outputs" | "subagents" | "node_modules"
+            ) || name.starts_with("local_")
+            {
+                continue;
+            }
+            collect_claude_desktop_manifests(&p, depth + 1, max_depth, out);
+        } else if p.extension().and_then(|x| x.to_str()) == Some("json") {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                if fname.starts_with("local_") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+}
+
+/// Parses a Claude Desktop Cowork `audit.jsonl` fallback log when `.claude/projects/*.jsonl` is absent.
+fn parse_claude_cowork_audit_jsonl(path: &Path) -> Option<Vec<ImportedTurn>> {
+    let raw = read_transcript_lossy(path).ok()?;
+    if let Ok(Some(sess)) = parse_claude_code_jsonl_str(path, &raw, false) {
+        if !sess.turns.is_empty() {
+            return Some(sess.turns);
+        }
+    }
+    let mut turns = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let role_raw = v
+            .get("role")
+            .or_else(|| v.get("type"))
+            .or_else(|| v.get("actor"))
+            .or_else(|| v.get("event"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let role = match role_raw {
+            "user" | "human" | "user_message" | "prompt" => "user",
+            "assistant" | "agent" | "assistant_message" | "response" => "assistant",
+            _ => continue,
+        };
+        let txt = raw_message_text(&v);
+        let txt = if txt.trim().is_empty() {
+            v.get("message")
+                .and_then(|m| {
+                    m.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| Some(raw_message_text(m)))
+                })
+                .unwrap_or_default()
+        } else {
+            txt
+        };
+        let cleaned = txt.trim();
+        if cleaned.is_empty() || is_claude_plumbing(cleaned) {
+            continue;
+        }
+        turns.push(ImportedTurn {
+            role: role.to_string(),
+            content: redact_sensitive_text(cleaned),
+            model_hint: v
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            tool_actions: Vec::new(),
+            timestamp: v
+                .get("timestamp")
+                .or_else(|| v.get("createdAt"))
+                .and_then(epoch_to_rfc3339),
+            key: v
+                .get("uuid")
+                .or_else(|| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|id| format!("cda:{id}")),
+        });
+    }
+    (!turns.is_empty()).then_some(turns)
+}
+
+/// Discovers Claude Desktop sessions from `claude-code-sessions` (Code tab) and
+/// `local-agent-mode-sessions` (Cowork tab) without requiring any ZIP/JSON export.
+pub fn discover_claude_desktop_sessions(
+    claude_app_root: &Path,
+    max_files: usize,
+) -> (Vec<ImportedAgentSession>, ScanReport) {
+    let mut sessions = Vec::new();
+    let mut report = ScanReport::default();
+
+    for tab_dir_name in ["claude-code-sessions", "local-agent-mode-sessions"] {
+        let tab_root = claude_app_root.join(tab_dir_name);
+        if !tab_root.is_dir() {
+            continue;
+        }
+        let is_cowork = tab_dir_name == "local-agent-mode-sessions";
+        let mut manifests = Vec::new();
+        collect_claude_desktop_manifests(&tab_root, 0, 4, &mut manifests);
+        let mut timed: Vec<(PathBuf, std::time::SystemTime)> = manifests
+            .into_iter()
+            .map(|p| {
+                let m = file_mtime(&p);
+                (p, m)
+            })
+            .collect();
+        sort_newest_first(&mut timed);
+        if timed.len() > max_files {
+            report.truncated_by_limit += timed.len() - max_files;
+            timed.truncate(max_files);
+        }
+
+        let mut tab_count = 0usize;
+        for (manifest_path, mtime) in timed {
+            report.scanned_files += 1;
+            let Some(parent) = manifest_path.parent() else {
+                continue;
+            };
+            let stem = manifest_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let bare_id = stem.strip_prefix("local_").unwrap_or(stem);
+
+            // Respect Claude Desktop deletion tombstones (`deleted_<id>` or `deleted_local_<id>`)
+            if parent.join(format!("deleted_{bare_id}")).exists()
+                || parent.join(format!("deleted_{stem}")).exists()
+                || parent.join(format!("deleted_{bare_id}.json")).exists()
+            {
+                continue;
+            }
+
+            let Ok(raw_manifest) = read_transcript_lossy(&manifest_path) else {
+                report.unreadable_or_empty_files += 1;
+                continue;
+            };
+            // Guard against null-byte (`0x00`) corrupted manifests left by force-quit / crash mid-flush
+            let trimmed_manifest =
+                raw_manifest.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+            if trimmed_manifest.is_empty() {
+                report.unreadable_or_empty_files += 1;
+                continue;
+            }
+            let Ok(meta) = serde_json::from_str::<Value>(trimmed_manifest) else {
+                report.unreadable_or_empty_files += 1;
+                continue;
+            };
+
+            let session_id = meta
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(stem)
+                .to_string();
+            let cli_sid = meta
+                .get("cliSessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let manifest_title = ["title", "name", "summary"]
+                .iter()
+                .find_map(|k| meta.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(80).collect::<String>());
+            let manifest_cwd = meta
+                .get("cwd")
+                .or_else(|| meta.get("projectPath"))
+                .or_else(|| meta.get("workingDirectory"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    meta.get("userSelectedFolders")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+            let manifest_model = meta
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let manifest_ts = meta
+                .get("lastActivityAt")
+                .or_else(|| meta.get("updatedAt"))
+                .or_else(|| meta.get("createdAt"))
+                .and_then(epoch_to_rfc3339)
+                .or_else(|| mtime_rfc3339(mtime));
+
+            // Candidate sibling directories holding `.claude/projects/*/*.jsonl` or `audit.jsonl`
+            let mut candidate_dirs = vec![parent.join(&session_id), parent.join(stem)];
+            if !bare_id.is_empty() {
+                candidate_dirs.push(parent.join(bare_id));
+            }
+            if let Some(ref c_id) = cli_sid {
+                candidate_dirs.push(parent.join(c_id));
+            }
+
+            let mut loaded_session: Option<ImportedAgentSession> = None;
+            for sdir in candidate_dirs {
+                if !sdir.is_dir() {
+                    continue;
+                }
+                let nested_projects = sdir.join(".claude").join("projects");
+                if nested_projects.is_dir() {
+                    let mut jsonls = Vec::new();
+                    collect_jsonl_files(&nested_projects, 0, 3, &mut jsonls);
+                    jsonls.retain(|p| {
+                        !p.components()
+                            .any(|c| c.as_os_str().to_str() == Some("subagents"))
+                    });
+                    if let Some(best_jsonl) = jsonls.into_iter().max_by_key(|p| file_mtime(p)) {
+                        if let Ok(Some(parsed)) = parse_claude_code_jsonl_file(&best_jsonl) {
+                            loaded_session = Some(parsed);
+                            break;
+                        }
+                    }
+                }
+                let audit = sdir.join("audit.jsonl");
+                if audit.is_file() {
+                    if let Some(turns) = parse_claude_cowork_audit_jsonl(&audit) {
+                        let folder = manifest_cwd
+                            .as_deref()
+                            .and_then(last_path_segment)
+                            .unwrap_or_else(|| {
+                                if is_cowork {
+                                    "Claude Desktop (Cowork)".to_string()
+                                } else {
+                                    "Claude Desktop".to_string()
+                                }
+                            });
+                        let title = manifest_title
+                            .clone()
+                            .or_else(|| {
+                                turns
+                                    .iter()
+                                    .find(|t| t.role == "user")
+                                    .map(|t| title_from_text(&t.content))
+                            })
+                            .unwrap_or_else(|| "Claude Desktop session".to_string());
+                        loaded_session = Some(ImportedAgentSession {
+                            source: ExternalAgentSource::ClaudeApp,
+                            external_session_id: cli_sid
+                                .clone()
+                                .unwrap_or_else(|| session_id.clone()),
+                            folder,
+                            working_dir: manifest_cwd.clone(),
+                            title,
+                            resume_cmd: cli_sid
+                                .as_deref()
+                                .filter(|id| is_safe_resume_id(id))
+                                .map(|id| format!("claude --resume {id}")),
+                            subagent_count: 0,
+                            touched_files: Vec::new(),
+                            turns,
+                            transcript_path: audit.to_string_lossy().to_string(),
+                            bad_lines: 0,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            if let Some(mut sess) = loaded_session {
+                sess.source = ExternalAgentSource::ClaudeApp;
+                if let Some(t) = manifest_title {
+                    sess.title = t;
+                }
+                if sess.working_dir.is_none() {
+                    if let Some(ref cwd) = manifest_cwd {
+                        sess.working_dir = Some(cwd.clone());
+                        if let Some(seg) = last_path_segment(cwd) {
+                            sess.folder = seg;
+                        }
+                    }
+                }
+                if let Some(ref c_id) = cli_sid {
+                    if is_safe_resume_id(c_id) {
+                        sess.resume_cmd = Some(format!("claude --resume {c_id}"));
+                    }
+                }
+                if let Some(ref m_hint) = manifest_model {
+                    for turn in &mut sess.turns {
+                        if turn.role == "assistant" && turn.model_hint.is_none() {
+                            turn.model_hint = Some(m_hint.clone());
+                        }
+                    }
+                }
+                sess.fill_missing_timestamps(manifest_ts.as_deref());
+                report.bad_lines += sess.bad_lines;
+                sessions.push(sess);
+                tab_count += 1;
+            } else {
+                report.unreadable_or_empty_files += 1;
+            }
+        }
+        report.note_source(ExternalAgentSource::ClaudeApp, &tab_root, true, tab_count);
+    }
+
+    (sessions, report)
+}
+
+/// Fallback recovery from `~/.claude/history.jsonl` for Claude Code sessions whose `projects/`
+/// transcript expired past `cleanupPeriodDays` (30 days default).
+fn parse_claude_history_jsonl_fallback(
+    history_file: &Path,
+    existing_ids: &HashSet<String>,
+) -> Vec<ImportedAgentSession> {
+    let Ok(raw) = read_transcript_lossy(history_file) else {
+        return Vec::new();
+    };
+    let mut grouped: Vec<(String, Option<String>, Vec<ImportedTurn>)> = Vec::new();
+    let mut index_by_sid: HashMap<String, usize> = HashMap::new();
+
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(sid) = v
+            .get("sessionId")
+            .or_else(|| v.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if existing_ids.contains(sid) {
+            continue;
+        }
+        let Some(display) = v
+            .get("display")
+            .or_else(|| v.get("prompt"))
+            .or_else(|| v.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('/') && !is_claude_plumbing(s))
+        else {
+            continue;
+        };
+        let proj = v
+            .get("project")
+            .or_else(|| v.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let ts = v.get("timestamp").and_then(epoch_to_rfc3339);
+        let idx = *index_by_sid.entry(sid.to_string()).or_insert_with(|| {
+            let i = grouped.len();
+            grouped.push((sid.to_string(), proj.clone(), Vec::new()));
+            i
+        });
+        if grouped[idx].1.is_none() && proj.is_some() {
+            grouped[idx].1 = proj;
+        }
+        grouped[idx].2.push(ImportedTurn {
+            role: "user".to_string(),
+            content: redact_sensitive_text(display),
+            model_hint: None,
+            tool_actions: Vec::new(),
+            timestamp: ts,
+            key: None,
+        });
+    }
+
+    grouped
+        .into_iter()
+        .filter(|(_, _, turns)| !turns.is_empty())
+        .map(|(sid, proj, turns)| {
+            let folder = proj
+                .as_deref()
+                .and_then(last_path_segment)
+                .unwrap_or_else(|| "claude-history".to_string());
+            let title = title_from_text(&turns[0].content);
+            ImportedAgentSession {
+                source: ExternalAgentSource::ClaudeCode,
+                resume_cmd: is_safe_resume_id(&sid).then(|| format!("claude --resume {sid}")),
+                external_session_id: sid,
+                folder,
+                working_dir: proj,
+                title: if title.is_empty() {
+                    "Claude Code session".to_string()
+                } else {
+                    title
+                },
+                subagent_count: 0,
+                touched_files: Vec::new(),
+                turns,
+                transcript_path: history_file.to_string_lossy().to_string(),
+                bad_lines: 0,
+            }
+        })
+        .collect()
+}
+
+fn sqlite_has_table(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn sqlite_table_columns(conn: &rusqlite::Connection, table: &str) -> HashSet<String> {
+    if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return HashSet::new();
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return HashSet::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return HashSet::new();
+    };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+/// Enriches discovered Codex sessions with thread titles/cwds from `~/.codex/state_*.sqlite` /
+/// `thread_history_*.sqlite` (read-only) and recovers any threads whose rollout file moved or was
+/// recorded only in SQLite / `history.jsonl`.
+fn discover_codex_sqlite_and_history_fallback(
+    codex_base: &Path,
+    discovered: &mut Vec<ImportedAgentSession>,
+    report: &mut ScanReport,
+) {
+    let mut existing_ids: HashSet<String> = discovered
+        .iter()
+        .filter(|s| s.source == ExternalAgentSource::CodexCli)
+        .map(|s| s.external_session_id.clone())
+        .collect();
+
+    for db_name in ["state_5.sqlite", "state.sqlite", "thread_history_1.sqlite"] {
+        let db_path = codex_base.join(db_name);
+        if !db_path.is_file() {
+            continue;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+
+        if sqlite_has_table(&conn, "threads") {
+            let cols = sqlite_table_columns(&conn, "threads");
+            if cols.contains("id") {
+                let title_expr = if cols.contains("title") {
+                    "title"
+                } else {
+                    "NULL"
+                };
+                let cwd_expr = if cols.contains("cwd") { "cwd" } else { "NULL" };
+                let rollout_expr = if cols.contains("rollout_path") {
+                    "rollout_path"
+                } else {
+                    "NULL"
+                };
+                let sql = format!(
+                    "SELECT id, {title_expr}, {cwd_expr}, {rollout_expr} FROM threads LIMIT 500"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1).ok().flatten(),
+                            r.get::<_, Option<String>>(2).ok().flatten(),
+                            r.get::<_, Option<String>>(3).ok().flatten(),
+                        ))
+                    }) {
+                        for (tid, t_title, t_cwd, rollout_opt) in rows.filter_map(|r| r.ok()) {
+                            if let Some(existing) = discovered.iter_mut().find(|s| {
+                                s.source == ExternalAgentSource::CodexCli
+                                    && s.external_session_id == tid
+                            }) {
+                                if let Some(t) =
+                                    t_title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    existing.title = t.chars().take(80).collect();
+                                }
+                                if existing.working_dir.is_none() {
+                                    if let Some(c) =
+                                        t_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                    {
+                                        existing.working_dir = Some(c.to_string());
+                                        if let Some(seg) = last_path_segment(c) {
+                                            existing.folder = seg;
+                                        }
+                                    }
+                                }
+                            } else if let Some(rp) = rollout_opt {
+                                let p = PathBuf::from(&rp);
+                                if p.is_file() {
+                                    if let Ok(Some(mut sess)) = parse_generic_agent_jsonl_file(
+                                        &p,
+                                        ExternalAgentSource::CodexCli,
+                                        "codex-workspace",
+                                    ) {
+                                        if let Some(t) = t_title
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            sess.title = t.chars().take(80).collect();
+                                        }
+                                        existing_ids.insert(sess.external_session_id.clone());
+                                        report.note_source(
+                                            ExternalAgentSource::CodexCli,
+                                            &db_path,
+                                            true,
+                                            1,
+                                        );
+                                        discovered.push(sess);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hist = codex_base.join("history.jsonl");
+    if hist.is_file() {
+        if let Ok(raw) = read_transcript_lossy(&hist) {
+            let mut grouped: Vec<(String, Vec<ImportedTurn>)> = Vec::new();
+            let mut idx_map: HashMap<String, usize> = HashMap::new();
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let Some(sid) = v
+                    .get("session_id")
+                    .or_else(|| v.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if existing_ids.contains(sid) {
+                    continue;
+                }
+                let Some(txt) = v
+                    .get("text")
+                    .or_else(|| v.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_codex_boilerplate(s))
+                else {
+                    continue;
+                };
+                if txt.starts_with(MIRK_CONTEXT_PROMPT_MARKER) {
+                    continue;
+                }
+                let ts = v
+                    .get("ts")
+                    .or_else(|| v.get("timestamp"))
+                    .and_then(epoch_to_rfc3339);
+                let i = *idx_map.entry(sid.to_string()).or_insert_with(|| {
+                    let pos = grouped.len();
+                    grouped.push((sid.to_string(), Vec::new()));
+                    pos
+                });
+                grouped[i].1.push(ImportedTurn {
+                    role: "user".to_string(),
+                    content: redact_sensitive_text(txt),
+                    model_hint: None,
+                    tool_actions: Vec::new(),
+                    timestamp: ts,
+                    key: None,
+                });
+            }
+            for (sid, turns) in grouped {
+                if turns.is_empty() {
+                    continue;
+                }
+                let title = title_from_text(&turns[0].content);
+                existing_ids.insert(sid.clone());
+                discovered.push(ImportedAgentSession {
+                    source: ExternalAgentSource::CodexCli,
+                    resume_cmd: is_safe_resume_id(&sid).then(|| format!("codex resume {sid}")),
+                    external_session_id: sid,
+                    folder: "codex-history".to_string(),
+                    working_dir: None,
+                    title: if title.is_empty() {
+                        "Codex CLI session".to_string()
+                    } else {
+                        title
+                    },
+                    subagent_count: 0,
+                    touched_files: Vec::new(),
+                    turns,
+                    transcript_path: hist.to_string_lossy().to_string(),
+                    bad_lines: 0,
+                });
+                report.note_source(ExternalAgentSource::CodexCli, &hist, true, 1);
+            }
+        }
+    }
+}
+
+/// Recovers any Gemini CLI sessions recorded in `<gemini_tmp>/<slug>/logs.json` that do not have a
+/// corresponding `chats/session-*.{jsonl,json}` file.
+fn parse_gemini_logs_json_fallback(
+    gemini_tmp: &Path,
+    projects_map: &HashMap<String, String>,
+    existing_ids: &HashSet<String>,
+) -> Vec<ImportedAgentSession> {
+    let Ok(entries) = std::fs::read_dir(gemini_tmp) else {
+        return Vec::new();
+    };
+    let mut recovered = Vec::new();
+    for e in entries.filter_map(|e| e.ok()) {
+        let slug_dir = e.path();
+        if !slug_dir.is_dir() {
+            continue;
+        }
+        let logs_file = slug_dir.join("logs.json");
+        if !logs_file.is_file() {
+            continue;
+        }
+        let Ok(raw) = read_transcript_lossy(&logs_file) else {
+            continue;
+        };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let (folder, working_dir) = resolve_gemini_project_context(&logs_file, Some(projects_map));
+        let mut grouped: Vec<(String, Vec<ImportedTurn>)> = Vec::new();
+        let mut idx_map: HashMap<String, usize> = HashMap::new();
+        for item in items {
+            let Some(sid) = item
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if existing_ids.contains(sid) {
+                continue;
+            }
+            let role = match item.get("type").and_then(Value::as_str).unwrap_or("user") {
+                "user" | "human" => "user",
+                "gemini" | "assistant" | "model" => "assistant",
+                _ => continue,
+            };
+            let Some(msg) = item
+                .get("message")
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with(MIRK_CONTEXT_PROMPT_MARKER))
+            else {
+                continue;
+            };
+            let i = *idx_map.entry(sid.to_string()).or_insert_with(|| {
+                let pos = grouped.len();
+                grouped.push((sid.to_string(), Vec::new()));
+                pos
+            });
+            grouped[i].1.push(ImportedTurn {
+                role: role.to_string(),
+                content: redact_sensitive_text(msg),
+                model_hint: None,
+                tool_actions: Vec::new(),
+                timestamp: item.get("timestamp").and_then(epoch_to_rfc3339),
+                key: item
+                    .get("messageId")
+                    .and_then(|m| {
+                        m.as_i64()
+                            .map(|n| n.to_string())
+                            .or_else(|| m.as_str().map(ToString::to_string))
+                    })
+                    .map(|id| format!("gmlog:{id}")),
+            });
+        }
+        for (sid, turns) in grouped {
+            if turns.is_empty() {
+                continue;
+            }
+            let title = title_from_text(&turns[0].content);
+            recovered.push(ImportedAgentSession {
+                source: ExternalAgentSource::GeminiCli,
+                resume_cmd: is_safe_resume_id(&sid).then(|| format!("gemini --resume {sid}")),
+                external_session_id: sid,
+                folder: folder.clone(),
+                working_dir: working_dir.clone(),
+                title: if title.is_empty() {
+                    "Gemini CLI session".to_string()
+                } else {
+                    title
+                },
+                subagent_count: 0,
+                touched_files: Vec::new(),
+                turns,
+                transcript_path: logs_file.to_string_lossy().to_string(),
+                bad_lines: 0,
+            });
+        }
+    }
+    recovered
+}
+
+fn extract_lexical_richtext(node: &Value, out: &mut String) {
+    match node {
+        Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+            if map.get("type").and_then(Value::as_str) == Some("linebreak") {
+                out.push('\n');
+            }
+            if let Some(children) = map.get("children").and_then(Value::as_array) {
+                for (idx, child) in children.iter().enumerate() {
+                    extract_lexical_richtext(child, out);
+                    let child_type = child.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(child_type, "paragraph" | "code" | "listitem" | "quote")
+                        && idx + 1 < children.len()
+                    {
+                        out.push('\n');
+                    }
+                }
+            }
+            if let Some(root) = map.get("root") {
+                extract_lexical_richtext(root, out);
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                    extract_lexical_richtext(&parsed, out);
+                    return;
+                }
+            }
+            out.push_str(s);
+        }
+        _ => {}
+    }
+}
+
+fn sql_value_to_json(raw: rusqlite::types::Value) -> Option<Value> {
+    use rusqlite::types::Value as SqlValue;
+    let text = match raw {
+        SqlValue::Text(t) => t,
+        SqlValue::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+        _ => return None,
+    };
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+struct ParsedCursorBubble {
+    role: String,
+    text: String,
+    tools: Vec<String>,
+    model_hint: Option<String>,
+    timestamp: Option<String>,
+    key: Option<String>,
+}
+
+fn parse_cursor_bubble_value(
+    b: &Value,
+    header_type: Option<i64>,
+    source: ExternalAgentSource,
+    touched_files: &mut BTreeSet<String>,
+) -> Option<ParsedCursorBubble> {
+    let type_num = b.get("type").and_then(Value::as_i64).or(header_type);
+    let role = if let Some(n) = type_num {
+        match n {
+            1 => "user",
+            2 => "assistant",
+            _ => return None,
+        }
+    } else {
+        match b
+            .get("type")
+            .or_else(|| b.get("role"))
+            .and_then(Value::as_str)
+        {
+            Some("user" | "human") => "user",
+            Some("ai" | "assistant" | "bot" | "model") => "assistant",
+            _ => return None,
+        }
+    };
+
+    let mut text = b
+        .get("text")
+        .or_else(|| b.get("rawText"))
+        .or_else(|| b.get("markdown"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        if let Some(rt) = b.get("richText") {
+            let mut buf = String::new();
+            extract_lexical_richtext(rt, &mut buf);
+            text = buf.trim().to_string();
+        }
+    }
+
+    let mut tools = Vec::new();
+    if let Some(tfd) = b.get("toolFormerData") {
+        if let Some(tname) = tfd
+            .get("name")
+            .or_else(|| tfd.get("toolName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            tools.push(tname.to_string());
+        }
+        for arg_key in ["params", "rawArgs", "args", "input"] {
+            if let Some(a) = tfd.get(arg_key) {
+                extract_tool_paths_from_json(a, touched_files);
+            }
+        }
+    }
+    if let Some(ctx_files) = b
+        .get("context")
+        .and_then(|c| c.get("fileSelections"))
+        .and_then(Value::as_array)
+    {
+        for f in ctx_files {
+            if let Some(uri) = f
+                .get("uri")
+                .and_then(|u| u.get("fsPath").or_else(|| u.get("path")).or(Some(u)))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                touched_files.insert(file_uri_to_path(uri));
+            }
+        }
+    }
+
+    let model_hint = b
+        .get("modelInfo")
+        .and_then(|m| m.get("modelName"))
+        .or_else(|| b.get("model"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| Some(source.display_name().to_string()));
+    let timestamp = b
+        .get("createdAt")
+        .or_else(|| b.get("timestamp"))
+        .or_else(|| b.get("timingInfo").and_then(|ti| ti.get("clientStartTime")))
+        .and_then(epoch_to_rfc3339);
+    let key = b
+        .get("bubbleId")
+        .or_else(|| b.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("cdk:{id}"));
+
+    Some(ParsedCursorBubble {
+        role: role.to_string(),
+        text,
+        tools,
+        model_hint,
+        timestamp,
+        key,
+    })
+}
+
+/// Reads modern Cursor IDE & Antigravity Desktop conversations from `User/globalStorage/state.vscdb`
+/// table `cursorDiskKV` in strict `SQLITE_OPEN_READ_ONLY` mode using **only** indexed B-tree primary
+/// key range (`composerData:`) and point (`bubbleId:<cid>:<bid>`) queries — never full-table scanning.
+pub fn parse_ide_global_cursor_disk_kv(
+    global_vscdb_path: &Path,
+    source: ExternalAgentSource,
+    max_sessions: usize,
+) -> Vec<ImportedAgentSession> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        global_vscdb_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    if !sqlite_has_table(&conn, "cursorDiskKV") {
+        return Vec::new();
+    }
+
+    // Indexed primary-key range scan: ASCII ':' is 0x3A, ';' is 0x3B, so this touches ONLY `composerData:*`.
+    let Ok(mut comp_stmt) = conn.prepare(
+        "SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = comp_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, rusqlite::types::Value>(1)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut composers: Vec<(String, i64, Value)> = Vec::new();
+    for (key, raw_val) in rows.filter_map(|r| r.ok()) {
+        let Some(cid) = key.strip_prefix("composerData:").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(val) = sql_value_to_json(raw_val) else {
+            continue;
+        };
+        let sort_ts = val
+            .get("lastUpdatedAt")
+            .or_else(|| val.get("createdAt"))
+            .and_then(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.timestamp_millis())
+                })
+            })
+            .unwrap_or(0);
+        composers.push((cid.to_string(), sort_ts, val));
+    }
+
+    composers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    composers.truncate(max_sessions.max(1));
+
+    let Ok(mut bubble_stmt) = conn.prepare("SELECT value FROM cursorDiskKV WHERE key = ?1") else {
+        return Vec::new();
+    };
+
+    let prefix = if source == ExternalAgentSource::Antigravity {
+        "ag-composer"
+    } else {
+        "cur-composer"
+    };
+    let default_folder = format!("{}-workspace", source.as_str().trim_end_matches("_ide"));
+    let mut out = Vec::new();
+
+    for (cid, _, comp) in composers {
+        let comp_ts = comp
+            .get("lastUpdatedAt")
+            .or_else(|| comp.get("createdAt"))
+            .and_then(epoch_to_rfc3339);
+        let mut touched_files = BTreeSet::new();
+        let mut raw_bubbles: Vec<(Value, Option<i64>)> = Vec::new();
+
+        if let Some(headers) = comp
+            .get("fullConversationHeadersOnly")
+            .and_then(Value::as_array)
+            .filter(|h| !h.is_empty())
+        {
+            for h in headers {
+                let Some(bid) = h
+                    .get("bubbleId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let h_type = h.get("type").and_then(Value::as_i64);
+                let k1 = format!("bubbleId:{cid}:{bid}");
+                let fetched = bubble_stmt
+                    .query_row([&k1], |r| r.get::<_, rusqlite::types::Value>(0))
+                    .ok()
+                    .and_then(sql_value_to_json)
+                    .or_else(|| {
+                        let k2 = format!("bubbleId:{bid}");
+                        bubble_stmt
+                            .query_row([&k2], |r| r.get::<_, rusqlite::types::Value>(0))
+                            .ok()
+                            .and_then(sql_value_to_json)
+                    });
+                if let Some(bval) = fetched {
+                    raw_bubbles.push((bval, h_type));
+                }
+            }
+        }
+        if raw_bubbles.is_empty() {
+            if let Some(inline) = comp.get("conversation").and_then(Value::as_array) {
+                for b in inline {
+                    raw_bubbles.push((b.clone(), None));
+                }
+            }
+        }
+
+        let mut turns: Vec<ImportedTurn> = Vec::new();
+        let mut pending_tools: Vec<String> = Vec::new();
+
+        for (bval, h_type) in &raw_bubbles {
+            let Some(ParsedCursorBubble {
+                role,
+                text,
+                mut tools,
+                model_hint,
+                timestamp: ts,
+                key,
+            }) = parse_cursor_bubble_value(bval, *h_type, source, &mut touched_files)
+            else {
+                continue;
+            };
+            if text.is_empty() {
+                if role == "assistant" {
+                    pending_tools.append(&mut tools);
+                }
+                continue;
+            }
+            if role == "assistant" {
+                let mut merged = std::mem::take(&mut pending_tools);
+                merged.append(&mut tools);
+                tools = dedup_keep_order(merged);
+            } else {
+                pending_tools.clear();
+            }
+            turns.push(ImportedTurn {
+                role,
+                content: redact_sensitive_text(&text),
+                model_hint,
+                tool_actions: tools,
+                timestamp: ts.or_else(|| comp_ts.clone()),
+                key,
+            });
+        }
+        if !pending_tools.is_empty() && !turns.is_empty() {
+            let tools = dedup_keep_order(pending_tools);
+            if let Some(last_asst) = turns.iter_mut().rev().find(|t| t.role == "assistant") {
+                let mut merged = std::mem::take(&mut last_asst.tool_actions);
+                merged.extend(tools);
+                last_asst.tool_actions = dedup_keep_order(merged);
+            } else {
+                turns.push(ImportedTurn {
+                    role: "assistant".to_string(),
+                    content: format!("Tools run: {}", tools.join(", ")),
+                    model_hint: Some(source.display_name().to_string()),
+                    tool_actions: tools,
+                    timestamp: comp_ts.clone(),
+                    key: None,
+                });
+            }
+        }
+        if turns.is_empty() {
+            continue;
+        }
+
+        let working_dir = ["workspaceUri", "workspacePath", "cwd", "rootPath"]
+            .iter()
+            .find_map(|k| comp.get(*k).and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(file_uri_to_path);
+        let folder = working_dir
+            .as_deref()
+            .and_then(last_path_segment)
+            .or_else(|| {
+                touched_files
+                    .iter()
+                    .next()
+                    .and_then(|p| Path::new(p).parent())
+                    .and_then(|p| p.to_str())
+                    .and_then(last_path_segment)
+            })
+            .unwrap_or_else(|| default_folder.clone());
+        let title = ["name", "title", "subtitle"]
+            .iter()
+            .find_map(|k| comp.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(72).collect::<String>())
+            .or_else(|| {
+                turns
+                    .iter()
+                    .find(|t| t.role == "user")
+                    .map(|t| title_from_text(&t.content))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| format!("{} Composer", source.display_name()));
+
+        out.push(ImportedAgentSession {
+            source,
+            external_session_id: format!("{prefix}-{cid}"),
+            folder,
+            working_dir,
+            title,
+            resume_cmd: None,
+            subagent_count: 0,
+            touched_files: touched_files.into_iter().collect(),
+            turns,
+            transcript_path: global_vscdb_path.to_string_lossy().to_string(),
+            bad_lines: 0,
+        });
+    }
+
+    out
+}
+
+/// Reads Ollama Desktop App (`Ollama/db.sqlite`) chat histories in strict `SQLITE_OPEN_READ_ONLY`
+/// mode (`chats`, `messages`, `tool_calls`), skipping `users`, `settings`, and binary blobs.
+pub fn parse_ollama_desktop_sqlite(db_path: &Path, max_chats: usize) -> Vec<ImportedAgentSession> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    if !sqlite_has_table(&conn, "chats") || !sqlite_has_table(&conn, "messages") {
+        return Vec::new();
+    }
+
+    let chat_cols = sqlite_table_columns(&conn, "chats");
+    let msg_cols = sqlite_table_columns(&conn, "messages");
+    if !chat_cols.contains("id") || !msg_cols.contains("chat_id") || !msg_cols.contains("role") {
+        return Vec::new();
+    }
+    let has_tool_calls = sqlite_has_table(&conn, "tool_calls")
+        && sqlite_table_columns(&conn, "tool_calls").contains("message_id");
+
+    let chat_title_col = if chat_cols.contains("title") {
+        "title"
+    } else {
+        "NULL"
+    };
+    let chat_ts_col = if chat_cols.contains("updated_at") {
+        "updated_at"
+    } else if chat_cols.contains("created_at") {
+        "created_at"
+    } else {
+        "NULL"
+    };
+    let chat_sql = format!(
+        "SELECT CAST(id AS TEXT), {chat_title_col}, CAST({chat_ts_col} AS TEXT) FROM chats ORDER BY {chat_ts_col} DESC LIMIT ?1"
+    );
+    let Ok(mut chat_stmt) = conn.prepare(&chat_sql) else {
+        return Vec::new();
+    };
+    let Ok(chat_rows) = chat_stmt.query_map([max_chats.max(1) as i64], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1).ok().flatten(),
+            r.get::<_, Option<String>>(2).ok().flatten(),
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let msg_id_col = if msg_cols.contains("id") {
+        "CAST(id AS TEXT)"
+    } else {
+        "CAST(rowid AS TEXT)"
+    };
+    let msg_content_col = if msg_cols.contains("content") {
+        "content"
+    } else {
+        "''"
+    };
+    let msg_model_col = if msg_cols.contains("model") {
+        "model"
+    } else {
+        "NULL"
+    };
+    let msg_ts_col = if msg_cols.contains("created_at") {
+        "CAST(created_at AS TEXT)"
+    } else {
+        "NULL"
+    };
+    let msg_order = if msg_cols.contains("created_at") {
+        "created_at ASC, rowid ASC"
+    } else {
+        "rowid ASC"
+    };
+    let msg_sql = format!(
+        "SELECT {msg_id_col}, role, {msg_content_col}, {msg_model_col}, {msg_ts_col} FROM messages WHERE CAST(chat_id AS TEXT) = ?1 ORDER BY {msg_order}"
+    );
+    let Ok(mut msg_stmt) = conn.prepare(&msg_sql) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (chat_id, chat_title, chat_ts) in chat_rows.filter_map(|r| r.ok()) {
+        let fallback_ts = chat_ts
+            .as_deref()
+            .and_then(|s| epoch_to_rfc3339(&Value::String(s.to_string())));
+        let Ok(mrows) = msg_stmt.query_map([&chat_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+                r.get::<_, Option<String>>(3).ok().flatten(),
+                r.get::<_, Option<String>>(4).ok().flatten(),
+            ))
+        }) else {
+            continue;
+        };
+
+        let mut turns = Vec::new();
+        for (mid, role_raw, content, model, mts) in mrows.filter_map(|r| r.ok()) {
+            let role = match role_raw.trim().to_ascii_lowercase().as_str() {
+                "user" | "human" => "user",
+                "assistant" | "model" | "ai" => "assistant",
+                _ => continue,
+            };
+            let mut tools = Vec::new();
+            if has_tool_calls && role == "assistant" {
+                if let Ok(mut tstmt) = conn.prepare(
+                    "SELECT function_name FROM tool_calls WHERE CAST(message_id AS TEXT) = ?1",
+                ) {
+                    if let Ok(trows) = tstmt.query_map([&mid], |r| r.get::<_, String>(0)) {
+                        tools.extend(trows.filter_map(|r| r.ok()).filter(|s| !s.is_empty()));
+                    }
+                }
+            }
+            let cleaned = content.trim();
+            if cleaned.is_empty() && tools.is_empty() {
+                continue;
+            }
+            let text = if cleaned.is_empty() {
+                format!("Tools run: {}", tools.join(", "))
+            } else {
+                redact_sensitive_text(cleaned)
+            };
+            let ts = mts
+                .as_deref()
+                .and_then(|s| epoch_to_rfc3339(&Value::String(s.to_string())))
+                .or_else(|| fallback_ts.clone());
+            turns.push(ImportedTurn {
+                role: role.to_string(),
+                content: text,
+                model_hint: model.filter(|m| !m.trim().is_empty()),
+                tool_actions: dedup_keep_order(tools),
+                timestamp: ts,
+                key: Some(format!("ol:{mid}")),
+            });
+        }
+
+        if turns.is_empty() {
+            continue;
+        }
+        let title = chat_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(72).collect::<String>())
+            .or_else(|| {
+                turns
+                    .iter()
+                    .find(|t| t.role == "user")
+                    .map(|t| title_from_text(&t.content))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Ollama chat".to_string());
+        out.push(ImportedAgentSession {
+            source: ExternalAgentSource::OllamaApp,
+            external_session_id: format!("ollama-{chat_id}"),
+            folder: "Ollama".to_string(),
+            working_dir: None,
+            title,
+            resume_cmd: None,
+            subagent_count: 0,
+            touched_files: Vec::new(),
+            turns,
+            transcript_path: db_path.to_string_lossy().to_string(),
+            bad_lines: 0,
+        });
+    }
+
+    out
+}
+
+/// Automatically discovers local coding & desktop agent chat histories on the developer's machine
+/// (Windows Win32 & MSIX, macOS, Linux, and WSL) across Claude Code, Claude Desktop (Code & Cowork),
+/// OpenAI Codex CLI & ChatGPT Desktop, Google Gemini CLI, Antigravity, Cursor IDE, and Ollama Desktop.
 pub fn discover_default_local_agent_sessions() -> Vec<ImportedAgentSession> {
     discover_default_local_agent_sessions_with_report().0
 }
@@ -1644,165 +3559,316 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
     let Some(home_dir) = home else {
         return (discovered, report);
     };
-    let mut scan = |dir: &Path, src: ExternalAgentSource, report: &mut ScanReport| {
+    let homes = candidate_user_homes(&home_dir);
+    let roaming_appdatas = candidate_roaming_appdatas(&homes);
+    let local_appdatas = candidate_local_appdatas(&homes);
+    let in_cloud_sandbox = Path::new("/opt/antigravity/tokens").exists();
+
+    fn scan_into(
+        dir: &Path,
+        src: ExternalAgentSource,
+        max_files: usize,
+        discovered: &mut Vec<ImportedAgentSession>,
+        report: &mut ScanReport,
+    ) {
         let (sessions, rep) = scan_external_transcript_directory_with_report(dir, src, max_files);
         report.merge(&rep);
         report.note_source(src, dir, true, sessions.len());
         discovered.extend(sessions);
-    };
-
-    // 1. Claude Code (`$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`)
-    let claude_projects = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(|d| PathBuf::from(d).join("projects"))
-        .unwrap_or_else(|| home_dir.join(".claude").join("projects"));
-    if claude_projects.is_dir() {
-        scan(
-            &claude_projects,
-            ExternalAgentSource::ClaudeCode,
-            &mut report,
-        );
-    } else {
-        report.note_source(ExternalAgentSource::ClaudeCode, &claude_projects, false, 0);
     }
 
-    // 2. OpenAI Codex CLI (`$CODEX_HOME/sessions` + `archived_sessions`)
-    let codex_base = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir.join(".codex"));
-    let mut codex_seen = false;
-    for sub in ["sessions", "archived_sessions"] {
-        let dir = codex_base.join(sub);
-        if dir.is_dir() {
-            codex_seen = true;
-            scan(&dir, ExternalAgentSource::CodexCli, &mut report);
+    // 1. Claude Code CLI (`$CLAUDE_CONFIG_DIR/projects` + `~/.claude/projects` + `history.jsonl` fallback)
+    let mut claude_bases: Vec<PathBuf> = Vec::new();
+    if let Some(cfg) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
+        push_unique_dir(&mut claude_bases, cfg);
+    }
+    for h in &homes {
+        push_unique_dir(&mut claude_bases, h.join(".claude"));
+    }
+    let mut claude_cli_seen = false;
+    for base in &claude_bases {
+        let projects = base.join("projects");
+        if projects.is_dir() {
+            claude_cli_seen = true;
+            scan_into(
+                &projects,
+                ExternalAgentSource::ClaudeCode,
+                max_files,
+                &mut discovered,
+                &mut report,
+            );
+        }
+        let hist = base.join("history.jsonl");
+        if hist.is_file() {
+            let existing: HashSet<String> = discovered
+                .iter()
+                .filter(|s| s.source == ExternalAgentSource::ClaudeCode)
+                .map(|s| s.external_session_id.clone())
+                .collect();
+            let recovered = parse_claude_history_jsonl_fallback(&hist, &existing);
+            if !recovered.is_empty() {
+                claude_cli_seen = true;
+                report.note_source(
+                    ExternalAgentSource::ClaudeCode,
+                    &hist,
+                    true,
+                    recovered.len(),
+                );
+                discovered.extend(recovered);
+            }
         }
     }
-    if !codex_seen {
+    if !claude_cli_seen {
         report.note_source(
-            ExternalAgentSource::CodexCli,
-            &codex_base.join("sessions"),
+            ExternalAgentSource::ClaudeCode,
+            &home_dir.join(".claude/projects"),
             false,
             0,
         );
     }
 
-    // 3. Gemini CLI & Local Antigravity (skip cloud sandbox's own active runtime folder)
-    let mut gemini_json: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-    if !Path::new("/opt/antigravity/tokens").exists() {
-        let gemini_tmp = home_dir.join(".gemini").join("tmp");
-        if !gemini_tmp.is_dir() {
-            report.note_source(ExternalAgentSource::GeminiCli, &gemini_tmp, false, 0);
+    // 1b. Claude Desktop App (`claude-code-sessions` & `local-agent-mode-sessions` across Win32, MSIX, macOS, Linux)
+    let mut claude_desktop_roots: Vec<PathBuf> = Vec::new();
+    for r in &roaming_appdatas {
+        push_unique_dir(&mut claude_desktop_roots, r.join("Claude"));
+    }
+    for msix_root in expand_msix_roaming_roots(&local_appdatas, "Claude_", "Claude") {
+        push_unique_dir(&mut claude_desktop_roots, msix_root);
+    }
+    let claude_cli_ids: HashSet<String> = discovered
+        .iter()
+        .filter(|s| s.source == ExternalAgentSource::ClaudeCode)
+        .map(|s| s.external_session_id.clone())
+        .collect();
+    for app_root in claude_desktop_roots {
+        if app_root.is_dir() {
+            let (desk_sessions, desk_rep) = discover_claude_desktop_sessions(&app_root, max_files);
+            report.merge(&desk_rep);
+            for s in desk_sessions {
+                if !claude_cli_ids.contains(&s.external_session_id) {
+                    discovered.push(s);
+                }
+            }
         }
-        if gemini_tmp.is_dir() {
-            scan(&gemini_tmp, ExternalAgentSource::GeminiCli, &mut report);
+    }
+
+    // 2. OpenAI Codex CLI & ChatGPT Desktop (`$CODEX_HOME`, `~/.codex`, MSIX `OpenAI.Codex_*`, SQLite & history.jsonl)
+    let mut codex_bases: Vec<PathBuf> = Vec::new();
+    if let Some(ch) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
+        push_unique_dir(&mut codex_bases, ch);
+    }
+    for h in &homes {
+        push_unique_dir(&mut codex_bases, h.join(".codex"));
+    }
+    for msix_codex in expand_msix_roaming_roots(&local_appdatas, "OpenAI.Codex_", ".codex") {
+        push_unique_dir(&mut codex_bases, msix_codex);
+    }
+    let mut codex_seen = false;
+    for codex_base in &codex_bases {
+        for sub in ["sessions", "archived_sessions"] {
+            let dir = codex_base.join(sub);
+            if dir.is_dir() {
+                codex_seen = true;
+                scan_into(
+                    &dir,
+                    ExternalAgentSource::CodexCli,
+                    max_files,
+                    &mut discovered,
+                    &mut report,
+                );
+            }
+        }
+        if codex_base.is_dir() {
+            discover_codex_sqlite_and_history_fallback(codex_base, &mut discovered, &mut report);
+        }
+    }
+    if !codex_seen
+        && !discovered
+            .iter()
+            .any(|s| s.source == ExternalAgentSource::CodexCli)
+    {
+        report.note_source(
+            ExternalAgentSource::CodexCli,
+            &home_dir.join(".codex/sessions"),
+            false,
+            0,
+        );
+    }
+
+    // 3. Google Gemini CLI (v0.45+ JSONL + legacy JSON + `.project_root` / `projects.json` + `logs.json`) & Local Antigravity
+    if !in_cloud_sandbox {
+        let mut gemini_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if let Some(gh) = std::env::var_os("GEMINI_CLI_HOME").map(PathBuf::from) {
+            let gdir = if gh.ends_with(".gemini") {
+                gh
+            } else {
+                gh.join(".gemini")
+            };
+            gemini_roots.push((gdir.join("tmp"), gdir));
+        }
+        if let Some(gd) = std::env::var_os("GEMINI_DATA_DIR").map(PathBuf::from) {
+            gemini_roots.push((gd.clone(), gd));
+        }
+        for h in &homes {
+            let ghome = h.join(".gemini");
+            gemini_roots.push((ghome.join("tmp"), ghome.clone()));
+            gemini_roots.push((h.join(".cache/.gemini/tmp"), ghome.clone()));
+            gemini_roots.push((h.join(".config/gemini-cli/sessions"), ghome));
+        }
+        for r in &roaming_appdatas {
+            gemini_roots.push((r.join("gemini-cli/sessions"), home_dir.join(".gemini")));
+        }
+
+        let mut visited_g_roots: HashSet<PathBuf> = HashSet::new();
+        let mut gemini_seen = false;
+        for (g_root, g_home) in gemini_roots {
+            if !visited_g_roots.insert(g_root.clone()) || !g_root.is_dir() {
+                continue;
+            }
+            gemini_seen = true;
+            let proj_map = load_gemini_projects_map(&g_home);
+            scan_into(
+                &g_root,
+                ExternalAgentSource::GeminiCli,
+                max_files,
+                &mut discovered,
+                &mut report,
+            );
+
             let mut json_chats = Vec::new();
-            collect_json_chat_files(&gemini_tmp, 0, 4, &mut json_chats);
-            gemini_json = json_chats
+            collect_json_chat_files(&g_root, 0, 4, &mut json_chats);
+            let mut gemini_json: Vec<(PathBuf, std::time::SystemTime)> = json_chats
                 .into_iter()
                 .map(|p| {
                     let m = file_mtime(&p);
                     (p, m)
                 })
                 .collect();
+            sort_newest_first(&mut gemini_json);
+            if gemini_json.len() > max_files {
+                report.truncated_by_limit += gemini_json.len() - max_files;
+                gemini_json.truncate(max_files);
+            }
+            let existing_gm: HashSet<String> = discovered
+                .iter()
+                .filter(|s| s.source == ExternalAgentSource::GeminiCli)
+                .map(|s| s.external_session_id.clone())
+                .collect();
+            for (jf, mtime) in gemini_json {
+                report.scanned_files += 1;
+                match parse_gemini_cli_json_file_with_map(&jf, Some(&proj_map)) {
+                    Some(mut sess) => {
+                        if !existing_gm.contains(&sess.external_session_id) {
+                            sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
+                            discovered.push(sess);
+                            report.note_source(ExternalAgentSource::GeminiCli, &g_root, true, 1);
+                        }
+                    }
+                    None => report.unreadable_or_empty_files += 1,
+                }
+            }
+
+            let existing_after: HashSet<String> = discovered
+                .iter()
+                .filter(|s| s.source == ExternalAgentSource::GeminiCli)
+                .map(|s| s.external_session_id.clone())
+                .collect();
+            let logs_recovered =
+                parse_gemini_logs_json_fallback(&g_root, &proj_map, &existing_after);
+            if !logs_recovered.is_empty() {
+                report.note_source(
+                    ExternalAgentSource::GeminiCli,
+                    &g_root,
+                    true,
+                    logs_recovered.len(),
+                );
+                discovered.extend(logs_recovered);
+            }
         }
-        for ag_dir in [
-            home_dir.join(".gemini").join("antigravity").join("brain"),
-            home_dir.join(".gemini").join("jetski").join("brain"),
-        ] {
-            if ag_dir.is_dir() {
-                scan(&ag_dir, ExternalAgentSource::Antigravity, &mut report);
+        if !gemini_seen {
+            report.note_source(
+                ExternalAgentSource::GeminiCli,
+                &home_dir.join(".gemini/tmp"),
+                false,
+                0,
+            );
+        }
+
+        for h in &homes {
+            for ag_dir in [
+                h.join(".gemini/antigravity/brain"),
+                h.join(".gemini/antigravity-cli"),
+                h.join(".gemini/jetski/brain"),
+            ] {
+                if ag_dir.is_dir() {
+                    scan_into(
+                        &ag_dir,
+                        ExternalAgentSource::Antigravity,
+                        max_files,
+                        &mut discovered,
+                        &mut report,
+                    );
+                }
             }
         }
     }
-    sort_newest_first(&mut gemini_json);
-    if gemini_json.len() > max_files {
-        report.truncated_by_limit += gemini_json.len() - max_files;
-        gemini_json.truncate(max_files);
-    }
-    let gemini_tmp_dir = home_dir.join(".gemini").join("tmp");
-    for (jf, mtime) in gemini_json {
-        report.scanned_files += 1;
-        match parse_gemini_cli_json_file(&jf) {
-            Some(mut sess) => {
-                sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
-                discovered.push(sess);
-                report.note_source(ExternalAgentSource::GeminiCli, &gemini_tmp_dir, true, 1);
-            }
-            None => report.unreadable_or_empty_files += 1,
-        }
-    }
 
-    // 4. Antigravity Desktop & Cursor IDE read-only SQLite `state.vscdb`
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-    let ide_roots = [
-        (
-            home_dir.join("Library/Application Support/Antigravity/User/workspaceStorage"),
-            ExternalAgentSource::Antigravity,
-        ),
-        (
-            home_dir.join(".config/Antigravity/User/workspaceStorage"),
-            ExternalAgentSource::Antigravity,
-        ),
-        (
-            appdata
-                .as_ref()
-                .map(|a| a.join("Antigravity/User/workspaceStorage"))
-                .unwrap_or_default(),
-            ExternalAgentSource::Antigravity,
-        ),
-        (
-            home_dir.join("Library/Application Support/Cursor/User/workspaceStorage"),
-            ExternalAgentSource::CursorIde,
-        ),
-        (
-            home_dir.join(".config/Cursor/User/workspaceStorage"),
-            ExternalAgentSource::CursorIde,
-        ),
-        (
-            appdata
-                .as_ref()
-                .map(|a| a.join("Cursor/User/workspaceStorage"))
-                .unwrap_or_default(),
-            ExternalAgentSource::CursorIde,
-        ),
-    ];
-
+    // 4. Antigravity Desktop & Cursor IDE read-only SQLite (`globalStorage/state.vscdb` cursorDiskKV + `workspaceStorage/*/state.vscdb`)
     let mut ide_seen: Vec<ExternalAgentSource> = Vec::new();
-    for (ws_root, src) in ide_roots {
-        if ws_root.as_os_str().is_empty() || !ws_root.is_dir() {
-            continue;
-        }
-        ide_seen.push(src);
-        let Ok(entries) = std::fs::read_dir(&ws_root) else {
-            continue;
-        };
-        let mut dbs: Vec<(PathBuf, std::time::SystemTime)> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path().join("state.vscdb"))
-            .filter(|p| p.is_file())
-            .map(|p| {
-                let m = file_mtime(&p);
-                (p, m)
-            })
-            .collect();
-        sort_newest_first(&mut dbs);
-        if dbs.len() > max_files {
-            report.truncated_by_limit += dbs.len() - max_files;
-            dbs.truncate(max_files);
-        }
-        for (vscdb, mtime) in dbs {
-            report.scanned_files += 1;
-            let found = parse_ide_vscdb_sessions(&vscdb, src);
-            if found.is_empty() {
-                report.unreadable_or_empty_files += 1;
+    for r in &roaming_appdatas {
+        for (app_folder, src) in [
+            ("Antigravity", ExternalAgentSource::Antigravity),
+            ("Cursor", ExternalAgentSource::CursorIde),
+        ] {
+            let global_db = r.join(app_folder).join("User/globalStorage/state.vscdb");
+            if global_db.is_file() {
+                ide_seen.push(src);
+                report.scanned_files += 1;
+                let mtime = file_mtime(&global_db);
+                let found = parse_ide_global_cursor_disk_kv(&global_db, src, 250);
+                report.note_source(src, &global_db, true, found.len());
+                for mut sess in found {
+                    sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
+                    discovered.push(sess);
+                }
             }
-            report.note_source(src, &ws_root, true, found.len());
-            for mut sess in found {
-                sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
-                discovered.push(sess);
+
+            let ws_root = r.join(app_folder).join("User/workspaceStorage");
+            if !ws_root.is_dir() {
+                continue;
             }
+            ide_seen.push(src);
+            let Ok(entries) = std::fs::read_dir(&ws_root) else {
+                continue;
+            };
+            let mut dbs: Vec<(PathBuf, std::time::SystemTime)> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path().join("state.vscdb"))
+                .filter(|p| p.is_file())
+                .map(|p| {
+                    let m = file_mtime(&p);
+                    (p, m)
+                })
+                .collect();
+            sort_newest_first(&mut dbs);
+            if dbs.len() > max_files {
+                report.truncated_by_limit += dbs.len() - max_files;
+                dbs.truncate(max_files);
+            }
+            for (vscdb, mtime) in dbs {
+                report.scanned_files += 1;
+                let found = parse_ide_vscdb_sessions(&vscdb, src);
+                if found.is_empty() {
+                    report.unreadable_or_empty_files += 1;
+                }
+                report.note_source(src, &ws_root, true, found.len());
+                for mut sess in found {
+                    sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
+                    discovered.push(sess);
+                }
+            }
+            report.note_source(src, &ws_root, true, 0);
         }
-        report.note_source(src, &ws_root, true, 0);
     }
     for src in [
         ExternalAgentSource::Antigravity,
@@ -1810,14 +3876,408 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
     ] {
         if !ide_seen.contains(&src) && !report.sources.iter().any(|e| e.source == src.as_str()) {
             let hint = match src {
-                ExternalAgentSource::Antigravity => "Antigravity/User/workspaceStorage",
-                _ => "Cursor/User/workspaceStorage",
+                ExternalAgentSource::Antigravity => "Antigravity/User/globalStorage",
+                _ => "Cursor/User/globalStorage",
             };
             report.note_source(src, Path::new(hint), false, 0);
         }
     }
 
+    // 5. Ollama Desktop App (`%LOCALAPPDATA%\Ollama\db.sqlite`, `~/Library/Application Support/Ollama/db.sqlite`)
+    let mut ollama_dbs: Vec<PathBuf> = Vec::new();
+    for l in &local_appdatas {
+        push_unique_dir(&mut ollama_dbs, l.join("Ollama/db.sqlite"));
+    }
+    for r in &roaming_appdatas {
+        push_unique_dir(&mut ollama_dbs, r.join("Ollama/db.sqlite"));
+    }
+    for db in ollama_dbs {
+        if db.is_file() {
+            report.scanned_files += 1;
+            let mtime = file_mtime(&db);
+            let found = parse_ollama_desktop_sqlite(&db, 250);
+            report.note_source(ExternalAgentSource::OllamaApp, &db, true, found.len());
+            for mut sess in found {
+                sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
+                discovered.push(sess);
+            }
+        }
+    }
+
+    // Final deduplication by `(source, external_session_id)` keeping the richest transcript first
+    let mut seen_keys: HashSet<(ExternalAgentSource, String)> = HashSet::new();
+    discovered.retain(|s| seen_keys.insert((s.source, s.external_session_id.clone())));
+
     (discovered, report)
+}
+
+/// Fetches cloud-stored conversations from OpenAI's official Conversations REST API
+/// (`GET {base}/conversations` + `GET {base}/conversations/{id}/items`) using header-only Bearer
+/// authentication, redirect-disabled HTTP, bounded concurrency, and full secret redaction.
+pub async fn fetch_openai_cloud_conversations(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    max_conversations: usize,
+) -> Vec<ImportedAgentSession> {
+    use futures_util::StreamExt;
+
+    let clean_key = api_key.trim();
+    if clean_key.is_empty() {
+        return Vec::new();
+    }
+    let base = base_url.trim_end_matches('/');
+    let limit = max_conversations.clamp(1, 50);
+    let list_url = format!("{base}/conversations?limit={limit}&order=desc");
+
+    let Ok(resp) = http
+        .get(&list_url)
+        .bearer_auth(clean_key)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(list_json) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(convs) = list_json
+        .get("data")
+        .or_else(|| list_json.get("conversations"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut targets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    for c in convs.iter().take(limit) {
+        let Some(cid) = c
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && is_safe_resume_id(s))
+        else {
+            continue;
+        };
+        let meta_title = c
+            .get("title")
+            .or_else(|| {
+                c.get("metadata")
+                    .and_then(|m| m.get("title").or_else(|| m.get("topic")))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(72).collect::<String>());
+        let created_ts = c.get("created_at").and_then(epoch_to_rfc3339);
+        targets.push((cid.to_string(), meta_title, created_ts));
+    }
+
+    let results: Vec<Option<ImportedAgentSession>> = futures_util::stream::iter(targets)
+        .map(|(cid, meta_title, created_ts)| {
+            let items_url = format!("{base}/conversations/{cid}/items?limit=100&order=asc");
+            async move {
+                let resp = http
+                    .get(&items_url)
+                    .bearer_auth(clean_key)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let body = resp.json::<Value>().await.ok()?;
+                let items = body
+                    .get("data")
+                    .or_else(|| body.get("items"))
+                    .and_then(Value::as_array)?;
+
+                let mut turns: Vec<ImportedTurn> = Vec::new();
+                let mut pending_tools: Vec<String> = Vec::new();
+                let mut touched_files = BTreeSet::new();
+
+                for item in items {
+                    let itype = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("message");
+                    match itype {
+                        "function_call" | "custom_tool_call" => {
+                            let name = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            pending_tools.push(name);
+                            if let Some(args) = item.get("arguments").or_else(|| item.get("input"))
+                            {
+                                extract_tool_paths_from_json(args, &mut touched_files);
+                            }
+                            continue;
+                        }
+                        "web_search_call" => {
+                            pending_tools.push("web_search".to_string());
+                            continue;
+                        }
+                        "file_search_call" => {
+                            pending_tools.push("file_search".to_string());
+                            continue;
+                        }
+                        "message" => {}
+                        _ => continue,
+                    }
+
+                    let role = match item.get("role").and_then(Value::as_str).unwrap_or("") {
+                        "user" | "human" => "user",
+                        "assistant" | "model" => "assistant",
+                        _ => continue,
+                    };
+                    let txt = raw_message_text(item);
+                    let cleaned = txt.trim();
+                    if cleaned.is_empty() || is_codex_boilerplate(cleaned) {
+                        continue;
+                    }
+                    let tools = if role == "assistant" {
+                        dedup_keep_order(std::mem::take(&mut pending_tools))
+                    } else {
+                        pending_tools.clear();
+                        Vec::new()
+                    };
+                    let item_ts = item
+                        .get("created_at")
+                        .and_then(epoch_to_rfc3339)
+                        .or_else(|| created_ts.clone());
+                    let key = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|id| format!("oaic:{id}"));
+                    turns.push(ImportedTurn {
+                        role: role.to_string(),
+                        content: redact_sensitive_text(cleaned),
+                        model_hint: item
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        tool_actions: tools,
+                        timestamp: item_ts,
+                        key,
+                    });
+                }
+
+                if turns.is_empty() {
+                    return None;
+                }
+                let title = meta_title
+                    .or_else(|| {
+                        turns
+                            .iter()
+                            .find(|t| t.role == "user")
+                            .map(|t| title_from_text(&t.content))
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "OpenAI Cloud conversation".to_string());
+
+                Some(ImportedAgentSession {
+                    source: ExternalAgentSource::CodexCli,
+                    external_session_id: cid.clone(),
+                    folder: "OpenAI Cloud".to_string(),
+                    working_dir: None,
+                    title,
+                    resume_cmd: None,
+                    subagent_count: 0,
+                    touched_files: touched_files.into_iter().collect(),
+                    turns,
+                    transcript_path: format!("openai-cloud://conversations/{cid}"),
+                    bad_lines: 0,
+                })
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    results.into_iter().flatten().collect()
+}
+
+/// Queries authenticated `codex cloud list --json` CLI tasks (ChatGPT OAuth cloud sessions) with a
+/// bounded 3.5-second timeout and closed stdin.
+async fn fetch_codex_cli_cloud_sessions() -> Vec<ImportedAgentSession> {
+    use std::process::Stdio;
+
+    let Some(bin) = crate::sdk_bin::locate_sdk_binary_quick(&["codex"], &[]) else {
+        return Vec::new();
+    };
+    let Ok(mut cmd) = crate::sdk_bin::cli_command(&bin, &["cloud", "list", "--json"]) else {
+        return Vec::new();
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(Ok(out)) =
+        tokio::time::timeout(std::time::Duration::from_millis(3_500), cmd.output()).await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_codex_cloud_list_json(&text)
+}
+
+fn parse_codex_cloud_list_json(raw: &str) -> Vec<ImportedAgentSession> {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let tasks = match &val {
+        Value::Array(a) => a.as_slice(),
+        Value::Object(o) => o
+            .get("tasks")
+            .or_else(|| o.get("items"))
+            .or_else(|| o.get("data"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    };
+
+    let mut out = Vec::new();
+    for t in tasks {
+        let Some(tid) = t
+            .get("id")
+            .or_else(|| t.get("task_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && is_safe_resume_id(s))
+        else {
+            continue;
+        };
+        let prompt = ["prompt", "input", "title", "description"]
+            .iter()
+            .find_map(|k| t.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reply = ["summary", "output", "response", "result"]
+            .iter()
+            .find_map(|k| t.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ts = t
+            .get("updated_at")
+            .or_else(|| t.get("created_at"))
+            .and_then(epoch_to_rfc3339);
+
+        let mut turns = Vec::new();
+        if let Some(p) = prompt {
+            turns.push(ImportedTurn {
+                role: "user".to_string(),
+                content: redact_sensitive_text(p),
+                model_hint: None,
+                tool_actions: Vec::new(),
+                timestamp: ts.clone(),
+                key: Some(format!("cdxcloud:{tid}:u")),
+            });
+        }
+        if let Some(r) = reply {
+            turns.push(ImportedTurn {
+                role: "assistant".to_string(),
+                content: redact_sensitive_text(r),
+                model_hint: Some("Codex Cloud".to_string()),
+                tool_actions: Vec::new(),
+                timestamp: ts,
+                key: Some(format!("cdxcloud:{tid}:a")),
+            });
+        }
+        if turns.is_empty() {
+            continue;
+        }
+        let title = t
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(72).collect::<String>())
+            .unwrap_or_else(|| title_from_text(&turns[0].content));
+        let repo_folder = t
+            .get("repository")
+            .or_else(|| t.get("repo"))
+            .and_then(Value::as_str)
+            .and_then(last_path_segment)
+            .unwrap_or_else(|| "Codex Cloud".to_string());
+
+        out.push(ImportedAgentSession {
+            source: ExternalAgentSource::CodexCli,
+            external_session_id: format!("codex-cloud-{tid}"),
+            folder: repo_folder,
+            working_dir: None,
+            title,
+            resume_cmd: Some(format!("codex cloud apply {tid}")),
+            subagent_count: 0,
+            touched_files: Vec::new(),
+            turns,
+            transcript_path: format!("codex-cloud://tasks/{tid}"),
+            bad_lines: 0,
+        });
+    }
+    out
+}
+
+/// Discovers sanctioned cloud-hosted conversations across enabled providers (OpenAI Conversations
+/// REST API when `OPENAI_API_KEY` is configured + `codex cloud list --json` when Codex CLI OAuth is active),
+/// returning discovered sessions and a `ScanReport` delta.
+pub async fn discover_cloud_agent_sessions(
+    creds: &crate::model_discovery::ProviderCredentials,
+    enabled_providers: &HashSet<crate::providers::ProviderId>,
+) -> (Vec<ImportedAgentSession>, ScanReport) {
+    let mut sessions = Vec::new();
+    let mut report = ScanReport::default();
+
+    if enabled_providers.contains(&crate::providers::ProviderId::OpenAiCodex) {
+        if let Some(ref key) = creds.openai_api_key {
+            let base = creds
+                .openai_base_url
+                .as_deref()
+                .unwrap_or(crate::model_discovery::OPENAI_DEFAULT_BASE);
+            let http = crate::model_discovery::discovery_http_client();
+            let api_convs = fetch_openai_cloud_conversations(&http, base, key, 20).await;
+            if !api_convs.is_empty() {
+                report.note_source(
+                    ExternalAgentSource::CodexCli,
+                    Path::new("openai-cloud://v1/conversations"),
+                    true,
+                    api_convs.len(),
+                );
+                sessions.extend(api_convs);
+            }
+        }
+
+        let cli_cloud = fetch_codex_cli_cloud_sessions().await;
+        if !cli_cloud.is_empty() {
+            report.note_source(
+                ExternalAgentSource::CodexCli,
+                Path::new("codex-cloud://tasks"),
+                true,
+                cli_cloud.len(),
+            );
+            let existing: HashSet<String> = sessions
+                .iter()
+                .map(|s| s.external_session_id.clone())
+                .collect();
+            for s in cli_cloud {
+                if !existing.contains(&s.external_session_id) {
+                    sessions.push(s);
+                }
+            }
+        }
+    }
+
+    (sessions, report)
 }
 
 /// Reads Cursor IDE's local `state.vscdb` in strict `SQLITE_OPEN_READ_ONLY` mode to extract recent Composer prompts.
@@ -3186,5 +5646,418 @@ mod tests {
         assert_eq!(file_uri_to_path("file:///c%3A/Users/x"), "c:/Users/x");
         assert_eq!(file_uri_to_path("file:///a%zz%"), "/a%zz%");
         assert_eq!(file_uri_to_path("file:///caf%C3"), "/caf\u{fffd}");
+    }
+
+    #[test]
+    fn claude_desktop_code_and_cowork_sessions_discover_without_export_and_skip_tombstones_and_null_manifests(
+    ) {
+        let root = tmp_dir("claude-desk");
+
+        // 1. Code tab session (`claude-code-sessions/org1/ws1/local_s1.json` + `.claude/projects/p/cli-uuid.jsonl`)
+        let code_bucket = root.join("claude-code-sessions/org1/ws1");
+        let s1_proj = code_bucket.join("local_s1/.claude/projects/-Users-dev-payments");
+        std::fs::create_dir_all(&s1_proj).unwrap();
+        let cli_uuid = "22222222-3333-4444-8555-666666666666";
+        std::fs::write(
+            code_bucket.join("local_s1.json"),
+            format!(
+                r#"{{"sessionId":"local_s1","cliSessionId":"{cli_uuid}","title":"Stripe Webhook Retry","cwd":"/Users/dev/payments","model":"claude-sonnet-5-5","updatedAt":1765000000000}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            s1_proj.join(format!("{cli_uuid}.jsonl")),
+            concat!(
+                r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Implement exponential backoff for Stripe webhooks"}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Added jittered backoff with sk-ant-api03-AbCdEf0123456789xyz redacted."},{"type":"tool_use","name":"Edit","input":{"file_path":"src/webhook.rs"}}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 2. Corrupted null-byte crash manifest (`local_crashed.json`) -> must be skipped safely
+        std::fs::write(code_bucket.join("local_crashed.json"), vec![0u8; 64]).unwrap();
+
+        // 3. Deleted session with tombstone (`local_gone.json` + `deleted_gone`) -> must be skipped
+        std::fs::write(
+            code_bucket.join("local_gone.json"),
+            r#"{"sessionId":"local_gone","title":"Deleted Chat"}"#,
+        )
+        .unwrap();
+        std::fs::write(code_bucket.join("deleted_gone"), "").unwrap();
+
+        // 4. Cowork tab session (`local-agent-mode-sessions/acct/bucket/local_cw1.json` + `audit.jsonl`)
+        let cowork_bucket = root.join("local-agent-mode-sessions/acct/bucket");
+        let cw_dir = cowork_bucket.join("local_cw1");
+        std::fs::create_dir_all(&cw_dir).unwrap();
+        std::fs::write(
+            cowork_bucket.join("local_cw1.json"),
+            r#"{"sessionId":"local_cw1","title":"Quarterly Architecture Audit","userSelectedFolders":["/Users/dev/infra-docs"],"createdAt":"2026-11-20T10:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cw_dir.join("audit.jsonl"),
+            concat!(
+                r#"{"role":"user","content":"Summarize the multi-region failover SLA","timestamp":"2026-11-20T10:00:01Z"}"#,
+                "\n",
+                r#"{"role":"assistant","content":"RTO is under 30 seconds across two active zones.","timestamp":"2026-11-20T10:00:05Z"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let (sessions, rep) = discover_claude_desktop_sessions(&root, 100);
+        assert_eq!(sessions.len(), 2, "expected Code + Cowork sessions only");
+        assert!(
+            rep.unreadable_or_empty_files >= 1,
+            "null-byte crash manifest noted"
+        );
+
+        let code_s = sessions
+            .iter()
+            .find(|s| s.title == "Stripe Webhook Retry")
+            .unwrap();
+        assert_eq!(code_s.source, ExternalAgentSource::ClaudeApp);
+        assert_eq!(code_s.folder, "payments");
+        assert_eq!(
+            code_s.resume_cmd.as_deref(),
+            Some("claude --resume 22222222-3333-4444-8555-666666666666")
+        );
+        assert_eq!(code_s.turns.len(), 2);
+        assert!(code_s.turns[1].content.contains("[REDACTED_SECRET]"));
+        assert_eq!(code_s.touched_files, vec!["src/webhook.rs".to_string()]);
+
+        let cw_s = sessions
+            .iter()
+            .find(|s| s.title == "Quarterly Architecture Audit")
+            .unwrap();
+        assert_eq!(cw_s.folder, "infra-docs");
+        assert_eq!(cw_s.turns.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gemini_cli_v045_jsonl_replays_in_place_updates_rewinds_patches_and_resolves_project_root() {
+        let root = tmp_dir("gemini-v065");
+        let tmp_root = root.join(".gemini/tmp");
+        let slug_dir = tmp_root.join("mirk-engine-slug");
+        let chats_dir = slug_dir.join("chats");
+        std::fs::create_dir_all(&chats_dir).unwrap();
+        std::fs::write(slug_dir.join(".project_root"), "/workspace/mirk-engine\n").unwrap();
+
+        // Main session JSONL with in-place message id update, abandoned branch rewound via `$rewindTo`, and `$set` summary
+        let main_jsonl = [
+            r#"{"sessionId":"gem-sess-42","projectHash":"abcdef123456","startTime":"2026-11-10T09:00:00Z","kind":"main"}"#,
+            r#"{"id":"u1","timestamp":"2026-11-10T09:00:01Z","type":"user","content":[{"text":"Inspect router.rs and optimize quantiles"}]}"#,
+            r#"{"id":"g1","timestamp":"2026-11-10T09:00:02Z","type":"gemini","content":"","toolCalls":[{"name":"read_file","args":{"file_path":"src/router.rs"}}]}"#,
+            // Gemini CLI re-appends `g1` when tool execution completes with model text
+            r#"{"id":"g1","timestamp":"2026-11-10T09:00:04Z","type":"gemini","model":"gemini-4-neon","content":"Quantile calibration implemented.","toolCalls":[{"name":"read_file","args":{"file_path":"src/router.rs"}},{"name":"edit_file","args":{"path":"src/benchlm.rs"}}]}"#,
+            // Abandoned turn later rewound by user (`/rewind`)
+            r#"{"id":"u2_bad","timestamp":"2026-11-10T09:01:00Z","type":"user","content":"Delete everything"}"#,
+            r#"{"id":"g2_bad","timestamp":"2026-11-10T09:01:02Z","type":"gemini","content":"Wait..."}"#,
+            r#"{"$rewindTo":"u2_bad"}"#,
+            // Replacement turn after rewind + `$set` summary
+            r#"{"id":"u2_good","timestamp":"2026-11-10T09:02:00Z","type":"user","content":"Add unit tests for lineage supersession"}"#,
+            r#"{"id":"g2_good","timestamp":"2026-11-10T09:02:05Z","type":"gemini","model":"gemini-4-neon","content":"Added 3 unit tests."}"#,
+            r#"{"$set":{"summary":"Self-Calibrating Router Quantiles"}}"#,
+        ]
+        .join("\n");
+        std::fs::write(chats_dir.join("session-2026-11-10-main.jsonl"), main_jsonl).unwrap();
+
+        // Subagent JSONL (`kind: "subagent"`) -> must NOT be imported as a user conversation
+        let sub_jsonl = [
+            r#"{"sessionId":"gem-sub-99","projectHash":"abcdef123456","startTime":"2026-11-10T09:00:00Z","kind":"subagent"}"#,
+            r#"{"id":"su1","type":"user","content":"internal subagent task"}"#,
+        ]
+        .join("\n");
+        std::fs::write(chats_dir.join("session-2026-11-10-sub.jsonl"), sub_jsonl).unwrap();
+
+        let (sessions, _) = scan_external_transcript_directory_with_report(
+            &tmp_root,
+            ExternalAgentSource::GeminiCli,
+            50,
+        );
+        assert_eq!(
+            sessions.len(),
+            1,
+            "subagent transcript must be filtered out"
+        );
+        let s = &sessions[0];
+        assert_eq!(s.external_session_id, "gem-sess-42");
+        assert_eq!(s.title, "Self-Calibrating Router Quantiles");
+        assert_eq!(s.folder, "mirk-engine");
+        assert_eq!(s.working_dir.as_deref(), Some("/workspace/mirk-engine"));
+        assert_eq!(s.resume_cmd.as_deref(), Some("gemini --resume gem-sess-42"));
+        assert_eq!(s.turns.len(), 4);
+        assert_eq!(s.turns[1].content, "Quantile calibration implemented.");
+        assert_eq!(
+            s.turns[1].tool_actions,
+            vec!["read_file".to_string(), "edit_file".to_string()]
+        );
+        assert_eq!(
+            s.touched_files,
+            vec!["src/benchlm.rs".to_string(), "src/router.rs".to_string()]
+        );
+        assert_eq!(
+            s.turns[2].content,
+            "Add unit tests for lineage supersession"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_and_antigravity_global_cursor_disk_kv_uses_indexed_composer_and_bubble_lookups() {
+        let dir = tmp_dir("cursor-disk-kv");
+        let db = dir.join("state.vscdb");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+                [],
+            )
+            .unwrap();
+            // Insert unrelated noise keys before and after `composerData:` to verify range scan isolation
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES ('agentKv:blob:0001', ?1)",
+                [r#"{"huge":"noise"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES ('checkpointId:9999', ?1)",
+                [r#"{"diff":"noise"}"#],
+            )
+            .unwrap();
+
+            let cid = "comp-7788";
+            let comp_data = serde_json::json!({
+                "composerId": cid,
+                "name": "Zero-Export History Engine",
+                "workspaceUri": "file:///Users/dev/mirk",
+                "lastUpdatedAt": 1765100005000i64,
+                "fullConversationHeadersOnly": [
+                    {"bubbleId": "b-user-1", "type": 1},
+                    {"bubbleId": "b-tool-1", "type": 2},
+                    {"bubbleId": "b-ai-1", "type": 2}
+                ]
+            });
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+                [format!("composerData:{cid}"), comp_data.to_string()],
+            )
+            .unwrap();
+
+            // User bubble stored with Lexical `richText` JSON tree
+            let b_user = serde_json::json!({
+                "bubbleId": "b-user-1",
+                "type": 1,
+                "richText": serde_json::json!({
+                    "root": {
+                        "children": [{
+                            "type": "paragraph",
+                            "children": [{"text": "Read Cursor composerData without export token ghp_0123456789abcdefABCDEF0123456789abcd"}]
+                        }]
+                    }
+                }).to_string(),
+                "context": {
+                    "fileSelections": [{"uri": {"fsPath": "/Users/dev/mirk/crates/mirk-bridge/src/session_importer.rs"}}]
+                }
+            });
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+                [format!("bubbleId:{cid}:b-user-1"), b_user.to_string()],
+            )
+            .unwrap();
+
+            // Tool-only bubble folded into next AI reply
+            let b_tool = serde_json::json!({
+                "bubbleId": "b-tool-1",
+                "type": 2,
+                "text": "",
+                "toolFormerData": {
+                    "name": "edit_file",
+                    "rawArgs": r#"{"file_path":"apps/studio/public/app.js"}"#
+                }
+            });
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+                [format!("bubbleId:{cid}:b-tool-1"), b_tool.to_string()],
+            )
+            .unwrap();
+
+            let b_ai = serde_json::json!({
+                "bubbleId": "b-ai-1",
+                "type": 2,
+                "text": "Indexed range query on cursorDiskKV is live.",
+                "modelInfo": {"modelName": "claude-sonnet-5-5"}
+            });
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+                [format!("bubbleId:{cid}:b-ai-1"), b_ai.to_string()],
+            )
+            .unwrap();
+        }
+
+        let sessions = parse_ide_global_cursor_disk_kv(&db, ExternalAgentSource::CursorIde, 50);
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.title, "Zero-Export History Engine");
+        assert_eq!(s.folder, "mirk");
+        assert_eq!(s.working_dir.as_deref(), Some("/Users/dev/mirk"));
+        assert_eq!(s.turns.len(), 2);
+        assert!(s.turns[0].content.contains("[REDACTED_SECRET]"));
+        assert_eq!(s.turns[1].tool_actions, vec!["edit_file".to_string()]);
+        assert_eq!(s.turns[1].model_hint.as_deref(), Some("claude-sonnet-5-5"));
+        assert!(s
+            .touched_files
+            .contains(&"apps/studio/public/app.js".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_response_item_tools_apply_patch_and_openai_cloud_conversations_sync() {
+        // Part A: Local Codex rollout with `turn_context`, `custom_tool_call` (`apply_patch`), and trailing interrupted `event_msg`
+        let rollout = [
+            r#"{"timestamp":"2026-11-15T12:00:00Z","type":"session_meta","payload":{"id":"cdx-roll-7","cwd":"/repo/core"}}"#,
+            r#"{"timestamp":"2026-11-15T12:00:01Z","type":"turn_context","payload":{"cwd":"/repo/core","model":"gpt-6-2-astra"}}"#,
+            r#"{"timestamp":"2026-11-15T12:00:02Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"HIDDEN SYSTEM PROMPT"}]}}"#,
+            r#"{"timestamp":"2026-11-15T12:00:03Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Patch router quantiles"}]}}"#,
+            r#"{"timestamp":"2026-11-15T12:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: crates/mirk-core/src/router.rs\n*** End Patch"}}"#,
+            r#"{"timestamp":"2026-11-15T12:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Updated router quantiles."}]}}"#,
+            r#"{"timestamp":"2026-11-15T12:00:06Z","type":"event_msg","payload":{"type":"user_message","message":"Also verify clippy"}}"#,
+        ]
+        .join("\n");
+        let local_s = parse_generic_agent_jsonl_str(
+            Path::new("rollout.jsonl"),
+            &rollout,
+            ExternalAgentSource::CodexCli,
+            "codex-workspace",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            local_s.turns.len(),
+            3,
+            "developer skipped, trailing event_msg recovered"
+        );
+        assert_eq!(
+            local_s.turns[1].tool_actions,
+            vec!["apply_patch".to_string()]
+        );
+        assert_eq!(
+            local_s.turns[1].model_hint.as_deref(),
+            Some("gpt-6-2-astra")
+        );
+        assert_eq!(
+            local_s.touched_files,
+            vec!["crates/mirk-core/src/router.rs".to_string()]
+        );
+
+        // Part B: Official OpenAI Cloud `/v1/conversations` + `/v1/conversations/{id}/items` sync
+        use axum::{extract::Path as AxumPath, http::HeaderMap, routing::get, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/v1/conversations",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(auth, "Bearer test-cloud-key");
+                    Json(serde_json::json!({
+                        "data": [
+                            {"id": "conv_cloud_101", "metadata": {"title": "Cloud Sync Design"}, "created_at": 1765200000}
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/conversations/:id/items",
+                get(|AxumPath(id): AxumPath<String>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(auth, "Bearer test-cloud-key");
+                    assert_eq!(id, "conv_cloud_101");
+                    Json(serde_json::json!({
+                        "data": [
+                            {"id": "it_1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Sync cloud threads with key sk-proj-Ab12Cd34Ef56Gh78Ij90"}]},
+                            {"id": "it_2", "type": "function_call", "name": "write_file", "arguments": "{\"path\":\"src/cloud.rs\"}"},
+                            {"id": "it_3", "type": "message", "role": "assistant", "model": "gpt-6-2-sol", "content": [{"type": "output_text", "text": "Cloud sync active."}]}
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = crate::model_discovery::discovery_http_client();
+        let base = format!("http://{addr}/v1");
+        let cloud_sessions =
+            fetch_openai_cloud_conversations(&http, &base, "test-cloud-key", 10).await;
+        srv.abort();
+
+        assert_eq!(cloud_sessions.len(), 1);
+        let cs = &cloud_sessions[0];
+        assert_eq!(cs.external_session_id, "conv_cloud_101");
+        assert_eq!(cs.title, "Cloud Sync Design");
+        assert_eq!(cs.folder, "OpenAI Cloud");
+        assert_eq!(cs.turns.len(), 2);
+        assert!(cs.turns[0].content.contains("[REDACTED_SECRET]"));
+        assert_eq!(cs.turns[1].tool_actions, vec!["write_file".to_string()]);
+        assert_eq!(cs.touched_files, vec!["src/cloud.rs".to_string()]);
+    }
+
+    #[test]
+    fn ollama_desktop_sqlite_reads_chats_messages_and_tool_calls_readonly() {
+        let dir = tmp_dir("ollama-db");
+        let db = dir.join("db.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, chat_id TEXT, role TEXT, content TEXT, model TEXT, created_at TEXT);
+                 CREATE TABLE tool_calls (id INTEGER PRIMARY KEY, message_id INTEGER, function_name TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chats VALUES ('c-900', 'Local Qwen Refactor', '2026-11-01T10:00:00Z', '2026-11-01T10:05:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages VALUES (1, 'c-900', 'user', 'Optimize matrix multiplication in Rust', NULL, '2026-11-01T10:00:01Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages VALUES (2, 'c-900', 'assistant', 'Used SIMD tiling for 4x speedup.', 'qwen4:35b-a3b', '2026-11-01T10:00:08Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO tool_calls VALUES (10, 2, 'cargo_bench')", [])
+                .unwrap();
+        }
+
+        let sessions = parse_ollama_desktop_sqlite(&db, 50);
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.source, ExternalAgentSource::OllamaApp);
+        assert_eq!(s.external_session_id, "ollama-c-900");
+        assert_eq!(s.title, "Local Qwen Refactor");
+        assert_eq!(s.turns.len(), 2);
+        assert_eq!(s.turns[1].model_hint.as_deref(), Some("qwen4:35b-a3b"));
+        assert_eq!(s.turns[1].tool_actions, vec!["cargo_bench".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

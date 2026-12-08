@@ -36,21 +36,23 @@ pub use provider_setup::{
     LoginPollOutcome, NextStep, ProviderAuthStatus, SdkActionDetail,
 };
 pub use providers::{
-    apply_benchlm_scores, build_provider_routing_profiles, execute_provider_chat_turn,
-    extract_real_git_diff, install_provider_sdk, launch_provider_sdk_login, locate_sdk_binary,
-    open_claude_session_in_desktop, probe_all_providers, probe_all_providers_detailed,
-    probe_all_providers_with_discovery, specs_from_discovered, ProviderDiscoveryInfo, ProviderId,
-    ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport, ProviderTurnOutput, RealGitDiff,
-    SdkActionOutcome,
+    apply_benchlm_scores, build_provider_routing_profiles, execute_arbiter_review_turn,
+    execute_provider_chat_turn, extract_real_git_diff, install_provider_sdk,
+    launch_provider_sdk_login, locate_sdk_binary, open_claude_session_in_desktop,
+    parse_arbiter_verdict, probe_all_providers, probe_all_providers_detailed,
+    probe_all_providers_with_discovery, specs_from_discovered, ArbiterReviewOutput,
+    ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport,
+    ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
-    compile_handoff_capsule, discover_default_local_agent_sessions,
-    discover_default_local_agent_sessions_with_report, normalize_timestamp,
-    parse_claude_code_jsonl_file, parse_cursor_vscdb_readonly, parse_generic_agent_jsonl_file,
-    parse_ide_vscdb_sessions, parse_raw_transcript_payload, parse_raw_transcript_payload_all,
-    redact_sensitive_text, scan_external_transcript_directory,
-    scan_external_transcript_directory_with_report, ExternalAgentSource, HandoffCapsule,
-    ImportedAgentSession, ImportedTurn, ScanReport,
+    compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,
+    discover_default_local_agent_sessions, discover_default_local_agent_sessions_with_report,
+    fetch_openai_cloud_conversations, normalize_timestamp, parse_claude_code_jsonl_file,
+    parse_cursor_vscdb_readonly, parse_gemini_cli_jsonl_file, parse_generic_agent_jsonl_file,
+    parse_ide_global_cursor_disk_kv, parse_ide_vscdb_sessions, parse_ollama_desktop_sqlite,
+    parse_raw_transcript_payload, parse_raw_transcript_payload_all, redact_sensitive_text,
+    scan_external_transcript_directory, scan_external_transcript_directory_with_report,
+    ExternalAgentSource, HandoffCapsule, ImportedAgentSession, ImportedTurn, ScanReport,
 };
 pub use tunnel::{
     agent_token_from_env, build_tunnel_request, default_agent_id, run_bridge_connection_once,

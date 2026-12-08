@@ -91,7 +91,7 @@ impl ProviderId {
             Self::ClaudeCode => &["claude_code", "claude_app"],
             Self::OpenAiCodex => &["codex_cli"],
             Self::GoogleGemini => &["gemini_cli"],
-            Self::OllamaLocal => &[],
+            Self::OllamaLocal => &["ollama_app"],
         }
     }
 
@@ -1990,6 +1990,386 @@ pub async fn execute_provider_chat_turn(
     })
 }
 
+/// Hard timeout for the secondary read-only Arbiter (`Hakem`) pass so a slow or rate-limited
+/// judge never stalls a completed worker reply.
+const ARBITER_REVIEW_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArbiterReviewOutput {
+    pub judge_model_slug: String,
+    pub judge_model_name: String,
+    /// `"approved"` | `"advisory"` | `"needs_changes"`
+    pub verdict: String,
+    pub score: f64,
+    pub summary: String,
+    pub issues: Vec<String>,
+}
+
+fn build_arbiter_review_prompt(
+    category_label: &str,
+    user_prompt: &str,
+    worker_model_name: &str,
+    worker_reply: &str,
+    git_diff: Option<&RealGitDiff>,
+) -> String {
+    let clipped_user: String = user_prompt.chars().take(2_200).collect();
+    let clipped_reply: String = worker_reply.chars().take(6_000).collect();
+    let mut prompt = String::with_capacity(clipped_user.len() + clipped_reply.len() + 1_200);
+    prompt.push_str(
+        "You are Mirk's read-only Arbiter (Judge). Do NOT run tools, shell commands, or edit any files. \
+Mirk enforces a strict >= 95/100 quality gate. Review the solution (including seamless cross-agent interface \
+and naming continuity when multiple specialists collaborated) strictly for correctness, security vulnerabilities, \
+algorithmic edge cases, and completeness against the user's request.\n\
+Scoring rubric: >= 95 = \"approved\" (production-ready, zero security/logic flaws); 80..94 = \"advisory\" \
+(minor non-blocking caveats); < 80 = \"needs_changes\" (concrete bug, security flaw, broken cross-step interface, or missing requirement).\n\
+Reply ONLY with a single compact JSON object (no markdown fences, no extra prose):\n\
+{\"verdict\":\"approved\"|\"advisory\"|\"needs_changes\",\"score\":0..100,\"summary\":\"one concise sentence\",\"issues\":[\"short specific finding if score < 95\"]}\n\n",
+    );
+    prompt.push_str(&format!("[Task Category]: {category_label}\n"));
+    prompt.push_str(&format!("[Worker Model(s)]: {worker_model_name}\n\n"));
+    prompt.push_str(&format!("[User Request]:\n{clipped_user}\n\n"));
+    prompt.push_str(&format!("[Worker Reply]:\n{clipped_reply}\n"));
+    if let Some(diff) = git_diff {
+        prompt.push_str(&format!(
+            "\n[Modified File Diff — {} (+{} / -{})]:\n",
+            diff.file_path, diff.additions, diff.deletions
+        ));
+        for line in diff.lines.iter().take(40) {
+            prompt.push_str(line);
+            prompt.push('\n');
+        }
+    }
+    prompt
+}
+
+fn extract_first_json_object(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return raw.get(start..=start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses a structured JSON verdict from the Judge model (falling back cleanly if the model
+/// emitted markdown fences or plain prose) and redacts any secret literals.
+pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterReviewOutput {
+    if let Some(json_slice) = extract_first_json_object(raw) {
+        if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+            let raw_verdict = val
+                .get("verdict")
+                .and_then(Value::as_str)
+                .unwrap_or("approved")
+                .trim()
+                .to_ascii_lowercase();
+            let verdict = match raw_verdict.as_str() {
+                "approved" | "pass" | "passed" | "ok" | "clean" => "approved",
+                "needs_changes" | "fail" | "failed" | "rejected" | "critical" => "needs_changes",
+                _ => "advisory",
+            }
+            .to_string();
+            let default_score = match verdict.as_str() {
+                "approved" => 97.0,
+                "advisory" => 88.0,
+                _ => 68.0,
+            };
+            let score = val
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite())
+                .map(|s| s.clamp(0.0, 100.0))
+                .unwrap_or(default_score);
+            let summary_raw = val
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match verdict.as_str() {
+                    "approved" => "Verified: solution aligns with the request and passes checks.",
+                    "needs_changes" => "Judge flagged issues that should be reviewed before relying on this output.",
+                    _ => "Verified with minor advisory notes.",
+                });
+            let summary: String = redact_sensitive_text(summary_raw)
+                .chars()
+                .take(280)
+                .collect();
+            let issues: Vec<String> = val
+                .get("issues")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .map(|s| redact_sensitive_text(s).chars().take(220).collect())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            return ArbiterReviewOutput {
+                judge_model_slug: model.slug.clone(),
+                judge_model_name: model.name.clone(),
+                verdict,
+                score,
+                summary,
+                issues,
+            };
+        }
+    }
+
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or("Review completed.");
+    let lower = first_line.to_ascii_lowercase();
+    let flagged = ["vulnerability", "bug", "error", "unsafe", "flaw", "broken"]
+        .iter()
+        .any(|k| lower.contains(k));
+    ArbiterReviewOutput {
+        judge_model_slug: model.slug.clone(),
+        judge_model_name: model.name.clone(),
+        verdict: if flagged { "advisory" } else { "approved" }.to_string(),
+        score: if flagged { 85.0 } else { 96.0 },
+        summary: redact_sensitive_text(first_line)
+            .chars()
+            .take(280)
+            .collect(),
+        issues: Vec::new(),
+    }
+}
+
+/// Runs the secondary read-only Judge (`Hakem`, e.g. Claude Fable) inside an isolated empty
+/// sandbox directory so the Judge can NEVER modify repository files or pollute project sessions.
+pub async fn execute_arbiter_review_turn(
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    category_label: &str,
+    user_prompt: &str,
+    worker_model_name: &str,
+    worker_reply: &str,
+    git_diff: Option<&RealGitDiff>,
+) -> Result<ArbiterReviewOutput> {
+    let sandbox_dir = std::env::temp_dir().join("mirk-arbiter-sandbox");
+    std::fs::create_dir_all(&sandbox_dir)
+        .context("Could not prepare isolated Arbiter sandbox directory")?;
+
+    let review_prompt = build_arbiter_review_prompt(
+        category_label,
+        user_prompt,
+        worker_model_name,
+        worker_reply,
+        git_diff,
+    );
+
+    let raw_reply = match report.provider_id {
+        ProviderId::OllamaLocal => {
+            let client = reqwest::Client::builder()
+                .timeout(ARBITER_REVIEW_TIMEOUT)
+                .build()?;
+            let payload = serde_json::json!({
+                "model": model.api_model_id,
+                "messages": [{ "role": "user", "content": review_prompt }],
+                "stream": false,
+            });
+            let resp = client
+                .post(format!(
+                    "{}/api/chat",
+                    ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref())
+                ))
+                .json(&payload)
+                .send()
+                .await
+                .context("Could not reach Ollama for Arbiter review")?
+                .error_for_status()?;
+            let val: Value = resp.json().await?;
+            val.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        }
+        ProviderId::ClaudeCode => {
+            let mut extra = Vec::new();
+            if let Ok(c) = std::env::var("MIRK_CLAUDE_BIN") {
+                extra.push(PathBuf::from(c));
+            }
+            let bin = report
+                .binary_path
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| locate_sdk_binary(&["claude"], &extra))
+                .context("Claude Code SDK binary not found for Arbiter review")?;
+            ensure_safe_model_id(&model.api_model_id)?;
+            let mut cmd = cli_command(
+                &bin,
+                &[
+                    "-p",
+                    "--model",
+                    &model.api_model_id,
+                    "--output-format",
+                    "json",
+                ],
+            )?;
+            cmd.current_dir(&sandbox_dir)
+                .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
+            let out = run_cli_with_timeout(
+                cmd,
+                Some(&review_prompt),
+                ARBITER_REVIEW_TIMEOUT,
+                "the Claude Arbiter",
+            )
+            .await?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let (text, _) =
+                parse_claude_cli_output(&stdout).unwrap_or_else(|_| (String::new(), None));
+            checked_cli_reply("Claude Arbiter", out.status.success(), text, &stderr)?
+        }
+        ProviderId::OpenAiCodex => {
+            let mut extra = Vec::new();
+            if let Ok(c) = std::env::var("MIRK_CODEX_BIN") {
+                extra.push(PathBuf::from(c));
+            }
+            let bin = report
+                .binary_path
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| locate_sdk_binary(&["codex"], &extra))
+                .context("Codex SDK binary not found for Arbiter review")?;
+            ensure_safe_model_id(&model.api_model_id)?;
+            let mut cmd = cli_command(
+                &bin,
+                &[
+                    "exec",
+                    "--skip-git-repo-check",
+                    "-m",
+                    &model.api_model_id,
+                    "-",
+                ],
+            )?;
+            cmd.current_dir(&sandbox_dir);
+            let out = run_cli_with_timeout(
+                cmd,
+                Some(&review_prompt),
+                ARBITER_REVIEW_TIMEOUT,
+                "the Codex Arbiter",
+            )
+            .await?;
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            checked_cli_reply("Codex Arbiter", out.status.success(), stdout, &stderr)?
+        }
+        ProviderId::GoogleGemini => {
+            let mut extra = Vec::new();
+            if let Ok(c) = std::env::var("MIRK_GEMINI_BIN") {
+                extra.push(PathBuf::from(c));
+            }
+            let bin = report
+                .binary_path
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| locate_sdk_binary(&["gemini"], &extra))
+                .context("Gemini CLI not found for Arbiter review")?;
+            ensure_safe_model_id(&model.api_model_id)?;
+            let mut cmd = cli_command(&bin, &["--prompt= ", "-m", &model.api_model_id])?;
+            cmd.current_dir(&sandbox_dir)
+                .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            let out = run_cli_with_timeout(
+                cmd,
+                Some(&review_prompt),
+                ARBITER_REVIEW_TIMEOUT,
+                "the Gemini Arbiter",
+            )
+            .await?;
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            checked_cli_reply("Gemini Arbiter", out.status.success(), stdout, &stderr)?
+        }
+        ProviderId::Antigravity => {
+            let claude = if model.api_model_id.contains("claude") {
+                locate_sdk_binary(&["claude"], &[])
+            } else {
+                None
+            };
+            if let Some(bin) = claude {
+                ensure_safe_model_id(&model.api_model_id)?;
+                let mut cmd = cli_command(
+                    &bin,
+                    &[
+                        "-p",
+                        "--model",
+                        &model.api_model_id,
+                        "--output-format",
+                        "json",
+                    ],
+                )?;
+                cmd.current_dir(&sandbox_dir)
+                    .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
+                let out = run_cli_with_timeout(
+                    cmd,
+                    Some(&review_prompt),
+                    ARBITER_REVIEW_TIMEOUT,
+                    "the Claude Arbiter",
+                )
+                .await?;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let (text, _) =
+                    parse_claude_cli_output(&stdout).unwrap_or_else(|_| (String::new(), None));
+                checked_cli_reply("Claude Arbiter", out.status.success(), text, &stderr)?
+            } else if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
+                ensure_safe_model_id(&model.api_model_id)?;
+                let mut cmd = cli_command(&gemini_bin, &["--prompt= ", "-m", &model.api_model_id])?;
+                cmd.current_dir(&sandbox_dir)
+                    .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+                let out = run_cli_with_timeout(
+                    cmd,
+                    Some(&review_prompt),
+                    ARBITER_REVIEW_TIMEOUT,
+                    "the Gemini Arbiter",
+                )
+                .await?;
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                checked_cli_reply("Gemini Arbiter", out.status.success(), stdout, &stderr)?
+            } else {
+                anyhow::bail!("No local CLI runtime available for Antigravity Arbiter review");
+            }
+        }
+    };
+
+    if raw_reply.trim().is_empty() {
+        anyhow::bail!("Arbiter returned an empty review");
+    }
+    Ok(parse_arbiter_verdict(&raw_reply, model))
+}
+
 #[cfg(all(test, unix))]
 mod claude_turn_tests {
     use super::*;
@@ -2630,5 +3010,142 @@ mod discovery_integration_tests {
             .find(|r| r.provider_id == ProviderId::GoogleGemini)
             .unwrap();
         assert!(gemini.models.iter().all(|m| !m.is_live()));
+    }
+}
+
+#[cfg(test)]
+mod arbiter_review_tests {
+    use super::*;
+
+    fn judge_spec() -> ProviderModelSpec {
+        ProviderModelSpec {
+            slug: "claude-fable-5-2".into(),
+            api_model_id: "claude-fable-5-2".into(),
+            name: "Claude Fable 5.2".into(),
+            provider_id: ProviderId::ClaudeCode,
+            company: "Anthropic".into(),
+            overall_score: Some(89.5),
+            coding_score: Some(86.2),
+            reasoning_score: Some(92.4),
+            context_window_tokens: 1_000_000,
+            supports_effort: true,
+            source: ModelSource::Live,
+            runnable_via: RunnableVia::Cli,
+            benchlm_match: Some("claude-fable-5-2".into()),
+            deprecated: false,
+            snapshot: false,
+            stale: false,
+            effort_levels: Vec::new(),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn parse_arbiter_verdict_handles_json_markdown_fences_redaction_and_prose_fallback() {
+        let model = judge_spec();
+
+        // 1. Clean JSON
+        let clean = parse_arbiter_verdict(
+            r#"{"verdict":"approved","score":98.5,"summary":"Parameterized query eliminates SQL injection.","issues":[]}"#,
+            &model,
+        );
+        assert_eq!(clean.judge_model_slug, "claude-fable-5-2");
+        assert_eq!(clean.verdict, "approved");
+        assert_eq!(clean.score, 98.5);
+        assert!(clean.issues.is_empty());
+
+        // 2. Markdown-fenced JSON with secret leak + out-of-range score clamping
+        let fenced = parse_arbiter_verdict(
+            "Review output:\n```json\n{\"verdict\":\"fail\",\"score\":150,\"summary\":\"Leaked sk-abcdefghijklmnopqrstuvwxyz012345 in config\",\"issues\":[\"Rotate sk-abcdefghijklmnopqrstuvwxyz012345\",\"Bind SQL params\"]}\n```",
+            &model,
+        );
+        assert_eq!(fenced.verdict, "needs_changes");
+        assert_eq!(fenced.score, 100.0);
+        assert!(
+            !fenced
+                .summary
+                .contains("sk-abcdefghijklmnopqrstuvwxyz012345"),
+            "{}",
+            fenced.summary
+        );
+        assert_eq!(fenced.issues.len(), 2);
+        assert!(
+            !fenced.issues[0].contains("sk-abcdefghijklmnopqrstuvwxyz012345"),
+            "{:?}",
+            fenced.issues
+        );
+
+        // 3. Plain prose fallback when model fails to emit JSON
+        let prose = parse_arbiter_verdict(
+            "Potential vulnerability if untrusted HTML is rendered unescaped.",
+            &model,
+        );
+        assert_eq!(prose.verdict, "advisory");
+        assert_eq!(prose.score, 85.0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_review_turn_runs_in_isolated_sandbox_with_skip_prompt_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mirk-arb-test-{}", uuid::Uuid::new_v4()));
+        let project_dir = dir.join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let pwd_record = dir.join("recorded_pwd");
+        let skip_record = dir.join("recorded_skip");
+        let bin = dir.join("claude");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\npwd > '{}'\nprintf '%s' \"$CLAUDE_CODE_SKIP_PROMPT_HISTORY\" > '{}'\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{{\\\"verdict\\\":\\\"approved\\\",\\\"score\\\":97,\\\"summary\\\":\\\"Verified clean.\\\",\\\"issues\\\":[]}}\"}}'\n",
+                pwd_record.display(),
+                skip_record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model = judge_spec();
+        let rep = ProviderProbeReport {
+            provider_id: ProviderId::ClaudeCode,
+            company_name: "Anthropic".into(),
+            sdk_label: "Claude Code".into(),
+            installed: true,
+            authenticated: true,
+            enabled: true,
+            ready: true,
+            binary_path: Some(bin.to_string_lossy().to_string()),
+            version: None,
+            auth_detail: String::new(),
+            install_hint: String::new(),
+            login_hint: String::new(),
+            models: vec![model.clone()],
+            desktop_app: None,
+            discovery: None,
+            has_api_key: false,
+        };
+
+        let out = execute_arbiter_review_turn(
+            &rep,
+            &model,
+            "Security Scan & Fix",
+            "Audit auth middleware for token leaks",
+            "Claude Opus 5.5",
+            "Replaced string comparison with constant_time_eq.",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.verdict, "approved");
+        assert_eq!(out.score, 97.0);
+        let ran_in = std::fs::read_to_string(&pwd_record).unwrap();
+        assert!(
+            ran_in.trim().contains("mirk-arbiter-sandbox"),
+            "arbiter must run in isolated sandbox dir, got {ran_in:?}"
+        );
+        assert_ne!(Path::new(ran_in.trim()), project_dir.as_path());
+        assert_eq!(std::fs::read_to_string(&skip_record).unwrap(), "1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

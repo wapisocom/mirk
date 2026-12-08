@@ -237,6 +237,7 @@ pub fn project_task_to_benchlm_axes(task: &TaskProfile) -> [f64; 8] {
     // Base weights per TaskCategory
     let mut w = match task.category {
         TaskCategory::Architecture => [0.16, 0.24, 0.28, 0.02, 0.10, 0.04, 0.06, 0.10],
+        TaskCategory::Algorithms => [0.10, 0.28, 0.30, 0.01, 0.05, 0.02, 0.04, 0.20],
         TaskCategory::ComplexCode => [0.18, 0.36, 0.20, 0.02, 0.06, 0.03, 0.07, 0.08],
         TaskCategory::FastEdit => [0.10, 0.38, 0.10, 0.02, 0.05, 0.05, 0.25, 0.05],
         TaskCategory::Debugging => [0.22, 0.34, 0.24, 0.02, 0.06, 0.02, 0.05, 0.05],
@@ -245,6 +246,7 @@ pub fn project_task_to_benchlm_axes(task: &TaskProfile) -> [f64; 8] {
         TaskCategory::Boilerplate => [0.08, 0.35, 0.07, 0.02, 0.05, 0.05, 0.35, 0.03],
         TaskCategory::DevOpsNetwork => [0.26, 0.22, 0.16, 0.02, 0.16, 0.03, 0.12, 0.03],
         TaskCategory::FrontendUi => [0.14, 0.30, 0.12, 0.22, 0.04, 0.04, 0.12, 0.02],
+        TaskCategory::GraphicsVisual => [0.10, 0.24, 0.14, 0.36, 0.04, 0.03, 0.07, 0.02],
     };
 
     let lower = task.raw_prompt.to_lowercase();
@@ -446,6 +448,260 @@ pub fn match_live_model<'a>(
         })
 }
 
+/// Parsed structural & generational signature of a model identifier (e.g. `claude-opus-6-2` ->
+/// series `Some("opus")`, generation `Some(6.2)`, params `None`; `qwen5-coder:72b` ->
+/// series `Some("coder")`, generation `Some(5.0)`, params `Some(72.0)`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelLineageInfo {
+    pub vendor_stem: Option<String>,
+    pub series_stem: Option<String>,
+    pub generation: Option<f64>,
+    pub param_billions: Option<f64>,
+}
+
+/// Extracts vendor stem, functional series stem, generation number, and parameter size (`Nb`)
+/// from any model slug / API ID / display name without relying on a fixed version table.
+pub fn parse_model_lineage(slug: &str, api_id: &str, name: &str) -> ModelLineageInfo {
+    const VENDORS: &[&str] = &[
+        "claude",
+        "anthropic",
+        "gemini",
+        "gemma",
+        "google",
+        "gpt",
+        "openai",
+        "deepseek",
+        "qwen",
+        "llama",
+        "mistral",
+        "codestral",
+        "devstral",
+        "pixtral",
+        "yi",
+        "glm",
+        "phi",
+        "command",
+        "grok",
+    ];
+    const SERIES: &[&str] = &[
+        "fable", "opus", "sonnet", "haiku", "neon", "carbon", "hydrogen", "argon", "astra", "sol",
+        "terra", "luna", "codex", "coder", "pro", "flash", "ultra", "max", "titan", "prism",
+        "reasoner", "thinking", "qwq", "r1", "r2", "o1", "o3", "o4", "o5",
+    ];
+
+    let norm = normalize_model_id(&format!("{api_id} {slug} {name}"));
+    let raw_tokens: Vec<&str> = norm.split('-').filter(|t| !t.is_empty()).collect();
+
+    let mut vendor_stem: Option<String> = None;
+    let mut series_stem: Option<String> = None;
+    let mut param_billions: Option<f64> = None;
+
+    for tok in &raw_tokens {
+        for &v in VENDORS {
+            if *tok == v {
+                if vendor_stem.is_none() {
+                    vendor_stem = Some(canonical_vendor(v).to_string());
+                }
+            } else if let Some(rest) = tok.strip_prefix(v) {
+                if !rest.is_empty()
+                    && rest.chars().all(|c| c.is_ascii_digit())
+                    && vendor_stem.is_none()
+                {
+                    vendor_stem = Some(canonical_vendor(v).to_string());
+                }
+            }
+        }
+
+        if let Some(b) = parse_param_billions_token(tok) {
+            param_billions = Some(param_billions.map_or(b, |prev| prev.max(b)));
+            continue;
+        }
+
+        if series_stem.is_none() {
+            if SERIES.contains(tok) {
+                if (tok.starts_with('o') || tok.starts_with('r'))
+                    && tok.len() <= 3
+                    && tok[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    series_stem = Some(tok[..1].to_string());
+                } else {
+                    series_stem = Some((*tok).to_string());
+                }
+            } else if (tok.starts_with('o') || tok.starts_with('r'))
+                && tok.len() <= 3
+                && tok[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                series_stem = Some(tok[..1].to_string());
+            }
+        }
+    }
+
+    let generation = [api_id, slug, name]
+        .into_iter()
+        .find_map(|src| extract_generation_from_id(src, VENDORS));
+
+    ModelLineageInfo {
+        vendor_stem,
+        series_stem,
+        generation,
+        param_billions,
+    }
+}
+
+fn parse_param_billions_token(tok: &str) -> Option<f64> {
+    let num_str = tok.strip_suffix('b')?;
+    if num_str.is_empty()
+        || num_str.starts_with('a')
+        || !num_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let b = num_str.parse::<f64>().ok()?;
+    (0.5..=2_500.0).contains(&b).then_some(b)
+}
+
+fn extract_major_version_token(tok: &str, vendors: &[&str]) -> Option<f64> {
+    if parse_param_billions_token(tok).is_some() {
+        return None;
+    }
+    for &v in vendors {
+        if let Some(rest) = tok.strip_prefix(v) {
+            if !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = rest.parse::<f64>() {
+                    if (1.0..=30.0).contains(&n) {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = tok.strip_prefix('v') {
+        if !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = rest.parse::<f64>() {
+                if (1.0..=30.0).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    if (tok.starts_with('o') || tok.starts_with('r'))
+        && (2..=3).contains(&tok.len())
+        && tok[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        if let Ok(n) = tok[1..].parse::<f64>() {
+            if (1.0..=30.0).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+    if tok.len() <= 2 && tok.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(n) = tok.parse::<f64>() {
+            if (1.0..=25.0).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn extract_generation_from_id(raw: &str, vendors: &[&str]) -> Option<f64> {
+    let norm = normalize_model_id(raw);
+    let toks: Vec<&str> = norm.split('-').filter(|t| !t.is_empty()).collect();
+    for (idx, tok) in toks.iter().enumerate() {
+        if let Some(major) = extract_major_version_token(tok, vendors) {
+            if let Some(next) = toks.get(idx + 1) {
+                if next.len() == 1 && next.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(minor) = next.parse::<f64>() {
+                        return Some(major + (minor / 10.0));
+                    }
+                }
+            }
+            return Some(major);
+        }
+    }
+    None
+}
+
+fn canonical_vendor(v: &str) -> &'static str {
+    match v {
+        "claude" | "anthropic" => "anthropic",
+        "gemini" | "gemma" | "google" => "google",
+        "gpt" | "openai" => "openai",
+        "mistral" | "codestral" | "devstral" | "pixtral" => "mistral",
+        "qwen" => "alibaba",
+        "deepseek" => "deepseek",
+        "llama" => "meta",
+        other => {
+            if other == "grok" {
+                "xai"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+/// Infers an internal routing-only 8-axis capability prior for a newly arrived `Unrated` model by
+/// locating its closest rated family/series predecessor in `reference_catalog` and applying a
+/// bounded logarithmic generational progression $\Delta_{\text{gen}}$.
+///
+/// Never mutates public `BenchLmModelProfile` scores (unrated models stay `Unrated` in UI/API).
+pub fn infer_lineage_capability_prior(
+    model: &BenchLmModelProfile,
+    reference_catalog: &[BenchLmModelProfile],
+) -> Option<(CapabilityScores, f64)> {
+    let info = parse_model_lineage(&model.slug, &model.api_model_id, &model.name);
+    let series = info.series_stem.as_deref()?;
+
+    let best_ancestor = reference_catalog
+        .iter()
+        .filter(|cand| cand.evidence != EvidenceConfidence::Unrated && cand.slug != model.slug)
+        .filter_map(|cand| {
+            let c_info = parse_model_lineage(&cand.slug, &cand.api_model_id, &cand.name);
+            if c_info.series_stem.as_deref() != Some(series) {
+                return None;
+            }
+            let same_vendor = match (&info.vendor_stem, &c_info.vendor_stem) {
+                (Some(a), Some(b)) => a == b,
+                _ => cand.engine_family == model.engine_family,
+            };
+            if !same_vendor {
+                return None;
+            }
+            let dist = match (info.generation, c_info.generation) {
+                (Some(v_new), Some(v_anc)) => (v_new - v_anc).abs(),
+                _ => 1.0,
+            };
+            Some((cand, c_info, dist))
+        })
+        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    let (anc, anc_info, _) = best_ancestor?;
+    let gen_delta = match (info.generation, anc_info.generation) {
+        (Some(v_new), Some(v_anc)) if v_new > v_anc => {
+            (1.8 * (1.0 + (v_new - v_anc)).ln()).min(3.2)
+        }
+        (Some(v_new), Some(v_anc)) if v_new < v_anc => {
+            (-1.8 * (1.0 + (v_anc - v_new)).ln()).max(-3.8)
+        }
+        _ => -0.8, // Bare alias (`sonnet`, `opus`) slightly conservative below latest versioned entry
+    };
+
+    let shift = |opt: Option<f64>| opt.map(|v| (v + gen_delta).clamp(1.0, 99.0));
+    let cats = CapabilityScores {
+        agentic: shift(anc.categories.agentic),
+        coding: shift(anc.categories.coding),
+        reasoning: shift(anc.categories.reasoning),
+        multimodal_grounded: shift(anc.categories.multimodal_grounded),
+        knowledge: shift(anc.categories.knowledge),
+        multilingual: shift(anc.categories.multilingual),
+        instruction_following: shift(anc.categories.instruction_following),
+        math: shift(anc.categories.math),
+    };
+    let overall = (anc.overall_score + gen_delta).clamp(1.0, 99.0);
+    Some((cats, overall))
+}
+
 /// Builds the routing profile for one live model. A BenchLM match copies scores, interval,
 /// prices, Elo, tok/s and evidence from the catalog entry; `slug`, `api_model_id`, name,
 /// engine and (when known) context window come from the live model. Without a match nothing is
@@ -612,6 +868,36 @@ pub fn embedded_benchlm_catalog() -> Vec<BenchLmModelProfile> {
             elo: Some(1512.23),
             tokens_per_sec: Some(97.0),
             benchmark_latency_sec: Some(64.38),
+            open_weight: false,
+            supports_local_bridge: false,
+            status_current: true,
+        },
+        BenchLmModelProfile {
+            slug: "gemini-4-carbon".to_string(),
+            name: "Gemini 4 Carbon".to_string(),
+            creator: "Gemini".to_string(),
+            engine_family: EngineId::Gemini,
+            api_model_id: "gemini-4-carbon".to_string(),
+            overall_score: 88.6,
+            interval_90: Some((84.2, 93.0)),
+            evidence: EvidenceConfidence::Supported,
+            categories: CapabilityScores {
+                agentic: Some(90.0),
+                coding: Some(90.0),
+                reasoning: Some(93.0),
+                multimodal_grounded: Some(86.0),
+                knowledge: Some(89.0),
+                multilingual: None,
+                instruction_following: Some(85.0),
+                math: Some(91.0),
+            },
+            context_window_tokens: 1_048_576,
+            input_price_per_m: 4.00,
+            cached_input_price_per_m: 0.10,
+            output_price_per_m: 20.00,
+            elo: Some(1505.40),
+            tokens_per_sec: Some(57.0),
+            benchmark_latency_sec: Some(75.00),
             open_weight: false,
             supports_local_bridge: false,
             status_current: true,

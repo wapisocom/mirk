@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     saved_tokens_pct DOUBLE PRECISION NULL,
     code_diff_json JSONB NULL,
     handoff_json JSONB NULL,
+    arbiter_json JSONB NULL,
     needs_approval BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
