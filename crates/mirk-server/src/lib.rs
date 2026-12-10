@@ -3,6 +3,7 @@ mod discovery;
 pub mod measure;
 pub mod paths;
 mod provider_jobs;
+mod turn_checks;
 
 use anyhow::Result;
 use axum::{
@@ -36,7 +37,7 @@ use mirk_bridge::{
 };
 use mirk_core::state_machine::{ChatTurn, ExecutionApproval};
 use mirk_core::{
-    arbiter::MIN_ARBITER_SCORE,
+    arbiter::{measure_routing_choice, RoutingChoiceCheck, MIN_ARBITER_SCORE},
     circuit_breaker::{BreakerDecision, CircuitBreaker},
     classify_task, compile_relay_baton, decompose_and_plan, embedded_benchlm_catalog,
     extract_completed_step_relay, pack_context_within_budget,
@@ -3747,15 +3748,8 @@ Write in the exact same human language as the Overarching User Request.\n",
                         model_name: step_spec.name.clone(),
                         effort: step_effort.clone(),
                     });
-                    if let Ok(mut r) = state.router.lock() {
-                        r.record_outcome(
-                            step_spec.provider_id.engine_family(),
-                            Some(&step_spec.slug),
-                            step.subtask.profile.category,
-                            true,
-                            97.0,
-                        );
-                    }
+                    // No quality score exists for a single step: only a judge review (below)
+                    // feeds the router's outcome posteriors.
                     pipeline_steps_summary.push(PipelineStepSummary {
                         step_index: idx + 1,
                         title: step.subtask.title.clone(),
@@ -4124,19 +4118,94 @@ Produce the complete, corrected deliverable addressing every finding above while
                     || pipeline_steps_summary
                         .iter()
                         .any(|s| s.model_slug.to_ascii_lowercase().contains("fable")));
-            let planned_count = if is_multi_agent {
-                pipeline_steps_summary.len().max(2)
+            let (planned_count, completed_count) = if is_multi_agent {
+                (
+                    decomposition.as_ref().map_or(0, |d| d.steps.len()),
+                    pipeline_steps_summary.len(),
+                )
             } else {
-                1
+                (1, 1)
             };
+
+            // Did the model(s) that ran match the router's ranking? A pinned model is the user's
+            // choice, so its regret is not counted against routing.
+            let routing_checks: Vec<Option<RoutingChoiceCheck>> = if is_multi_agent {
+                decomposition
+                    .as_ref()
+                    .map(|plan| {
+                        plan.steps
+                            .iter()
+                            .zip(&pipeline_steps_summary)
+                            .map(|(step, done)| {
+                                measure_routing_choice(
+                                    &step.routing.model_rankings,
+                                    &done.model_slug,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                vec![routing
+                    .as_ref()
+                    .and_then(|rt| measure_routing_choice(&rt.model_rankings, &chosen_spec.slug))]
+            };
+            let mut all_steps_feasible = true;
+            let mut regrets = Vec::new();
+            for check in &routing_checks {
+                match check {
+                    Some(c) => {
+                        all_steps_feasible &= c.feasible;
+                        if !is_pinned_active {
+                            regrets.push(c.utility_regret);
+                        }
+                    }
+                    None if !is_pinned_active => all_steps_feasible = false,
+                    None => {}
+                }
+            }
+            let mean_utility_regret = if regrets.is_empty() {
+                0.0
+            } else {
+                regrets.iter().sum::<f64>() / regrets.len() as f64
+            };
+
+            // The session must still be executing this exact chat turn.
+            let state_invariants_intact = state
+                .store
+                .get_or_create_session(&thread.session_id)
+                .is_ok_and(|m| {
+                    m.state == SessionState::Executing
+                        && m.active_task.as_ref().is_some_and(|t| {
+                            t.task_id == task_id
+                                && t.chat.as_ref().is_some_and(|c| c.thread_id == thread_id)
+                        })
+                });
+
+            let mut touched_paths: Vec<String> = pipeline_steps_summary
+                .iter()
+                .flat_map(|s| s.touched_files.iter().cloned())
+                .collect();
+            if let Some(d) = current_diff.as_ref() {
+                touched_paths.push(d.file_path.clone());
+            }
+            let hygiene_findings = turn_checks::output_hygiene_findings(
+                &current_content,
+                current_diff
+                    .as_ref()
+                    .map_or(&[][..], |d| d.lines.as_slice()),
+                &touched_paths,
+                &working_dir.to_string_lossy(),
+            );
+
             let scorecard = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
-                state_invariants_intact: true,
+                state_invariants_intact,
                 planned_steps: planned_count,
-                completed_steps: planned_count,
+                completed_steps: completed_count,
                 failover_recoveries,
                 is_multi_agent,
-                all_steps_feasible: true,
-                mean_utility_regret: 0.0,
+                all_steps_feasible,
+                mean_utility_regret,
                 net_decomposition_gain: decomposition
                     .as_ref()
                     .map(|d| d.net_utility_gain)
@@ -4145,11 +4214,13 @@ Produce the complete, corrected deliverable addressing every finding above while
                 all_relay_budgets_satisfied,
                 upstream_contracts_preserved: contracts_preserved,
                 loaded_skill_schemas: rec_skills.len(),
-                safety_and_path_hygiene_ok: true,
+                safety_and_path_hygiene_ok: hygiene_findings.is_empty(),
                 external_judge_score,
             });
 
             arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
+                let mut issues = review.issues;
+                issues.extend(hygiene_findings.iter().cloned());
                 ArbiterVerdictData {
                     judge_model_slug: review.judge_model_slug,
                     judge_model_name: review.judge_model_name,
@@ -4157,7 +4228,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                     score: review.score,
                     min_required: MIN_ARBITER_SCORE,
                     summary: review.summary,
-                    issues: review.issues,
+                    issues,
                     role_reason,
                     execution_score: Some(scorecard.execution_score),
                     routing_score: Some(scorecard.routing_score),
@@ -4169,8 +4240,10 @@ Produce the complete, corrected deliverable addressing every finding above while
                 ArbiterVerdictData {
                     judge_model_slug: "mirk-internal-arbiter".to_string(),
                     judge_model_name: "Mirk Arbiter".to_string(),
+                    // Without a judge model nothing reviewed the reply's content, so the turn is
+                    // never reported as verified: only the run checks below were applied.
                     verdict: if scorecard.passed {
-                        "approved".to_string()
+                        "unverified".to_string()
                     } else {
                         "advisory".to_string()
                     },
@@ -4178,18 +4251,18 @@ Produce the complete, corrected deliverable addressing every finding above while
                     min_required: MIN_ARBITER_SCORE,
                     summary: if is_multi_agent {
                         format!(
-                            "Verified {}-agent relay execution, specialist routing, and token budget continuity (≥ {:.0}/100 gate).",
-                            planned_count, MIN_ARBITER_SCORE
+                            "No judge model reviewed this {completed_count}-agent relay. Run checks only: execution, model routing, relay data flow, secret and path hygiene."
                         )
                     } else {
-                        format!(
-                            "Verified execution, specialist model routing, and context hygiene (≥ {:.0}/100 gate).",
-                            MIN_ARBITER_SCORE
-                        )
+                        "No judge model reviewed this reply. Run checks only: execution, model routing, secret and path hygiene.".to_string()
                     },
-                    issues: scorecard.findings,
+                    issues: {
+                        let mut issues = scorecard.findings;
+                        issues.extend(hygiene_findings);
+                        issues
+                    },
                     role_reason:
-                        "Deterministic 95-point self-audit of execution, model routing, and data flow"
+                        "Run checks only: without a judge model Mirk does not assess reply content"
                             .to_string(),
                     execution_score: Some(scorecard.execution_score),
                     routing_score: Some(scorecard.routing_score),
@@ -4314,8 +4387,11 @@ Produce the complete, corrected deliverable addressing every finding above while
         loaded_skill_schemas: Some(rec_skills.len().min(5)),
         verification_exit_code: None,
         linter_warnings: None,
-        router_feasible_and_optimal: Some(true),
-        safety_and_path_hygiene_ok: Some(true),
+        // Measured per turn on the message scorecard above. Not fed here: a sub-95 score would
+        // move the session back to EXECUTING and `commit_chat_step` would then refuse to save
+        // the reply.
+        router_feasible_and_optimal: None,
+        safety_and_path_hygiene_ok: None,
     };
     if let Err(err) = state.record_chat_step_with_inputs(
         &thread.session_id,

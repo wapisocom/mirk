@@ -1,3 +1,4 @@
+use crate::benchlm::RankedModelCandidate;
 use serde::{Deserialize, Serialize};
 
 /// Hard minimum score required across all Mirk mathematical, architectural, and verification gates.
@@ -183,7 +184,10 @@ impl MirkArbiter {
 
         // 2. Specialist Model Routing & Decomposition Optimality (0..100, weight 0.30)
         let mut routing_score: f64 = if !metrics.all_steps_feasible {
-            findings.push("One or more steps selected an infeasible model.".into());
+            findings.push(
+                "One or more steps ran on a model the router ranked infeasible or did not rank."
+                    .into(),
+            );
             0.0
         } else {
             // Regret penalty: 0 regret on optimal specialist -> 100.0; bounded regret <= 0.05 -> >= 96.0.
@@ -281,6 +285,41 @@ impl MirkArbiter {
             findings,
         }
     }
+}
+
+/// How the model that actually ran compares with the router's ranking for the same request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutingChoiceCheck {
+    /// The model was ranked and the router considered it feasible.
+    pub feasible: bool,
+    /// Utility of the best feasible candidate minus the utility of the model that ran (`>= 0`).
+    /// `1.0` when the model that ran was infeasible.
+    pub utility_regret: f64,
+}
+
+/// Measures the model that ran against the router's rankings. `None` when the model does not
+/// appear in the rankings at all, so the caller decides how an unranked choice counts.
+pub fn measure_routing_choice(
+    rankings: &[RankedModelCandidate],
+    chosen_slug: &str,
+) -> Option<RoutingChoiceCheck> {
+    let chosen = rankings.iter().find(|r| r.slug == chosen_slug)?;
+    let feasible = chosen.feasible && chosen.utility.is_finite();
+    if !feasible {
+        return Some(RoutingChoiceCheck {
+            feasible: false,
+            utility_regret: 1.0,
+        });
+    }
+    let best = rankings
+        .iter()
+        .filter(|r| r.feasible && r.utility.is_finite())
+        .map(|r| r.utility)
+        .fold(chosen.utility, f64::max);
+    Some(RoutingChoiceCheck {
+        feasible: true,
+        utility_regret: (best - chosen.utility).max(0.0),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,5 +431,88 @@ mod tests {
         });
         assert!(!sub_threshold_judge.passed);
         assert!(sub_threshold_judge.total_score < 95.0);
+    }
+
+    fn ranked(slug: &str, feasible: bool, utility: f64) -> RankedModelCandidate {
+        RankedModelCandidate {
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            creator: "test".to_string(),
+            engine_family: crate::router::EngineId::ClaudeCode,
+            feasible,
+            utility,
+            benchlm_lcb_score: 0.8,
+            blended_quality_q: 0.8,
+            estimated_cost_usd: 0.01,
+            estimated_latency_ms: 1000.0,
+            context_window_tokens: 200_000,
+            value_champion_90pct: false,
+            evidence: crate::benchlm::EvidenceConfidence::Supported,
+        }
+    }
+
+    #[test]
+    fn routing_choice_regret_is_measured_against_the_best_feasible_candidate() {
+        let rankings = vec![
+            ranked("best", true, 0.70),
+            ranked("second", true, 0.62),
+            ranked("blocked", false, f64::NEG_INFINITY),
+        ];
+
+        let top = measure_routing_choice(&rankings, "best").unwrap();
+        assert!(top.feasible);
+        assert_eq!(top.utility_regret, 0.0);
+
+        let runner_up = measure_routing_choice(&rankings, "second").unwrap();
+        assert!(runner_up.feasible);
+        assert!((runner_up.utility_regret - 0.08).abs() < 1e-9);
+
+        let infeasible = measure_routing_choice(&rankings, "blocked").unwrap();
+        assert!(!infeasible.feasible);
+        assert_eq!(infeasible.utility_regret, 1.0);
+
+        assert!(measure_routing_choice(&rankings, "unranked").is_none());
+    }
+
+    #[test]
+    fn measured_regret_and_hygiene_lower_the_turn_scorecard() {
+        let base = TurnExecutionMetrics {
+            state_invariants_intact: true,
+            planned_steps: 1,
+            completed_steps: 1,
+            failover_recoveries: 0,
+            is_multi_agent: false,
+            all_steps_feasible: true,
+            mean_utility_regret: 0.0,
+            net_decomposition_gain: 0.0,
+            arbiter_reservation_respected: true,
+            all_relay_budgets_satisfied: true,
+            upstream_contracts_preserved: true,
+            loaded_skill_schemas: 0,
+            safety_and_path_hygiene_ok: true,
+            external_judge_score: None,
+        };
+        assert!(MirkArbiter::evaluate_turn_quality(&base).passed);
+
+        let regret = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
+            mean_utility_regret: 0.25,
+            ..base.clone()
+        });
+        assert!(regret.routing_score < 100.0);
+        assert!(!regret.passed);
+
+        let leak = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
+            safety_and_path_hygiene_ok: false,
+            ..base.clone()
+        });
+        assert!(!leak.passed);
+        assert!(leak.total_score <= 70.0);
+
+        let broken_state = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
+            state_invariants_intact: false,
+            ..base
+        });
+        assert_eq!(broken_state.execution_score, 0.0);
+        assert!(!broken_state.passed);
     }
 }
