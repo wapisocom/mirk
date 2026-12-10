@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 /// Hard minimum score required across all Mirk mathematical, architectural, and verification gates.
 pub const MIN_ARBITER_SCORE: f64 = 95.0;
 
+/// Generic finding `evaluate_turn_quality` adds when `safety_and_path_hygiene_ok` is false;
+/// callers that list the specific problems can drop it.
+pub const TURN_HYGIENE_FINDING: &str = "Path validation or secret-redaction hygiene check failed.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbiterInput {
     /// True iff no forbidden direct transition (`EXECUTING -> COMPLETED`) or lock bypass occurred.
@@ -241,7 +245,7 @@ impl MirkArbiter {
         let hygiene_base: f64 = if metrics.safety_and_path_hygiene_ok {
             100.0
         } else {
-            findings.push("Path validation or secret-redaction hygiene check failed.".into());
+            findings.push(TURN_HYGIENE_FINDING.into());
             0.0
         };
         let verification_score = match metrics.external_judge_score {
@@ -287,38 +291,38 @@ impl MirkArbiter {
     }
 }
 
-/// How the model that actually ran compares with the router's ranking for the same request.
+/// How the model that actually ran compares with the router's choice for the same request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutingChoiceCheck {
     /// The model was ranked and the router considered it feasible.
     pub feasible: bool,
-    /// Utility of the best feasible candidate minus the utility of the model that ran (`>= 0`).
-    /// `1.0` when the model that ran was infeasible.
+    /// Utility of the model the router selected minus the utility of the model that ran
+    /// (`>= 0`). `1.0` when the model that ran was infeasible.
     pub utility_regret: f64,
 }
 
-/// Measures the model that ran against the router's rankings. `None` when the model does not
-/// appear in the rankings at all, so the caller decides how an unranked choice counts.
+/// Measures the model that ran (`ran_slug`) against the model the router selected
+/// (`selected_slug`) in the same rankings. `None` when the model that ran is not ranked at all,
+/// so the caller decides how an unranked choice counts.
 pub fn measure_routing_choice(
     rankings: &[RankedModelCandidate],
-    chosen_slug: &str,
+    selected_slug: &str,
+    ran_slug: &str,
 ) -> Option<RoutingChoiceCheck> {
-    let chosen = rankings.iter().find(|r| r.slug == chosen_slug)?;
-    let feasible = chosen.feasible && chosen.utility.is_finite();
-    if !feasible {
+    let ran = rankings.iter().find(|r| r.slug == ran_slug)?;
+    if !(ran.feasible && ran.utility.is_finite()) {
         return Some(RoutingChoiceCheck {
             feasible: false,
             utility_regret: 1.0,
         });
     }
-    let best = rankings
+    let selected_utility = rankings
         .iter()
-        .filter(|r| r.feasible && r.utility.is_finite())
-        .map(|r| r.utility)
-        .fold(chosen.utility, f64::max);
+        .find(|r| r.slug == selected_slug && r.feasible && r.utility.is_finite())
+        .map_or(ran.utility, |r| r.utility);
     Some(RoutingChoiceCheck {
         feasible: true,
-        utility_regret: (best - chosen.utility).max(0.0),
+        utility_regret: (selected_utility - ran.utility).max(0.0),
     })
 }
 
@@ -452,26 +456,31 @@ mod tests {
     }
 
     #[test]
-    fn routing_choice_regret_is_measured_against_the_best_feasible_candidate() {
+    fn routing_choice_regret_is_measured_against_the_router_selection() {
         let rankings = vec![
-            ranked("best", true, 0.70),
+            ranked("unrated-top", true, 0.80),
+            ranked("selected", true, 0.70),
             ranked("second", true, 0.62),
             ranked("blocked", false, f64::NEG_INFINITY),
         ];
 
-        let top = measure_routing_choice(&rankings, "best").unwrap();
-        assert!(top.feasible);
-        assert_eq!(top.utility_regret, 0.0);
+        // The router may skip a higher-utility model (e.g. unrated); running its pick is no regret.
+        let as_selected = measure_routing_choice(&rankings, "selected", "selected").unwrap();
+        assert!(as_selected.feasible);
+        assert_eq!(as_selected.utility_regret, 0.0);
 
-        let runner_up = measure_routing_choice(&rankings, "second").unwrap();
+        let runner_up = measure_routing_choice(&rankings, "selected", "second").unwrap();
         assert!(runner_up.feasible);
         assert!((runner_up.utility_regret - 0.08).abs() < 1e-9);
 
-        let infeasible = measure_routing_choice(&rankings, "blocked").unwrap();
+        let better = measure_routing_choice(&rankings, "selected", "unrated-top").unwrap();
+        assert_eq!(better.utility_regret, 0.0);
+
+        let infeasible = measure_routing_choice(&rankings, "selected", "blocked").unwrap();
         assert!(!infeasible.feasible);
         assert_eq!(infeasible.utility_regret, 1.0);
 
-        assert!(measure_routing_choice(&rankings, "unranked").is_none());
+        assert!(measure_routing_choice(&rankings, "selected", "unranked").is_none());
     }
 
     #[test]

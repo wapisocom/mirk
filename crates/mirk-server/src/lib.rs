@@ -37,7 +37,9 @@ use mirk_bridge::{
 };
 use mirk_core::state_machine::{ChatTurn, ExecutionApproval};
 use mirk_core::{
-    arbiter::{measure_routing_choice, RoutingChoiceCheck, MIN_ARBITER_SCORE},
+    arbiter::{
+        measure_routing_choice, RoutingChoiceCheck, MIN_ARBITER_SCORE, TURN_HYGIENE_FINDING,
+    },
     circuit_breaker::{BreakerDecision, CircuitBreaker},
     classify_task, compile_relay_baton, decompose_and_plan, embedded_benchlm_catalog,
     extract_completed_step_relay, pack_context_within_budget,
@@ -4127,9 +4129,9 @@ Produce the complete, corrected deliverable addressing every finding above while
                 (1, 1)
             };
 
-            // Did the model(s) that ran match the router's ranking? A pinned model is the user's
-            // choice, so its regret is not counted against routing.
-            let routing_checks: Vec<Option<RoutingChoiceCheck>> = if is_multi_agent {
+            // Did the model(s) that ran match the router's choice? Regret is not counted for a
+            // pinned model (the user's choice) or after a failover (already deducted as such).
+            let routing_checks: Vec<(Option<RoutingChoiceCheck>, bool)> = if is_multi_agent {
                 decomposition
                     .as_ref()
                     .map(|plan| {
@@ -4137,29 +4139,41 @@ Produce the complete, corrected deliverable addressing every finding above while
                             .iter()
                             .zip(&pipeline_steps_summary)
                             .map(|(step, done)| {
-                                measure_routing_choice(
-                                    &step.routing.model_rankings,
-                                    &done.model_slug,
+                                (
+                                    measure_routing_choice(
+                                        &step.routing.model_rankings,
+                                        &step.routing.selected_model_slug,
+                                        &done.model_slug,
+                                    ),
+                                    done.failover_from.is_none(),
                                 )
                             })
                             .collect()
                     })
                     .unwrap_or_default()
             } else {
-                vec![routing
-                    .as_ref()
-                    .and_then(|rt| measure_routing_choice(&rt.model_rankings, &chosen_spec.slug))]
+                vec![(
+                    routing.as_ref().and_then(|rt| {
+                        measure_routing_choice(
+                            &rt.model_rankings,
+                            &rt.selected_model_slug,
+                            &chosen_spec.slug,
+                        )
+                    }),
+                    failover_recoveries == 0,
+                )]
             };
             let mut all_steps_feasible = true;
             let mut regrets = Vec::new();
-            for check in &routing_checks {
+            for (check, count_regret) in &routing_checks {
                 match check {
                     Some(c) => {
                         all_steps_feasible &= c.feasible;
-                        if !is_pinned_active {
+                        if *count_regret && !is_pinned_active {
                             regrets.push(c.utility_regret);
                         }
                     }
+                    // An automatic choice the router never ranked was not vetted by it.
                     None if !is_pinned_active => all_steps_feasible = false,
                     None => {}
                 }
@@ -4182,21 +4196,8 @@ Produce the complete, corrected deliverable addressing every finding above while
                         })
                 });
 
-            let mut touched_paths: Vec<String> = pipeline_steps_summary
-                .iter()
-                .flat_map(|s| s.touched_files.iter().cloned())
-                .collect();
-            if let Some(d) = current_diff.as_ref() {
-                touched_paths.push(d.file_path.clone());
-            }
-            let hygiene_findings = turn_checks::output_hygiene_findings(
-                &current_content,
-                current_diff
-                    .as_ref()
-                    .map_or(&[][..], |d| d.lines.as_slice()),
-                &touched_paths,
-                &working_dir.to_string_lossy(),
-            );
+            let hygiene_findings = turn_checks::output_hygiene_findings(&current_content);
+            let turn_checks_failed = !hygiene_findings.is_empty() || !state_invariants_intact;
 
             let scorecard = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
                 state_invariants_intact,
@@ -4218,14 +4219,33 @@ Produce the complete, corrected deliverable addressing every finding above while
                 external_judge_score,
             });
 
+            let mut run_check_issues: Vec<String> = scorecard
+                .findings
+                .iter()
+                .filter(|f| f.as_str() != TURN_HYGIENE_FINDING)
+                .cloned()
+                .collect();
+            run_check_issues.extend(hygiene_findings);
+
             arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
                 let mut issues = review.issues;
-                issues.extend(hygiene_findings.iter().cloned());
+                // A judge approval cannot hide a failed run check (leaked secret, lost turn).
+                let (verdict, score) = if turn_checks_failed {
+                    issues.extend(run_check_issues);
+                    let verdict = if review.verdict == "approved" {
+                        "advisory".to_string()
+                    } else {
+                        review.verdict
+                    };
+                    (verdict, review.score.min(scorecard.total_score))
+                } else {
+                    (review.verdict, review.score)
+                };
                 ArbiterVerdictData {
                     judge_model_slug: review.judge_model_slug,
                     judge_model_name: review.judge_model_name,
-                    verdict: review.verdict,
-                    score: review.score,
+                    verdict,
+                    score,
                     min_required: MIN_ARBITER_SCORE,
                     summary: review.summary,
                     issues,
@@ -4251,16 +4271,12 @@ Produce the complete, corrected deliverable addressing every finding above while
                     min_required: MIN_ARBITER_SCORE,
                     summary: if is_multi_agent {
                         format!(
-                            "No judge model reviewed this {completed_count}-agent relay. Run checks only: execution, model routing, relay data flow, secret and path hygiene."
+                            "No judge model reviewed this {completed_count}-agent relay. Run checks only: execution, model routing, relay data flow, secret hygiene."
                         )
                     } else {
-                        "No judge model reviewed this reply. Run checks only: execution, model routing, secret and path hygiene.".to_string()
+                        "No judge model reviewed this reply. Run checks only: execution, model routing, secret hygiene.".to_string()
                     },
-                    issues: {
-                        let mut issues = scorecard.findings;
-                        issues.extend(hygiene_findings);
-                        issues
-                    },
+                    issues: run_check_issues,
                     role_reason:
                         "Run checks only: without a judge model Mirk does not assess reply content"
                             .to_string(),
