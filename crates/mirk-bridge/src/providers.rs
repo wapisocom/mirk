@@ -1561,41 +1561,110 @@ async fn run_git(working_dir: &Path, index: Option<&Path>, args: &[&str]) -> Opt
     out.status.success().then_some(out.stdout)
 }
 
-/// Records the current working tree (tracked and untracked files, `.gitignore` respected) as a
-/// git tree object and returns its id. Uses a copy of the user's index, so their index and files
-/// are untouched; only content-addressed objects are added to the repository's object store.
-/// `None` when `working_dir` is not inside a git work tree.
-pub async fn snapshot_working_tree(working_dir: &Path) -> Option<String> {
-    if !working_dir.is_dir() {
-        return None;
-    }
-    // Relative to `working_dir` unless git prints an absolute path.
+/// The working tree at the start of a turn: tracked files (staged state plus unstaged edits) as a
+/// git tree object, and the untracked files that already existed. Only files that appear after
+/// this point are ever hashed, so a pre-existing untracked file is neither read nor shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingTreeSnapshot {
+    tree: String,
+    untracked: HashSet<String>,
+}
+
+/// Most untracked files created during a turn that are added to its diff.
+const MAX_NEW_UNTRACKED_FILES: usize = 500;
+
+/// Untracked, non-ignored files under `working_dir`, as repo-relative paths.
+async fn untracked_files(working_dir: &Path) -> Option<HashSet<String>> {
+    let out = run_git(
+        working_dir,
+        None,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+        ],
+    )
+    .await?;
+    Some(
+        out.split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+    )
+}
+
+/// Writes the tracked files (from a copy of the user's index, refreshed with `git add -u`) plus
+/// `extra` untracked files as a tree object. The user's index and files are untouched; only
+/// content-addressed objects are added to the object store. `git add -u` runs the same repo
+/// clean filters that `git diff` against the work tree already runs.
+async fn write_working_tree(working_dir: &Path, extra: &[String]) -> Option<String> {
     let git_index = run_git(working_dir, None, &["rev-parse", "--git-path", "index"])
         .await
         .map(|o| working_dir.join(String::from_utf8_lossy(&o).trim()))?;
     let temp_index =
         std::env::temp_dir().join(format!("mirk-snapshot-{}.index", uuid::Uuid::new_v4()));
-    // Starting from the user's index keeps git's stat cache, so unchanged files are not re-hashed.
-    if std::fs::copy(&git_index, &temp_index).is_err() {
-        run_git(working_dir, Some(&temp_index), &["read-tree", "--empty"]).await?;
-    }
     let tree = async {
-        run_git(working_dir, Some(&temp_index), &["add", "--all", "--", "."]).await?;
+        // Starting from the user's index keeps git's stat cache, so unchanged files are not
+        // re-hashed.
+        if std::fs::copy(&git_index, &temp_index).is_err() {
+            run_git(working_dir, Some(&temp_index), &["read-tree", "--empty"]).await?;
+        }
+        run_git(working_dir, Some(&temp_index), &["add", "-u", "--", ":/"]).await?;
+        if !extra.is_empty() {
+            // Paths are repo-relative; run from the top level so they resolve.
+            let top = run_git(working_dir, None, &["rev-parse", "--show-toplevel"]).await?;
+            let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
+            for chunk in extra.chunks(100) {
+                let mut args = vec!["add", "--"];
+                args.extend(chunk.iter().map(|p| p.as_str()));
+                run_git(&top, Some(&temp_index), &args).await?;
+            }
+        }
         let out = run_git(working_dir, Some(&temp_index), &["write-tree"]).await?;
         let id = String::from_utf8_lossy(&out).trim().to_string();
         (!id.is_empty()).then_some(id)
     }
     .await;
+    // A timed-out `git add` can leave its lock file behind.
     let _ = std::fs::remove_file(&temp_index);
+    let mut lock = temp_index.into_os_string();
+    lock.push(".lock");
+    let _ = std::fs::remove_file(lock);
     tree
 }
 
-/// The changes made in `working_dir` since `before` (a [`snapshot_working_tree`] id): only what
-/// happened during the turn, not edits that were already uncommitted. Returned lines are run
-/// through the secret redactor.
-pub async fn diff_since_snapshot(working_dir: &Path, before: &str) -> Option<RealGitDiff> {
-    let after = snapshot_working_tree(working_dir).await?;
-    if after == before {
+/// Records the working tree at the start of a turn. `None` when `working_dir` is not inside a
+/// git work tree.
+pub async fn snapshot_working_tree(working_dir: &Path) -> Option<WorkingTreeSnapshot> {
+    if !working_dir.is_dir() {
+        return None;
+    }
+    let untracked = untracked_files(working_dir).await?;
+    let tree = write_working_tree(working_dir, &[]).await?;
+    Some(WorkingTreeSnapshot { tree, untracked })
+}
+
+/// The changes made in `working_dir` since `before`: only what happened during the turn, not
+/// edits that were already uncommitted. Untracked files that existed before the turn are left out
+/// even if they changed. Returned lines are run through the secret redactor.
+pub async fn diff_since_snapshot(
+    working_dir: &Path,
+    before: &WorkingTreeSnapshot,
+) -> Option<RealGitDiff> {
+    if !working_dir.is_dir() {
+        return None;
+    }
+    let mut created: Vec<String> = untracked_files(working_dir)
+        .await?
+        .into_iter()
+        .filter(|p| !before.untracked.contains(p))
+        .collect();
+    created.sort();
+    created.truncate(MAX_NEW_UNTRACKED_FILES);
+    let after = write_working_tree(working_dir, &created).await?;
+    if after == before.tree {
         return None;
     }
     let out = run_git(
@@ -1607,7 +1676,7 @@ pub async fn diff_since_snapshot(working_dir: &Path, before: &str) -> Option<Rea
             "--no-ext-diff",
             "--no-textconv",
             "--unified=3",
-            before,
+            &before.tree,
             &after,
         ],
     )
@@ -2838,12 +2907,17 @@ model = "gpt-mini"
         assert!(diff_since_snapshot(&dir, &before).await.is_none());
 
         std::fs::write(dir.join("agent.rs"), "fn added_by_agent() {}\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "user notes\nchanged during turn\n").unwrap();
         let diff = diff_since_snapshot(&dir, &before).await.expect("turn diff");
         assert_eq!(diff.file_path, "agent.rs");
         assert_eq!(diff.additions, 1);
         let joined = diff.lines.join("\n");
         assert!(!joined.contains("user edit before turn"), "{joined}");
         assert!(!joined.contains("user notes"), "{joined}");
+        // A pre-existing untracked file is never read into the object store.
+        let blob = git(&["hash-object", "notes.txt"]).stdout;
+        let blob = String::from_utf8_lossy(&blob).trim().to_string();
+        assert!(!git(&["cat-file", "-e", &blob]).status.success());
 
         // The user's index is untouched: nothing got staged.
         let status = git(&["status", "--porcelain"]).stdout;

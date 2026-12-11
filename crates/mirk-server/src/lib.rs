@@ -23,13 +23,13 @@ use mirk_adapters::{
     BENCHLM_ATTRIBUTION,
 };
 use mirk_bridge::{
-    compile_handoff_capsule, credentials_from_env, discover_cloud_agent_sessions,
-    discover_default_local_agent_sessions_with_report, execute_arbiter_review_turn,
-    execute_provider_chat_turn, normalize_timestamp, open_claude_session_in_desktop,
-    parse_claude_export_bytes, parse_raw_transcript_payload_all, probe_all_providers,
-    scan_external_transcript_directory_with_report, ExternalAgentSource, ImportedAgentSession,
-    ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport, RealGitDiff,
-    ScanReport,
+    compile_handoff_capsule, credentials_from_env, diff_since_snapshot,
+    discover_cloud_agent_sessions, discover_default_local_agent_sessions_with_report,
+    execute_arbiter_review_turn, execute_provider_chat_turn, normalize_timestamp,
+    open_claude_session_in_desktop, parse_claude_export_bytes, parse_raw_transcript_payload_all,
+    probe_all_providers, scan_external_transcript_directory_with_report, snapshot_working_tree,
+    ExternalAgentSource, ImportedAgentSession, ProviderId, ProviderModelSpec, ProviderProbeDetail,
+    ProviderProbeReport, RealGitDiff, ScanReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
@@ -3453,6 +3453,10 @@ async fn run_chat_message(
     let mut final_worker_provider = chosen_provider.clone();
     let mut final_worker_effort = chosen_effort.clone();
 
+    // One baseline for the whole turn, so the diff covers every step, failover retry and
+    // refinement of this turn and nothing that was uncommitted before it.
+    let turn_baseline = snapshot_working_tree(&working_dir).await;
+
     let turn_execution: Result<
         (String, Option<RealGitDiff>),
         (ProviderProbeReport, ProviderModelSpec, String),
@@ -3934,6 +3938,9 @@ Write in the exact same human language as the Overarching User Request.\n",
 
     let (reply_text, real_diff, task_status, display_model_name) = match turn_execution {
         Ok((mut current_content, mut current_diff)) => {
+            if let Some(baseline) = &turn_baseline {
+                current_diff = diff_since_snapshot(&working_dir, baseline).await;
+            }
             let worker_attribution = if is_multi_agent && !pipeline_steps_summary.is_empty() {
                 pipeline_steps_summary
                     .iter()
@@ -4066,9 +4073,13 @@ Produce the complete, corrected deliverable addressing every finding above while
                                         .await
                                         {
                                             current_content = refined_out.content;
-                                            if refined_out.git_diff.is_some() {
-                                                current_diff = refined_out.git_diff;
-                                            }
+                                            current_diff = match &turn_baseline {
+                                                Some(baseline) => {
+                                                    diff_since_snapshot(&working_dir, baseline)
+                                                        .await
+                                                }
+                                                None => refined_out.git_diff,
+                                            };
                                             refinement_applied = true;
                                             if let Ok(re_review) = execute_arbiter_review_turn(
                                                 judge_provider,

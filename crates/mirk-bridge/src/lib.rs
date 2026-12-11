@@ -42,7 +42,7 @@ pub use providers::{
     parse_arbiter_verdict, probe_all_providers, probe_all_providers_detailed,
     probe_all_providers_with_discovery, snapshot_working_tree, specs_from_discovered,
     ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,
-    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
+    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome, WorkingTreeSnapshot,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,
