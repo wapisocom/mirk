@@ -1351,6 +1351,7 @@ fn antigravity_login(provider: ProviderId) -> SdkActionDetail {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mirk-setup-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();

@@ -930,6 +930,7 @@ mod tests {
         let home = tmp("home2");
         let env: HashMap<String, String> = HashMap::new();
         let get = env_from_map(&env);
+        #[cfg(unix)]
         let dirs = candidate_dirs(Platform::Linux, &get, &home, Some(&prefix), &["gemini"]);
         let pe = pathext_from(None);
         #[cfg(unix)]

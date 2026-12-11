@@ -5,6 +5,7 @@
 //! reinstalling the CLI underneath it or forcing a fresh sign-in, which rewrites the
 //! credentials the running tool is using.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -84,25 +85,61 @@ fn leading_tokens(cmdline: &str) -> Vec<&str> {
     out
 }
 
-/// Parses `pid|name|command line` rows and returns the ones that belong to `provider`.
-/// `own_pid` (Mirk itself) and Mirk's own binaries are never reported.
+/// True for a one-shot probe such as `gemini --version`: a tool answering a question and
+/// exiting, never an open session that a reinstall or sign-in could disturb.
+fn is_probe_command(cmdline: &str) -> bool {
+    let last = cmdline
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_matches('"');
+    matches!(last, "--version" | "-v" | "-V" | "--help" | "-h")
+}
+
+/// Pids of every process started (directly or through a shell shim) by `root`.
+fn descendants_of(parents: &HashMap<u32, u32>, root: u32) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    loop {
+        let before = out.len();
+        for (&pid, &ppid) in parents {
+            if pid != root && (ppid == root || out.contains(&ppid)) {
+                out.insert(pid);
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// Parses `pid|ppid|name|command line` rows and returns the ones that belong to `provider`.
+/// `own_pid` (Mirk itself), its own binaries, everything Mirk started (its CLI version probes
+/// run as `node ...gemini.js --version` on Windows) and one-shot probes are never reported.
 pub fn match_running_agents(provider: ProviderId, rows: &str, own_pid: u32) -> Vec<RunningAgent> {
     let Some(sig) = signature(provider) else {
         return Vec::new();
     };
+    let parsed: Vec<(u32, u32, &str, &str)> = rows
+        .lines()
+        .filter_map(|row| {
+            let mut parts = row.splitn(4, '|');
+            let pid = parts.next()?.trim().parse::<u32>().ok()?;
+            let ppid = parts.next()?.trim().parse::<u32>().ok()?;
+            let name = parts.next()?.trim();
+            let cmdline = parts.next().unwrap_or("").trim();
+            Some((pid, ppid, name, cmdline))
+        })
+        .collect();
+    let parents: HashMap<u32, u32> = parsed.iter().map(|&(p, pp, _, _)| (p, pp)).collect();
+    let own_children = descendants_of(&parents, own_pid);
     let mut found = Vec::new();
-    for row in rows.lines() {
-        let mut parts = row.splitn(3, '|');
-        let (Some(pid), Some(name), cmdline) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let Ok(pid) = pid.trim().parse::<u32>() else {
-            continue;
-        };
-        let cmdline = cmdline.unwrap_or("").trim();
-        let name = name.trim();
+    for (pid, _, name, cmdline) in parsed {
         let exe = base_name(if name.is_empty() { cmdline } else { name });
-        if pid == own_pid || exe.starts_with("mirk") {
+        if pid == own_pid
+            || own_children.contains(&pid)
+            || exe.starts_with("mirk")
+            || is_probe_command(cmdline)
+        {
             continue;
         }
         let lower = cmdline.to_lowercase();
@@ -121,7 +158,7 @@ pub fn match_running_agents(provider: ProviderId, rows: &str, own_pid: u32) -> V
     found
 }
 
-/// Lists the process table as `pid|name|command line` rows. `None` when it can't be read.
+/// Lists the process table as `pid|ppid|name|command line` rows. `None` when it can't be read.
 fn process_rows() -> Option<String> {
     let timeout = Duration::from_secs(8);
     if cfg!(target_os = "windows") {
@@ -131,7 +168,7 @@ fn process_rows() -> Option<String> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Get-CimInstance Win32_Process | ForEach-Object { [string]$_.ProcessId + '|' + $_.Name + '|' + $_.CommandLine }",
+                "Get-CimInstance Win32_Process | ForEach-Object { [string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + $_.Name + '|' + $_.CommandLine }",
             ],
             timeout,
             None,
@@ -139,8 +176,9 @@ fn process_rows() -> Option<String> {
         .ok()?;
         return (run.code == Some(0)).then_some(run.stdout);
     }
-    let run = crate::sdk_bin::run_blocking(Path::new("ps"), &["-Ao", "pid=,args="], timeout, None)
-        .ok()?;
+    let run =
+        crate::sdk_bin::run_blocking(Path::new("ps"), &["-Ao", "pid=,ppid=,args="], timeout, None)
+            .ok()?;
     if run.code != Some(0) {
         return None;
     }
@@ -149,11 +187,12 @@ fn process_rows() -> Option<String> {
         .lines()
         .filter_map(|l| {
             let l = l.trim_start();
-            let (pid, args) = l.split_once(char::is_whitespace)?;
+            let (pid, rest) = l.split_once(char::is_whitespace)?;
+            let (ppid, args) = rest.trim_start().split_once(char::is_whitespace)?;
             let args = args.trim();
             let exe = args.split_whitespace().next().unwrap_or("");
             let name = exe.rsplit('/').next().unwrap_or(exe);
-            Some(format!("{pid}|{name}|{args}"))
+            Some(format!("{pid}|{ppid}|{name}|{args}"))
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -177,15 +216,15 @@ mod tests {
     use super::*;
 
     const ROWS: &str = "\
-1|systemd|/sbin/init
-200|node|node /usr/local/bin/claude --resume abc
-201|claude|/home/u/.local/bin/claude
-300|node|node /usr/lib/node_modules/@google/gemini-cli/dist/index.js
-400|Antigravity.exe|\"C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe\" --type=renderer
-500|codex.exe|C:\\Users\\u\\AppData\\Roaming\\npm\\codex.exe
-600|mirkd|/opt/mirk/mirkd --port 7171
-700|Claude.exe|\"C:\\Program Files\\Claude\\Claude.exe\"
-800|bash|bash -c echo hi";
+1|0|systemd|/sbin/init
+200|1|node|node /usr/local/bin/claude --resume abc
+201|1|claude|/home/u/.local/bin/claude
+300|1|node|node /usr/lib/node_modules/@google/gemini-cli/dist/index.js
+400|1|Antigravity.exe|\"C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe\" --type=renderer
+500|1|codex.exe|C:\\Users\\u\\AppData\\Roaming\\npm\\codex.exe
+600|1|mirkd|/opt/mirk/mirkd --port 7171
+700|1|Claude.exe|\"C:\\Program Files\\Claude\\Claude.exe\"
+800|1|bash|bash -c echo hi";
 
     fn pids(p: ProviderId) -> Vec<u32> {
         match_running_agents(p, ROWS, 999)
@@ -205,13 +244,48 @@ mod tests {
 
     #[test]
     fn never_reports_mirk_itself() {
-        let rows = "42|node|node /usr/local/bin/claude\n43|mirkd|mirkd --project antigravity";
+        let rows = "42|1|node|node /usr/local/bin/claude\n43|1|mirkd|mirkd --project antigravity";
         assert!(match_running_agents(ProviderId::ClaudeCode, rows, 42).is_empty());
         assert!(match_running_agents(ProviderId::Antigravity, rows, 1).is_empty());
     }
 
     #[test]
     fn ignores_malformed_rows() {
-        assert!(match_running_agents(ProviderId::ClaudeCode, "x|claude|claude\n\n|", 1).is_empty());
+        assert!(
+            match_running_agents(ProviderId::ClaudeCode, "x|1|claude|claude\n\n|", 1).is_empty()
+        );
+        assert!(match_running_agents(ProviderId::ClaudeCode, "5|claude|claude", 1).is_empty());
+    }
+
+    #[test]
+    fn never_reports_what_mirk_itself_started() {
+        // Windows: Mirk (999) runs `gemini.cmd --version` -> cmd.exe (1001) -> node.exe (1002).
+        let rows = "\
+999|1|mirk.exe|mirk.exe daemon
+1001|999|cmd.exe|cmd.exe /c gemini.cmd --version
+1002|1001|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\" --version
+2000|1|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\"";
+        assert_eq!(
+            match_running_agents(ProviderId::GoogleGemini, rows, 999)
+                .into_iter()
+                .map(|a| a.pid)
+                .collect::<Vec<_>>(),
+            vec![2000]
+        );
+    }
+
+    #[test]
+    fn a_leftover_version_probe_is_not_a_session() {
+        // The shell that started it already exited, so it is no longer linked to Mirk.
+        let rows = "\
+3000|4242|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\" --version";
+        assert!(match_running_agents(ProviderId::GoogleGemini, rows, 999).is_empty());
+    }
+
+    #[test]
+    fn descendants_follow_the_whole_chain_without_looping() {
+        let parents: HashMap<u32, u32> = [(2, 1), (3, 2), (4, 3), (9, 8), (1, 1)].into();
+        let d = descendants_of(&parents, 1);
+        assert_eq!(d, HashSet::from([2, 3, 4]));
     }
 }

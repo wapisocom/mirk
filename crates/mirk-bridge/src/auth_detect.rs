@@ -741,7 +741,9 @@ pub fn looks_like_auth_failure(code: Option<i32>, stderr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdk_bin::{env_from_map, RunError};
+    use crate::sdk_bin::env_from_map;
+    #[cfg(unix)]
+    use crate::sdk_bin::RunError;
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mirk-auth-{tag}-{}", uuid::Uuid::new_v4()));

@@ -3795,10 +3795,15 @@ mod tests {
             api_key: None,
         };
         let o = discover_provider(&gem, &client(), &home, None).await;
-        assert_eq!(o.source, ModelSource::Fallback);
-        assert!(!o.source.is_live());
         assert!(o.error.is_none());
-        assert!(o.models.iter().all(|m| m.source == ModelSource::Fallback));
+        // No key means no HTTP request. A `gemini` CLI installed on the machine running the
+        // tests may still list its own models, so only assert the offline fallback when it
+        // is absent.
+        if o.source != ModelSource::CliList {
+            assert_eq!(o.source, ModelSource::Fallback);
+            assert!(!o.source.is_live());
+            assert!(o.models.iter().all(|m| m.source == ModelSource::Fallback));
+        }
         assert_eq!(mock.requests().len(), 0);
         let _ = std::fs::remove_dir_all(&home);
     }

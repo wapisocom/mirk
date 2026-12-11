@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::path_norm::{is_path_hygienic, normalize_path_for_dialect, ShellDialect};
+use crate::sdk_bin::apply_no_window_tokio;
 
 /// Exit code reported when a subprocess is killed because it exceeded its time budget
 /// (same convention as coreutils `timeout`).
@@ -304,12 +305,13 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
         }
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
+            let mut tk = Command::new("taskkill");
+            tk.args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                .stderr(Stdio::null());
+            // The GUI Studio has no console: without this flag every kill flashes a window.
+            apply_no_window_tokio(&mut tk);
+            let _ = tk.status().await;
         }
         let _ = pid;
     }
@@ -408,6 +410,8 @@ pub async fn stream_process_with(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // Windows GUI hosts (Mirk-Studio.exe) have no console; keep agents from opening one each.
+    apply_no_window_tokio(&mut cmd);
 
     let mut child = cmd.spawn().with_context(|| {
         format!(
@@ -538,23 +542,20 @@ pub fn parse_porcelain_z(raw: &[u8]) -> Vec<String> {
 /// Inspects git working tree modifications (`git status --porcelain -z`) if `working_dir` is a
 /// git repository. Repository-configured helpers (fsmonitor hooks) are disabled.
 pub async fn detect_git_touched_files(working_dir: &Path) -> Vec<String> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("git")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "--no-optional-locks",
-                "status",
-                "--porcelain",
-                "-z",
-            ])
-            .current_dir(working_dir)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
+    let mut git = Command::new("git");
+    git.args([
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+    ])
+    .current_dir(working_dir)
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
+    apply_no_window_tokio(&mut git);
+    let output = tokio::time::timeout(Duration::from_secs(30), git.output()).await;
 
     let Ok(Ok(out)) = output else {
         return Vec::new();
@@ -661,6 +662,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn collect(mut rx: mpsc::UnboundedReceiver<StreamLine>) -> Vec<StreamLine> {
         let mut v = Vec::new();
         while let Ok(l) = rx.try_recv() {

@@ -527,11 +527,17 @@ pub fn detect_desktop_app(display_names: &[&str], extra_candidates: &[PathBuf]) 
     let names_lower: Vec<String> = display_names.iter().map(|n| n.to_lowercase()).collect();
 
     let mut start_menus = Vec::new();
+    // Built component by component so the shown path never mixes `\` and `/` on Windows.
+    let start_menu_tail = |root: std::ffi::OsString| {
+        ["Microsoft", "Windows", "Start Menu", "Programs"]
+            .iter()
+            .fold(PathBuf::from(root), |p, part| p.join(part))
+    };
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        start_menus.push(PathBuf::from(appdata).join("Microsoft/Windows/Start Menu/Programs"));
+        start_menus.push(start_menu_tail(appdata));
     }
     if let Some(pd) = std::env::var_os("ProgramData") {
-        start_menus.push(PathBuf::from(pd).join("Microsoft/Windows/Start Menu/Programs"));
+        start_menus.push(start_menu_tail(pd));
     }
     for sm in &start_menus {
         if let Some(found) = scan_start_menu_shortcuts(sm, &names_lower, 3) {

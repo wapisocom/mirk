@@ -7680,13 +7680,22 @@ mod history_import_tests {
         )
         .unwrap();
         // Synthetic home only: never read the developer's real histories.
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
-            ["HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]
-                .iter()
-                .map(|k| (*k, std::env::var_os(k)))
-                .collect();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+        ]
+        .iter()
+        .map(|k| (*k, std::env::var_os(k)))
+        .collect();
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
+        // Windows keeps Antigravity / Cursor / Ollama histories under these two.
+        std::env::set_var("APPDATA", home.join("AppData/Roaming"));
+        std::env::set_var("LOCALAPPDATA", home.join("AppData/Local"));
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::set_var("CODEX_HOME", home.join(".codex"));
 
