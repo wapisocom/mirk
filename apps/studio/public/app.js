@@ -2122,7 +2122,12 @@ function renderArbiterVerdictCard(arb) {
   const rawVerdict = String(arb.verdict || "advisory").toLowerCase();
   let statusCls = "is-advisory";
   let statusLabel = "Advisory";
-  if (rawVerdict === "approved") {
+  // Mirk's own arbiter never reviews reply content, so it cannot mark a reply as verified
+  // (older saved turns may still carry "approved").
+  const notReviewed = isInternalOnly && (rawVerdict === "approved" || rawVerdict === "unverified");
+  if (notReviewed) {
+    statusLabel = "Not reviewed";
+  } else if (rawVerdict === "approved") {
     statusCls = "is-approved";
     statusLabel = "Verified";
   } else if (rawVerdict === "needs_changes") {
@@ -2153,7 +2158,7 @@ function renderArbiterVerdictCard(arb) {
         .join("")}</ul>`
     : "";
   const titleLabel = isInternalOnly
-    ? "Mirk Arbiter · 95+ Self-Check"
+    ? "Mirk Arbiter · Run checks"
     : `Judge · ${arb.judge_model_name || "Arbiter"}`;
 
   return `
@@ -2168,7 +2173,7 @@ function renderArbiterVerdictCard(arb) {
         <span class="arbiter-verdict-badges">
           ${arb.refinement_applied ? '<span class="arbiter-score-pill" title="Self-healed after Judge feedback">95+ Refined</span>' : ""}
           <span class="arbiter-status-pill ${statusCls}">${statusLabel}</span>
-          ${scoreNum !== null ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>` : ""}
+          ${scoreNum !== null && !notReviewed ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>` : ""}
         </span>
       </div>
       ${subDims ? `<div class="arbiter-subscores">${subDims}</div>` : ""}

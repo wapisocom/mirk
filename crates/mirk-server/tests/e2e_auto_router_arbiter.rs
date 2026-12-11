@@ -311,6 +311,8 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
         "mirk-internal-arbiter"
     );
     assert_eq!(last_msg["arbiter"]["min_required"], 95.0);
+    // No judge reviewed this turn, so it must never be reported as verified.
+    assert_eq!(last_msg["arbiter"]["verdict"], "unverified");
     assert!(
         last_msg["arbiter"]["score"].as_f64().unwrap() >= 95.0,
         "expected >= 95.0 internal arbiter score: {last_msg}"
