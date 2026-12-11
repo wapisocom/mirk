@@ -671,19 +671,105 @@ fn probe_output_with_timeout(
     })
 }
 
+/// Size and modification time of an executable: changes when the tool is updated.
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// How long a `--version` answer is trusted even when the executable looks unchanged (an npm
+/// shim keeps its stamp while the package behind it is replaced).
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// Remembers `--version` answers. Starting a Node based CLI costs seconds on Windows, the
+/// answer only changes when the tool is updated, and the Providers list asks on every load.
+#[derive(Default)]
+struct VersionCache {
+    entries: HashMap<(PathBuf, String), (FileStamp, Instant, String)>,
+}
+
+impl VersionCache {
+    fn get(&self, bin: &Path, arg: &str, stamp: FileStamp, now: Instant) -> Option<String> {
+        let (seen, at, value) = self.entries.get(&(bin.to_path_buf(), arg.to_string()))?;
+        (*seen == stamp && now.saturating_duration_since(*at) < VERSION_CACHE_TTL)
+            .then(|| value.clone())
+    }
+
+    fn put(&mut self, bin: &Path, arg: &str, stamp: FileStamp, now: Instant, value: String) {
+        self.entries
+            .insert((bin.to_path_buf(), arg.to_string()), (stamp, now, value));
+    }
+}
+
 fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
+    read_cli_version(bin, arg, Duration::from_secs(4))
+}
+
+/// `read_quick_version` with an explicit time limit; answers are shared through one cache.
+fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<VersionCache>> = std::sync::OnceLock::new();
+    // One lock per tool: the startup refresh and the first page load both ask at once, and
+    // the second must wait for the first answer instead of starting the same slow CLI again.
+    type Gates = HashMap<(PathBuf, String), std::sync::Arc<std::sync::Mutex<()>>>;
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<Gates>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(std::sync::Mutex::default);
+    let lookup = |stamp: Option<FileStamp>| {
+        stamp.and_then(|s| {
+            cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(bin, arg, s, Instant::now()))
+        })
+    };
+    let stamp = file_stamp(bin);
+    if let Some(hit) = lookup(stamp) {
+        return Some(hit);
+    }
+    let gate = IN_FLIGHT
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .ok()
+        .map(|mut m| {
+            m.entry((bin.to_path_buf(), arg.to_string()))
+                .or_default()
+                .clone()
+        });
+    let _turn = gate
+        .as_ref()
+        .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(hit) = lookup(stamp) {
+        return Some(hit);
+    }
     let mut cmd = std::process::Command::new(bin);
     cmd.arg(arg);
     apply_no_window_std(&mut cmd);
-    let out = probe_output_with_timeout(cmd, Duration::from_secs(4))?;
+    let out = probe_output_with_timeout(cmd, limit)?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
+    let version = text
+        .lines()
         .next()
         .map(|s| s.trim().chars().take(48).collect::<String>())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    // Failures are never remembered: a tool that was busy or missing a moment ago is retried.
+    if let (Some(stamp), Ok(mut c)) = (stamp, cache.lock()) {
+        c.put(bin, arg, stamp, Instant::now(), version.clone());
+    }
+    Some(version)
+}
+
+/// `<bin> --version` through the shared answer cache (the Providers list and model discovery
+/// both ask for it), on the blocking pool. `None` on a failure or after `limit`.
+pub(crate) async fn cached_cli_version(bin: &Path, limit: Duration) -> Option<String> {
+    let bin = bin.to_path_buf();
+    tokio::task::spawn_blocking(move || read_cli_version(&bin, "--version", limit))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// `read_quick_version` on the blocking thread pool, so probing never stalls the async runtime.
@@ -3177,6 +3263,37 @@ echo '{"type":"result","result":"fresh reply"}'
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn version_cache_serves_an_unchanged_tool_until_it_changes_or_expires() {
+        let bin = Path::new("gemini.cmd");
+        let t0 = Instant::now();
+        let old: FileStamp = (std::time::UNIX_EPOCH + Duration::from_secs(100), 10);
+        let updated: FileStamp = (std::time::UNIX_EPOCH + Duration::from_secs(200), 10);
+        let mut cache = VersionCache::default();
+        assert_eq!(cache.get(bin, "--version", old, t0), None, "starts empty");
+        cache.put(bin, "--version", old, t0, "0.70.1".into());
+        let soon = t0 + Duration::from_secs(30);
+        assert_eq!(
+            cache.get(bin, "--version", old, soon).as_deref(),
+            Some("0.70.1")
+        );
+        assert_eq!(
+            cache.get(bin, "--version", updated, soon),
+            None,
+            "a replaced executable is asked again"
+        );
+        assert_eq!(
+            cache.get(bin, "-v", old, soon),
+            None,
+            "the argument is part of the key"
+        );
+        assert_eq!(
+            cache.get(bin, "--version", old, t0 + VERSION_CACHE_TTL),
+            None,
+            "the answer expires"
+        );
+    }
 
     #[test]
     fn partial_output_and_limit_notices_do_not_complete_a_failed_turn() {

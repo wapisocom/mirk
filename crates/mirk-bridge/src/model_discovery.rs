@@ -2612,10 +2612,10 @@ pub async fn gemini_models_from_cli(
     bin: &Path,
     timeout: Duration,
 ) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
-    let version = run_cli_discovery(bin, &["--version"], timeout.min(Duration::from_secs(5)))
+    // Shared with the Providers list, so the slow CLI is not started again for the same answer.
+    let version = crate::providers::cached_cli_version(bin, timeout.min(Duration::from_secs(5)))
         .await
-        .ok()
-        .and_then(|r| parse_semver(&r.stdout));
+        .and_then(|v| parse_semver(&v));
     if version.is_some_and(|v| v < GEMINI_LIST_MIN_VERSION) {
         return Ok(None);
     }
