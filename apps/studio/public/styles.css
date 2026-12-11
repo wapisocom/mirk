@@ -3580,28 +3580,6 @@ html.theme-anim *::after {
   gap: 3px;
 }
 
-.arbiter-subscores {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.arbiter-dim-pill {
-  font-size: 10.5px;
-  font-family: var(--font-mono);
-  padding: 2px 7px;
-  border-radius: 6px;
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.arbiter-dim-pill.is-pass {
-  border-color: color-mix(in srgb, var(--status-ok) 38%, var(--border-subtle));
-}
-
 .pipeline-relay-bar {
   display: flex;
   align-items: center;

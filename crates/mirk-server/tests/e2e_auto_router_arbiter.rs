@@ -263,7 +263,7 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
     assert_eq!(algo_prev["arbiter_will_run"], true);
 
     // 5. Real chat turn: Simple prompt in Auto mode invokes ONLY Sonnet (zero extra LLM calls)
-    //    while attaching Mirk's deterministic >= 95.0 internal quality scorecard across execution, routing, and data flow.
+    //    while attaching Mirk's run checks (no score without a judge).
     http.post(format!("{base}/folders"))
         .json(&json!({"folder_name": "demo", "working_dir": project}))
         .send()
@@ -313,13 +313,12 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
     assert_eq!(last_msg["arbiter"]["min_required"], 95.0);
     // No judge reviewed this turn, so it must never be reported as verified.
     assert_eq!(last_msg["arbiter"]["verdict"], "unverified");
-    assert!(
-        last_msg["arbiter"]["score"].as_f64().unwrap() >= 95.0,
-        "expected >= 95.0 internal arbiter score: {last_msg}"
-    );
-    assert!(last_msg["arbiter"]["execution_score"].as_f64().unwrap() >= 95.0);
-    assert!(last_msg["arbiter"]["routing_score"].as_f64().unwrap() >= 95.0);
-    assert!(last_msg["arbiter"]["data_flow_score"].as_f64().unwrap() >= 95.0);
+    // Without a judge there is no quality score, and the run checks found nothing to report.
+    assert!(last_msg["arbiter"]["score"].is_null(), "{last_msg}");
+    assert!(last_msg["arbiter"]["execution_score"].is_null());
+    assert!(last_msg["arbiter"]["routing_score"].is_null());
+    assert!(last_msg["arbiter"]["data_flow_score"].is_null());
+    assert_eq!(last_msg["arbiter"]["issues"], json!([]));
     assert!(
         simple_turn["session"]["last_arbiter_score"]
             .as_f64()
@@ -328,7 +327,7 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
     );
 
     // 6. Real chat turn: Security scan & fix in Auto mode invokes Opus worker THEN Fable Judge,
-    //    and persists the Judge verdict card + 95.0 sub-scores on the assistant message.
+    //    and persists the Judge verdict card (with the judge's own score) on the assistant message.
     calls.lock().unwrap().clear();
     let sec_turn: Value = http
         .post(format!("{base}/threads/{tid}/messages"))
@@ -360,11 +359,10 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
         "ollama-claude-fable-5-2"
     );
     assert_eq!(sec_msg["arbiter"]["verdict"], "approved");
+    // The score shown is the judge's own.
     assert_eq!(sec_msg["arbiter"]["score"], 96.0);
     assert_eq!(sec_msg["arbiter"]["min_required"], 95.0);
-    assert!(sec_msg["arbiter"]["execution_score"].as_f64().unwrap() >= 95.0);
-    assert!(sec_msg["arbiter"]["routing_score"].as_f64().unwrap() >= 95.0);
-    assert!(sec_msg["arbiter"]["data_flow_score"].as_f64().unwrap() >= 95.0);
+    assert!(sec_msg["arbiter"]["execution_score"].is_null());
 
     // 6b. Multi-Agent Mathematical Decomposition + Seamless AST-Skeletonized Context Relay Baton:
     //     Compound 3-domain prompt splits across 3 specialist stages (Algorithms -> SVG Visual -> Security Audit)
@@ -467,9 +465,8 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
         multi_msg["arbiter"]["judge_model_slug"],
         "ollama-claude-fable-5-2"
     );
-    assert!(multi_msg["arbiter"]["execution_score"].as_f64().unwrap() >= 95.0);
-    assert!(multi_msg["arbiter"]["routing_score"].as_f64().unwrap() >= 95.0);
-    assert!(multi_msg["arbiter"]["data_flow_score"].as_f64().unwrap() >= 95.0);
+    assert_eq!(multi_msg["arbiter"]["verdict"], "approved");
+    assert_eq!(multi_msg["arbiter"]["issues"], json!([]));
 
     // 6c. Mid-pipeline rate-limit failover + 95.0 Self-Healing Judge Refinement:
     //     - Simulate HTTP 429 on `gemini-4-neon` during Step 2 -> Mirk preserves Step 1's work and fails over seamlessly!
@@ -514,9 +511,7 @@ async fn specialist_auto_router_and_fable_arbiter_end_to_end() {
         "expected Step 2 failover_from Neon after 429: {healed_steps:?}"
     );
     assert_ne!(healed_steps[1]["model_slug"], "ollama-gemini-4-neon");
-    assert!(healed_msg["arbiter"]["execution_score"].as_f64().unwrap() >= 95.0);
-    assert!(healed_msg["arbiter"]["routing_score"].as_f64().unwrap() >= 95.0);
-    assert!(healed_msg["arbiter"]["data_flow_score"].as_f64().unwrap() >= 95.0);
+    assert!(healed_msg["arbiter"]["execution_score"].is_null());
 
     // 7. Dynamic degradation when Neon, Opus, and Fable are absent on the user's machine:
     *exposed_models.lock().unwrap() = vec!["claude-sonnet-5-0", "gemini-4-carbon"];

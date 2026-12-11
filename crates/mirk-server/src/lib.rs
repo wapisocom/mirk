@@ -4001,8 +4001,17 @@ Write in the exact same human language as the Overarching User Request.\n",
                             .await
                             {
                                 Ok(mut review) => {
-                                    // Bounded 1-round Self-Healing Refinement when Judge scores < 95.0 (`MIN_ARBITER_SCORE`)
-                                    if review.score < MIN_ARBITER_SCORE
+                                    // Bounded 1-round Self-Healing Refinement when Judge scores < 95.0
+                                    // (`MIN_ARBITER_SCORE`), or asks for changes without a score.
+                                    let below_gate = review
+                                        .score
+                                        .map_or(review.verdict == "needs_changes", |s| {
+                                            s < MIN_ARBITER_SCORE
+                                        });
+                                    let score_label = review
+                                        .score
+                                        .map_or("no score".to_string(), |s| format!("{s:.0}/100"));
+                                    if below_gate
                                         && (review.verdict == "needs_changes"
                                             || !review.issues.is_empty())
                                     {
@@ -4016,8 +4025,8 @@ Write in the exact same human language as the Overarching User Request.\n",
                                                 model_name: final_worker_spec.name.clone(),
                                                 phase: "refining".to_string(),
                                                 detail: format!(
-                                                    "Score {:.0}/100 < 95 gate — {} refining Judge findings...",
-                                                    review.score, final_worker_spec.name
+                                                    "Judge: {} (gate 95) — {} refining Judge findings...",
+                                                    score_label, final_worker_spec.name
                                                 ),
                                                 subagent_label: Some("95+ Self-Healing".to_string()),
                                                 progress_pct: 91,
@@ -4036,12 +4045,12 @@ Write in the exact same human language as the Overarching User Request.\n",
                                             "[MIRK 95+ QUALITY GATE REFINEMENT]\n\
 Original User Request:\n{}\n\n\
 Current Deliverable:\n{}\n\n\
-Judge ({}) Review ({:.0}/100 — target ≥ 95/100):\nSummary: {}\nSpecific Findings to Fix:\n{}\n\n\
+Judge ({}) Review ({} — target ≥ 95/100):\nSummary: {}\nSpecific Findings to Fix:\n{}\n\n\
 Produce the complete, corrected deliverable addressing every finding above while preserving the user's language and seamless structure. Do NOT mention the Judge in your reply.",
                                             body.prompt,
                                             current_content,
                                             judge_spec.name,
-                                            review.score,
+                                            score_label,
                                             review.summary,
                                             issues_list
                                         );
@@ -4077,17 +4086,20 @@ Produce the complete, corrected deliverable addressing every finding above while
                                         }
                                     }
 
-                                    if let Ok(mut r) = state.router.lock() {
-                                        r.record_outcome(
-                                            final_worker_spec.provider_id.engine_family(),
-                                            Some(&final_worker_spec.slug),
-                                            profile.category,
-                                            review.score >= MIN_ARBITER_SCORE
-                                                || review.verdict != "needs_changes",
-                                            review.score,
-                                        );
+                                    // Only a score the judge actually gave calibrates the router.
+                                    if let Some(score) = review.score {
+                                        if let Ok(mut r) = state.router.lock() {
+                                            r.record_outcome(
+                                                final_worker_spec.provider_id.engine_family(),
+                                                Some(&final_worker_spec.slug),
+                                                profile.category,
+                                                score >= MIN_ARBITER_SCORE
+                                                    || review.verdict != "needs_changes",
+                                                score,
+                                            );
+                                        }
                                     }
-                                    external_judge_score = Some(review.score);
+                                    external_judge_score = review.score;
                                     ext_verdict_info = Some((review, judge_cand.role_reason));
                                 }
                                 Err(arb_err) => {
@@ -4230,29 +4242,30 @@ Produce the complete, corrected deliverable addressing every finding above while
             arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
                 let mut issues = review.issues;
                 // A judge approval cannot hide a failed run check (leaked secret, lost turn).
-                let (verdict, score) = if turn_checks_failed {
+                // The score shown is always the judge's own.
+                let verdict = if turn_checks_failed {
                     issues.extend(run_check_issues);
-                    let verdict = if review.verdict == "approved" {
+                    if review.verdict == "approved" {
                         "advisory".to_string()
                     } else {
                         review.verdict
-                    };
-                    (verdict, review.score.min(scorecard.total_score))
+                    }
                 } else {
-                    (review.verdict, review.score)
+                    review.verdict
                 };
                 ArbiterVerdictData {
                     judge_model_slug: review.judge_model_slug,
                     judge_model_name: review.judge_model_name,
                     verdict,
-                    score,
+                    score: review.score,
                     min_required: MIN_ARBITER_SCORE,
                     summary: review.summary,
                     issues,
                     role_reason,
-                    execution_score: Some(scorecard.execution_score),
-                    routing_score: Some(scorecard.routing_score),
-                    data_flow_score: Some(scorecard.data_flow_score),
+                    // Mirk's run-check sub-scores are near-constant; only their findings are shown.
+                    execution_score: None,
+                    routing_score: None,
+                    data_flow_score: None,
                     refinement_applied,
                     pipeline_steps: pipeline_steps_summary,
                 }
@@ -4267,22 +4280,24 @@ Produce the complete, corrected deliverable addressing every finding above while
                     } else {
                         "advisory".to_string()
                     },
-                    score: scorecard.total_score,
+                    // No judge means no quality score: a number here would only restate that
+                    // the run checks found nothing.
+                    score: None,
                     min_required: MIN_ARBITER_SCORE,
                     summary: if is_multi_agent {
                         format!(
-                            "No judge model reviewed this {completed_count}-agent relay. Run checks only: execution, model routing, relay data flow, secret hygiene."
+                            "No judge model reviewed this {completed_count}-agent relay. Checked: steps completed, model routing, relay data flow, secrets in the reply."
                         )
                     } else {
-                        "No judge model reviewed this reply. Run checks only: execution, model routing, secret hygiene.".to_string()
+                        "No judge model reviewed this reply. Checked: model routing, secrets in the reply.".to_string()
                     },
                     issues: run_check_issues,
                     role_reason:
                         "Run checks only: without a judge model Mirk does not assess reply content"
                             .to_string(),
-                    execution_score: Some(scorecard.execution_score),
-                    routing_score: Some(scorecard.routing_score),
-                    data_flow_score: Some(scorecard.data_flow_score),
+                    execution_score: None,
+                    routing_score: None,
+                    data_flow_score: None,
                     refinement_applied: false,
                     pipeline_steps: pipeline_steps_summary,
                 }

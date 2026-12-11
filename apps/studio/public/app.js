@@ -2135,21 +2135,10 @@ function renderArbiterVerdictCard(arb) {
     statusLabel = "Needs review";
   }
   const minGate = Number.isFinite(Number(arb.min_required)) ? Math.round(Number(arb.min_required)) : 95;
-  const scoreNum = Number.isFinite(Number(arb.score))
-    ? Math.max(0, Math.min(100, Math.round(Number(arb.score))))
-    : null;
-
-  const subDims = [
-    ["Execution", arb.execution_score],
-    ["Model Routing", arb.routing_score],
-    ["Data Flow", arb.data_flow_score],
-  ]
-    .filter(([, val]) => Number.isFinite(Number(val)))
-    .map(([label, val]) => {
-      const v = Math.round(Number(val));
-      return `<span class="arbiter-dim-pill ${v >= minGate ? "is-pass" : ""}">${escapeHtml(label)} ${v}</span>`;
-    })
-    .join("");
+  // Only a judge model's own score is shown. Mirk's run-check numbers (score and the
+  // Execution / Routing / Data Flow sub-scores in older saved turns) are not quality scores.
+  const judgeScore = isInternalOnly || arb.score == null ? NaN : Number(arb.score);
+  const scoreNum = Number.isFinite(judgeScore) ? Math.max(0, Math.min(100, Math.round(judgeScore))) : null;
 
   const issues = Array.isArray(arb.issues) ? arb.issues.filter(Boolean) : [];
   const issuesHtml = issues.length
@@ -2173,10 +2162,9 @@ function renderArbiterVerdictCard(arb) {
         <span class="arbiter-verdict-badges">
           ${arb.refinement_applied ? '<span class="arbiter-score-pill" title="Self-healed after Judge feedback">95+ Refined</span>' : ""}
           <span class="arbiter-status-pill ${statusCls}">${statusLabel}</span>
-          ${scoreNum !== null && !notReviewed ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>` : ""}
+          ${scoreNum !== null ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>` : ""}
         </span>
       </div>
-      ${subDims ? `<div class="arbiter-subscores">${subDims}</div>` : ""}
       ${arb.summary ? `<div class="arbiter-summary">${formatInlineMd(escapeHtml(String(arb.summary)))}</div>` : ""}
       ${issuesHtml}
     </div>`;

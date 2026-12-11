@@ -1538,41 +1538,84 @@ fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> S
     ctx
 }
 
-/// Extracts real `git diff` from `working_dir` if files were genuinely modified.
-///
-/// The repository is untrusted input: repo-configured helpers (`core.fsmonitor`, external diff
-/// drivers, `textconv`) are disabled, the call is time-limited, and every returned line is run
-/// through the secret redactor.
-pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
-    if !working_dir.is_dir() {
-        return None;
-    }
+/// Runs `git` in `working_dir` with repo-configured helpers that could run code or slow the call
+/// (`core.fsmonitor`, external diff drivers, `textconv`) disabled, time-limited. `index` points
+/// git at a throwaway index file so the user's own index is never touched.
+async fn run_git(working_dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
-    cmd.args([
-        "-c",
-        "core.fsmonitor=false",
-        "--no-optional-locks",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--unified=3",
-    ])
-    .current_dir(working_dir)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    cmd.args(["-c", "core.fsmonitor=false", "--no-optional-locks"])
+        .args(args)
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     apply_no_window_tokio(&mut cmd);
-
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .ok()?
         .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+    out.status.success().then_some(out.stdout)
+}
+
+/// Records the current working tree (tracked and untracked files, `.gitignore` respected) as a
+/// git tree object and returns its id. Uses a copy of the user's index, so their index and files
+/// are untouched; only content-addressed objects are added to the repository's object store.
+/// `None` when `working_dir` is not inside a git work tree.
+pub async fn snapshot_working_tree(working_dir: &Path) -> Option<String> {
+    if !working_dir.is_dir() {
         return None;
     }
-    parse_git_diff_output(&String::from_utf8_lossy(&out.stdout))
+    // Relative to `working_dir` unless git prints an absolute path.
+    let git_index = run_git(working_dir, None, &["rev-parse", "--git-path", "index"])
+        .await
+        .map(|o| working_dir.join(String::from_utf8_lossy(&o).trim()))?;
+    let temp_index =
+        std::env::temp_dir().join(format!("mirk-snapshot-{}.index", uuid::Uuid::new_v4()));
+    // Starting from the user's index keeps git's stat cache, so unchanged files are not re-hashed.
+    if std::fs::copy(&git_index, &temp_index).is_err() {
+        run_git(working_dir, Some(&temp_index), &["read-tree", "--empty"]).await?;
+    }
+    let tree = async {
+        run_git(working_dir, Some(&temp_index), &["add", "--all", "--", "."]).await?;
+        let out = run_git(working_dir, Some(&temp_index), &["write-tree"]).await?;
+        let id = String::from_utf8_lossy(&out).trim().to_string();
+        (!id.is_empty()).then_some(id)
+    }
+    .await;
+    let _ = std::fs::remove_file(&temp_index);
+    tree
+}
+
+/// The changes made in `working_dir` since `before` (a [`snapshot_working_tree`] id): only what
+/// happened during the turn, not edits that were already uncommitted. Returned lines are run
+/// through the secret redactor.
+pub async fn diff_since_snapshot(working_dir: &Path, before: &str) -> Option<RealGitDiff> {
+    let after = snapshot_working_tree(working_dir).await?;
+    if after == before {
+        return None;
+    }
+    let out = run_git(
+        working_dir,
+        None,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            before,
+            &after,
+        ],
+    )
+    .await?;
+    if out.is_empty() {
+        return None;
+    }
+    parse_git_diff_output(&String::from_utf8_lossy(&out))
 }
 
 /// Turns unified `git diff` text into a [`RealGitDiff`]. Hunk bodies are told apart from file
@@ -1775,6 +1818,8 @@ pub async fn execute_provider_chat_turn(
         );
     }
     let safe_dir = working_dir.to_path_buf();
+    // Taken before the provider runs, so the reply's diff holds only this turn's changes.
+    let before_turn = snapshot_working_tree(&safe_dir).await;
     let level =
         if effort.eq_ignore_ascii_case("Provider default") || effort.eq_ignore_ascii_case("auto") {
             None
@@ -1978,7 +2023,10 @@ pub async fn execute_provider_chat_turn(
     if reply_text.trim().is_empty() {
         anyhow::bail!("The provider returned an empty reply");
     }
-    let git_diff = extract_real_git_diff(&safe_dir).await;
+    let git_diff = match &before_turn {
+        Some(before) => diff_since_snapshot(&safe_dir, before).await,
+        None => None,
+    };
 
     Ok(ProviderTurnOutput {
         content: redact_sensitive_text(&reply_text),
@@ -2000,7 +2048,9 @@ pub struct ArbiterReviewOutput {
     pub judge_model_name: String,
     /// `"approved"` | `"advisory"` | `"needs_changes"`
     pub verdict: String,
-    pub score: f64,
+    /// The judge's own 0..100 score; `None` when the judge did not give one (never invented).
+    #[serde(default)]
+    pub score: Option<f64>,
     pub summary: String,
     pub issues: Vec<String>,
 }
@@ -2079,10 +2129,11 @@ fn extract_first_json_object(raw: &str) -> Option<&str> {
 pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterReviewOutput {
     if let Some(json_slice) = extract_first_json_object(raw) {
         if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+            // A missing verdict is not an approval.
             let raw_verdict = val
                 .get("verdict")
                 .and_then(Value::as_str)
-                .unwrap_or("approved")
+                .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
             let verdict = match raw_verdict.as_str() {
@@ -2091,27 +2142,17 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
                 _ => "advisory",
             }
             .to_string();
-            let default_score = match verdict.as_str() {
-                "approved" => 97.0,
-                "advisory" => 88.0,
-                _ => 68.0,
-            };
             let score = val
                 .get("score")
                 .and_then(Value::as_f64)
                 .filter(|s| s.is_finite())
-                .map(|s| s.clamp(0.0, 100.0))
-                .unwrap_or(default_score);
+                .map(|s| s.clamp(0.0, 100.0));
             let summary_raw = val
                 .get("summary")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(match verdict.as_str() {
-                    "approved" => "Verified: solution aligns with the request and passes checks.",
-                    "needs_changes" => "Judge flagged issues that should be reviewed before relying on this output.",
-                    _ => "Verified with minor advisory notes.",
-                });
+                .unwrap_or("The judge gave no summary.");
             let summary: String = redact_sensitive_text(summary_raw)
                 .chars()
                 .take(280)
@@ -2145,21 +2186,18 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with("```"))
-        .unwrap_or("Review completed.");
-    let lower = first_line.to_ascii_lowercase();
-    let flagged = ["vulnerability", "bug", "error", "unsafe", "flaw", "broken"]
-        .iter()
-        .any(|k| lower.contains(k));
+        .unwrap_or("The judge returned an empty reply.");
+    // Prose instead of the requested JSON is not a verdict: report it, never as an approval.
     ArbiterReviewOutput {
         judge_model_slug: model.slug.clone(),
         judge_model_name: model.name.clone(),
-        verdict: if flagged { "advisory" } else { "approved" }.to_string(),
-        score: if flagged { 85.0 } else { 96.0 },
+        verdict: "advisory".to_string(),
+        score: None,
         summary: redact_sensitive_text(first_line)
             .chars()
             .take(280)
             .collect(),
-        issues: Vec::new(),
+        issues: vec!["The judge did not return a structured verdict.".to_string()],
     }
 }
 
@@ -2767,6 +2805,55 @@ model = "gpt-mini"
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[tokio::test]
+    async fn turn_diff_holds_only_changes_made_after_the_snapshot() {
+        let dir = std::env::temp_dir().join(format!("mirk-snap-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        std::fs::write(dir.join("committed.txt"), "one\n").unwrap();
+        assert!(git(&["add", "committed.txt"]).status.success());
+        let committed = git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        assert!(committed.status.success());
+        // Uncommitted work that existed before the turn must not be attributed to it.
+        std::fs::write(dir.join("committed.txt"), "one\nuser edit before turn\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "user notes\n").unwrap();
+
+        let before = snapshot_working_tree(&dir).await.expect("snapshot");
+        assert!(diff_since_snapshot(&dir, &before).await.is_none());
+
+        std::fs::write(dir.join("agent.rs"), "fn added_by_agent() {}\n").unwrap();
+        let diff = diff_since_snapshot(&dir, &before).await.expect("turn diff");
+        assert_eq!(diff.file_path, "agent.rs");
+        assert_eq!(diff.additions, 1);
+        let joined = diff.lines.join("\n");
+        assert!(!joined.contains("user edit before turn"), "{joined}");
+        assert!(!joined.contains("user notes"), "{joined}");
+
+        // The user's index is untouched: nothing got staged.
+        let status = git(&["status", "--porcelain"]).stdout;
+        let status = String::from_utf8_lossy(&status);
+        assert!(status.contains(" M committed.txt"), "{status}");
+        assert!(status.contains("?? notes.txt"), "{status}");
+        assert!(status.contains("?? agent.rs"), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn git_diff_counts_dash_dash_lines_and_redacts_secrets() {
         let diff = "diff --git a/q.sql b/q.sql\nindex 1..2 100644\n--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n--- removed sql comment\n+++ added plus plus\n keep\n+API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345\n";
@@ -3051,7 +3138,7 @@ mod arbiter_review_tests {
         );
         assert_eq!(clean.judge_model_slug, "claude-fable-5-2");
         assert_eq!(clean.verdict, "approved");
-        assert_eq!(clean.score, 98.5);
+        assert_eq!(clean.score, Some(98.5));
         assert!(clean.issues.is_empty());
 
         // 2. Markdown-fenced JSON with secret leak + out-of-range score clamping
@@ -3060,7 +3147,7 @@ mod arbiter_review_tests {
             &model,
         );
         assert_eq!(fenced.verdict, "needs_changes");
-        assert_eq!(fenced.score, 100.0);
+        assert_eq!(fenced.score, Some(100.0));
         assert!(
             !fenced
                 .summary
@@ -3081,7 +3168,21 @@ mod arbiter_review_tests {
             &model,
         );
         assert_eq!(prose.verdict, "advisory");
-        assert_eq!(prose.score, 85.0);
+        assert_eq!(prose.score, None);
+
+        // Prose that sounds positive is still not an approval.
+        let upbeat = parse_arbiter_verdict("Looks good to me.", &model);
+        assert_eq!(upbeat.verdict, "advisory");
+        assert_eq!(upbeat.score, None);
+
+        // JSON without verdict or score: nothing is invented.
+        let bare = parse_arbiter_verdict(r#"{"summary":"Reviewed."}"#, &model);
+        assert_eq!(bare.verdict, "advisory");
+        assert_eq!(bare.score, None);
+        let no_score = parse_arbiter_verdict(r#"{"verdict":"approved"}"#, &model);
+        assert_eq!(no_score.verdict, "approved");
+        assert_eq!(no_score.score, None);
+        assert_eq!(no_score.summary, "The judge gave no summary.");
     }
 
     #[cfg(unix)]
@@ -3138,7 +3239,7 @@ mod arbiter_review_tests {
         .unwrap();
 
         assert_eq!(out.verdict, "approved");
-        assert_eq!(out.score, 97.0);
+        assert_eq!(out.score, Some(97.0));
         let ran_in = std::fs::read_to_string(&pwd_record).unwrap();
         assert!(
             ran_in.trim().contains("mirk-arbiter-sandbox"),

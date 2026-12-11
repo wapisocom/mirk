@@ -36,13 +36,13 @@ pub use provider_setup::{
     LoginPollOutcome, NextStep, ProviderAuthStatus, SdkActionDetail,
 };
 pub use providers::{
-    apply_benchlm_scores, build_provider_routing_profiles, execute_arbiter_review_turn,
-    execute_provider_chat_turn, extract_real_git_diff, install_provider_sdk,
+    apply_benchlm_scores, build_provider_routing_profiles, diff_since_snapshot,
+    execute_arbiter_review_turn, execute_provider_chat_turn, install_provider_sdk,
     launch_provider_sdk_login, locate_sdk_binary, open_claude_session_in_desktop,
     parse_arbiter_verdict, probe_all_providers, probe_all_providers_detailed,
-    probe_all_providers_with_discovery, specs_from_discovered, ArbiterReviewOutput,
-    ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport,
-    ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
+    probe_all_providers_with_discovery, snapshot_working_tree, specs_from_discovered,
+    ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,
+    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,

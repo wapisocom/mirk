@@ -198,9 +198,11 @@ pub struct PipelineStepSummary {
 pub struct ArbiterVerdictData {
     pub judge_model_slug: String,
     pub judge_model_name: String,
-    /// `"approved"` | `"advisory"` | `"needs_changes"`
+    /// `"approved"` | `"advisory"` | `"needs_changes"` | `"unverified"` (no judge ran)
     pub verdict: String,
-    pub score: f64,
+    /// The judge model's own score; `None` when no judge ran or it gave no score.
+    #[serde(default)]
+    pub score: Option<f64>,
     #[serde(default = "default_min_arbiter_gate")]
     pub min_required: f64,
     pub summary: String,
