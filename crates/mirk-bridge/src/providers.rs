@@ -1454,7 +1454,9 @@ async fn run_cli_with_timeout(
 
 /// One non-interactive Claude Code turn (`claude -p`). The prompt goes through stdin, so
 /// long histories never hit command-line length limits or `.cmd` argument parsing and
-/// the text doesn't show up in process listings.
+/// the text doesn't show up in process listings. `--permission-mode acceptEdits` lets the
+/// worker edit files in the thread's folder (which the user chose in Mirk); shell commands
+/// still need approval, so a headless turn cannot run them.
 /// Returns `(reply_text, session_id, exit_success, stderr)`.
 async fn run_claude_print(
     bin: &Path,
@@ -1466,7 +1468,15 @@ async fn run_claude_print(
     fork: bool,
 ) -> Result<(String, Option<String>, bool, String)> {
     ensure_safe_model_id(model_id)?;
-    let mut args: Vec<&str> = vec!["-p", "--model", model_id, "--output-format", "json"];
+    let mut args: Vec<&str> = vec![
+        "-p",
+        "--model",
+        model_id,
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "acceptEdits",
+    ];
     if let Some(level) = effort {
         args.extend(["--effort", level]);
     }
