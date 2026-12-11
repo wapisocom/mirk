@@ -6,6 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-07
+
+### Fixed
+- Studio chat execution, handoff context and project reattachment.
+- Output digest is hex-encoded explicitly (sha2 0.11 has no `LowerHex`).
+
+### Changed
+- Dependencies: rusqlite 0.43, sha2 0.11; CI actions bumped (setup-node v7, upload-artifact v7).
+- CI: Windows smoke job that builds and starts the real binaries.
+- Documentation: Markdown is English-only.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
