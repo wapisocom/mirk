@@ -35,7 +35,7 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tao = "0.30"
-wry = "0.47"
+wry = "0.57"
 
 [lints]
 workspace = true
