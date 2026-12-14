@@ -34,7 +34,7 @@ tracing-subscriber.workspace = true
 winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-tao = "0.30"
+tao = "0.37"
 wry = "0.47"
 
 [lints]
