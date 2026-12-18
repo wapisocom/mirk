@@ -61,8 +61,10 @@ async fn start_mock_morse() -> (Arc<MockMorseState>, String) {
                         "prefix": "sk_morse_9aBc",
                         "status": "active",
                         "min_privacy": "private",
+                        "spend_limit": null,
+                        "spend_remaining": null,
                         "account": {
-                            "balance_micros": 18_750_000,
+                            "balance_micros": 0,
                             "rate_limit_rpm": 600
                         }
                     })),
@@ -265,7 +267,10 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     );
     let ok_json: Value = serde_json::from_str(&body_txt).unwrap();
     assert_eq!(ok_json["ok"], true);
-    assert_eq!(ok_json["balance_usd"], 18.75);
+    assert!(
+        ok_json["balance_usd"].is_null(),
+        "0-balance Ultra subscription must not report $0.00 balance"
+    );
 
     let morse_prov = ok_json["providers"]
         .as_array()
@@ -283,6 +288,11 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .as_str()
         .unwrap()
         .to_string();
+    assert_ne!(
+        ok_json["model_status"][&deepseek_slug]["exhausted"],
+        Value::Bool(true),
+        "Ultra subscription Morse models must NEVER be marked Unavailable"
+    );
 
     // 3. Create a thread in `project_dir` and run an agentic turn using DeepSeek Abliterated
     let thread_res: Value = http

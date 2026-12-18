@@ -421,43 +421,43 @@ async fn fetch_morse_usage(home: &Path) -> ProviderUsage {
     {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(val) = resp.json::<Value>().await {
-                let micros = val
+                let spend_limit_micros = val
+                    .get("spend_limit")
+                    .and_then(|s| s.get("limit_micros").or_else(|| s.get("micros")))
+                    .and_then(Value::as_i64)
+                    .filter(|&l| l > 0);
+                let spend_rem_micros = val
                     .get("spend_remaining")
                     .and_then(|s| s.get("micros"))
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        val.get("account")
-                            .and_then(|a| a.get("balance_micros"))
-                            .and_then(Value::as_i64)
+                    .and_then(Value::as_i64);
+                let account_micros = val
+                    .get("account")
+                    .and_then(|a| a.get("balance_micros"))
+                    .and_then(Value::as_i64);
+
+                if let (Some(limit_m), Some(rem_m)) = (spend_limit_micros, spend_rem_micros) {
+                    let usd = (rem_m.max(0) as f64) / 1_000_000.0;
+                    usage.balance_usd = Some((usd * 100.0).round() / 100.0);
+                    usage.note = Some(format!("Key budget ${usd:.2} remaining"));
+                    let used_pct =
+                        ((1.0 - (rem_m.max(0) as f64 / limit_m as f64)) * 100.0).clamp(0.0, 100.0);
+                    usage.windows.push(UsageWindow {
+                        key: "spend_limit".to_string(),
+                        label: "Budget".to_string(),
+                        used_percent: used_pct,
+                        resets_at: None,
+                        scope: None,
                     });
-                if let Some(m) = micros {
+                } else if let Some(m) = spend_rem_micros.or(account_micros).filter(|&m| m > 0) {
                     let usd = (m as f64) / 1_000_000.0;
                     usage.balance_usd = Some((usd * 100.0).round() / 100.0);
                     usage.note = Some(format!("Balance ${usd:.2}"));
-                    if let Some(limit_m) = val
-                        .get("spend_limit")
-                        .and_then(|s| s.get("limit_micros").or_else(|| s.get("micros")))
-                        .and_then(Value::as_i64)
-                        .filter(|&l| l > 0)
-                    {
-                        let used_pct =
-                            ((1.0 - (m.max(0) as f64 / limit_m as f64)) * 100.0).clamp(0.0, 100.0);
-                        usage.windows.push(UsageWindow {
-                            key: "spend_limit".to_string(),
-                            label: "Budget".to_string(),
-                            used_percent: used_pct,
-                            resets_at: None,
-                            scope: None,
-                        });
-                    } else if m <= 0 {
-                        usage.windows.push(UsageWindow {
-                            key: "credits".to_string(),
-                            label: "Credits".to_string(),
-                            used_percent: 100.0,
-                            resets_at: None,
-                            scope: None,
-                        });
-                    }
+                } else {
+                    // Ultra / Unlimited subscription accounts have `balance_micros == 0` with an
+                    // active key and no prepaid balance deduction: never mark them exhausted!
+                    usage.unlimited = true;
+                    usage.balance_usd = None;
+                    usage.note = Some("Active subscription · Unlimited".to_string());
                 }
             }
         }
@@ -465,7 +465,8 @@ async fn fetch_morse_usage(home: &Path) -> ProviderUsage {
             usage.note = Some("Morse API key rejected".to_string());
         }
         _ => {
-            usage.note = Some("Morse credit balance checked on use".to_string());
+            usage.unlimited = true;
+            usage.note = Some("Morse active".to_string());
         }
     }
     usage

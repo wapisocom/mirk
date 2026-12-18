@@ -957,6 +957,10 @@ function formatScore(v) {
 
 function modelAvailability(m) {
   if (m.restricted) return "restricted";
+  if (m.provider_id === "morse_api") {
+    const morseProv = state.providers.find((p) => p.provider_id === "morse_api");
+    if (morseProv?.ready) return "ok";
+  }
   const st = state.modelState[m.slug];
   if (st && st.available === false) return "unavailable";
   if (m.runnable_via === "api") return "api_only";
@@ -1383,9 +1387,10 @@ function formatResetTime(unixSecs) {
 
 function providerLimitLine(providerId) {
   const u = state.usage.find((x) => x.provider_id === providerId);
-  if (!u || u.unlimited) return "";
+  if (!u) return "";
+  if (u.unlimited) return providerId === "morse_api" ? "Unlimited" : "";
   const parts = [];
-  if (typeof u.balance_usd === "number" && Number.isFinite(u.balance_usd)) {
+  if (typeof u.balance_usd === "number" && Number.isFinite(u.balance_usd) && u.balance_usd > 0) {
     parts.push(`$${u.balance_usd.toFixed(2)}`);
   }
   const winFilter =
@@ -2616,14 +2621,18 @@ function renderPipelineRelayBar(steps) {
 function renderArbiterVerdictCard(arb) {
   if (!arb || typeof arb !== "object") return "";
   const isInternalOnly = arb.judge_model_slug === "mirk-internal-arbiter";
+  const rawVerdict = String(arb.verdict || "advisory").toLowerCase();
+  const hasIssues = Array.isArray(arb.issues) && arb.issues.filter(Boolean).length > 0;
+  // Don't clutter normal un-judged chat replies with a yellow "No judge model reviewed this reply" box
+  // unless an actual issue/warning was flagged or an external Judge model reviewed the turn.
+  if (isInternalOnly && !hasIssues && rawVerdict !== "needs_changes") {
+    return "";
+  }
   const judgeBrand = isInternalOnly
     ? providerBrand("mirk")
     : providerBrand(arb.judge_model_slug || arb.judge_model_name || "");
-  const rawVerdict = String(arb.verdict || "advisory").toLowerCase();
   let statusCls = "is-advisory";
   let statusLabel = "Advisory";
-  // Mirk's own arbiter never reviews reply content, so it cannot mark a reply as verified
-  // (older saved turns may still carry "approved").
   const notReviewed = isInternalOnly && (rawVerdict === "approved" || rawVerdict === "unverified");
   if (notReviewed) {
     statusLabel = "Not reviewed";
@@ -3612,8 +3621,31 @@ function formatProseBlock(text) {
 }
 
 function formatMarkdownLite(str) {
-  const src = String(str || "").replace(/\r\n?/g, "\n");
+  let src = String(str || "").replace(/\r\n?/g, "\n");
+  const thoughts = [];
+  src = src.replace(/<think>([\s\S]*?)(?:<\/think>|$)/gi, (_, body) => {
+    const t = String(body || "").trim();
+    if (t) thoughts.push(t);
+    return "";
+  });
+  src = src.replace(/^\n+/, "");
+
   const out = [];
+  if (thoughts.length > 0) {
+    const joined = thoughts.join("\n\n");
+    const stepLines = joined.split("\n").filter((l) => l.trim().startsWith("• ")).length;
+    const meta = stepLines > 0 ? `${stepLines} workspace step${stepLines === 1 ? "" : "s"}` : "Reasoning";
+    out.push(`
+      <details class="ai-thought-box">
+        <summary class="ai-thought-summary">
+          <span class="ai-thought-chevron" aria-hidden="true">▸</span>
+          <span>Thought process</span>
+          <span class="ai-thought-meta">${escapeHtml(meta)}</span>
+        </summary>
+        <div class="ai-thought-body">${escapeHtml(joined)}</div>
+      </details>`);
+  }
+
   const fence = /```[ \t]*([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
   let last = 0;
   let m;
@@ -3696,7 +3728,8 @@ function bindChatCopyControls() {
     const msgBtn = ev.target.closest("[data-msg-copy]");
     if (msgBtn) {
       const msg = state.messages[Number(msgBtn.getAttribute("data-msg-copy"))];
-      flashCopied(msgBtn, msg ? await copyTextToClipboard(String(msg.content || "")) : false);
+      const cleanCopy = String(msg?.content || "").replace(/<think>[\s\S]*?(?:<\/think>|$)\s*/gi, "");
+      flashCopied(msgBtn, msg ? await copyTextToClipboard(cleanCopy) : false);
     }
   });
 }

@@ -21,11 +21,11 @@ use std::time::Duration;
 use tokio::process::Command;
 
 pub const MORSE_DEFAULT_BASE: &str = "https://inference.trymorse.ai/v1";
-const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(150);
-const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_AGENT_TOOL_ROUNDS: usize = 10;
-const MAX_FILE_READ_BYTES: usize = 32_768;
-const MAX_CMD_OUTPUT_BYTES: usize = 16_384;
+const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(360);
+const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_AGENT_TOOL_ROUNDS: usize = 25;
+const MAX_FILE_READ_BYTES: usize = 65_536;
+const MAX_CMD_OUTPUT_BYTES: usize = 24_576;
 
 /// Local user-entered API keys persisted in `~/.mirk/credentials.json` (`0600` on Unix).
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -259,7 +259,7 @@ pub async fn verify_morse_api_key(base_url: &str, api_key: &str) -> Result<Morse
         return Ok(MorseKeyVerification {
             prefix,
             balance_micros: micros,
-            balance_usd: micros.map(|m| (m as f64) / 1_000_000.0),
+            balance_usd: micros.filter(|&m| m > 0).map(|m| (m as f64) / 1_000_000.0),
             min_privacy,
         });
     }
@@ -622,7 +622,7 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             json!({ "ok": true, "path": rel, "entries": entries })
         }
         "read_file" => {
-            let Some(rel) = args.get("path").and_then(Value::as_str) else {
+            let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {
                 return json!({ "ok": false, "error": "Missing `path`" });
             };
             let file = match resolve_workspace_path(workspace_root, rel) {
@@ -638,17 +638,21 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
-            let start = args
-                .get("start_line")
-                .and_then(Value::as_u64)
-                .map(|n| (n as usize).saturating_sub(1))
+            let as_num = |k: &str| -> Option<usize> {
+                args.get(k)
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    })
+                    .map(|n| n as usize)
+            };
+            let start = as_num("start_line")
+                .map(|n| n.saturating_sub(1))
                 .unwrap_or(0)
                 .min(total);
-            let end = args
-                .get("end_line")
-                .and_then(Value::as_u64)
-                .map(|n| (n as usize).min(total))
-                .unwrap_or_else(|| (start + 300).min(total))
+            let end = as_num("end_line")
+                .map(|n| n.min(total))
+                .unwrap_or_else(|| (start + 500).min(total))
                 .max(start);
             let mut out = String::new();
             for (idx, line) in lines[start..end].iter().enumerate() {
@@ -676,7 +680,11 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             else {
                 return json!({ "ok": false, "error": "Missing non-empty `query`" });
             };
-            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let rel = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or(".");
             let target = match resolve_workspace_path(workspace_root, rel) {
                 Ok(p) => p,
                 Err(e) => return json!({ "ok": false, "error": e.to_string() }),
@@ -689,7 +697,7 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             json!({ "ok": true, "matches": hits })
         }
         "write_file" => {
-            let Some(rel) = args.get("path").and_then(Value::as_str) else {
+            let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {
                 return json!({ "ok": false, "error": "Missing `path`" });
             };
             let Some(content) = args.get("content").and_then(Value::as_str) else {
@@ -710,7 +718,7 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             }
         }
         "edit_file" => {
-            let Some(rel) = args.get("path").and_then(Value::as_str) else {
+            let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {
                 return json!({ "ok": false, "error": "Missing `path`" });
             };
             let Some(old_text) = args.get("old_text").and_then(Value::as_str) else {
@@ -732,13 +740,27 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
                     return json!({ "ok": false, "error": format!("Cannot read `{rel}`: {e}") })
                 }
             };
-            if !current.contains(old_text) {
-                return json!({
-                    "ok": false,
-                    "error": "`old_text` was not found in the file. Read the file first to get exact lines."
-                });
-            }
-            let updated = current.replacen(old_text, new_text, 1);
+            let updated = if current.contains(old_text) {
+                current.replacen(old_text, new_text, 1)
+            } else {
+                // Handle Windows CRLF (`\r\n`) files when the model provides LF (`\n`) snippets.
+                let had_crlf = current.contains("\r\n");
+                let cur_lf = current.replace("\r\n", "\n");
+                let old_lf = old_text.replace("\r\n", "\n");
+                let new_lf = new_text.replace("\r\n", "\n");
+                if !cur_lf.contains(&old_lf) {
+                    return json!({
+                        "ok": false,
+                        "error": "`old_text` was not found in the file. Read the file first to get exact lines."
+                    });
+                }
+                let replaced = cur_lf.replacen(&old_lf, &new_lf, 1);
+                if had_crlf {
+                    replaced.replace('\n', "\r\n")
+                } else {
+                    replaced
+                }
+            };
             match std::fs::write(&file, updated) {
                 Ok(()) => json!({ "ok": true, "path": rel }),
                 Err(e) => json!({ "ok": false, "error": format!("Cannot save `{rel}`: {e}") }),
@@ -910,12 +932,12 @@ pub async fn execute_morse_agent_turn(
     let system_prompt = format!(
         "You are running inside Mirk Studio connected to workspace `{}`.\n\
 - Answer general, research, security, or conceptual questions directly and thoroughly.\n\
-- When the user asks to inspect, create, edit, debug, or test files in the project workspace, use your workspace tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `run_command`) to perform the real work before giving your concise final answer.\n\
+- When the user asks to inspect, create, edit, fix, debug, or test files in the project workspace, use your workspace tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `run_command`) to read the files, apply any requested fixes directly on disk, and then write a clear, complete summary of your findings and changes.\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
 
-    let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 4);
+    let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 8);
     messages.push(json!({
         "role": "system",
         "content": system_prompt,
@@ -927,10 +949,14 @@ pub async fn execute_morse_agent_turn(
         .take(32)
         .collect();
     for (role, content) in recent.into_iter().rev() {
-        messages.push(json!({
-            "role": role,
-            "content": content,
-        }));
+        let (_, no_think) = split_think_blocks(content);
+        let (clean_hist, _) = extract_inline_tool_calls(&no_think, 0);
+        if !clean_hist.is_empty() {
+            messages.push(json!({
+                "role": role,
+                "content": clean_hist,
+            }));
+        }
     }
     messages.push(json!({
         "role": "user",
@@ -943,8 +969,10 @@ pub async fn execute_morse_agent_turn(
         .is_some_and(|d| d.contains("No tools"));
     let mut effort_param = map_effort_for_morse(model, effort_label);
     let tools = morse_workspace_tools_schema();
+    let mut collected_thoughts: Vec<String> = Vec::new();
+    let mut executed_steps: Vec<String> = Vec::new();
 
-    for _round in 0..MAX_AGENT_TOOL_ROUNDS {
+    for round in 0..MAX_AGENT_TOOL_ROUNDS {
         let resp_val = send_morse_chat_with_fallback(
             &client,
             &base,
@@ -966,52 +994,136 @@ pub async fn execute_morse_agent_turn(
             anyhow::bail!("Morse returned an empty completion choices array");
         };
 
-        let content_str = extract_message_text(choice_msg);
-        let tool_calls = choice_msg
+        if let Some(rc) = choice_msg
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            collected_thoughts.push(redact_sensitive_text(rc));
+        }
+
+        let raw_content = extract_message_text(choice_msg);
+        let (inline_thoughts, body_without_think) = split_think_blocks(&raw_content);
+        for t in inline_thoughts {
+            collected_thoughts.push(redact_sensitive_text(&t));
+        }
+
+        let native_tool_calls = choice_msg
             .get("tool_calls")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
 
-        if tool_calls.is_empty() || !allow_tools {
-            return Ok(content_str);
+        // Intercept inline DSML (`< | DSML | calls>`) and `<tool_call>` blocks emitted directly
+        // inside `message.content` by open-weight / abliterated DeepSeek, Qwen, or GLM models!
+        let (cleaned_content, inline_calls) =
+            extract_inline_tool_calls(&body_without_think, round + 1);
+        let tool_calls = if !native_tool_calls.is_empty() {
+            native_tool_calls
+        } else {
+            inline_calls
+        };
+
+        if tool_calls.is_empty() {
+            if !cleaned_content.is_empty() {
+                return Ok(attach_thought_header(
+                    &cleaned_content,
+                    &collected_thoughts,
+                    &executed_steps,
+                ));
+            }
+            // If the model produced no visible text after tool execution, ask for the final summary once.
+            if round > 0 {
+                break;
+            }
+            return Ok(attach_thought_header(
+                &raw_content,
+                &collected_thoughts,
+                &executed_steps,
+            ));
         }
 
-        // Append the assistant message keeping `tool_calls` and `reasoning_content` per Morse spec.
-        let mut assistant_entry = json!({
-            "role": "assistant",
-            "content": choice_msg.get("content").cloned().unwrap_or(Value::Null),
-            "tool_calls": tool_calls,
-        });
-        if let Some(rc) = choice_msg.get("reasoning_content").filter(|v| !v.is_null()) {
-            assistant_entry["reasoning_content"] = rc.clone();
-        }
-        messages.push(assistant_entry);
+        if allow_tools {
+            let content_val = if cleaned_content.is_empty() {
+                Value::Null
+            } else {
+                Value::String(cleaned_content)
+            };
+            let mut assistant_entry = json!({
+                "role": "assistant",
+                "content": content_val,
+                "tool_calls": tool_calls,
+            });
+            if let Some(rc) = choice_msg.get("reasoning_content").filter(|v| !v.is_null()) {
+                assistant_entry["reasoning_content"] = rc.clone();
+            }
+            messages.push(assistant_entry);
 
-        for call in &tool_calls {
-            let call_id = call
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("call_0")
-                .to_string();
-            let fn_obj = call.get("function").unwrap_or(&Value::Null);
-            let fn_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
-            let raw_args = fn_obj
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            for call in &tool_calls {
+                let call_id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call_0")
+                    .to_string();
+                let fn_obj = call.get("function").unwrap_or(&Value::Null);
+                let fn_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
+                let raw_args = fn_obj
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                let parsed_args: Value =
+                    serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
-            let tool_result = execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
+                executed_steps.push(describe_tool_step(fn_name, &parsed_args));
+                let tool_result =
+                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": tool_result.to_string(),
+                }));
+            }
+        } else {
+            // Plain message fallback for TEE / non-tool templates that still emitted inline DSML.
             messages.push(json!({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": tool_result.to_string(),
+                "role": "assistant",
+                "content": if cleaned_content.is_empty() {
+                    "Inspecting workspace files...".to_string()
+                } else {
+                    cleaned_content
+                },
+            }));
+            let mut summary_blocks = Vec::with_capacity(tool_calls.len());
+            for call in &tool_calls {
+                let fn_obj = call.get("function").unwrap_or(&Value::Null);
+                let fn_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
+                let raw_args = fn_obj
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                let parsed_args: Value =
+                    serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                executed_steps.push(describe_tool_step(fn_name, &parsed_args));
+                let tool_result =
+                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
+                summary_blocks.push(format!("[Tool `{fn_name}` result]\n{tool_result}"));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "{}\n\nContinue based on the tool outputs above. If all edits/inspections are done, give your complete final answer without tool tags.",
+                    summary_blocks.join("\n\n")
+                ),
             }));
         }
     }
 
-    // Final synthesis call with tools disabled if the agent hit MAX_AGENT_TOOL_ROUNDS.
+    // Final synthesis call with tools disabled if the agent hit MAX_AGENT_TOOL_ROUNDS or empty reply.
+    messages.push(json!({
+        "role": "user",
+        "content": "Provide your complete final answer summarizing what you read and any changes you made, in the user's language, with no tool call tags.",
+    }));
     let mut allow_final_tools = false;
     let final_val = send_morse_chat_with_fallback(
         &client,
@@ -1031,7 +1143,79 @@ pub async fn execute_morse_agent_turn(
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("message"))
         .unwrap_or(&Value::Null);
-    Ok(extract_message_text(final_msg))
+    if let Some(rc) = final_msg
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        collected_thoughts.push(redact_sensitive_text(rc));
+    }
+    let (more_thoughts, final_no_think) = split_think_blocks(&extract_message_text(final_msg));
+    for t in more_thoughts {
+        collected_thoughts.push(redact_sensitive_text(&t));
+    }
+    let (clean_final, _) = extract_inline_tool_calls(&final_no_think, 999);
+    Ok(attach_thought_header(
+        &clean_final,
+        &collected_thoughts,
+        &executed_steps,
+    ))
+}
+
+fn split_think_blocks(raw: &str) -> (Vec<String>, String) {
+    let mut thoughts = Vec::new();
+    let mut rest = raw;
+    let mut out = String::with_capacity(raw.len());
+    while let Some(open) = rest.find("<think>") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + "<think>".len()..];
+        if let Some(close) = after_open.find("</think>") {
+            let t = after_open[..close].trim();
+            if !t.is_empty() {
+                thoughts.push(t.to_string());
+            }
+            rest = &after_open[close + "</think>".len()..];
+        } else {
+            let t = after_open.trim();
+            if !t.is_empty() {
+                thoughts.push(t.to_string());
+            }
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    (thoughts, out.trim().to_string())
+}
+
+fn describe_tool_step(fn_name: &str, args: &Value) -> String {
+    let target = args
+        .get("path")
+        .or_else(|| args.get("query"))
+        .or_else(|| args.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or(".");
+    format!("• {fn_name}({target})")
+}
+
+fn attach_thought_header(answer: &str, thoughts: &[String], steps: &[String]) -> String {
+    if thoughts.is_empty() && steps.is_empty() {
+        return answer.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !steps.is_empty() {
+        parts.push(steps.join("\n"));
+    }
+    if !thoughts.is_empty() {
+        parts.push(thoughts.join("\n\n"));
+    }
+    let combined = parts.join("\n\n").replace("</think>", "");
+    format!(
+        "<think>\n{}\n</think>\n\n{}",
+        combined.trim(),
+        answer.trim()
+    )
 }
 
 /// Strictly read-only single-shot Morse completion for Mirk's 95+ Arbiter (`Hakem`) review.
@@ -1091,6 +1275,263 @@ fn extract_message_text(msg: &Value) -> String {
     String::new()
 }
 
+/// Parses a DeepSeek DSML tag starting at `s[idx..]` (where `s.as_bytes()[idx] == b'<'`),
+/// handling all delimiter styles: `< | DSML | ...>`, `<|DSML|...>`, and `<｜DSML｜...>`.
+/// Returns `(byte_index_after_gt, is_closing_tag, trimmed_tag_body)`.
+fn parse_dsml_tag_at(s: &str, idx: usize) -> Option<(usize, bool, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.get(idx) != Some(&b'<') {
+        return None;
+    }
+    let mut p = idx + 1;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let mut is_close = false;
+    if bytes.get(p) == Some(&b'/') {
+        is_close = true;
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+    }
+    let skip_pipe = |pos: usize| -> Option<usize> {
+        let rest = s.get(pos..)?;
+        rest.strip_prefix('|')
+            .or_else(|| rest.strip_prefix('｜'))
+            .map(|r| pos + (rest.len() - r.len()))
+    };
+    p = skip_pipe(p)?;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let dsml_slice = s.get(p..p + 4)?;
+    if !dsml_slice.eq_ignore_ascii_case("dsml") {
+        return None;
+    }
+    p += 4;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    p = skip_pipe(p)?;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let gt_rel = s.get(p..)?.find('>')?;
+    let end_gt = p + gt_rel;
+    let body = s[p..end_gt].trim();
+    Some((end_gt + 1, is_close, body))
+}
+
+fn extract_tag_attr(tag_body: &str, attr_name: &str) -> Option<String> {
+    let lower = tag_body.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let start = lower.find(&needle)? + needle.len();
+    let rest = tag_body.get(start..)?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let inner = &rest[quote.len_utf8()..];
+        let end = inner.find(quote)?;
+        Some(inner[..end].to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+/// Extracts inline tool calls emitted in `message.content` — covering DeepSeek DSML
+/// (`< | DSML | calls>`, `<｜DSML｜function_calls>`, `<|DSML|invoke ...>`) AND XML
+/// `<tool_call>{...}</tool_call>` blocks — returning `(cleaned_visible_text, synthesized_tool_calls)`.
+pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec<Value>) {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut calls: Vec<Value> = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if let Some((after_tag, is_close, body)) = parse_dsml_tag_at(raw, pos) {
+                let body_lower = body.to_ascii_lowercase();
+                if body_lower == "calls" || body_lower == "function_calls" {
+                    pos = after_tag;
+                    continue;
+                }
+                if !is_close && body_lower.starts_with("invoke") {
+                    let fn_name = extract_tag_attr(body, "name").unwrap_or_default();
+                    let mut args_map = serde_json::Map::new();
+                    let mut cursor = after_tag;
+                    while cursor < bytes.len() {
+                        if bytes[cursor] == b'<' {
+                            if let Some((p_after, p_close, p_body)) = parse_dsml_tag_at(raw, cursor)
+                            {
+                                let p_lower = p_body.to_ascii_lowercase();
+                                if p_close && p_lower == "invoke" {
+                                    cursor = p_after;
+                                    break;
+                                }
+                                if !p_close && p_lower.starts_with("parameter") {
+                                    let param_name =
+                                        extract_tag_attr(p_body, "name").unwrap_or_default();
+                                    let string_attr = extract_tag_attr(p_body, "string");
+                                    // Scan strictly for the closing DSML `parameter` tag so arbitrary `<` / `>` inside code or Markdown never break parsing!
+                                    let mut val_end = p_after;
+                                    let mut next_cursor = bytes.len();
+                                    while val_end < bytes.len() {
+                                        if bytes[val_end] == b'<' {
+                                            if let Some((c_after, c_close, c_body)) =
+                                                parse_dsml_tag_at(raw, val_end)
+                                            {
+                                                if c_close
+                                                    && c_body.eq_ignore_ascii_case("parameter")
+                                                {
+                                                    next_cursor = c_after;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        val_end += 1;
+                                    }
+                                    let raw_val = &raw[p_after..val_end];
+                                    if !param_name.is_empty() {
+                                        let parsed_val = if string_attr
+                                            .as_deref()
+                                            .is_some_and(|s| s.eq_ignore_ascii_case("false"))
+                                        {
+                                            serde_json::from_str::<Value>(raw_val.trim())
+                                                .unwrap_or_else(|_| {
+                                                    Value::String(raw_val.to_string())
+                                                })
+                                        } else {
+                                            Value::String(raw_val.to_string())
+                                        };
+                                        args_map.insert(param_name, parsed_val);
+                                    }
+                                    cursor = next_cursor;
+                                    continue;
+                                }
+                                cursor = p_after;
+                                continue;
+                            }
+                        }
+                        cursor += 1;
+                    }
+                    if !fn_name.is_empty() {
+                        let idx = calls.len() + 1;
+                        calls.push(json!({
+                            "id": format!("call_dsml_{round}_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": fn_name,
+                                "arguments": Value::Object(args_map).to_string(),
+                            }
+                        }));
+                    }
+                    pos = cursor;
+                    continue;
+                }
+                // Any other stray DSML tag is stripped cleanly.
+                pos = after_tag;
+                continue;
+            }
+
+            // Also support `<tool_call>{...}</tool_call>` blocks (Qwen / GLM / Hermes style).
+            if let Some(rest) = raw.get(pos..).and_then(|s| s.strip_prefix("<tool_call>")) {
+                if let Some(close_rel) = rest.find("</tool_call>") {
+                    let inner = rest[..close_rel].trim();
+                    if let Ok(v) = serde_json::from_str::<Value>(inner) {
+                        let fn_name = v
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                v.get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("");
+                        let args_val = v
+                            .get("arguments")
+                            .or_else(|| v.get("parameters"))
+                            .or_else(|| v.get("function").and_then(|f| f.get("arguments")))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        if !fn_name.is_empty() {
+                            let args_str = if let Some(s) = args_val.as_str() {
+                                s.to_string()
+                            } else {
+                                args_val.to_string()
+                            };
+                            let idx = calls.len() + 1;
+                            calls.push(json!({
+                                "id": format!("call_xml_{round}_{idx}"),
+                                "type": "function",
+                                "function": {
+                                    "name": fn_name,
+                                    "arguments": args_str,
+                                }
+                            }));
+                            pos += "<tool_call>".len() + close_rel + "</tool_call>".len();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = raw[pos..].chars().next().unwrap_or('\0');
+        cleaned.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    (cleaned.trim().to_string(), calls)
+}
+
+fn flatten_tool_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending_tool_outputs: Vec<String> = Vec::new();
+
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        if role == "tool" {
+            let id = m
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            pending_tool_outputs.push(format!("[Tool result ({id})]\n{content}"));
+            continue;
+        }
+        if !pending_tool_outputs.is_empty() {
+            out.push(json!({
+                "role": "user",
+                "content": pending_tool_outputs.join("\n\n"),
+            }));
+            pending_tool_outputs.clear();
+        }
+        if role == "assistant" && m.get("tool_calls").is_some() {
+            let txt = m
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Requested workspace tool inspection.");
+            out.push(json!({
+                "role": "assistant",
+                "content": txt,
+            }));
+        } else {
+            out.push(m.clone());
+        }
+    }
+    if !pending_tool_outputs.is_empty() {
+        out.push(json!({
+            "role": "user",
+            "content": pending_tool_outputs.join("\n\n"),
+        }));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_morse_chat_with_fallback(
     client: &reqwest::Client,
@@ -1105,11 +1546,17 @@ async fn send_morse_chat_with_fallback(
     let url = format!("{base}/chat/completions");
     let mut cur_tools = tools;
     let mut cur_effort = effort_out.clone();
+    let mut flatten_msgs = false;
 
-    for attempt in 0..3 {
+    for attempt in 0..4 {
+        let send_msgs: std::borrow::Cow<'_, [Value]> = if flatten_msgs {
+            std::borrow::Cow::Owned(flatten_tool_messages(messages))
+        } else {
+            std::borrow::Cow::Borrowed(messages)
+        };
         let mut payload = json!({
             "model": model_id,
-            "messages": messages,
+            "messages": send_msgs,
         });
         if let Some(t) = cur_tools {
             if !t.is_empty() {
@@ -1144,8 +1591,8 @@ async fn send_morse_chat_with_fallback(
             .map(str::to_string);
         let body = resp.text().await.unwrap_or_default();
 
-        // Automatically adapt if this specific model/key refuses `tools` or `reasoning_effort`.
-        if status.as_u16() == 400 && attempt < 2 {
+        // Automatically adapt if this specific model/key refuses `tools`, `reasoning_effort`, or `role: "tool"`.
+        if status.as_u16() == 400 && attempt < 3 {
             let lower = body.to_ascii_lowercase();
             let mentions_tools = lower.contains("tool");
             let mentions_effort = lower.contains("reasoning") || lower.contains("effort");
@@ -1157,6 +1604,16 @@ async fn send_morse_chat_with_fallback(
             if mentions_effort && cur_effort.is_some() {
                 cur_effort = None;
                 *effort_out = None;
+                continue;
+            }
+            let has_tool_roles = messages.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("tool")
+                    || m.get("tool_calls").is_some()
+            });
+            if !flatten_msgs && has_tool_roles {
+                flatten_msgs = true;
+                cur_tools = None;
+                *allow_tools_out = false;
                 continue;
             }
             if cur_tools.is_some() || cur_effort.is_some() {
@@ -1602,6 +2059,98 @@ mod tests {
                 && m.get("reasoning_content").and_then(Value::as_str)
                     == Some("Let me edit hello.py first.")
         }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parses_and_executes_inline_deepseek_dsml_and_crlf_edits() {
+        let dir = std::env::temp_dir().join(format!("mirk-dsml-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("notlar")).unwrap();
+        std::fs::write(
+            dir.join("notlar/08-secp256k1.md"),
+            "# secp256k1\r\nEski içerik satırı\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("notlar/11-ecdsa-imza.md"),
+            "# ECDSA İmza\r\nTaslak metin\r\n",
+        )
+        .unwrap();
+
+        let step_counter = Arc::new(Mutex::new(0usize));
+        let sc_clone = Arc::clone(&step_counter);
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |State(cnt): State<Arc<Mutex<usize>>>, Json(_body): Json<Value>| async move {
+                    let mut g = cnt.lock().unwrap();
+                    *g += 1;
+                    let step = *g;
+                    drop(g);
+                    let content = match step {
+                        1 => {
+                            "< | DSML | calls>\n\
+                             < | DSML | invoke name=\"read_file\">\n\
+                             < | DSML | parameter name=\"path\" string=\"true\">notlar/08-secp256k1.md</ | DSML | parameter>\n\
+                             </ | DSML | invoke>\n\
+                             < | DSML | invoke name=\"read_file\">\n\
+                             < | DSML | parameter name=\"path\" string=\"true\">notlar/11-ecdsa-imza.md</ | DSML | parameter>\n\
+                             </ | DSML | invoke>\n\
+                             </ | DSML | calls>"
+                        }
+                        2 => {
+                            "<｜DSML｜function_calls>\n\
+                             <｜DSML｜invoke name=\"edit_file\">\n\
+                             <｜DSML｜parameter name=\"path\" string=\"true\">notlar/08-secp256k1.md</｜DSML｜parameter>\n\
+                             <｜DSML｜parameter name=\"old_text\" string=\"true\">Eski içerik satırı</｜DSML｜parameter>\n\
+                             <｜DSML｜parameter name=\"new_text\" string=\"true\">Düzeltilmiş secp256k1 eğri denklemi: y^2 = x^3 + 7</｜DSML｜parameter>\n\
+                             </｜DSML｜invoke>\n\
+                             </｜DSML｜function_calls>"
+                        }
+                        _ => "İki dosya okundu ve `notlar/08-secp256k1.md` içeriği güncellendi.",
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": content
+                                }
+                            }]
+                        })),
+                    )
+                }),
+            )
+            .with_state(sc_clone);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}/v1");
+        let spec = dummy_morse_spec("deepseek/deepseek-v4.1-flash-1017-abliterated");
+        let reply = execute_morse_agent_turn(
+            &base,
+            "sk_morse_4fQx1234567890abcdef",
+            &spec,
+            "Max",
+            &dir,
+            &[],
+            "notlar klasöründeki dosyaları oku ve düzelt",
+        )
+        .await
+        .unwrap();
+
+        assert!(!reply.contains("DSML"));
+        assert!(reply.contains("08-secp256k1.md"));
+        let disk = std::fs::read_to_string(dir.join("notlar/08-secp256k1.md")).unwrap();
+        assert!(disk.contains("y^2 = x^3 + 7"));
+        assert!(disk.contains("\r\n"), "Windows CRLF line endings preserved");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

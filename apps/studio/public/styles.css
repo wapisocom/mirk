@@ -4056,3 +4056,64 @@ html.theme-anim *::after {
   border-color: var(--border-strong);
   color: var(--text-primary);
 }
+
+/* ---------- Collapsible Reasoning / Thought Process Card ---------- */
+.ai-thought-box {
+  margin: 2px 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: rgba(127, 127, 138, 0.055);
+  overflow: hidden;
+}
+
+.ai-thought-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ai-thought-summary::-webkit-details-marker {
+  display: none;
+}
+
+.ai-thought-summary:hover {
+  color: var(--text-primary);
+  background: rgba(127, 127, 138, 0.06);
+}
+
+.ai-thought-chevron {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 0.14s ease;
+}
+
+.ai-thought-box[open] .ai-thought-chevron {
+  transform: rotate(90deg);
+}
+
+.ai-thought-meta {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ai-thought-body {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 300px;
+  overflow-y: auto;
+  font-family: var(--font-sans, inherit);
+}
+
