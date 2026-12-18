@@ -670,9 +670,15 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
                 return json!({ "ok": false, "error": format!("Cannot read directory `{rel}`") });
             };
             let mut entries = Vec::new();
+            let mut omitted_build_dirs = Vec::new();
             for entry in rd.flatten().take(200) {
                 let fname = entry.file_name().to_string_lossy().to_string();
-                let kind = if entry.path().is_dir() { "dir" } else { "file" };
+                let is_dir = entry.path().is_dir();
+                if is_dir && should_skip_dir(&fname) {
+                    omitted_build_dirs.push(fname);
+                    continue;
+                }
+                let kind = if is_dir { "dir" } else { "file" };
                 entries.push(json!({ "name": fname, "type": kind }));
             }
             entries.sort_by(|a, b| {
@@ -680,7 +686,13 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
                     .and_then(Value::as_str)
                     .cmp(&b.get("name").and_then(Value::as_str))
             });
-            json!({ "ok": true, "path": rel, "entries": entries })
+            omitted_build_dirs.sort();
+            json!({
+                "ok": true,
+                "path": rel,
+                "entries": entries,
+                "omitted_build_dirs": omitted_build_dirs
+            })
         }
         "read_file" => {
             let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {

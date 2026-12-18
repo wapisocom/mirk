@@ -2505,14 +2505,31 @@ function toggleSourcesPanel(force) {
 
 function applyThreadPayload(data) {
   if (!data || !data.thread) return;
+  const prevThreadId = state.activeThreadId;
+  const prevMsgFp = applyThreadPayload._fp || "";
+  const nextMsgs = data.messages || [];
+  const nextQueue = data.session?.pending_queue || [];
+  const lastM = nextMsgs[nextMsgs.length - 1];
+  const nextFp = `${data.thread.thread_id}:${nextMsgs.length}:${lastM?.message_id || ""}:${lastM?.needs_approval ? 1 : 0}:${nextQueue.length}:${nextQueue[0]?.queue_id || ""}`;
+  applyThreadPayload._fp = nextFp;
+
   state.activeThread = data.thread;
   state.activeThreadId = data.thread.thread_id;
   state.activeFolder = data.thread.folder;
   state.activeSessionId = data.thread.session_id;
-  state.messages = data.messages || [];
+  if (
+    isSessionWorking() &&
+    state.messages.length > nextMsgs.length &&
+    state.messages[state.messages.length - 1]?.role === "user" &&
+    prevThreadId === data.thread.thread_id
+  ) {
+    // Keep optimistic user bubble visible until the server commits user_msg
+  } else {
+    state.messages = nextMsgs;
+  }
   state.tasks = data.tasks || [];
   state.sessionState = data.session?.state || "IDLE";
-  state.pendingQueue = data.session?.pending_queue || [];
+  state.pendingQueue = nextQueue;
 
   const srcMeta = sourceAgentMeta(data.thread.source_agent);
   const crumbFolder = document.getElementById("crumb-folder-text");
@@ -2554,7 +2571,11 @@ function applyThreadPayload(data) {
   updateSessionPill(state.sessionState);
   renderFolderTree();
   renderMiniRail();
-  renderMessages();
+  if (prevThreadId === data.thread.thread_id && prevMsgFp === nextFp && isSessionWorking()) {
+    updateLivePendingDom();
+  } else {
+    renderMessages();
+  }
   renderTasksDrawer();
   ensureSessionWatchdog();
 }
@@ -3148,18 +3169,75 @@ function syncWorkingChrome() {
   }
 }
 
-/** Placeholder shown while a turn runs: the model Mirk routed to, live SSE draft, and an animated indicator. */
-function pendingReplyHtml() {
-  const last = state.messages[state.messages.length - 1];
-  if (!isSessionWorking()) return "";
-  if (!last && !state.isSending) return "";
-  if (last && last.role !== "user" && !["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState)) {
-    return "";
+function splitPathParts(rawPath) {
+  const norm = String(rawPath || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!norm || norm === ".") return { base: "workspace", dir: "" };
+  const slash = norm.lastIndexOf("/");
+  if (slash === -1) return { base: norm, dir: "" };
+  return { base: norm.slice(slash + 1) || norm, dir: norm.slice(0, slash) };
+}
+
+function parseWorkspaceActionBadge(rawText) {
+  let s = String(rawText || "").trim().replace(/^[•\-*]\s*/, "");
+  const dotIdx = s.indexOf(" · ");
+  if (dotIdx !== -1 && /\w+\(.*\)$/.test(s.slice(dotIdx + 3))) {
+    s = s.slice(dotIdx + 3).trim();
   }
+  const m = s.match(/^([a-z_]+)\(([\s\S]*)\)$/i);
+  if (!m) return null;
+  const fn = m[1].toLowerCase();
+  const arg = m[2].trim();
+  if (fn === "read_file") {
+    const p = splitPathParts(arg);
+    return { pastVerb: "Read", activeVerb: "Reading", target: p.base, dir: p.dir };
+  }
+  if (fn === "edit_file" || fn === "write_file") {
+    const p = splitPathParts(arg);
+    return { pastVerb: "Edited", activeVerb: "Editing", target: p.base, dir: p.dir };
+  }
+  if (fn === "list_dir") {
+    const p = splitPathParts(arg);
+    return { pastVerb: "Explored", activeVerb: "Exploring", target: p.base, dir: p.dir };
+  }
+  if (fn === "search_files") {
+    return { pastVerb: "Searched", activeVerb: "Searching", target: arg || "workspace", dir: "" };
+  }
+  if (fn === "run_command") {
+    return { pastVerb: "Ran", activeVerb: "Running", target: arg || "command", dir: "" };
+  }
+  return { pastVerb: fn, activeVerb: fn, target: arg, dir: "" };
+}
+
+function formatLiveStepStatus(detailText, fallbackVerb = "Working") {
+  const raw = String(detailText || "").trim();
+  if (!raw) return { verb: fallbackVerb, target: "", dir: "" };
+  const parsed = parseWorkspaceActionBadge(raw);
+  if (parsed) {
+    return { verb: parsed.activeVerb, target: parsed.target, dir: parsed.dir };
+  }
+  if (/thinking/i.test(raw)) return { verb: "Thinking…", target: "", dir: "" };
+  if (/writing/i.test(raw)) return { verb: "Writing response…", target: "", dir: "" };
+  if (/compacting|auto-compacted/i.test(raw)) return { verb: "Compacting context…", target: "", dir: "" };
+  if (/working with/i.test(raw)) return { verb: "Thinking…", target: "", dir: "" };
+  return { verb: raw, target: "", dir: "" };
+}
+
+function splitStreamDraftParts(draftStr) {
+  let src = String(draftStr || "").replace(/\r\n?/g, "\n");
+  const thoughts = [];
+  src = src.replace(/<think>([\s\S]*?)(?:<\/think>|$)/gi, (_, body) => {
+    const t = String(body || "").trim();
+    if (t) thoughts.push(t);
+    return "";
+  });
+  return {
+    joinedThoughts: thoughts.join("\n\n"),
+    proseBody: src.replace(/^\n+/, ""),
+  };
+}
+
+function buildPendingHeaderMeta() {
   const r = state.livePreviewRouting;
-  const liveDraftHtml = state.liveStreamDraft
-    ? `<div class="ai-prose">${formatMarkdownLite(state.liveStreamDraft)}</div>`
-    : "";
   if (state.liveStagePhase === "verifying" || state.liveStagePhase === "relaying" || state.liveStagePhase === "refining") {
     const activeName =
       state.liveStageModel ||
@@ -3171,25 +3249,175 @@ function pendingReplyHtml() {
         ? "95+ Refinement · "
         : "Relay · ";
     const jb = providerBrand(activeName);
-    const caption = state.liveStageDetail || `${prefix}${activeName} active…`;
-    return `
-      <div class="msg-ai-wrap msg-pending is-new" aria-live="polite">
-        <div class="ai-meta-row"><span class="ai-provider-chip">${jb.svg}${escapeHtml(`${prefix}${activeName}`)}</span></div>
-        ${liveDraftHtml}
-        <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">${escapeHtml(caption)}</span></div>
-      </div>`;
+    return {
+      chipLabel: `${prefix}${activeName}`,
+      svg: jb.svg,
+      step: formatLiveStepStatus(state.liveStageDetail, `${prefix}${activeName}`),
+    };
   }
   const slug = state.modelOverride !== "auto" ? state.modelOverride : r?.selected_model_slug;
   const model = state.activeModels.find((m) => m.slug === slug);
-  const name = model?.name || r?.selected_model_name || "Mirk";
+  const name = state.liveStageModel || model?.name || r?.selected_model_name || "Mirk";
   const b = providerBrand(model?.provider_id || name);
-  const detail = state.liveStageDetail || "Working on it…";
+  return {
+    chipLabel: name,
+    svg: b.svg,
+    step: formatLiveStepStatus(state.liveStageDetail, "Thinking…"),
+  };
+}
+
+function renderLiveStepBarHtml(step) {
   return `
-    <div class="msg-ai-wrap msg-pending is-new" aria-live="polite">
-      <div class="ai-meta-row"><span class="ai-provider-chip">${b.svg}${escapeHtml(state.liveStageModel || name)}</span></div>
-      ${liveDraftHtml}
-      <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">${escapeHtml(detail)}</span></div>
+    <div id="live-step-bar" class="live-step-bar">
+      <span class="live-step-spinner" aria-hidden="true"></span>
+      <span id="live-step-verb" class="live-step-verb">${escapeHtml(step.verb || "Working…")}</span>
+      <span id="live-step-target" class="live-step-target" style="${step.target ? "" : "display:none;"}">${escapeHtml(step.target || "")}</span>
+      <span id="live-step-dir" class="live-step-dir" style="${step.dir ? "" : "display:none;"}">${escapeHtml(step.dir || "")}</span>
     </div>`;
+}
+
+/** Steady, zero-flicker live turn card (no .is-new entrance animation replay). */
+function pendingReplyHtml() {
+  const last = state.messages[state.messages.length - 1];
+  if (!isSessionWorking()) return "";
+  if (!last && !state.isSending) return "";
+  if (last && last.role !== "user" && !["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState)) {
+    return "";
+  }
+  const meta = buildPendingHeaderMeta();
+  const parts = splitStreamDraftParts(state.liveStreamDraft || "");
+  const thoughtData = parts.joinedThoughts ? renderThoughtDetailsInner(parts.joinedThoughts) : null;
+  const thoughtHtml = thoughtData
+    ? `<details id="live-thought-box" class="ai-thought-box">
+        <summary class="ai-thought-summary">
+          <span class="ai-thought-chevron" aria-hidden="true">▸</span>
+          <span>Thought process</span>
+          <span id="live-thought-meta" class="ai-thought-meta">${escapeHtml(thoughtData.meta)}</span>
+        </summary>
+        <div id="live-thought-body" class="ai-thought-body">${thoughtData.bodyHtml}</div>
+      </details>`
+    : `<div id="live-thought-slot"></div>`;
+  const proseHtml = parts.proseBody
+    ? renderMarkdownBodyWithoutThoughts(parts.proseBody)
+    : "";
+
+  return `
+    <div id="live-pending-turn" class="msg-ai-wrap msg-pending" aria-live="polite">
+      <div class="ai-meta-row"><span id="live-pending-chip" class="ai-provider-chip">${meta.svg}<span>${escapeHtml(meta.chipLabel)}</span></span></div>
+      ${thoughtHtml}
+      <div id="live-pending-prose" class="ai-prose" style="${proseHtml ? "" : "display:none;"}">${proseHtml}</div>
+      ${renderLiveStepBarHtml(meta.step)}
+    </div>`;
+}
+
+/** Updates the live pending turn card in-place without touching innerHTML of #chat-messages-column! */
+function updateLivePendingDom() {
+  const col = document.getElementById("chat-messages-column");
+  if (!col) return;
+  let wrap = document.getElementById("live-pending-turn");
+  if (!isSessionWorking()) {
+    if (wrap) wrap.remove();
+    return;
+  }
+  const scroller = document.getElementById("chat-scroller");
+  const nearBottom =
+    !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+
+  if (!wrap) {
+    const html = pendingReplyHtml();
+    if (!html) return;
+    if (col.querySelector(".empty-welcome")) {
+      renderMessages();
+      return;
+    }
+    const tmp = document.createElement("div");
+    tmp.innerHTML = html.trim();
+    const node = tmp.firstElementChild;
+    if (!node) return;
+    const firstQueued = col.querySelector(".msg-queued-card");
+    if (firstQueued) col.insertBefore(node, firstQueued);
+    else col.appendChild(node);
+    if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
+    return;
+  }
+
+  const meta = buildPendingHeaderMeta();
+  const chipEl = document.getElementById("live-pending-chip");
+  const nextChipHtml = `${meta.svg}<span>${escapeHtml(meta.chipLabel)}</span>`;
+  if (chipEl && chipEl._lastHtml !== nextChipHtml) {
+    chipEl.innerHTML = nextChipHtml;
+    chipEl._lastHtml = nextChipHtml;
+  }
+
+  const parts = splitStreamDraftParts(state.liveStreamDraft || "");
+  if (parts.joinedThoughts) {
+    const thoughtData = renderThoughtDetailsInner(parts.joinedThoughts);
+    let detailsEl = document.getElementById("live-thought-box");
+    if (!detailsEl) {
+      const slot = document.getElementById("live-thought-slot");
+      const holder = document.createElement("div");
+      holder.innerHTML = `<details id="live-thought-box" class="ai-thought-box">
+        <summary class="ai-thought-summary">
+          <span class="ai-thought-chevron" aria-hidden="true">▸</span>
+          <span>Thought process</span>
+          <span id="live-thought-meta" class="ai-thought-meta">${escapeHtml(thoughtData.meta)}</span>
+        </summary>
+        <div id="live-thought-body" class="ai-thought-body">${thoughtData.bodyHtml}</div>
+      </details>`;
+      detailsEl = holder.firstElementChild;
+      if (slot && detailsEl) slot.replaceWith(detailsEl);
+      else if (detailsEl) wrap.insertBefore(detailsEl, document.getElementById("live-pending-prose"));
+    } else {
+      const metaEl = document.getElementById("live-thought-meta");
+      if (metaEl && metaEl.textContent !== thoughtData.meta) {
+        metaEl.textContent = thoughtData.meta;
+      }
+      const bodyEl = document.getElementById("live-thought-body");
+      if (bodyEl && bodyEl._lastHtml !== thoughtData.bodyHtml) {
+        bodyEl.innerHTML = thoughtData.bodyHtml;
+        bodyEl._lastHtml = thoughtData.bodyHtml;
+      }
+    }
+  }
+
+  const proseEl = document.getElementById("live-pending-prose");
+  if (proseEl) {
+    if (parts.proseBody) {
+      const nextProse = renderMarkdownBodyWithoutThoughts(parts.proseBody);
+      if (proseEl._lastHtml !== nextProse) {
+        proseEl.innerHTML = nextProse;
+        proseEl._lastHtml = nextProse;
+      }
+      proseEl.style.display = "";
+    } else {
+      proseEl.style.display = "none";
+    }
+  }
+
+  const verbEl = document.getElementById("live-step-verb");
+  const targetEl = document.getElementById("live-step-target");
+  const dirEl = document.getElementById("live-step-dir");
+  if (verbEl && verbEl.textContent !== (meta.step.verb || "Working…")) {
+    verbEl.textContent = meta.step.verb || "Working…";
+  }
+  if (targetEl) {
+    if (meta.step.target) {
+      if (targetEl.textContent !== meta.step.target) targetEl.textContent = meta.step.target;
+      targetEl.style.display = "";
+    } else {
+      targetEl.style.display = "none";
+    }
+  }
+  if (dirEl) {
+    if (meta.step.dir) {
+      if (dirEl.textContent !== meta.step.dir) dirEl.textContent = meta.step.dir;
+      dirEl.style.display = "";
+    } else {
+      dirEl.style.display = "none";
+    }
+  }
+
+  if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
 }
 
 function pendingQueueHtml() {
@@ -3637,6 +3865,7 @@ async function refreshActiveChat(sessionId) {
 }
 
 let sessionWatchdogTimer = null;
+let lastWsEventAt = 0;
 function ensureSessionWatchdog() {
   const needsWatch =
     ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
@@ -3658,13 +3887,21 @@ function ensureSessionWatchdog() {
       sessionWatchdogTimer = null;
       return;
     }
+    if (
+      state.ws &&
+      state.ws.readyState === WebSocket.OPEN &&
+      Date.now() - lastWsEventAt < 6000
+    ) {
+      return;
+    }
     refreshActiveChat(state.activeSessionId);
-  }, 2400);
+  }, 3000);
 }
 
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/client`);
+  ws._subscribedSessionId = null;
   state.ws = ws;
 
   ws.addEventListener("open", () => {
@@ -3674,6 +3911,7 @@ function connectWebSocket() {
   });
 
   ws.addEventListener("message", (ev) => {
+    lastWsEventAt = Date.now();
     try {
       const msg = JSON.parse(ev.data);
       if (msg.event === "usage_updated") {
@@ -3686,7 +3924,7 @@ function connectWebSocket() {
         state.liveStagePhase = msg.phase || null;
         state.liveStageDetail = msg.detail || null;
         state.liveStageModel = msg.model_name || null;
-        if (isSessionWorking()) renderMessages();
+        if (isSessionWorking()) updateLivePendingDom();
         if (state.stageTakeover) {
           const step = msg.phase === "verifying" ? "JUDGE" : String(msg.phase || "LIVE").toUpperCase();
           setHudStatus(step, msg.detail || `${msg.model_name || "Agent"} active`);
@@ -3698,12 +3936,16 @@ function connectWebSocket() {
       if (msg.session_id === state.activeSessionId && msg.event === "agent_stream_chunk") {
         if (msg.stream === "assistant_draft" && typeof msg.line === "string") {
           state.liveStreamDraft = msg.line;
-          if (isSessionWorking()) renderMessages();
+          if (isSessionWorking()) updateLivePendingDom();
         }
       }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
+        let queueChanged = false;
         if (msg.event === "session_snapshot" && Array.isArray(msg.pending_queue)) {
+          const prevQ = JSON.stringify(state.pendingQueue || []);
+          const nextQ = JSON.stringify(msg.pending_queue);
+          queueChanged = prevQ !== nextQ;
           state.pendingQueue = msg.pending_queue;
         }
         if (["WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state)) {
@@ -3711,12 +3953,20 @@ function connectWebSocket() {
         }
         updateSessionPill(msg.state);
         if (msg.event === "session_snapshot") {
-          renderMessages();
+          if (isSessionWorking() && !queueChanged) {
+            updateLivePendingDom();
+          } else {
+            renderMessages();
+          }
           renderTasksDrawer();
         }
         if (msg.event === "state_transitioned" &&
             ["PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
-          refreshActiveChat(msg.session_id);
+          if (["PLANNING", "EXECUTING"].includes(msg.state) && isSessionWorking()) {
+            updateLivePendingDom();
+          } else {
+            refreshActiveChat(msg.session_id);
+          }
         }
         ensureSessionWatchdog();
       }
@@ -3729,7 +3979,9 @@ function connectWebSocket() {
 }
 
 function subscribeWebSocketSession(sessionId) {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN && sessionId) {
+    if (state.ws._subscribedSessionId === sessionId) return;
+    state.ws._subscribedSessionId = sessionId;
     state.ws.send(
       JSON.stringify({
         op: "subscribe",
@@ -3865,41 +4117,113 @@ function formatProseBlock(text) {
   return html.join("");
 }
 
-function formatMarkdownLite(str) {
-  let src = String(str || "").replace(/\r\n?/g, "\n");
-  const thoughts = [];
-  src = src.replace(/<think>([\s\S]*?)(?:<\/think>|$)/gi, (_, body) => {
-    const t = String(body || "").trim();
-    if (t) thoughts.push(t);
-    return "";
-  });
-  src = src.replace(/^\n+/, "");
+function renderThoughtDetailsInner(joined) {
+  const lines = String(joined || "").split("\n");
+  const steps = [];
+  const reasoningLines = [];
+  let totalRawSteps = 0;
 
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("• ")) {
+      const badge = parseWorkspaceActionBadge(trimmed);
+      if (badge) {
+        totalRawSteps += 1;
+        const key = `${badge.pastVerb}|${badge.target}|${badge.dir}`;
+        const prev = steps[steps.length - 1];
+        if (prev && prev.key === key) {
+          prev.count += 1;
+        } else {
+          steps.push({ ...badge, key, count: 1 });
+        }
+        continue;
+      }
+    }
+    reasoningLines.push(line);
+  }
+
+  const reasoningText = reasoningLines.join("\n").trim();
+  const partsHtml = [];
+
+  if (steps.length > 0) {
+    const rows = steps
+      .map((st) => {
+        const countTag =
+          st.count > 1
+            ? `<span class="thought-step-dir">×${st.count}</span>`
+            : "";
+        const fileTag = st.target
+          ? `<span class="thought-step-file">${escapeHtml(st.target)}</span>`
+          : "";
+        const dirTag = st.dir
+          ? `<span class="thought-step-dir">${escapeHtml(st.dir)}</span>`
+          : "";
+        return `<div class="thought-step-row"><span class="thought-step-check" aria-hidden="true">✓</span><span class="thought-step-verb">${escapeHtml(
+          st.pastVerb
+        )}</span>${fileTag}${dirTag}${countTag}</div>`;
+      })
+      .join("");
+    partsHtml.push(`<div class="thought-steps-list">${rows}</div>`);
+  }
+
+  if (reasoningText) {
+    partsHtml.push(
+      `<div class="${steps.length > 0 ? "thought-reasoning-prose" : ""}">${escapeHtml(
+        reasoningText
+      )}</div>`
+    );
+  }
+
+  const metaParts = [];
+  if (totalRawSteps > 0) {
+    metaParts.push(`${totalRawSteps} step${totalRawSteps === 1 ? "" : "s"}`);
+  }
+  if (reasoningText) {
+    metaParts.push("Reasoning");
+  }
+  return {
+    meta: metaParts.join(" · ") || "Reasoning",
+    bodyHtml: partsHtml.join(""),
+  };
+}
+
+function renderMarkdownBodyWithoutThoughts(src) {
   const out = [];
-  if (thoughts.length > 0) {
-    const joined = thoughts.join("\n\n");
-    const stepLines = joined.split("\n").filter((l) => l.trim().startsWith("• ")).length;
-    const meta = stepLines > 0 ? `${stepLines} workspace step${stepLines === 1 ? "" : "s"}` : "Reasoning";
+  const clean = String(src || "").replace(/^\n+/, "");
+  const fence = /```[ \t]*([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
+  let last = 0;
+  let m;
+  while ((m = fence.exec(clean)) !== null) {
+    if (m.index > last) {
+      out.push(formatProseBlock(clean.slice(last, m.index).replace(/^\n+|\n+$/g, "")));
+    }
+    out.push(renderCodeCard(m[2], m[1]));
+    last = fence.lastIndex;
+  }
+  if (last < clean.length) {
+    out.push(formatProseBlock(clean.slice(last).replace(/^\n+|\n+$/g, "")));
+  }
+  return out.join("");
+}
+
+function formatMarkdownLite(str) {
+  const parts = splitStreamDraftParts(str);
+  const out = [];
+  if (parts.joinedThoughts) {
+    const td = renderThoughtDetailsInner(parts.joinedThoughts);
     out.push(`
       <details class="ai-thought-box">
         <summary class="ai-thought-summary">
           <span class="ai-thought-chevron" aria-hidden="true">▸</span>
           <span>Thought process</span>
-          <span class="ai-thought-meta">${escapeHtml(meta)}</span>
+          <span class="ai-thought-meta">${escapeHtml(td.meta)}</span>
         </summary>
-        <div class="ai-thought-body">${escapeHtml(joined)}</div>
+        <div class="ai-thought-body">${td.bodyHtml}</div>
       </details>`);
   }
-
-  const fence = /```[ \t]*([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
-  let last = 0;
-  let m;
-  while ((m = fence.exec(src)) !== null) {
-    if (m.index > last) out.push(formatProseBlock(src.slice(last, m.index).replace(/^\n+|\n+$/g, "")));
-    out.push(renderCodeCard(m[2], m[1]));
-    last = fence.lastIndex;
+  if (parts.proseBody) {
+    out.push(renderMarkdownBodyWithoutThoughts(parts.proseBody));
   }
-  if (last < src.length) out.push(formatProseBlock(src.slice(last).replace(/^\n+|\n+$/g, "")));
   return out.join("");
 }
 
