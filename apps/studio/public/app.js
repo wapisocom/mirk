@@ -29,6 +29,7 @@ const state = {
   modelOverride: localStorage.getItem("mirk-model-override") || "auto",
   effortOverride: "auto",
   arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
+  autoFinish: localStorage.getItem("mirk-auto-finish") !== "0",
   livePreviewRouting: null,
   livePreviewDecomposition: null,
   livePreviewTaskProfile: null,
@@ -3212,12 +3213,29 @@ function parseWorkspaceActionBadge(rawText) {
   if (fn === "run_command") {
     return { pastVerb: "Ran", activeVerb: "Running", target: arg || "command", dir: "", failed: false };
   }
+  if (fn === "plan_tasks" || fn === "set_tasks") {
+    return { pastVerb: "Planned tasks", activeVerb: "Planning tasks", target: arg || "checklist", dir: "", failed: false };
+  }
+  if (fn === "update_task" || fn === "complete_task") {
+    return { pastVerb: "Task step", activeVerb: "Updating task", target: arg || "completed", dir: "", failed: false };
+  }
   return { pastVerb: fn, activeVerb: fn, target: arg, dir: "", failed: false };
 }
 
 function formatLiveStepStatus(detailText, fallbackVerb = "Working") {
   const raw = String(detailText || "").trim();
   if (!raw) return { verb: fallbackVerb, target: "", dir: "" };
+  if (raw.startsWith("Auto-Finish Pass ")) {
+    const splitIdx = raw.indexOf(" · ");
+    if (splitIdx !== -1) {
+      return {
+        verb: raw.slice(0, splitIdx),
+        target: raw.slice(splitIdx + 3).replace(/^Continuing:\s*/i, ""),
+        dir: "",
+      };
+    }
+    return { verb: raw, target: "", dir: "" };
+  }
   const parsed = parseWorkspaceActionBadge(raw);
   if (parsed) {
     return { verb: parsed.activeVerb, target: parsed.target, dir: parsed.dir };
@@ -3520,7 +3538,7 @@ async function compactActiveThread() {
 }
 
 /* ---------- Send Message ---------- */
-async function sendPrompt() {
+async function sendPrompt(opts = {}) {
   const input = document.getElementById("composer-input");
   const prompt = input?.value.trim();
   if (!prompt) return;
@@ -3535,6 +3553,7 @@ async function sendPrompt() {
     state.liveStreamDraft = null;
   }
   syncWorkingChrome();
+  renderTasksDrawer();
   if (previewTimer) {
     clearTimeout(previewTimer);
     previewTimer = null;
@@ -3561,6 +3580,7 @@ async function sendPrompt() {
       model_override: state.modelOverride === "auto" ? null : state.modelOverride,
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
       arbiter_mode: state.arbiterMode,
+      auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
       attached_skills: pickedSkills,
     };
     state.attachedSkills.clear();
@@ -3614,6 +3634,7 @@ async function sendPrompt() {
     }
     syncWorkingChrome();
     renderMessages();
+    renderTasksDrawer();
     ensureSessionWatchdog();
     updateLivePreview();
   }
@@ -3624,35 +3645,73 @@ function renderTasksDrawer() {
   const listEl = document.getElementById("tasks-list-container");
   const progText = document.getElementById("tasks-progress-text");
   const progFill = document.getElementById("tasks-progress-fill");
+  const actionsBar = document.getElementById("tasks-actions-bar");
+  const runBtn = document.getElementById("run-pending-tasks-btn");
+  const runLabel = document.getElementById("run-pending-tasks-label");
+  const clearBtn = document.getElementById("clear-done-tasks-btn");
   if (!listEl) return;
 
   const total = state.tasks.length;
   const doneCount = state.tasks.filter((t) => t.status === "completed").length;
+  const pendingCount = state.tasks.filter(
+    (t) => t.status === "pending" || t.status === "in_progress"
+  ).length;
+  const clearableCount = state.tasks.filter(
+    (t) => t.status === "completed" || t.status === "failed"
+  ).length;
+  const busy = isSessionWorking();
+
   if (progText) progText.textContent = `${doneCount} / ${total}`;
   if (progFill) {
     progFill.style.width = total === 0 ? "0%" : `${(doneCount / total) * 100}%`;
   }
+  if (actionsBar) {
+    actionsBar.style.display = pendingCount > 0 || clearableCount > 0 ? "flex" : "none";
+  }
+  if (runBtn) {
+    runBtn.style.display = pendingCount > 0 ? "inline-flex" : "none";
+    runBtn.disabled = busy;
+    if (runLabel) {
+      runLabel.textContent = busy
+        ? `Running (${pendingCount} left)…`
+        : `Run Pending (${pendingCount})`;
+    }
+  }
+  if (clearBtn) {
+    clearBtn.style.display = clearableCount > 0 ? "inline-flex" : "none";
+  }
 
   if (total === 0) {
     listEl.innerHTML =
-      '<div style="font-size:12px;color:var(--text-muted);padding:8px 2px;">No task steps in this chat yet.</div>';
+      '<div style="font-size:12px;color:var(--text-muted);padding:8px 2px;">No task steps yet. Add steps below or keep <strong>Auto-Finish</strong> enabled so Mirk plans and executes multi-step goals automatically.</div>';
   } else {
     const seen = renderTasksDrawer._seen || new Set();
     listEl.innerHTML = state.tasks
-      .map((t) => {
+      .map((t, idx) => {
         const isDone = t.status === "completed";
+        const isRunning = t.status === "in_progress";
         const brand = providerBrand(t.model_name);
         const meta = [
           t.model_name ? escapeHtml(t.model_name) : "",
-          t.effort ? `Effort: ${escapeHtml(t.effort)}` : "",
+          t.effort && t.effort !== "Auto" ? `Effort: ${escapeHtml(t.effort)}` : "",
         ].filter(Boolean);
+        const stepNum = t.step_index > 0 ? t.step_index : idx + 1;
+        const ringCls = isRunning
+          ? "task-ring"
+          : isDone
+          ? "task-ring"
+          : "task-ring is-step-num";
+        const ringInner = isDone ? "✓" : isRunning ? "" : String(stepNum);
         return `
-          <div class="task-row ${isDone ? "is-done" : ""}${seen.has(t.task_id) ? "" : " is-new"}" role="checkbox" aria-checked="${isDone ? "true" : "false"}" tabindex="0" data-kbd-click data-task-toggle="${escapeHtml(
+          <div class="task-row ${isDone ? "is-done" : ""}${isRunning ? " is-running" : ""}${seen.has(t.task_id) ? "" : " is-new"}" role="checkbox" aria-checked="${isDone ? "true" : "false"}" tabindex="0" data-kbd-click data-task-toggle="${escapeHtml(
           t.task_id
         )}" data-cur-status="${escapeHtml(t.status)}">
-            <span class="task-ring">${isDone ? "✓" : ""}</span>
+            <span class="${ringCls}">${ringInner}</span>
             <div style="min-width:0;flex:1;">
-              <div class="task-title">${escapeHtml(t.title)}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <div class="task-title" style="flex:1;min-width:0;">${escapeHtml(t.title)}</div>
+                ${isRunning ? '<span class="task-status-badge is-running">Running</span>' : ""}
+              </div>
               ${t.status === "failed" ? '<span class="subtle-meta-pill">Failed</span>' : ""}
               ${
                 meta.length
@@ -3660,13 +3719,33 @@ function renderTasksDrawer() {
                   : ""
               }
             </div>
+            <button type="button" class="task-del-btn" data-task-delete="${escapeHtml(
+              t.task_id
+            )}" title="Remove task step" aria-label="Remove task step">×</button>
           </div>`;
       })
       .join("");
     renderTasksDrawer._seen = new Set(state.tasks.map((t) => t.task_id));
 
+    listEl.querySelectorAll("[data-task-delete]").forEach((delBtn) => {
+      delBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const tid = delBtn.getAttribute("data-task-delete");
+        if (!tid) return;
+        const res = await fetch(`/api/v1/tasks/${encodeURIComponent(tid)}`, {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          state.tasks = data.tasks || state.tasks.filter((x) => x.task_id !== tid);
+          renderTasksDrawer();
+        }
+      });
+    });
+
     listEl.querySelectorAll("[data-task-toggle]").forEach((row) => {
-      row.addEventListener("click", async () => {
+      row.addEventListener("click", async (ev) => {
+        if (ev.target.closest("[data-task-delete]")) return;
         const tid = row.getAttribute("data-task-toggle");
         const cur = row.getAttribute("data-cur-status");
         const next = cur === "completed" ? "pending" : "completed";
@@ -3949,6 +4028,14 @@ function connectWebSocket() {
       }
       if (msg.event === "terminal_event" && msg.thread_id === state.activeThreadId) {
         handleTerminalWsEvent(msg);
+      }
+      if (
+        msg.event === "tasks_updated" &&
+        msg.thread_id === state.activeThreadId &&
+        Array.isArray(msg.tasks)
+      ) {
+        state.tasks = msg.tasks;
+        renderTasksDrawer();
       }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
@@ -4663,11 +4750,31 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("send-message-btn")?.addEventListener("click", sendPrompt);
+  document.getElementById("send-message-btn")?.addEventListener("click", () => sendPrompt());
   document.getElementById("stop-turn-btn")?.addEventListener("click", () => {
     cancelActiveTurn({ clearQueue: false });
   });
   document.getElementById("compact-context-btn")?.addEventListener("click", compactActiveThread);
+
+  const syncAutoFinishPill = () => {
+    const afBtn = document.getElementById("autofinish-pill-btn");
+    if (!afBtn) return;
+    afBtn.classList.toggle("is-autofinish-on", Boolean(state.autoFinish));
+    afBtn.setAttribute("aria-pressed", state.autoFinish ? "true" : "false");
+  };
+  syncAutoFinishPill();
+  document.getElementById("autofinish-pill-btn")?.addEventListener("click", () => {
+    state.autoFinish = !state.autoFinish;
+    try {
+      localStorage.setItem("mirk-auto-finish", state.autoFinish ? "1" : "0");
+    } catch (_) {}
+    syncAutoFinishPill();
+    showToast(
+      state.autoFinish
+        ? "Auto-Finish enabled · Mirk will keep running API passes until all checklist tasks complete."
+        : "Auto-Finish paused · Mirk will stop after a single turn."
+    );
+  });
 
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");
@@ -4763,6 +4870,40 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("run-pending-tasks-btn")?.addEventListener("click", async () => {
+    if (state.activeModels.length === 0) {
+      openBrainModal("companies");
+      return;
+    }
+    const pendingItems = state.tasks.filter(
+      (t) => t.status === "pending" || t.status === "in_progress"
+    );
+    if (pendingItems.length === 0) return;
+    const summaryList = pendingItems.map((t, i) => `${i + 1}. ${t.title}`).join("\n");
+    const composerEl = document.getElementById("composer-input");
+    if (composerEl && !composerEl.value.trim()) {
+      composerEl.value = `Execute and complete all pending tasks in the project checklist one by one, saving and verifying every change on disk:\n${summaryList}`;
+    }
+    await sendPrompt({ forceAutoFinish: true });
+  });
+
+  document.getElementById("clear-done-tasks-btn")?.addEventListener("click", async () => {
+    if (!state.activeThreadId) return;
+    const res = await fetch(
+      `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/tasks/clear`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all: false }),
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      state.tasks = data.tasks || [];
+      renderTasksDrawer();
+    }
+  });
+
   document.getElementById("run-folder-workflow-btn")?.addEventListener("click", async () => {
     if (state.activeModels.length === 0) {
       openBrainModal("companies");
@@ -4770,8 +4911,8 @@ function bindEvents() {
     }
     const target = state.activeFolder || "the project";
     document.getElementById("composer-input").value =
-      `Analyze ${target}, finish the missing task steps and verify the tests`;
-    await sendPrompt();
+      `Analyze ${target}, plan the concrete task checklist, finish every step on disk, and verify the build/tests`;
+    await sendPrompt({ forceAutoFinish: true });
     document.getElementById("drawer-tab-tasks")?.click();
   });
 

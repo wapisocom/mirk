@@ -1567,7 +1567,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/threads/:thread_id/tasks",
             post(add_thread_task_handler),
         )
-        .route("/api/v1/tasks/:task_id", patch(patch_task_status_handler))
+        .route(
+            "/api/v1/threads/:thread_id/tasks/clear",
+            post(clear_thread_tasks_handler),
+        )
+        .route(
+            "/api/v1/tasks/:task_id",
+            patch(patch_task_status_handler).delete(delete_task_handler),
+        )
         .route("/api/v1/sessions", get(list_sessions_handler))
         .route("/api/v1/sessions/:session_id", get(get_session_handler))
         .route(
@@ -3223,6 +3230,8 @@ struct PostThreadMessageBody {
     #[serde(default)]
     arbiter_mode: Option<ArbiterMode>,
     #[serde(default)]
+    auto_finish: Option<bool>,
+    #[serde(default)]
     handoff: bool,
 }
 
@@ -4343,6 +4352,9 @@ async fn run_chat_message(
         .terminals
         .build_ai_context_capsule(&thread_id, &working_dir);
 
+    let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
+    let used_checklist_in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     let turn_execution: Result<
         (String, Option<RealGitDiff>),
         (ProviderProbeReport, ProviderModelSpec, String),
@@ -4740,9 +4752,12 @@ Write in the exact same human language as the Overarching User Request.\n",
         let stream_tid = task_id.clone();
         let stream_src = chosen_provider.provider_id.as_str().to_string();
         let stream_mname = chosen_spec.name.clone();
+        let stream_effort = chosen_effort.clone();
         let term_hub_cb = state.terminals.clone();
         let term_thread_id = thread_id.clone();
         let term_wdir = working_dir.clone();
+        let store_cb = state.store.clone();
+        let used_chk_cb = Arc::clone(&used_checklist_in_turn);
         let morse_progress_cb = move |prog: mirk_bridge::MorseLiveProgress| match prog {
             mirk_bridge::MorseLiveProgress::Stage { phase, detail } => {
                 let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
@@ -4784,123 +4799,409 @@ Write in the exact same human language as the Overarching User Request.\n",
                     &stream_tx,
                 );
             }
-        };
-        let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
-        let effective_single_prompt = match terminal_context_capsule.as_deref() {
-            Some(term_ctx) => format!("{term_ctx}\n[USER REQUEST]\n{base_single_prompt}"),
-            None => base_single_prompt.to_string(),
-        };
-        let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming(
-            &chosen_provider,
-            &chosen_spec,
-            &chosen_effort,
-            &working_dir,
-            if body.handoff { &[] } else { &history_pairs },
-            &effective_single_prompt,
-            claude_resume,
-            &active_creds,
-            Some(&morse_progress_cb),
-        )
-        .await;
-
-        // Automatic rate-limit failover across all remaining non-exhausted providers/models
-        if let Err(ref first_err) = single_res {
-            let err_str = first_err.to_string();
-            let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
-            if let Some(until) = hit_limit {
-                state.mark_limit_hit(&providers, &chosen_provider, &chosen_spec, until, &err_str);
+            mirk_bridge::MorseLiveProgress::TasksChanged { tasks } => {
+                used_chk_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                let items: Vec<ThreadTaskItem> = tasks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, t)| ThreadTaskItem {
+                        task_id: t.id,
+                        thread_id: term_thread_id.clone(),
+                        step_index: idx + 1,
+                        title: t.title,
+                        status: t.status,
+                        model_name: stream_mname.clone(),
+                        effort: stream_effort.clone(),
+                    })
+                    .collect();
+                let _ = store_cb.replace_thread_tasks(&term_thread_id, &items);
+                broadcast_thread_tasks_raw(&store_cb, &stream_tx, &term_thread_id, &stream_sid);
             }
-            if !is_pinned_active && !body.handoff && hit_limit.is_some() {
-                let fresh_limits = state.model_limit_status(&providers);
-                let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
-                    fresh_limits.get(slug).map(|s| s.exhausted).unwrap_or(false)
-                });
-                rem.remove(&chosen_spec.slug);
-                if !rem.is_empty() {
-                    let fallback_rt = state.router.lock().ok().and_then(|r| {
-                        r.route_with_connections(
+        };
+
+        if auto_finish {
+            let pre_tasks = state
+                .store
+                .list_thread_tasks(&thread_id)
+                .unwrap_or_default();
+            let has_pending = pre_tasks
+                .iter()
+                .any(|t| t.status == "pending" || t.status == "in_progress");
+            if has_pending {
+                used_checklist_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !pre_tasks.iter().any(|t| t.status == "in_progress") {
+                    if let Some(first_p) = pre_tasks.iter().find(|t| t.status == "pending") {
+                        let _ = state
+                            .store
+                            .update_task_status(&first_p.task_id, "in_progress");
+                        broadcast_thread_tasks_raw(
+                            &state.store,
+                            &state.events_tx,
+                            &thread_id,
                             &thread.session_id,
-                            &profile,
-                            mode,
-                            4.0,
-                            &HashSet::new(),
-                            Some(&rem),
-                            body.effort_override,
-                        )
-                    });
-                    if let Some(alt_rt) = fallback_rt {
-                        if let Some((alt_spec, alt_prov)) = active_models
-                            .iter()
-                            .find(|m| m.slug == alt_rt.selected_model_slug && router_runnable(m))
-                            .and_then(|spec| {
-                                providers
-                                    .iter()
-                                    .find(|p| p.provider_id == spec.provider_id && p.ready)
-                                    .map(|prov| (spec.clone(), prov.clone()))
-                            })
-                        {
-                            let alt_effort = alt_spec
-                                .chat_effort(body.effort_override, Some(alt_rt.selected_effort))
-                                .ok()
-                                .flatten()
-                                .map_or("Provider default", EffortLevel::label)
-                                .to_string();
-                            let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                                session_id: thread.session_id.clone(),
-                                agent_source: alt_prov.provider_id.as_str().to_string(),
-                                model_name: alt_spec.name.clone(),
-                                phase: "writing".to_string(),
-                                detail: format!("Switched to {}…", alt_spec.name),
-                                subagent_label: None,
-                                progress_pct: 60,
-                            });
-                            let retry = execute_provider_chat_turn_with_creds(
-                                &alt_prov,
-                                &alt_spec,
-                                &alt_effort,
-                                &working_dir,
-                                &history_pairs,
-                                &effective_single_prompt,
-                                None,
-                                &active_creds,
-                            )
-                            .await;
-                            if retry.is_ok() {
-                                failover_recoveries += 1;
-                                chosen_spec = alt_spec.clone();
-                                chosen_provider = alt_prov.clone();
-                                chosen_effort = alt_effort.clone();
-                                final_worker_spec = alt_spec;
-                                final_worker_provider = alt_prov;
-                                final_worker_effort = alt_effort;
-                                single_res = retry;
-                            }
-                        }
+                        );
                     }
                 }
             }
         }
 
-        match single_res {
-            Ok(out) => {
-                if chosen_provider.provider_id == ProviderId::ClaudeCode {
-                    if let Some(sid) = out.provider_session_id.as_deref() {
-                        if claude_session.as_deref() != Some(sid) {
-                            let _ = state.store.link_thread_external_session(
-                                &thread_id,
-                                sid,
-                                &format!("claude --resume {sid}"),
-                            );
+        let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
+        let effective_single_prompt = match terminal_context_capsule.as_deref() {
+            Some(term_ctx) => format!("{term_ctx}\n[USER REQUEST]\n{base_single_prompt}"),
+            None => base_single_prompt.to_string(),
+        };
+
+        const MAX_AUTO_FINISH_PASSES: usize = 8;
+        let max_passes = if auto_finish {
+            MAX_AUTO_FINISH_PASSES
+        } else {
+            1
+        };
+        let mut rolling_history: Vec<(String, String)> = if body.handoff {
+            Vec::new()
+        } else {
+            history_pairs.clone()
+        };
+        let mut pass_prompt = effective_single_prompt.clone();
+        let mut pass_contents: Vec<String> = Vec::new();
+        let mut accumulated_diff: Option<RealGitDiff> = None;
+        let mut prev_progress_sig: Option<(usize, String)> = None;
+        let mut stall_streak = 0usize;
+        let mut first_pass_error: Option<String> = None;
+
+        for pass_idx in 0..max_passes {
+            let pass_initial_tasks: Vec<mirk_bridge::MorseTaskStep> = if auto_finish {
+                state
+                    .store
+                    .list_thread_tasks(&thread_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| {
+                        t.step_index > 0 || t.status == "pending" || t.status == "in_progress"
+                    })
+                    .map(|t| mirk_bridge::MorseTaskStep {
+                        id: t.task_id,
+                        title: t.title,
+                        status: t.status,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming_with_tasks(
+                &chosen_provider,
+                &chosen_spec,
+                &chosen_effort,
+                &working_dir,
+                &rolling_history,
+                &pass_prompt,
+                if pass_idx == 0 { claude_resume } else { None },
+                &active_creds,
+                &pass_initial_tasks,
+                auto_finish,
+                Some(&morse_progress_cb),
+            )
+            .await;
+
+            // Automatic rate-limit failover across all remaining non-exhausted providers/models on Pass 1
+            if pass_idx == 0 {
+                if let Err(ref first_err) = single_res {
+                    let err_str = first_err.to_string();
+                    let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
+                    if let Some(until) = hit_limit {
+                        state.mark_limit_hit(
+                            &providers,
+                            &chosen_provider,
+                            &chosen_spec,
+                            until,
+                            &err_str,
+                        );
+                    }
+                    if !is_pinned_active && !body.handoff && hit_limit.is_some() {
+                        let fresh_limits = state.model_limit_status(&providers);
+                        let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
+                            fresh_limits.get(slug).map(|s| s.exhausted).unwrap_or(false)
+                        });
+                        rem.remove(&chosen_spec.slug);
+                        if !rem.is_empty() {
+                            let fallback_rt = state.router.lock().ok().and_then(|r| {
+                                r.route_with_connections(
+                                    &thread.session_id,
+                                    &profile,
+                                    mode,
+                                    4.0,
+                                    &HashSet::new(),
+                                    Some(&rem),
+                                    body.effort_override,
+                                )
+                            });
+                            if let Some(alt_rt) = fallback_rt {
+                                if let Some((alt_spec, alt_prov)) = active_models
+                                    .iter()
+                                    .find(|m| {
+                                        m.slug == alt_rt.selected_model_slug && router_runnable(m)
+                                    })
+                                    .and_then(|spec| {
+                                        providers
+                                            .iter()
+                                            .find(|p| p.provider_id == spec.provider_id && p.ready)
+                                            .map(|prov| (spec.clone(), prov.clone()))
+                                    })
+                                {
+                                    let alt_effort = alt_spec
+                                        .chat_effort(
+                                            body.effort_override,
+                                            Some(alt_rt.selected_effort),
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map_or("Provider default", EffortLevel::label)
+                                        .to_string();
+                                    let _ =
+                                        state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                                            session_id: thread.session_id.clone(),
+                                            agent_source: alt_prov.provider_id.as_str().to_string(),
+                                            model_name: alt_spec.name.clone(),
+                                            phase: "writing".to_string(),
+                                            detail: format!("Switched to {}…", alt_spec.name),
+                                            subagent_label: None,
+                                            progress_pct: 60,
+                                        });
+                                    let retry =
+                                        mirk_bridge::execute_provider_chat_turn_streaming_with_tasks(
+                                            &alt_prov,
+                                            &alt_spec,
+                                            &alt_effort,
+                                            &working_dir,
+                                            &rolling_history,
+                                            &pass_prompt,
+                                            None,
+                                            &active_creds,
+                                            &pass_initial_tasks,
+                                            auto_finish,
+                                            None,
+                                        )
+                                        .await;
+                                    if retry.is_ok() {
+                                        failover_recoveries += 1;
+                                        chosen_spec = alt_spec.clone();
+                                        chosen_provider = alt_prov.clone();
+                                        chosen_effort = alt_effort.clone();
+                                        final_worker_spec = alt_spec;
+                                        final_worker_provider = alt_prov;
+                                        final_worker_effort = alt_effort;
+                                        single_res = retry;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                Ok((out.content, out.git_diff))
             }
-            Err(err) => Err((
-                chosen_provider.clone(),
-                chosen_spec.clone(),
-                err.to_string(),
-            )),
+
+            match single_res {
+                Ok(out) => {
+                    if chosen_provider.provider_id == ProviderId::ClaudeCode {
+                        if let Some(sid) = out.provider_session_id.as_deref() {
+                            if claude_session.as_deref() != Some(sid) {
+                                let _ = state.store.link_thread_external_session(
+                                    &thread_id,
+                                    sid,
+                                    &format!("claude --resume {sid}"),
+                                );
+                            }
+                        }
+                    }
+                    let pass_had_diff = out.git_diff.is_some();
+                    merge_turn_diffs(&mut accumulated_diff, out.git_diff);
+                    pass_contents.push(out.content.clone());
+
+                    if !auto_finish {
+                        break;
+                    }
+
+                    // For non-Morse CLI providers without `update_task`, advance the active checklist step per pass.
+                    if chosen_provider.provider_id != ProviderId::MorseApi {
+                        let cur = state
+                            .store
+                            .list_thread_tasks(&thread_id)
+                            .unwrap_or_default();
+                        if let Some(active_item) = cur.iter().find(|t| t.status == "in_progress") {
+                            let _ = state
+                                .store
+                                .update_task_status(&active_item.task_id, "completed");
+                            if let Some(next_p) = cur.iter().find(|t| t.status == "pending") {
+                                let _ = state
+                                    .store
+                                    .update_task_status(&next_p.task_id, "in_progress");
+                            }
+                            broadcast_thread_tasks_raw(
+                                &state.store,
+                                &state.events_tx,
+                                &thread_id,
+                                &thread.session_id,
+                            );
+                        }
+                    }
+
+                    let mut after_tasks = state
+                        .store
+                        .list_thread_tasks(&thread_id)
+                        .unwrap_or_default();
+                    let checklist_indices: Vec<usize> = after_tasks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| {
+                            t.step_index > 0 || t.status == "pending" || t.status == "in_progress"
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    let unfinished_count = checklist_indices
+                        .iter()
+                        .filter(|&&i| {
+                            after_tasks[i].status == "pending"
+                                || after_tasks[i].status == "in_progress"
+                        })
+                        .count();
+
+                    if unfinished_count == 0 && !out.hit_round_limit {
+                        break;
+                    }
+                    if pass_idx + 1 >= max_passes {
+                        break;
+                    }
+
+                    let done_cnt = checklist_indices
+                        .iter()
+                        .filter(|&&i| after_tasks[i].status == "completed")
+                        .count();
+                    let next_id = checklist_indices
+                        .iter()
+                        .find(|&&i| {
+                            after_tasks[i].status == "in_progress"
+                                || after_tasks[i].status == "pending"
+                        })
+                        .map(|&i| after_tasks[i].task_id.clone())
+                        .unwrap_or_default();
+                    let sig = (done_cnt, next_id);
+                    if prev_progress_sig.as_ref() == Some(&sig)
+                        && !pass_had_diff
+                        && !out.hit_round_limit
+                    {
+                        stall_streak += 1;
+                        if stall_streak >= 1 {
+                            break;
+                        }
+                    } else {
+                        stall_streak = 0;
+                    }
+                    prev_progress_sig = Some(sig);
+
+                    // Promote the first pending checklist item to `in_progress` if none is active.
+                    let any_running = checklist_indices
+                        .iter()
+                        .any(|&i| after_tasks[i].status == "in_progress");
+                    if !any_running {
+                        if let Some(&first_pend_idx) = checklist_indices
+                            .iter()
+                            .find(|&&i| after_tasks[i].status == "pending")
+                        {
+                            let tid_to_run = after_tasks[first_pend_idx].task_id.clone();
+                            let _ = state.store.update_task_status(&tid_to_run, "in_progress");
+                            after_tasks[first_pend_idx].status = "in_progress".to_string();
+                            broadcast_thread_tasks_raw(
+                                &state.store,
+                                &state.events_tx,
+                                &thread_id,
+                                &thread.session_id,
+                            );
+                        }
+                    }
+
+                    let next_step_title = checklist_indices
+                        .iter()
+                        .find(|&&i| {
+                            after_tasks[i].status == "in_progress"
+                                || after_tasks[i].status == "pending"
+                        })
+                        .map(|&i| after_tasks[i].title.as_str())
+                        .unwrap_or("remaining work");
+
+                    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                        session_id: thread.session_id.clone(),
+                        agent_source: chosen_provider.provider_id.as_str().to_string(),
+                        model_name: chosen_spec.name.clone(),
+                        phase: "writing".to_string(),
+                        detail: format!(
+                            "Auto-Finish Pass {}/{} · Continuing: {}…",
+                            pass_idx + 2,
+                            max_passes,
+                            next_step_title
+                        ),
+                        subagent_label: Some(format!("Pass {}/{}", pass_idx + 2, max_passes)),
+                        progress_pct: (60 + ((pass_idx + 1) * 24 / max_passes)) as u8,
+                    });
+
+                    rolling_history.push((
+                        pass_prompt.clone(),
+                        compact_pass_output_for_history(&out.content),
+                    ));
+
+                    let mut checklist_block = String::new();
+                    for (step_no, &idx) in checklist_indices.iter().enumerate() {
+                        let item = &after_tasks[idx];
+                        checklist_block.push_str(&format!(
+                            "{}. [{}] {}\n",
+                            step_no + 1,
+                            item.status,
+                            item.title
+                        ));
+                    }
+                    let fresh_term = state
+                        .terminals
+                        .build_ai_context_capsule(&thread_id, &working_dir);
+                    let term_prefix = fresh_term.map(|c| format!("{c}\n")).unwrap_or_default();
+
+                    pass_prompt = if checklist_block.is_empty() {
+                        format!(
+                            "{term_prefix}[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
+Original user goal:\n{base_single_prompt}\n\n\
+Your previous pass reached the tool-call round limit before finishing. Continue immediately from where you stopped without repeating completed work, save all required changes on disk, and provide the final answer when complete.",
+                            pass_idx + 2,
+                            max_passes
+                        )
+                    } else {
+                        format!(
+                            "{term_prefix}[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
+Original user goal:\n{base_single_prompt}\n\n\
+Current project task checklist:\n{checklist_block}\n\
+Continue immediately with the `in_progress` and `pending` tasks above without repeating `completed` steps. \
+Apply and verify all required workspace edits/commands, call `update_task(step, \"completed\")` as each step finishes, and provide a concise final summary in the user's language once all steps are `completed`.",
+                            pass_idx + 2,
+                            max_passes
+                        )
+                    };
+                }
+                Err(err) => {
+                    if pass_idx == 0 {
+                        first_pass_error = Some(err.to_string());
+                    } else {
+                        pass_contents.push(format!(
+                            "> **Auto-Finish paused on continuation pass {}:** {}",
+                            pass_idx + 1,
+                            err
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(err_msg) = first_pass_error {
+            Err((chosen_provider.clone(), chosen_spec.clone(), err_msg))
+        } else {
+            Ok((merge_multi_pass_replies(&pass_contents), accumulated_diff))
         }
     };
 
@@ -5410,6 +5711,17 @@ Produce the complete, corrected deliverable addressing every finding above while
     ) {
         return internal_error("Recording the chat outcome", &err);
     }
+    if task_status == "completed"
+        && used_checklist_in_turn.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = state.store.delete_task(&task_id);
+        broadcast_thread_tasks_raw(
+            &state.store,
+            &state.events_tx,
+            &thread_id,
+            &thread.session_id,
+        );
+    }
 
     if task_status != "failed"
         && (chosen_provider.provider_id == ProviderId::MorseApi
@@ -5854,6 +6166,7 @@ async fn handoff_thread_handler(
             .filter(|s| !s.is_empty() && s != "auto"),
         effort_override: None,
         arbiter_mode: None,
+        auto_finish: None,
         attached_skills: None,
         mode: Some(RoutingMode::CriticalCode),
         handoff: true,
@@ -5913,6 +6226,127 @@ fn handoff_source(
     (label.to_string(), source_provider)
 }
 
+fn broadcast_thread_tasks_raw(
+    store: &MirkStore,
+    events_tx: &broadcast::Sender<ServerWsEvent>,
+    thread_id: &str,
+    session_id: &str,
+) {
+    if let Ok(tasks) = store.list_thread_tasks(thread_id) {
+        let serialized: Vec<serde_json::Value> = tasks
+            .into_iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect();
+        let _ = events_tx.send(ServerWsEvent::TasksUpdated {
+            session_id: session_id.to_string(),
+            thread_id: thread_id.to_string(),
+            tasks: serialized,
+        });
+    }
+}
+
+fn merge_turn_diffs(acc: &mut Option<RealGitDiff>, next: Option<RealGitDiff>) {
+    let Some(next_diff) = next else { return };
+    match acc {
+        None => *acc = Some(next_diff),
+        Some(existing) => {
+            if !existing.file_path.contains(&next_diff.file_path) {
+                existing.file_path = format!("{}, {}", existing.file_path, next_diff.file_path);
+            }
+            existing.additions += next_diff.additions;
+            existing.deletions += next_diff.deletions;
+            for line in next_diff.lines {
+                if existing.lines.len() >= 180 {
+                    break;
+                }
+                existing.lines.push(line);
+            }
+        }
+    }
+}
+
+fn split_thought_and_prose(content: &str) -> (Vec<String>, String) {
+    let mut thoughts = Vec::new();
+    let mut rest = content;
+    let mut prose = String::with_capacity(content.len());
+    while let Some(open) = rest.find("<think>") {
+        prose.push_str(&rest[..open]);
+        let after = &rest[open + "<think>".len()..];
+        if let Some(close) = after.find("</think>") {
+            let t = after[..close].trim();
+            if !t.is_empty() {
+                thoughts.push(t.to_string());
+            }
+            rest = &after[close + "</think>".len()..];
+        } else {
+            let t = after.trim();
+            if !t.is_empty() {
+                thoughts.push(t.to_string());
+            }
+            rest = "";
+            break;
+        }
+    }
+    prose.push_str(rest);
+    (thoughts, prose.trim().to_string())
+}
+
+fn compact_pass_output_for_history(content: &str) -> String {
+    let (thoughts, prose) = split_thought_and_prose(content);
+    let mut steps = Vec::new();
+    for block in &thoughts {
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("• ") && steps.len() < 16 {
+                steps.push(trimmed.to_string());
+            }
+        }
+    }
+    let clipped_prose: String = prose.chars().take(1_100).collect();
+    if steps.is_empty() {
+        clipped_prose
+    } else {
+        format!(
+            "[Completed tool steps: {}]\n{}",
+            steps.join(", "),
+            clipped_prose
+        )
+    }
+}
+
+fn merge_multi_pass_replies(passes: &[String]) -> String {
+    if passes.len() <= 1 {
+        return passes.first().cloned().unwrap_or_default();
+    }
+    let mut all_thoughts: Vec<String> = Vec::new();
+    let mut prose_parts: Vec<String> = Vec::new();
+    for (idx, p) in passes.iter().enumerate() {
+        let (thoughts, prose) = split_thought_and_prose(p);
+        for t in thoughts {
+            all_thoughts.push(t);
+        }
+        if !prose.is_empty() {
+            if passes.len() > 1 && idx + 1 < passes.len() {
+                // Keep intermediate pass notes compact when a final pass summary follows
+                let short: String = prose.chars().take(700).collect();
+                prose_parts.push(short.trim().to_string());
+            } else {
+                prose_parts.push(prose);
+            }
+        }
+    }
+    let combined_prose = prose_parts.join("\n\n");
+    if all_thoughts.is_empty() {
+        combined_prose
+    } else {
+        format!(
+            "<think>\n{}\n</think>\n\n{}",
+            all_thoughts.join("\n\n"),
+            combined_prose.trim()
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct AddTaskBody {
     title: String,
@@ -5925,10 +6359,15 @@ async fn add_thread_task_handler(
     State(state): State<AppState>,
     Json(body): Json<AddTaskBody>,
 ) -> impl IntoResponse {
+    let existing = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
+    let next_step = existing.len() + 1;
     let task = ThreadTaskItem {
         task_id: new_id("tsk"),
         thread_id: thread_id.clone(),
-        step_index: 0,
+        step_index: next_step,
         title: body.title,
         status: "pending".to_string(),
         model_name: body.model_name.unwrap_or_else(|| "Auto".to_string()),
@@ -5936,6 +6375,14 @@ async fn add_thread_task_handler(
     };
     if let Err(err) = state.store.upsert_chat_task(&task) {
         return internal_error("Adding a task", &err);
+    }
+    if let Ok(Some(thread)) = state.store.get_thread(&thread_id) {
+        broadcast_thread_tasks_raw(
+            &state.store,
+            &state.events_tx,
+            &thread_id,
+            &thread.session_id,
+        );
     }
     let current = match state.store.list_thread_tasks(&thread_id) {
         Ok(tasks) => tasks,
@@ -5963,6 +6410,81 @@ async fn patch_task_status_handler(
         StatusCode::OK,
         Json(serde_json::json!({ "task_id": task_id, "status": body.status })),
     )
+}
+
+async fn delete_task_handler(
+    AxumPath(task_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    match state.store.delete_task(&task_id) {
+        Ok(Some(thread_id)) => {
+            if let Ok(Some(thread)) = state.store.get_thread(&thread_id) {
+                broadcast_thread_tasks_raw(
+                    &state.store,
+                    &state.events_tx,
+                    &thread_id,
+                    &thread.session_id,
+                );
+            }
+            let current = state
+                .store
+                .list_thread_tasks(&thread_id)
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "deleted": true, "task_id": task_id, "tasks": current })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Task not found" })),
+        )
+            .into_response(),
+        Err(err) => internal_error("Deleting task", &err),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct ClearTasksBody {
+    #[serde(default)]
+    all: bool,
+}
+
+async fn clear_thread_tasks_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+    body: Option<Json<ClearTasksBody>>,
+) -> axum::response::Response {
+    let clear_all = body.map(|b| b.all).unwrap_or(false);
+    let res = if clear_all {
+        state
+            .store
+            .replace_thread_tasks(&thread_id, &[])
+            .map(|()| 0usize)
+    } else {
+        state.store.clear_completed_tasks(&thread_id)
+    };
+    if let Err(err) = res {
+        return internal_error("Clearing tasks", &err);
+    }
+    if let Ok(Some(thread)) = state.store.get_thread(&thread_id) {
+        broadcast_thread_tasks_raw(
+            &state.store,
+            &state.events_tx,
+            &thread_id,
+            &thread.session_id,
+        );
+    }
+    let current = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "tasks": current })),
+    )
+        .into_response()
 }
 
 async fn compress_preview_handler() -> impl IntoResponse {
@@ -6308,6 +6830,7 @@ async fn handle_client_ws(
                             bmsg,
                             ServerWsEvent::UsageUpdated { .. }
                                 | ServerWsEvent::TerminalEvent { .. }
+                                | ServerWsEvent::TasksUpdated { .. }
                         ) && send_origin == ClientOrigin::Cli
                         {
                             continue;
@@ -6321,7 +6844,8 @@ async fn handle_client_ws(
                             | (Some(sid), ServerWsEvent::AgentStageActivity { session_id, .. })
                             | (Some(sid), ServerWsEvent::ArbiterEvaluated { session_id, .. })
                             | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. })
-                            | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. }) => {
+                            | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. })
+                            | (Some(sid), ServerWsEvent::TasksUpdated { session_id, .. }) => {
                                 sid == session_id
                             }
                             _ => true,

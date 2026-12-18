@@ -98,6 +98,11 @@ pub enum ServerWsEvent {
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
     },
+    TasksUpdated {
+        session_id: String,
+        thread_id: String,
+        tasks: Vec<serde_json::Value>,
+    },
     Error {
         code: String,
         message: String,

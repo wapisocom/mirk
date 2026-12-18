@@ -4677,3 +4677,150 @@ html.theme-anim *::after {
   opacity: 0.45;
   cursor: default;
 }
+
+/* ---------- Autonomous Auto-Finish & Live Tasks Checklist ---------- */
+.autofinish-pill-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.55;
+  transition: background-color 160ms var(--ease-apple), box-shadow 160ms var(--ease-apple), opacity 160ms var(--ease-apple);
+}
+
+.selector-pill.is-autofinish-on {
+  border-color: rgba(52, 211, 153, 0.36);
+  color: var(--text-primary);
+}
+
+.selector-pill.is-autofinish-on .autofinish-pill-dot {
+  background: var(--status-ok);
+  opacity: 1;
+  box-shadow: 0 0 0 2.5px rgba(52, 211, 153, 0.16);
+}
+
+.tasks-actions-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.tasks-run-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  background: rgba(52, 211, 153, 0.12);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-apple), border-color 140ms var(--ease-apple);
+}
+
+.tasks-run-btn:hover:not(:disabled) {
+  background: rgba(52, 211, 153, 0.2);
+  border-color: rgba(52, 211, 153, 0.58);
+}
+
+.tasks-run-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.tasks-clear-btn {
+  appearance: none;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  margin-left: auto;
+}
+
+.tasks-clear-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  border-color: var(--border-subtle);
+}
+
+.task-row {
+  position: relative;
+}
+
+.task-row.is-running {
+  border-color: rgba(96, 165, 250, 0.45);
+  background-color: rgba(96, 165, 250, 0.05);
+}
+
+.task-row.is-running .task-ring {
+  border-color: rgba(96, 165, 250, 0.85);
+  border-right-color: transparent;
+  animation: spinOrbit 820ms linear infinite;
+  color: transparent;
+}
+
+.task-ring.is-step-num {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.task-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.task-status-badge.is-running {
+  background: rgba(96, 165, 250, 0.14);
+  color: #60a5fa;
+}
+
+.task-del-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 130ms var(--ease-apple), color 130ms var(--ease-apple), background-color 130ms var(--ease-apple);
+}
+
+.task-row:hover .task-del-btn,
+.task-del-btn:focus-visible {
+  opacity: 1;
+}
+
+.task-del-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}

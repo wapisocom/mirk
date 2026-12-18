@@ -267,7 +267,8 @@ pub async fn watch_session(
                     if matches!(
                         serde_json::from_str::<mirk_core::protocol::ServerWsEvent>(&txt),
                         Ok(mirk_core::protocol::ServerWsEvent::UsageUpdated { .. }
-                            | mirk_core::protocol::ServerWsEvent::TerminalEvent { .. })
+                            | mirk_core::protocol::ServerWsEvent::TerminalEvent { .. }
+                            | mirk_core::protocol::ServerWsEvent::TasksUpdated { .. })
                     ) {
                         continue;
                     }

@@ -678,3 +678,306 @@ async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&project_dir);
 }
+
+#[tokio::test]
+async fn auto_finish_plans_checklist_and_continues_api_passes_until_all_tasks_complete() {
+    let home = std::env::temp_dir().join(format!("mirk-autofinish-home-{}", uuid::Uuid::new_v4()));
+    let project_dir =
+        std::env::temp_dir().join(format!("mirk-autofinish-proj-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let call_counter = Arc::new(Mutex::new(0usize));
+    let continuation_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let call_counter_cl = Arc::clone(&call_counter);
+    let cont_prompts_cl = Arc::clone(&continuation_prompts);
+
+    let mock_morse = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{ "id": "deepseek/deepseek-v4.1-flash-1017-abliterated", "object": "model" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let call_counter_cl = Arc::clone(&call_counter_cl);
+                let cont_prompts_cl = Arc::clone(&cont_prompts_cl);
+                async move {
+                    let mut n = call_counter_cl.lock().unwrap();
+                    *n += 1;
+                    let idx = *n;
+                    drop(n);
+
+                    if let Some(msgs) = body["messages"].as_array() {
+                        for m in msgs {
+                            if m["role"] == "user" {
+                                if let Some(s) = m["content"].as_str() {
+                                    if s.contains("MIRK AUTO-FINISH CONTINUATION") {
+                                        cont_prompts_cl.lock().unwrap().push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    match idx {
+                        // Pass 1, Round 1: plan 3 steps, write file 1, complete step 1
+                        1 => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "af-1",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_plan",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "plan_tasks",
+                                                    "arguments": json!({
+                                                        "steps": [
+                                                            "Create config.toml",
+                                                            "Implement parser.rs",
+                                                            "Verify configuration"
+                                                        ]
+                                                    }).to_string()
+                                                }
+                                            },
+                                            {
+                                                "id": "call_w1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "write_file",
+                                                    "arguments": json!({
+                                                        "path": "config.toml",
+                                                        "content": "port = 8080\n"
+                                                    }).to_string()
+                                                }
+                                            },
+                                            {
+                                                "id": "call_u1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "update_task",
+                                                    "arguments": json!({
+                                                        "step": 1,
+                                                        "status": "completed"
+                                                    }).to_string()
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            })),
+                        ),
+                        // Pass 1, Round 2: model stops early after step 1 (leaving steps 2 & 3 unfinished!)
+                        2 => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "af-2",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "Created `config.toml` for step 1."
+                                    },
+                                    "finish_reason": "stop"
+                                }]
+                            })),
+                        ),
+                        // Pass 2 (auto-triggered by Mirk!), Round 1: write parser.rs and complete steps 2 & 3
+                        3 => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "af-3",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_w2",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "write_file",
+                                                    "arguments": json!({
+                                                        "path": "parser.rs",
+                                                        "content": "pub fn parse_port() -> u16 { 8080 }\n"
+                                                    }).to_string()
+                                                }
+                                            },
+                                            {
+                                                "id": "call_u2",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "update_task",
+                                                    "arguments": json!({
+                                                        "step": 2,
+                                                        "status": "completed"
+                                                    }).to_string()
+                                                }
+                                            },
+                                            {
+                                                "id": "call_u3",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "update_task",
+                                                    "arguments": json!({
+                                                        "step": 3,
+                                                        "status": "completed"
+                                                    }).to_string()
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            })),
+                        ),
+                        // Pass 2, Round 2: all 3 checklist tasks are now completed -> loop finishes cleanly!
+                        _ => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "af-4",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "All 3 checklist tasks are completed and saved to disk."
+                                    },
+                                    "finish_reason": "stop"
+                                }]
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let morse_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_morse).await;
+    });
+    let morse_base = format!("http://{morse_addr}/v1");
+
+    let svc = DiscoveryService::with_clients(discovery_http_client(), discovery_http_client())
+        .with_min_force_interval(Duration::ZERO);
+    let store = MirkStore::open_in_memory().unwrap();
+    for p in mirk_bridge::ProviderId::ALL {
+        store.set_provider_enabled(p.as_str(), false).unwrap();
+    }
+    let state = AppState::new(DaemonMode::Local, store)
+        .with_allowed_root(&project_dir)
+        .with_discovery(svc, None, Some(home.clone()));
+    let (addr, handle) = spawn_server("127.0.0.1:0".parse().unwrap(), state.clone())
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", state.auth_token()).parse().unwrap(),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+
+    http.post(format!("{base}/api/v1/providers/morse_api/api-key"))
+        .json(&json!({ "api_key": VALID_KEY, "base_url": morse_base }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let created: Value = http
+        .post(format!("{base}/api/v1/threads"))
+        .json(&json!({
+            "folder": "autofinish-proj",
+            "title": "Auto-Finish Goal Test",
+            "working_dir": project_dir.to_string_lossy(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = created["thread_id"].as_str().unwrap().to_string();
+
+    let resp: Value = http
+        .post(format!("{base}/api/v1/threads/{tid}/messages"))
+        .json(&json!({
+            "prompt": "Build config.toml and parser.rs step by step until everything is complete",
+            "arbiter_mode": "off",
+            "auto_finish": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(
+        std::fs::read_to_string(project_dir.join("config.toml")).unwrap(),
+        "port = 8080\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_dir.join("parser.rs")).unwrap(),
+        "pub fn parse_port() -> u16 { 8080 }\n"
+    );
+
+    let cont = continuation_prompts.lock().unwrap().clone();
+    assert!(
+        !cont.is_empty() && cont[0].contains("Implement parser.rs"),
+        "Auto-Finish must fire a continuation API pass listing the remaining checklist items"
+    );
+
+    let tasks = resp["tasks"].as_array().unwrap();
+    assert_eq!(
+        tasks.len(),
+        3,
+        "Checklist must contain the 3 structured steps without duplicate raw-prompt rows: {tasks:?}"
+    );
+    assert!(
+        tasks.iter().all(|t| t["status"] == "completed"),
+        "Every checklist item must reach `completed`: {tasks:?}"
+    );
+
+    // Clear completed tasks via the new endpoint
+    let cleared: Value = http
+        .post(format!("{base}/api/v1/threads/{tid}/tasks/clear"))
+        .json(&json!({ "all": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["tasks"].as_array().unwrap().len(), 0);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project_dir);
+}

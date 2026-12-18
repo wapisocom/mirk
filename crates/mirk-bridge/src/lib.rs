@@ -31,12 +31,12 @@ pub use model_discovery::{
 pub use morse_agent::{
     clear_provider_api_key, compact_conversation_history, credentials_vault_path,
     delete_morse_session_jsonl, execute_morse_agent_turn, execute_morse_agent_turn_streaming,
-    execute_morse_agent_turn_streaming_with_diff, execute_morse_arbiter_turn,
-    load_stored_credentials, masked_key_prefix, morse_sessions_dir, normalize_morse_base_url,
-    parse_morse_sessions_dir, persist_morse_session_jsonl, save_provider_api_key,
-    validate_api_key_input, verify_morse_api_key, CompactedHistory, MorseKeyVerification,
-    MorseLiveProgress, MorsePersistedTurn, MorseTurnOutcome, StoredApiCredentials,
-    MORSE_DEFAULT_BASE,
+    execute_morse_agent_turn_streaming_with_diff, execute_morse_agent_turn_streaming_with_tasks,
+    execute_morse_arbiter_turn, load_stored_credentials, masked_key_prefix, morse_sessions_dir,
+    normalize_morse_base_url, parse_morse_sessions_dir, persist_morse_session_jsonl,
+    save_provider_api_key, validate_api_key_input, verify_morse_api_key, CompactedHistory,
+    MorseKeyVerification, MorseLiveProgress, MorsePersistedTurn, MorseTaskStep, MorseTurnOutcome,
+    StoredApiCredentials, MORSE_DEFAULT_BASE,
 };
 pub use path_norm::{
     is_path_hygienic, normalize_path_between_dialects, normalize_path_for_dialect, quote_shell_arg,
@@ -51,13 +51,13 @@ pub use provider_setup::{
 pub use providers::{
     apply_benchlm_scores, build_provider_routing_profiles, execute_arbiter_review_turn,
     execute_arbiter_review_turn_with_creds, execute_provider_chat_turn,
-    execute_provider_chat_turn_streaming, execute_provider_chat_turn_with_creds,
-    extract_real_git_diff, install_provider_sdk, launch_provider_sdk_login, locate_sdk_binary,
-    open_claude_session_in_desktop, parse_arbiter_verdict, probe_all_providers,
-    probe_all_providers_detailed, probe_all_providers_detailed_with,
-    probe_all_providers_with_discovery, specs_from_discovered, ArbiterReviewOutput,
-    ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport,
-    ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
+    execute_provider_chat_turn_streaming, execute_provider_chat_turn_streaming_with_tasks,
+    execute_provider_chat_turn_with_creds, extract_real_git_diff, install_provider_sdk,
+    launch_provider_sdk_login, locate_sdk_binary, open_claude_session_in_desktop,
+    parse_arbiter_verdict, probe_all_providers, probe_all_providers_detailed,
+    probe_all_providers_detailed_with, probe_all_providers_with_discovery, specs_from_discovered,
+    ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,
+    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,

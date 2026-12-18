@@ -471,6 +471,8 @@ pub struct ProviderTurnOutput {
     /// Provider-side conversation id (Claude Code `session_id`) so later turns can resume
     /// the same session and the session can be opened in the Claude desktop app.
     pub provider_session_id: Option<String>,
+    /// True when the agent exhausted its per-pass tool-round budget and may need a continuation pass.
+    pub hit_round_limit: bool,
 }
 
 pub use crate::provider_setup::{install_provider_sdk, launch_provider_sdk_login};
@@ -1928,6 +1930,36 @@ pub async fn execute_provider_chat_turn_streaming(
     creds: &ProviderCredentials,
     on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
 ) -> Result<ProviderTurnOutput> {
+    execute_provider_chat_turn_streaming_with_tasks(
+        report,
+        model,
+        effort,
+        working_dir,
+        history,
+        user_prompt,
+        claude_resume,
+        creds,
+        &[],
+        false,
+        on_morse_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_provider_chat_turn_streaming_with_tasks(
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    effort: &str,
+    working_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    claude_resume: Option<ClaudeResume<'_>>,
+    creds: &ProviderCredentials,
+    initial_tasks: &[crate::morse_agent::MorseTaskStep],
+    auto_finish: bool,
+    on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
+) -> Result<ProviderTurnOutput> {
     if !working_dir.is_absolute() || !working_dir.is_dir() {
         anyhow::bail!(
             "The project directory is unavailable: {}",
@@ -1953,9 +1985,23 @@ pub async fn execute_provider_chat_turn_streaming(
         EffortLevel::Max => "max",
     });
 
-    let contextual_prompt = build_contextual_prompt(history, user_prompt);
+    let prompt_with_checklist =
+        if !initial_tasks.is_empty() && report.provider_id != ProviderId::MorseApi {
+            let mut block = String::from("[ACTIVE PROJECT TASK CHECKLIST]\n");
+            for (idx, t) in initial_tasks.iter().enumerate() {
+                block.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
+            }
+            block.push('\n');
+            block.push_str(user_prompt);
+            block
+        } else {
+            user_prompt.to_string()
+        };
+
+    let contextual_prompt = build_contextual_prompt(history, &prompt_with_checklist);
     let mut provider_session_id: Option<String> = None;
     let mut verified_turn_diff: Option<RealGitDiff> = None;
+    let mut hit_round_limit = false;
 
     let reply_text = match report.provider_id {
         ProviderId::OllamaLocal => {
@@ -1968,7 +2014,7 @@ pub async fn execute_provider_chat_turn_streaming(
             }
             msgs.push(serde_json::json!({
                 "role": "user",
-                "content": user_prompt,
+                "content": prompt_with_checklist,
             }));
 
             let client = reqwest::Client::builder()
@@ -2017,7 +2063,7 @@ pub async fn execute_provider_chat_turn_streaming(
             let mut result = None;
             if let Some(r) = claude_resume.filter(|r| is_safe_session_id(r.session_id)) {
                 let sid = r.session_id;
-                let resume_prompt = build_contextual_prompt(r.catch_up, user_prompt);
+                let resume_prompt = build_contextual_prompt(r.catch_up, &prompt_with_checklist);
                 let (text, new_sid, ok, stderr) = run_claude_print(
                     &bin,
                     &safe_dir,
@@ -2109,7 +2155,7 @@ pub async fn execute_provider_chat_turn_streaming(
             )?;
             let base =
                 crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref());
-            let outcome = crate::morse_agent::execute_morse_agent_turn_streaming_with_diff(
+            let outcome = crate::morse_agent::execute_morse_agent_turn_streaming_with_tasks(
                 &base,
                 api_key,
                 model,
@@ -2117,10 +2163,13 @@ pub async fn execute_provider_chat_turn_streaming(
                 &safe_dir,
                 history,
                 user_prompt,
+                initial_tasks,
+                auto_finish,
                 on_morse_progress,
             )
             .await?;
             verified_turn_diff = outcome.verified_diff;
+            hit_round_limit = outcome.hit_round_limit;
             outcome.content
         }
         ProviderId::Antigravity => {
@@ -2178,6 +2227,7 @@ pub async fn execute_provider_chat_turn_streaming(
         model_name: model.name.clone(),
         git_diff,
         provider_session_id,
+        hit_round_limit,
     })
 }
 

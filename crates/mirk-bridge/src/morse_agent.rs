@@ -526,6 +526,50 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "plan_tasks",
+                "description": "Create or update the structured task checklist in Mirk Studio's Tasks panel for multi-step work.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Ordered list of concise, concrete task step titles to execute."
+                        },
+                        "append": {
+                            "type": "boolean",
+                            "description": "If true, append steps to existing pending tasks instead of replacing pending tasks."
+                        }
+                    },
+                    "required": ["steps"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_task",
+                "description": "Update the status of a task step in Mirk Studio's Tasks checklist as work progresses.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "step": {
+                            "type": "integer",
+                            "description": "1-indexed step number in the checklist (or task id)."
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "completed"],
+                            "description": "New status for this task step."
+                        }
+                    },
+                    "required": ["step", "status"]
+                }
+            }
+        }),
     ]
 }
 
@@ -643,6 +687,15 @@ fn relative_display_path(workspace_root: &Path, resolved_file: &Path) -> String 
         .replace('\\', "/")
 }
 
+/// One structured task item synchronized between the AI's `plan_tasks` / `update_task` tools
+/// and Mirk Studio's right-hand Tasks checklist drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MorseTaskStep {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
 /// Tracks every on-disk file write verified during a single Morse agent turn so Mirk can:
 /// 1) verify that bytes actually changed on disk (preventing false "fixed & saved" claims), and
 /// 2) surface a real unified `RealGitDiff` card even in non-Git folders on Windows.
@@ -654,6 +707,7 @@ struct WorkspaceEditTracker {
     write_attempts: usize,
     last_write_error: Option<String>,
     read_or_search_count: usize,
+    tasks: Vec<MorseTaskStep>,
 }
 
 impl WorkspaceEditTracker {
@@ -1702,6 +1756,202 @@ async fn execute_workspace_tool(
                 }
             }
         }
+        "plan_tasks" | "set_tasks" => {
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            let mut raw_titles: Vec<String> = Vec::new();
+            if let Some(arr) = args
+                .get("steps")
+                .or_else(|| args.get("tasks"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        raw_titles.push(s.to_string());
+                    } else if let Some(s) = item.get("title").and_then(Value::as_str) {
+                        raw_titles.push(s.to_string());
+                    }
+                }
+            } else if let Some(s) =
+                arg_str_any(args, &["steps", "tasks", "plan", "items"]).map(str::trim)
+            {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s) {
+                    for item in arr {
+                        if let Some(t) = item.as_str() {
+                            raw_titles.push(t.to_string());
+                        }
+                    }
+                } else {
+                    for line in s.lines() {
+                        raw_titles.push(line.to_string());
+                    }
+                }
+            }
+
+            let cleaned_titles: Vec<String> = raw_titles
+                .into_iter()
+                .map(|raw_t| {
+                    let t = raw_t.trim().trim_start_matches(['-', '*', '•']).trim();
+                    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    let stripped = if digits > 0 && digits <= 3 {
+                        let rest = &t[digits..];
+                        rest.strip_prefix(". ")
+                            .or_else(|| rest.strip_prefix(") "))
+                            .unwrap_or(t)
+                    } else {
+                        t
+                    };
+                    redact_sensitive_text(stripped.trim())
+                })
+                .filter(|t| !t.is_empty())
+                .take(20)
+                .collect();
+
+            if cleaned_titles.is_empty() {
+                return json!({ "ok": false, "error": "Provide at least one non-empty step in `steps`" });
+            }
+
+            if append {
+                for title in cleaned_titles {
+                    tracker.tasks.push(MorseTaskStep {
+                        id: format!("tsk-{}", uuid::Uuid::new_v4().simple()),
+                        title,
+                        status: "pending".to_string(),
+                    });
+                }
+            } else {
+                // Keep already-completed steps intact, replace unfinished steps with the new plan.
+                let mut next_tasks: Vec<MorseTaskStep> = tracker
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == "completed")
+                    .cloned()
+                    .collect();
+                for title in cleaned_titles {
+                    if next_tasks
+                        .iter()
+                        .any(|t| t.title.eq_ignore_ascii_case(&title))
+                    {
+                        continue;
+                    }
+                    next_tasks.push(MorseTaskStep {
+                        id: format!("tsk-{}", uuid::Uuid::new_v4().simple()),
+                        title,
+                        status: "pending".to_string(),
+                    });
+                }
+                tracker.tasks = next_tasks;
+            }
+
+            if !tracker.tasks.iter().any(|t| t.status == "in_progress") {
+                if let Some(first_pending) =
+                    tracker.tasks.iter_mut().find(|t| t.status == "pending")
+                {
+                    first_pending.status = "in_progress".to_string();
+                }
+            }
+
+            if let Some(cb) = on_progress {
+                cb(MorseLiveProgress::TasksChanged {
+                    tasks: tracker.tasks.clone(),
+                });
+            }
+
+            let checklist: Vec<Value> = tracker
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    json!({
+                        "step": idx + 1,
+                        "id": t.id,
+                        "title": t.title,
+                        "status": t.status,
+                    })
+                })
+                .collect();
+            json!({
+                "ok": true,
+                "total_steps": tracker.tasks.len(),
+                "tasks": checklist,
+            })
+        }
+        "update_task" | "complete_task" => {
+            if tracker.tasks.is_empty() {
+                return json!({
+                    "ok": false,
+                    "error": "No tasks exist yet. Call `plan_tasks` first if you want a checklist."
+                });
+            }
+            let raw_status = arg_str_any(args, &["status", "state"]).unwrap_or("completed");
+            let norm_status = match raw_status.trim().to_ascii_lowercase().as_str() {
+                "completed" | "complete" | "done" | "finished" => "completed",
+                "in_progress" | "running" | "active" | "working" => "in_progress",
+                "pending" | "todo" => "pending",
+                "failed" | "error" => "failed",
+                _ => "completed",
+            };
+
+            let step_idx_opt = arg_usize_any(args, &["step", "index", "step_index"])
+                .and_then(|n| n.checked_sub(1))
+                .filter(|&idx| idx < tracker.tasks.len());
+            let target_idx = if let Some(idx) = step_idx_opt {
+                Some(idx)
+            } else if let Some(needle) =
+                arg_str_any(args, &["step", "id", "task_id", "title"]).map(str::trim)
+            {
+                tracker
+                    .tasks
+                    .iter()
+                    .position(|t| t.id == needle || t.title.eq_ignore_ascii_case(needle))
+                    .or_else(|| {
+                        let lower = needle.to_lowercase();
+                        tracker
+                            .tasks
+                            .iter()
+                            .position(|t| t.title.to_lowercase().contains(&lower))
+                    })
+            } else {
+                tracker
+                    .tasks
+                    .iter()
+                    .position(|t| t.status == "in_progress")
+                    .or_else(|| tracker.tasks.iter().position(|t| t.status == "pending"))
+            };
+
+            let Some(idx) = target_idx else {
+                return json!({ "ok": false, "error": "Task step not found in checklist" });
+            };
+            tracker.tasks[idx].status = norm_status.to_string();
+
+            if norm_status == "completed"
+                && !tracker.tasks.iter().any(|t| t.status == "in_progress")
+            {
+                if let Some(next_p) = tracker.tasks.iter_mut().find(|t| t.status == "pending") {
+                    next_p.status = "in_progress".to_string();
+                }
+            }
+
+            if let Some(cb) = on_progress {
+                cb(MorseLiveProgress::TasksChanged {
+                    tasks: tracker.tasks.clone(),
+                });
+            }
+
+            let done = tracker
+                .tasks
+                .iter()
+                .filter(|t| t.status == "completed")
+                .count();
+            let remaining = tracker.tasks.len().saturating_sub(done);
+            json!({
+                "ok": true,
+                "updated_step": idx + 1,
+                "title": tracker.tasks[idx].title,
+                "status": tracker.tasks[idx].status,
+                "completed_count": done,
+                "remaining_count": remaining,
+            })
+        }
         other => json!({ "ok": false, "error": format!("Unknown tool `{other}`") }),
     }
 }
@@ -1815,6 +2065,9 @@ pub enum MorseLiveProgress {
         chunk: Option<String>,
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
+    },
+    TasksChanged {
+        tasks: Vec<MorseTaskStep>,
     },
 }
 
@@ -2045,16 +2298,19 @@ fn compact_older_tool_rounds(messages: &mut [Value]) {
 }
 
 /// Full turn output from Morse's workspace-sandboxed agent runtime, pairing the final Markdown
-/// reply with a real unified [`RealGitDiff`] verified on disk (works even in non-Git folders).
+/// reply with a real unified [`RealGitDiff`] verified on disk (works even in non-Git folders),
+/// live checklist state, and whether the tool-round ceiling was reached mid-task.
 #[derive(Debug, Clone)]
 pub struct MorseTurnOutcome {
     pub content: String,
     pub verified_diff: Option<RealGitDiff>,
+    pub tasks: Vec<MorseTaskStep>,
+    pub hit_round_limit: bool,
 }
 
 /// Executes a full Mirk turn over Morse's OpenAI-compatible `/v1/chat/completions` API,
 /// seamlessly handling direct Q&A AND multi-step workspace coding tools (`read_file`, `edit_file`,
-/// `write_file`, `search_files`, `list_dir`, `run_command`).
+/// `write_file`, `search_files`, `list_dir`, `run_command`, `plan_tasks`, `update_task`).
 pub async fn execute_morse_agent_turn(
     base_url: &str,
     api_key: &str,
@@ -2203,6 +2459,7 @@ fn finalize_answer_with_save_audit(
     thoughts: &[String],
     steps: &[String],
     tracker: &WorkspaceEditTracker,
+    hit_round_limit: bool,
 ) -> MorseTurnOutcome {
     let verified_diff = tracker.build_verified_diff();
     let final_body = if tracker.write_attempts > 0 && tracker.verified_changed_files().is_empty() {
@@ -2221,6 +2478,8 @@ fn finalize_answer_with_save_audit(
     MorseTurnOutcome {
         content: attach_thought_header(&final_body, thoughts, steps),
         verified_diff,
+        tasks: tracker.tasks.clone(),
+        hit_round_limit,
     }
 }
 
@@ -2235,6 +2494,36 @@ pub async fn execute_morse_agent_turn_streaming_with_diff(
     workspace_dir: &Path,
     history: &[(String, String)],
     user_prompt: &str,
+    on_progress: Option<MorseProgressCallback<'_>>,
+) -> Result<MorseTurnOutcome> {
+    execute_morse_agent_turn_streaming_with_tasks(
+        base_url,
+        api_key,
+        model,
+        effort_label,
+        workspace_dir,
+        history,
+        user_prompt,
+        &[],
+        false,
+        on_progress,
+    )
+    .await
+}
+
+/// Task-aware streaming Morse agent execution supporting structured live checklist tools
+/// (`plan_tasks`, `update_task`) and multi-pass `Auto-Finish` goal continuation.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_morse_agent_turn_streaming_with_tasks(
+    base_url: &str,
+    api_key: &str,
+    model: &ProviderModelSpec,
+    effort_label: &str,
+    workspace_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    initial_tasks: &[MorseTaskStep],
+    auto_finish: bool,
     on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Result<MorseTurnOutcome> {
     let base = normalize_morse_base_url(Some(base_url));
@@ -2262,7 +2551,9 @@ Available workspace tools:\n\
 - `search_files(query, path?)` — search text across workspace files.\n\
 - `edit_file(path, old_text, new_text)` — modify an existing file on disk. NEVER include `12: ` line-number prefixes from `read_file` in `old_text` or `new_text`.\n\
 - `write_file(path, content)` — create or overwrite a file on disk with complete content.\n\
-- `run_command(command)` — run a non-interactive shell command inside the workspace.\n\n\
+- `run_command(command)` — run a non-interactive shell command inside the workspace.\n\
+- `plan_tasks(steps)` — create/update the structured task checklist in Mirk's Tasks panel.\n\
+- `update_task(step, status)` — mark a 1-based checklist step `in_progress` or `completed`.\n\n\
 Rules:\n\
 - Answer general, research, or conceptual questions directly without unnecessary tool calls.\n\
 - Batch independent `read_file` / `search_files` / `list_dir` calls together in one turn to minimize round-trips.\n\
@@ -2270,6 +2561,19 @@ Rules:\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
+    if !initial_tasks.is_empty() {
+        system_prompt.push_str("\n\n[ACTIVE PROJECT TASK CHECKLIST]\n");
+        for (idx, t) in initial_tasks.iter().enumerate() {
+            system_prompt.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
+        }
+        system_prompt.push_str(
+            "Execute the `in_progress` and `pending` tasks above on disk/terminal, and call `update_task(step, \"completed\")` as soon as each step is verified.",
+        );
+    } else if auto_finish {
+        system_prompt.push_str(
+            "\n\nAUTO-FINISH GOAL MODE: When the user's request involves multiple concrete implementation or verification steps (creating/editing multiple files, refactoring + testing, or multi-step work), call `plan_tasks(steps=[...])` first to populate the live checklist, then execute the steps and mark each step `completed` via `update_task(step, \"completed\")` as soon as verified on disk. Do not call `plan_tasks` for simple one-shot questions.",
+        );
+    }
     if let Some(summary) = &compacted.summary_capsule {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(summary);
@@ -2305,9 +2609,13 @@ Rules:\n\
     let tools = morse_workspace_tools_schema();
     let mut collected_thoughts: Vec<String> = Vec::new();
     let mut executed_steps: Vec<String> = Vec::new();
-    let mut tracker = WorkspaceEditTracker::default();
+    let mut tracker = WorkspaceEditTracker {
+        tasks: initial_tasks.to_vec(),
+        ..Default::default()
+    };
     let mut save_gate_nudged = false;
     let mut saw_inline_tool_syntax = false;
+    let mut completed_all_rounds = true;
 
     for round in 0..MAX_AGENT_TOOL_ROUNDS {
         if round >= 2 {
@@ -2431,9 +2739,11 @@ If genuinely no file modification is needed, clearly state that no files were mo
                     &collected_thoughts,
                     &executed_steps,
                     &tracker,
+                    false,
                 ));
             }
             if round > 0 {
+                completed_all_rounds = false;
                 break;
             }
             return Ok(finalize_answer_with_save_audit(
@@ -2441,6 +2751,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                 &collected_thoughts,
                 &executed_steps,
                 &tracker,
+                false,
             ));
         }
 
@@ -2569,6 +2880,8 @@ If genuinely no file modification is needed, clearly state that no files were mo
         }
     }
 
+    let hit_round_limit = completed_all_rounds;
+
     // Final synthesis call if the agent hit MAX_AGENT_TOOL_ROUNDS or produced an empty post-tool reply.
     compact_older_tool_rounds(&mut messages);
     messages.push(json!({
@@ -2615,11 +2928,16 @@ If genuinely no file modification is needed, clearly state that no files were mo
         collected_thoughts.push(redact_sensitive_text(&t));
     }
     let (clean_final, late_calls) = extract_inline_tool_calls(&final_no_think, 999);
-    // Execute any late `edit_file` / `write_file` calls instead of silently discarding them!
+    // Execute any late write or checklist calls instead of silently discarding them!
     for call in &late_calls {
         let fn_obj = call.get("function").unwrap_or(&Value::Null);
         let fn_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
-        if is_write_tool_name(fn_name) {
+        if is_write_tool_name(fn_name)
+            || matches!(
+                fn_name,
+                "plan_tasks" | "set_tasks" | "update_task" | "complete_task"
+            )
+        {
             let raw_args = fn_obj
                 .get("arguments")
                 .and_then(Value::as_str)
@@ -2650,6 +2968,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
         &collected_thoughts,
         &executed_steps,
         &tracker,
+        hit_round_limit,
     ))
 }
 
@@ -2680,6 +2999,30 @@ fn split_think_blocks(raw: &str) -> (Vec<String>, String) {
 }
 
 fn describe_tool_step(fn_name: &str, args: &Value, succeeded: bool) -> String {
+    if matches!(fn_name, "plan_tasks" | "set_tasks") {
+        let count = args
+            .get("steps")
+            .or_else(|| args.get("tasks"))
+            .and_then(Value::as_array)
+            .map(Vec::len);
+        return match count {
+            Some(n) => format!("• plan_tasks({n} steps)"),
+            None => "• plan_tasks(checklist)".to_string(),
+        };
+    }
+    if matches!(fn_name, "update_task" | "complete_task") {
+        let step_lbl = arg_usize_any(args, &["step", "index", "step_index"])
+            .map(|n| format!("#{n}"))
+            .or_else(|| {
+                arg_str_any(args, &["step", "title", "id"]).map(|s| {
+                    let s = s.trim();
+                    s.chars().take(24).collect()
+                })
+            })
+            .unwrap_or_else(|| "current".to_string());
+        let st = arg_str_any(args, &["status", "state"]).unwrap_or("completed");
+        return format!("• update_task({step_lbl} -> {st})");
+    }
     let target = arg_str_any(
         args,
         &[

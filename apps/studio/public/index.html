@@ -216,6 +216,11 @@
                       <span id="arbiter-pill-label">Judge: Auto</span>
                     </button>
 
+                    <button id="autofinish-pill-btn" type="button" class="selector-pill is-autofinish-on" aria-pressed="true" title="Auto-Finish Goal Mode: plans checklist steps and keeps running API continuation passes until every task step is completed">
+                      <span class="autofinish-pill-dot" aria-hidden="true"></span>
+                      <span>Auto-Finish</span>
+                    </button>
+
                     <button id="compact-context-btn" type="button" class="selector-pill" title="Compact conversation context for faster API responses (/compact)">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
                       <span>Compact</span>
@@ -354,6 +359,13 @@
             </div>
             <div class="progress-bar-bg" aria-hidden="true">
               <div id="tasks-progress-fill" class="progress-bar-fill" style="width:0%"></div>
+            </div>
+            <div id="tasks-actions-bar" class="tasks-actions-bar" style="display:none;">
+              <button id="run-pending-tasks-btn" type="button" class="tasks-run-btn" style="display:none;" title="Autonomously execute and complete all pending tasks via API continuation">
+                <span aria-hidden="true">▶</span>
+                <span id="run-pending-tasks-label">Run Pending</span>
+              </button>
+              <button id="clear-done-tasks-btn" type="button" class="tasks-clear-btn" style="display:none;" title="Clear completed tasks from checklist">Clear done</button>
             </div>
           </div>
 

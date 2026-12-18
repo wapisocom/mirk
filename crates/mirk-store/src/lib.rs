@@ -1907,6 +1907,33 @@ impl MirkStore {
         Ok(())
     }
 
+    pub fn delete_task(&self, task_id: &str) -> Result<Option<String>> {
+        let guard = self.lock();
+        let thread_id: Option<String> = guard
+            .query_row(
+                "SELECT thread_id FROM thread_tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if thread_id.is_some() {
+            guard.execute(
+                "DELETE FROM thread_tasks WHERE task_id = ?1",
+                params![task_id],
+            )?;
+        }
+        Ok(thread_id)
+    }
+
+    pub fn clear_completed_tasks(&self, thread_id: &str) -> Result<usize> {
+        let guard = self.lock();
+        let deleted = guard.execute(
+            "DELETE FROM thread_tasks WHERE thread_id = ?1 AND status = 'completed'",
+            params![thread_id],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn list_thread_tasks(&self, thread_id: &str) -> Result<Vec<ThreadTaskItem>> {
         let guard = self.lock();
         let mut stmt = guard.prepare(
