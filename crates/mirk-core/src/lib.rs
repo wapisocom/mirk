@@ -29,9 +29,10 @@ pub use decomposition::{
     RELAY_HANDOFF_PENALTY,
 };
 pub use router::{
-    classify_task, infer_model_archetype, score_task_categories, should_invoke_arbiter,
-    ArbiterCandidate, ArbiterMode, CandidateScore, CatalogCalibration, EffortLevel, EngineId,
-    ModelArchetype, RoutingDecision, RoutingMode, SmartRouter, TaskCategory, TaskProfile,
+    classify_task, infer_model_archetype, requires_approval_for_mode, score_task_categories,
+    should_invoke_arbiter, ArbiterCandidate, ArbiterMode, CandidateScore, CatalogCalibration,
+    EffortLevel, EngineId, ModelArchetype, PermissionMode, RoutingDecision, RoutingMode,
+    SmartRouter, TaskCategory, TaskProfile,
 };
 pub use skills::{ScoredSkill, SkillEngine, SkillSelectionReport};
 pub use state_machine::{

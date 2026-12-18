@@ -216,6 +216,11 @@
                       <span id="arbiter-pill-label">Judge: Auto</span>
                     </button>
 
+                    <button id="permissions-pill-btn" type="button" class="selector-pill is-perm-auto" aria-haspopup="true" aria-expanded="false" aria-controls="permissions-popover" title="Workspace Permissions: Auto-Edit automatically approves all file operations without prompting">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                      <span id="permissions-pill-label">Perms: Auto-Edit</span>
+                    </button>
+
                     <button id="autofinish-pill-btn" type="button" class="selector-pill is-autofinish-on" aria-pressed="true" title="Auto-Finish Goal Mode: plans checklist steps and keeps running API continuation passes until every task step is completed">
                       <span class="autofinish-pill-dot" aria-hidden="true"></span>
                       <span>Auto-Finish</span>
@@ -246,6 +251,12 @@
                       <button type="button" class="popover-item" data-arbiter="auto"><span>✦ Auto</span><span style="color:var(--text-muted);font-size:11px;">Security, algorithms &amp; diffs</span></button>
                       <button type="button" class="popover-item" data-arbiter="always"><span>Every turn</span><span style="color:var(--text-muted);font-size:11px;">Always run judge</span></button>
                       <button type="button" class="popover-item" data-arbiter="off"><span>Off</span><span style="color:var(--text-muted);font-size:11px;">No extra review call</span></button>
+                    </div>
+
+                    <div id="permissions-popover" class="popover-menu permissions-popover-menu" role="group" aria-label="Workspace permissions">
+                      <button type="button" class="popover-item" data-perm="auto_edit"><span>✦ Auto-Edit</span><span style="color:var(--text-muted);font-size:11px;">Auto-allow all file ops</span></button>
+                      <button type="button" class="popover-item" data-perm="full_auto"><span>⚡ Full Auto</span><span style="color:var(--text-muted);font-size:11px;">Zero prompts · Files &amp; shell</span></button>
+                      <button type="button" class="popover-item" data-perm="ask"><span>Ask First</span><span style="color:var(--text-muted);font-size:11px;">Confirm destructive actions</span></button>
                     </div>
                   </div>
 

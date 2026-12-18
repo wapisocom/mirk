@@ -27,9 +27,9 @@ use mirk_bridge::{
     clear_provider_api_key, compile_handoff_capsule, credentials_from_env,
     delete_morse_session_jsonl, discover_cloud_agent_sessions,
     discover_default_local_agent_sessions_with_report, execute_arbiter_review_turn_with_creds,
-    execute_provider_chat_turn_with_creds, masked_key_prefix, normalize_morse_base_url,
-    normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
-    parse_raw_transcript_payload_all, persist_morse_session_jsonl, save_provider_api_key,
+    masked_key_prefix, normalize_morse_base_url, normalize_timestamp,
+    open_claude_session_in_desktop, parse_claude_export_bytes, parse_raw_transcript_payload_all,
+    persist_morse_session_jsonl, save_provider_api_key,
     scan_external_transcript_directory_with_report, validate_api_key_input, verify_morse_api_key,
     ExternalAgentSource, ImportedAgentSession, MorsePersistedTurn, ProviderId, ProviderModelSpec,
     ProviderProbeDetail, ProviderProbeReport, RealGitDiff, ScanReport,
@@ -594,6 +594,7 @@ impl AppState {
             origin,
             mode,
             requires_approval_on_commit,
+            mirk_core::PermissionMode::Ask,
             None,
         )
     }
@@ -607,6 +608,7 @@ impl AppState {
         origin: ClientOrigin,
         mode: RoutingMode,
         requires_approval_on_commit: bool,
+        perm_mode: mirk_core::PermissionMode,
         chat: Option<ChatTurn>,
     ) -> Result<ServerWsEvent> {
         if !valid_ident(session_id) || !valid_ident(task_id) {
@@ -616,7 +618,8 @@ impl AppState {
             anyhow::bail!("prompt must be 1-{MAX_PROMPT_CHARS} characters");
         }
         let profile = classify_task(prompt, 4_000);
-        let need_commit_gate = requires_approval_on_commit || profile.requires_human_approval;
+        let need_commit_gate =
+            requires_approval_on_commit || mirk_core::requires_approval_for_mode(prompt, perm_mode);
         // Same slug space as the router's live catalog: enabled + available provider models.
         // Never "no filter": an empty set means nothing is routable.
         let connected = Some(self.routing_connected_slugs(None));
@@ -2771,13 +2774,20 @@ struct RoutePreviewBody {
     effort_override: Option<EffortLevel>,
     #[serde(default)]
     arbiter_mode: Option<ArbiterMode>,
+    #[serde(default)]
+    permission_mode: Option<mirk_core::PermissionMode>,
 }
 
 async fn route_preview_handler(
     State(state): State<AppState>,
     Json(body): Json<RoutePreviewBody>,
 ) -> impl IntoResponse {
-    let profile = classify_task(&body.prompt, 4_800);
+    let mut profile = classify_task(&body.prompt, 4_800);
+    let perm_mode = body
+        .permission_mode
+        .unwrap_or(mirk_core::PermissionMode::Ask);
+    profile.requires_human_approval =
+        mirk_core::requires_approval_for_mode(&body.prompt, perm_mode);
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
     let budget = body.budget_usd.unwrap_or(3.0);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
@@ -3232,6 +3242,8 @@ struct PostThreadMessageBody {
     #[serde(default)]
     auto_finish: Option<bool>,
     #[serde(default)]
+    permission_mode: Option<mirk_core::PermissionMode>,
+    #[serde(default)]
     handoff: bool,
 }
 
@@ -3538,6 +3550,8 @@ async fn submit_chat_message(
         ClientOrigin::DesktopStudio,
         body.mode.unwrap_or(RoutingMode::Balanced),
         false,
+        body.permission_mode
+            .unwrap_or(mirk_core::PermissionMode::Ask),
         Some(chat),
     ) {
         Ok(result) => result,
@@ -4201,10 +4215,10 @@ async fn run_chat_message(
         chosen_spec.name.clone()
     };
 
-    let requires_approval = profile.requires_human_approval
-        || decomposition
-            .as_ref()
-            .is_some_and(|d| d.requires_human_approval);
+    let perm_mode = body
+        .permission_mode
+        .unwrap_or(mirk_core::PermissionMode::Ask);
+    let requires_approval = mirk_core::requires_approval_for_mode(&body.prompt, perm_mode);
 
     if requires_approval && approval != ExecutionApproval::Granted {
         let gate_task = ThreadTaskItem {
@@ -4550,7 +4564,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             let mut failover_from: Option<String> = None;
             let active_creds = state.discovery.creds();
 
-            let mut step_outcome = execute_provider_chat_turn_with_creds(
+            let mut step_outcome = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
                 &step_provider,
                 &step_spec,
                 &step_effort,
@@ -4559,6 +4573,10 @@ Write in the exact same human language as the Overarching User Request.\n",
                 &step_prompt,
                 None,
                 &active_creds,
+                &[],
+                false,
+                perm_mode,
+                None,
             )
             .await;
 
@@ -4609,17 +4627,22 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 .map_or("Provider default", EffortLevel::label)
                                 .to_string();
                             let prev_name = step_spec.name.clone();
-                            let retry = execute_provider_chat_turn_with_creds(
-                                &alt_prov,
-                                &alt_spec,
-                                &alt_effort,
-                                &working_dir,
-                                step_history,
-                                &step_prompt,
-                                None,
-                                &active_creds,
-                            )
-                            .await;
+                            let retry =
+                                mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
+                                    &alt_prov,
+                                    &alt_spec,
+                                    &alt_effort,
+                                    &working_dir,
+                                    step_history,
+                                    &step_prompt,
+                                    None,
+                                    &active_creds,
+                                    &[],
+                                    false,
+                                    perm_mode,
+                                    None,
+                                )
+                                .await;
                             if retry.is_ok() {
                                 failover_from = Some(prev_name);
                                 failover_recoveries += 1;
@@ -4889,7 +4912,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                 Vec::new()
             };
 
-            let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming_with_tasks(
+            let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
                 &chosen_provider,
                 &chosen_spec,
                 &chosen_effort,
@@ -4900,6 +4923,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                 &active_creds,
                 &pass_initial_tasks,
                 auto_finish,
+                perm_mode,
                 Some(&morse_progress_cb),
             )
             .await;
@@ -4969,7 +4993,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                             progress_pct: 60,
                                         });
                                     let retry =
-                                        mirk_bridge::execute_provider_chat_turn_streaming_with_tasks(
+                                        mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
                                             &alt_prov,
                                             &alt_spec,
                                             &alt_effort,
@@ -4980,6 +5004,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                             &active_creds,
                                             &pass_initial_tasks,
                                             auto_finish,
+                                            perm_mode,
                                             None,
                                         )
                                         .await;
@@ -5327,7 +5352,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                                             issues_list
                                         );
                                         if let Ok(refined_out) =
-                                            execute_provider_chat_turn_with_creds(
+                                            mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
                                                 &final_worker_provider,
                                                 &final_worker_spec,
                                                 &final_worker_effort,
@@ -5336,6 +5361,10 @@ Produce the complete, corrected deliverable addressing every finding above while
                                                 &refine_prompt,
                                                 None,
                                                 &judge_creds,
+                                                &[],
+                                                false,
+                                                perm_mode,
+                                                None,
                                             )
                                             .await
                                         {
@@ -6167,6 +6196,7 @@ async fn handoff_thread_handler(
         effort_override: None,
         arbiter_mode: None,
         auto_finish: None,
+        permission_mode: None,
         attached_skills: None,
         mode: Some(RoutingMode::CriticalCode),
         handoff: true,

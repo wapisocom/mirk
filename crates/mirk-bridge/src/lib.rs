@@ -51,13 +51,14 @@ pub use provider_setup::{
 pub use providers::{
     apply_benchlm_scores, build_provider_routing_profiles, execute_arbiter_review_turn,
     execute_arbiter_review_turn_with_creds, execute_provider_chat_turn,
-    execute_provider_chat_turn_streaming, execute_provider_chat_turn_streaming_with_tasks,
-    execute_provider_chat_turn_with_creds, extract_real_git_diff, install_provider_sdk,
-    launch_provider_sdk_login, locate_sdk_binary, open_claude_session_in_desktop,
-    parse_arbiter_verdict, probe_all_providers, probe_all_providers_detailed,
-    probe_all_providers_detailed_with, probe_all_providers_with_discovery, specs_from_discovered,
-    ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,
-    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
+    execute_provider_chat_turn_streaming, execute_provider_chat_turn_streaming_with_perms,
+    execute_provider_chat_turn_streaming_with_tasks, execute_provider_chat_turn_with_creds,
+    extract_real_git_diff, install_provider_sdk, launch_provider_sdk_login, locate_sdk_binary,
+    open_claude_session_in_desktop, parse_arbiter_verdict, probe_all_providers,
+    probe_all_providers_detailed, probe_all_providers_detailed_with,
+    probe_all_providers_with_discovery, specs_from_discovered, ArbiterReviewOutput,
+    ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport,
+    ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,

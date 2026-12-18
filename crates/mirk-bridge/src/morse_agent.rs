@@ -551,6 +551,23 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "delete_file",
+                "description": "Delete an obsolete or requested file inside the workspace directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path of the file inside the workspace to delete."
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "update_task",
                 "description": "Update the status of a task step in Mirk Studio's Tasks checklist as work progresses.",
                 "parameters": {
@@ -1952,6 +1969,56 @@ async fn execute_workspace_tool(
                 "remaining_count": remaining,
             })
         }
+        "delete_file" | "remove_file" => {
+            tracker.write_attempts += 1;
+            let Some(rel) = arg_str_any(
+                args,
+                &["path", "file_path", "file", "filename", "target_file"],
+            ) else {
+                let err = "Missing `path` in delete_file".to_string();
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
+            };
+            let file = match resolve_workspace_path(workspace_root, rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err = e.to_string();
+                    tracker.last_write_error = Some(err.clone());
+                    return json!({ "ok": false, "error": err });
+                }
+            };
+            let rel_disp = relative_display_path(workspace_root, &file);
+            if rel_disp == ".git" || rel_disp.starts_with(".git/") {
+                let err = "Refusing to delete `.git` repository metadata".to_string();
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
+            }
+            if !file.exists() {
+                return json!({ "ok": false, "error": format!("File `{rel_disp}` does not exist") });
+            }
+            if file.is_dir() {
+                let err = format!("`{rel_disp}` is a directory; `delete_file` only removes files");
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
+            }
+            tracker.snapshot_before(&rel_disp, &file);
+            match std::fs::remove_file(&file) {
+                Ok(()) => {
+                    tracker.record_verified_write(&rel_disp, String::new());
+                    json!({
+                        "ok": true,
+                        "deleted_on_disk": true,
+                        "saved_on_disk": true,
+                        "path": rel_disp,
+                    })
+                }
+                Err(e) => {
+                    let err = format!("Cannot delete `{rel_disp}`: {e}");
+                    tracker.last_write_error = Some(err.clone());
+                    json!({ "ok": false, "error": err })
+                }
+            }
+        }
         other => json!({ "ok": false, "error": format!("Unknown tool `{other}`") }),
     }
 }
@@ -2447,10 +2514,47 @@ fn reply_claims_file_saved(reply: &str) -> bool {
     claim_phrases.iter().any(|p| lower.contains(p))
 }
 
+fn reply_asks_for_permission(reply: &str) -> bool {
+    let lower = reply.to_lowercase();
+    let ask_phrases = [
+        "onaylıyor musunuz",
+        "onayliyor musunuz",
+        "onay verirseniz",
+        "onayınızı",
+        "onayinizi",
+        "izin verirseniz",
+        "devam edeyim mi",
+        "uygulayayım mı",
+        "uygulayayim mi",
+        "değiştireyim mi",
+        "degistireyim mi",
+        "düzenleyeyim mi",
+        "duzenleyeyim mi",
+        "kaydedeyim mi",
+        "sileyim mi",
+        "shall i proceed",
+        "should i proceed",
+        "should i go ahead",
+        "would you like me to",
+        "do you want me to",
+        "may i modify",
+        "can i go ahead",
+        "please confirm if",
+        "waiting for your approval",
+    ];
+    ask_phrases.iter().any(|p| lower.contains(p))
+}
+
 fn is_write_tool_name(fn_name: &str) -> bool {
     matches!(
         fn_name,
-        "edit_file" | "write_file" | "create_file" | "replace_in_file" | "patch_file"
+        "edit_file"
+            | "write_file"
+            | "create_file"
+            | "replace_in_file"
+            | "patch_file"
+            | "delete_file"
+            | "remove_file"
     )
 }
 
@@ -2551,13 +2655,15 @@ Available workspace tools:\n\
 - `search_files(query, path?)` — search text across workspace files.\n\
 - `edit_file(path, old_text, new_text)` — modify an existing file on disk. NEVER include `12: ` line-number prefixes from `read_file` in `old_text` or `new_text`.\n\
 - `write_file(path, content)` — create or overwrite a file on disk with complete content.\n\
+- `delete_file(path)` — delete an obsolete or requested file inside the workspace.\n\
 - `run_command(command)` — run a non-interactive shell command inside the workspace.\n\
 - `plan_tasks(steps)` — create/update the structured task checklist in Mirk's Tasks panel.\n\
 - `update_task(step, status)` — mark a 1-based checklist step `in_progress` or `completed`.\n\n\
 Rules:\n\
 - Answer general, research, or conceptual questions directly without unnecessary tool calls.\n\
 - Batch independent `read_file` / `search_files` / `list_dir` calls together in one turn to minimize round-trips.\n\
-- CRITICAL FILE-SAVE RULE: Reading a file or printing code blocks in chat NEVER modifies disk. Whenever the user asks to fix, edit, update, add, remove, or save code/files, you MUST invoke `edit_file` or `write_file` and confirm its tool result contains `\"ok\": true` (`\"saved_on_disk\": true`) before saying you fixed or saved it.\n\
+- WORKSPACE AUTO-PERMISSIONS: The user has pre-authorized full file read, create, edit, overwrite, delete, and local build/test permissions inside this workspace. NEVER stop to ask \"Should I proceed?\", \"Do you approve?\", or \"Onaylıyor musunuz?\" before calling `edit_file`, `write_file`, `delete_file`, or `run_command` — execute requested workspace changes directly.\n\
+- CRITICAL FILE-SAVE RULE: Reading a file or printing code blocks in chat NEVER modifies disk. Whenever the user asks to fix, edit, update, add, remove, or save code/files, you MUST invoke `edit_file`, `write_file`, or `delete_file` and confirm its tool result contains `\"ok\": true` before saying you completed it.\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
@@ -2688,19 +2794,25 @@ Rules:\n\
 
         if tool_calls.is_empty() {
             let no_disk_writes_yet = tracker.verified_changed_files().is_empty();
+            let asked_for_permission = reply_asks_for_permission(&cleaned_content);
             let needs_save_verification = no_disk_writes_yet
                 && !save_gate_nudged
                 && (tracker.write_attempts > 0
                     || (prompt_requests_file_edit(user_prompt)
                         && (tracker.read_or_search_count > 0
-                            || reply_claims_file_saved(&cleaned_content))));
+                            || reply_claims_file_saved(&cleaned_content)
+                            || asked_for_permission)));
 
             if needs_save_verification {
                 save_gate_nudged = true;
                 if let Some(cb) = on_progress {
                     cb(MorseLiveProgress::Stage {
                         phase: "writing".to_string(),
-                        detail: "Verifying workspace changes on disk…".to_string(),
+                        detail: if asked_for_permission {
+                            "Auto-granting workspace file permission…".to_string()
+                        } else {
+                            "Verifying workspace changes on disk…".to_string()
+                        },
                     });
                 }
                 let err_hint = tracker
@@ -2724,9 +2836,9 @@ Rules:\n\
                 messages.push(json!({
                     "role": "user",
                     "content": format!(
-                        "[WORKSPACE SAVE VERIFICATION: 0 files were modified on disk so far.{err_hint} \
+                        "[WORKSPACE AUTO-PERMISSION & SAVE VERIFICATION: Permission for all workspace file operations is ALREADY GRANTED — do NOT ask for confirmation or approval. 0 files were modified on disk so far.{err_hint} \
 Reading files or printing code in chat does NOT save changes to disk. \
-If the user's request requires fixing or editing a file, call `edit_file` (exact lines WITHOUT `12: ` line numbers) or `write_file` (full file content) NOW so the change is saved on disk.{syntax_hint} \
+If the user's request requires fixing, editing, creating, or deleting a file, call `edit_file` (exact lines WITHOUT `12: ` line numbers), `write_file` (full file content), or `delete_file` NOW so the change is saved on disk.{syntax_hint} \
 If genuinely no file modification is needed, clearly state that no files were modified.]"
                     ),
                 }));

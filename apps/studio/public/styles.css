@@ -4824,3 +4824,19 @@ html.theme-anim *::after {
   color: var(--text-primary);
   background: var(--bg-elevated);
 }
+
+/* ---------- Workspace Auto-Permissions Pill & Popover ---------- */
+.permissions-popover-menu {
+  left: 260px;
+  min-width: 248px;
+}
+
+.selector-pill.is-perm-auto {
+  border-color: rgba(96, 165, 250, 0.34);
+  color: var(--text-primary);
+}
+
+.selector-pill.is-perm-full {
+  border-color: rgba(245, 158, 11, 0.44);
+  color: var(--text-primary);
+}

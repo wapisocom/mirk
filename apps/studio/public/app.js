@@ -30,6 +30,7 @@ const state = {
   effortOverride: "auto",
   arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
   autoFinish: localStorage.getItem("mirk-auto-finish") !== "0",
+  permissionMode: localStorage.getItem("mirk-permission-mode") || "auto_edit",
   livePreviewRouting: null,
   livePreviewDecomposition: null,
   livePreviewTaskProfile: null,
@@ -2842,10 +2843,11 @@ function renderMessages() {
           ? `
           <div class="inline-approval-card">
             <div style="font-size:13px;">
-              <strong>Approval required</strong> · <span style="color:var(--text-secondary);">Approve or cancel this critical action.</span>
+              <strong>Approval required</strong> · <span style="color:var(--text-secondary);">Approve once or switch to Full Auto so Mirk never pauses for confirmation.</span>
             </div>
-            <div style="display:flex;gap:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="selector-pill" data-approve-inline="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">Approve</button>
+              <button type="button" class="selector-pill" data-approve-inline="full_auto" title="Approve this action and enable Full Auto permissions">⚡ Approve &amp; Full Auto</button>
               <button type="button" class="selector-pill" data-reject-inline="1">Cancel</button>
             </div>
           </div>`
@@ -2904,6 +2906,14 @@ function renderMessages() {
   col.querySelectorAll("[data-approve-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
+      const modeAttr = btn.getAttribute("data-approve-inline");
+      if (modeAttr === "full_auto") {
+        state.permissionMode = "full_auto";
+        try {
+          localStorage.setItem("mirk-permission-mode", "full_auto");
+        } catch (_) {}
+        renderComposerPills();
+      }
       btn.disabled = true;
       btn.textContent = "Approving…";
       try {
@@ -2990,6 +3000,7 @@ async function updateLivePreview() {
     model_override: state.modelOverride === "auto" ? null : state.modelOverride,
     effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
     arbiter_mode: state.arbiterMode,
+    permission_mode: state.permissionMode || "auto_edit",
   };
 
   try {
@@ -3025,6 +3036,8 @@ function renderComposerPills() {
   const effortLabelEl = document.getElementById("effort-pill-label");
   const arbiterPillBtn = document.getElementById("arbiter-pill-btn");
   const arbiterLabelEl = document.getElementById("arbiter-pill-label");
+  const permPillBtn = document.getElementById("permissions-pill-btn");
+  const permLabelEl = document.getElementById("permissions-pill-label");
 
   const catLabel = formatTaskCategory(state.livePreviewTaskProfile?.category);
 
@@ -3115,6 +3128,25 @@ function renderComposerPills() {
     }
     document.querySelectorAll("#arbiter-popover [data-arbiter]").forEach((button) => {
       button.classList.toggle("is-selected", button.dataset.arbiter === state.arbiterMode);
+    });
+  }
+
+  if (permPillBtn && permLabelEl) {
+    const pm = state.permissionMode || "auto_edit";
+    permPillBtn.classList.toggle("is-perm-auto", pm === "auto_edit");
+    permPillBtn.classList.toggle("is-perm-full", pm === "full_auto");
+    if (pm === "full_auto") {
+      permLabelEl.textContent = "Perms: Full Auto";
+      permPillBtn.title = "Full Auto Permissions: zero approval prompts for all file, git, and terminal actions";
+    } else if (pm === "ask") {
+      permLabelEl.textContent = "Perms: Ask First";
+      permPillBtn.title = "Ask First Permissions: pause for confirmation before destructive actions";
+    } else {
+      permLabelEl.textContent = "Perms: Auto-Edit";
+      permPillBtn.title = "Auto-Edit Permissions: automatically grants all workspace file read/create/edit/overwrite/delete & local build/test operations";
+    }
+    document.querySelectorAll("#permissions-popover [data-perm]").forEach((button) => {
+      button.classList.toggle("is-selected", button.dataset.perm === pm);
     });
   }
 }
@@ -3219,6 +3251,10 @@ function parseWorkspaceActionBadge(rawText) {
   if (fn === "update_task" || fn === "complete_task") {
     return { pastVerb: "Task step", activeVerb: "Updating task", target: arg || "completed", dir: "", failed: false };
   }
+  if (fn === "delete_file" || fn === "remove_file") {
+    const p = splitPathParts(arg);
+    return { pastVerb: "Deleted", activeVerb: "Deleting", target: p.base, dir: p.dir, failed: false };
+  }
   return { pastVerb: fn, activeVerb: fn, target: arg, dir: "", failed: false };
 }
 
@@ -3240,6 +3276,7 @@ function formatLiveStepStatus(detailText, fallbackVerb = "Working") {
   if (parsed) {
     return { verb: parsed.activeVerb, target: parsed.target, dir: parsed.dir };
   }
+  if (/auto-granting workspace/i.test(raw)) return { verb: "Auto-granting file permission…", target: "", dir: "" };
   if (/verifying workspace/i.test(raw)) return { verb: "Verifying save on disk…", target: "", dir: "" };
   if (/thinking/i.test(raw)) return { verb: "Thinking…", target: "", dir: "" };
   if (/writing/i.test(raw)) return { verb: "Writing response…", target: "", dir: "" };
@@ -3581,6 +3618,7 @@ async function sendPrompt(opts = {}) {
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
       arbiter_mode: state.arbiterMode,
       auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
+      permission_mode: state.permissionMode || "auto_edit",
       attached_skills: pickedSkills,
     };
     state.attachedSkills.clear();
@@ -4779,11 +4817,13 @@ function bindEvents() {
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");
   const arbiterPop = document.getElementById("arbiter-popover");
+  const permPop = document.getElementById("permissions-popover");
 
   document.getElementById("model-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     effortPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
+    permPop?.classList.remove("is-open");
     modelPop?.classList.toggle("is-open");
     if (modelPop?.classList.contains("is-open")) {
       loadUsage(false);
@@ -4795,6 +4835,7 @@ function bindEvents() {
     ev.stopPropagation();
     modelPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
+    permPop?.classList.remove("is-open");
     effortPop?.classList.toggle("is-open");
   });
 
@@ -4802,7 +4843,16 @@ function bindEvents() {
     ev.stopPropagation();
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
+    permPop?.classList.remove("is-open");
     arbiterPop?.classList.toggle("is-open");
+  });
+
+  document.getElementById("permissions-pill-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    modelPop?.classList.remove("is-open");
+    effortPop?.classList.remove("is-open");
+    arbiterPop?.classList.remove("is-open");
+    permPop?.classList.toggle("is-open");
   });
 
   effortPop?.querySelectorAll("[data-effort]").forEach((btn) => {
@@ -4826,10 +4876,31 @@ function bindEvents() {
     });
   });
 
+  permPop?.querySelectorAll("[data-perm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-perm") || "auto_edit";
+      state.permissionMode = next;
+      try {
+        localStorage.setItem("mirk-permission-mode", next);
+      } catch (_) {}
+      permPop.classList.remove("is-open");
+      renderComposerPills();
+      updateLivePreview();
+      showToast(
+        next === "full_auto"
+          ? "Permissions: Full Auto · Zero prompts for all file, git, and terminal actions."
+          : next === "auto_edit"
+          ? "Permissions: Auto-Edit · All workspace file operations run automatically without prompts."
+          : "Permissions: Ask First · Mirk will ask before destructive actions."
+      );
+    });
+  });
+
   window.addEventListener("click", () => {
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
+    permPop?.classList.remove("is-open");
   });
 
   document.querySelectorAll("[data-dtab]").forEach((btn) => {

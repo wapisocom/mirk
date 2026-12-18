@@ -1567,7 +1567,17 @@ async fn run_cli_with_timeout(
 /// long histories never hit command-line length limits or `.cmd` argument parsing and
 /// the text doesn't show up in process listings.
 /// Returns `(reply_text, session_id, exit_success, stderr)`.
-async fn run_claude_print(
+fn is_unknown_cli_flag_error(stderr: &str, reply: &str) -> bool {
+    let combined = format!("{stderr}\n{reply}").to_ascii_lowercase();
+    combined.contains("unknown option")
+        || combined.contains("unknown argument")
+        || combined.contains("unrecognized option")
+        || combined.contains("unexpected argument")
+        || combined.contains("cannot be used with root")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_claude_print_once(
     bin: &Path,
     dir: &Path,
     model_id: &str,
@@ -1575,9 +1585,13 @@ async fn run_claude_print(
     resume_id: Option<&str>,
     effort: Option<&str>,
     fork: bool,
+    claude_perm_flag: Option<&str>,
 ) -> Result<(String, Option<String>, bool, String)> {
     ensure_safe_model_id(model_id)?;
     let mut args: Vec<&str> = vec!["-p", "--model", model_id, "--output-format", "json"];
+    if let Some(pm) = claude_perm_flag {
+        args.extend(["--permission-mode", pm]);
+    }
     if let Some(level) = effort {
         args.extend(["--effort", level]);
     }
@@ -1603,20 +1617,120 @@ async fn run_claude_print(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_claude_print(
+    bin: &Path,
+    dir: &Path,
+    model_id: &str,
+    prompt: &str,
+    resume_id: Option<&str>,
+    effort: Option<&str>,
+    fork: bool,
+    permission_mode: mirk_core::PermissionMode,
+) -> Result<(String, Option<String>, bool, String)> {
+    match permission_mode {
+        mirk_core::PermissionMode::Ask => {
+            run_claude_print_once(bin, dir, model_id, prompt, resume_id, effort, fork, None).await
+        }
+        mirk_core::PermissionMode::AutoEdit => {
+            let res = run_claude_print_once(
+                bin,
+                dir,
+                model_id,
+                prompt,
+                resume_id,
+                effort,
+                fork,
+                Some("acceptEdits"),
+            )
+            .await?;
+            if !res.2 && is_unknown_cli_flag_error(&res.3, &res.0) {
+                run_claude_print_once(bin, dir, model_id, prompt, resume_id, effort, fork, None)
+                    .await
+            } else {
+                Ok(res)
+            }
+        }
+        mirk_core::PermissionMode::FullAuto => {
+            let res = run_claude_print_once(
+                bin,
+                dir,
+                model_id,
+                prompt,
+                resume_id,
+                effort,
+                fork,
+                Some("bypassPermissions"),
+            )
+            .await?;
+            if !res.2 && is_unknown_cli_flag_error(&res.3, &res.0) {
+                let fallback = run_claude_print_once(
+                    bin,
+                    dir,
+                    model_id,
+                    prompt,
+                    resume_id,
+                    effort,
+                    fork,
+                    Some("acceptEdits"),
+                )
+                .await?;
+                if !fallback.2 && is_unknown_cli_flag_error(&fallback.3, &fallback.0) {
+                    run_claude_print_once(bin, dir, model_id, prompt, resume_id, effort, fork, None)
+                        .await
+                } else {
+                    Ok(fallback)
+                }
+            } else {
+                Ok(res)
+            }
+        }
+    }
+}
+
 /// One non-interactive Gemini CLI turn. The prompt goes through **stdin** (never argv): a
 /// multi-line prompt cannot be passed to a Windows `.cmd` launcher at all, and long histories
 /// would hit command-line limits. `--prompt= ` (one space) only switches the CLI to headless
 /// mode; the CLI places the stdin text in front of it. Verified with gemini-cli 0.72.0.
 /// `GEMINI_CLI_TRUST_WORKSPACE=true` stops headless runs in a project folder from failing with
 /// exit 55 ("not a trusted directory"); the folder was chosen by the user in Mirk.
-async fn run_gemini_print(bin: &Path, dir: &Path, model_id: &str, prompt: &str) -> Result<String> {
+async fn run_gemini_print(
+    bin: &Path,
+    dir: &Path,
+    model_id: &str,
+    prompt: &str,
+    permission_mode: mirk_core::PermissionMode,
+) -> Result<String> {
     ensure_safe_model_id(model_id)?;
-    let mut cmd = cli_command(bin, &["--prompt= ", "-m", model_id])?;
+    let extra_args: &[&str] = match permission_mode {
+        mirk_core::PermissionMode::Ask => &["--prompt= ", "-m", model_id],
+        mirk_core::PermissionMode::AutoEdit => {
+            &["--prompt= ", "--approval-mode", "auto_edit", "-m", model_id]
+        }
+        mirk_core::PermissionMode::FullAuto => &["--prompt= ", "-y", "-m", model_id],
+    };
+    let mut cmd = cli_command(bin, extra_args)?;
     cmd.current_dir(dir)
         .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
-    let out = run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut out =
+        run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
+    let mut stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if !out.status.success()
+        && permission_mode != mirk_core::PermissionMode::Ask
+        && is_unknown_cli_flag_error(&stderr, &stdout)
+    {
+        let mut retry_cmd = cli_command(bin, &["--prompt= ", "-m", model_id])?;
+        retry_cmd
+            .current_dir(dir)
+            .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+        out = run_cli_with_timeout(retry_cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI")
+            .await?;
+        stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+
     if !out.status.success() && stdout.is_empty() {
         if out.status.code() == Some(41) {
             anyhow::bail!("Gemini rejected the sign-in. Press Reconnect to sign in again.");
@@ -1960,6 +2074,38 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
     auto_finish: bool,
     on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
 ) -> Result<ProviderTurnOutput> {
+    execute_provider_chat_turn_streaming_with_perms(
+        report,
+        model,
+        effort,
+        working_dir,
+        history,
+        user_prompt,
+        claude_resume,
+        creds,
+        initial_tasks,
+        auto_finish,
+        mirk_core::PermissionMode::Ask,
+        on_morse_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_provider_chat_turn_streaming_with_perms(
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    effort: &str,
+    working_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    claude_resume: Option<ClaudeResume<'_>>,
+    creds: &ProviderCredentials,
+    initial_tasks: &[crate::morse_agent::MorseTaskStep],
+    auto_finish: bool,
+    permission_mode: mirk_core::PermissionMode,
+    on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
+) -> Result<ProviderTurnOutput> {
     if !working_dir.is_absolute() || !working_dir.is_dir() {
         anyhow::bail!(
             "The project directory is unavailable: {}",
@@ -2072,6 +2218,7 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
                     Some(sid),
                     native_effort,
                     r.fork,
+                    permission_mode,
                 )
                 .await?;
                 let lost_session = !ok && text.is_empty() && missing_claude_session(&stderr);
@@ -2090,6 +2237,7 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
                         None,
                         native_effort,
                         false,
+                        permission_mode,
                     )
                     .await?
                 }
@@ -2110,29 +2258,55 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
                 .context("OpenAI Codex SDK binary not found")?;
 
             ensure_safe_model_id(&model.api_model_id)?;
-            // `-` makes `codex exec` read the prompt from stdin: it stays out of the process
-            // list and can never be parsed as a flag.
-            let mut args: Vec<String> =
-                ["exec", "--skip-git-repo-check", "-m", &model.api_model_id]
-                    .map(String::from)
-                    .into();
-            if let Some(level) = native_effort {
-                args.extend(["-c".into(), format!(r#"model_reasoning_effort="{level}""#)]);
-            }
-            args.push("-".into());
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let build_codex_args = |include_full_auto: bool| -> Vec<String> {
+                let mut a: Vec<String> = vec!["exec".into()];
+                if include_full_auto {
+                    a.push("--full-auto".into());
+                }
+                a.extend([
+                    "--skip-git-repo-check".into(),
+                    "-m".into(),
+                    model.api_model_id.clone(),
+                ]);
+                if let Some(level) = native_effort {
+                    a.extend(["-c".into(), format!(r#"model_reasoning_effort="{level}""#)]);
+                }
+                a.push("-".into());
+                a
+            };
+            let want_full_auto = permission_mode != mirk_core::PermissionMode::Ask;
+            let args_owned = build_codex_args(want_full_auto);
+            let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
             let mut cmd = cli_command(&bin, &args)?;
             cmd.current_dir(&safe_dir);
 
-            let out = run_cli_with_timeout(
+            let mut out = run_cli_with_timeout(
                 cmd,
                 Some(&contextual_prompt),
                 CLI_TURN_TIMEOUT,
                 "the Codex SDK",
             )
             .await?;
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let mut stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !out.status.success()
+                && want_full_auto
+                && is_unknown_cli_flag_error(&stderr, &stdout)
+            {
+                let retry_owned = build_codex_args(false);
+                let retry_refs: Vec<&str> = retry_owned.iter().map(String::as_str).collect();
+                let mut retry_cmd = cli_command(&bin, &retry_refs)?;
+                retry_cmd.current_dir(&safe_dir);
+                out = run_cli_with_timeout(
+                    retry_cmd,
+                    Some(&contextual_prompt),
+                    CLI_TURN_TIMEOUT,
+                    "the Codex SDK",
+                )
+                .await?;
+                stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            }
             checked_cli_reply("Codex", out.status.success(), stdout, &stderr)?
         }
         ProviderId::GoogleGemini => {
@@ -2147,7 +2321,14 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
                 .or_else(|| locate_sdk_binary(&["gemini"], &extra))
                 .context("Google Gemini CLI not found")?;
 
-            run_gemini_print(&bin, &safe_dir, &model.api_model_id, &contextual_prompt).await?
+            run_gemini_print(
+                &bin,
+                &safe_dir,
+                &model.api_model_id,
+                &contextual_prompt,
+                permission_mode,
+            )
+            .await?
         }
         ProviderId::MorseApi => {
             let api_key = creds.morse_api_key.as_deref().context(
@@ -2191,6 +2372,7 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
                     None,
                     None,
                     false,
+                    permission_mode,
                 )
                 .await?;
                 checked_cli_reply("Claude Code", ok, text, &stderr)?
@@ -2206,6 +2388,7 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
                     &safe_dir,
                     &model.api_model_id,
                     &contextual_prompt,
+                    permission_mode,
                 )
                 .await?
             }

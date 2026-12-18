@@ -181,6 +181,21 @@ pub enum ArbiterMode {
     Off,
 }
 
+/// Workspace permission policy controlling automatic file-operation & tool execution grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Studio default: automatically grants all workspace file read/create/edit/overwrite/delete
+    /// and local build/test operations across SDKs & APIs; only gates external/catastrophic ops
+    /// (`git push`, `DROP DATABASE`, production deploys, `sudo`, `mkfs`, pipe-to-shell).
+    AutoEdit,
+    /// Full unattended execution: bypasses all approval gates for both file and shell/git operations.
+    FullAuto,
+    /// Strict human gate: requires explicit approval on every `APPROVAL_KEYWORDS` match.
+    #[default]
+    Ask,
+}
+
 /// Selected read-only Judge (`Hakem`) model paired alongside the primary worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbiterCandidate {
@@ -424,12 +439,29 @@ const APPROVAL_KEYWORDS: [&str; 33] = [
     "yayınla",
 ];
 
-fn needs_human_approval(lower: &str, words: &[&str]) -> bool {
-    if count_keywords(words, &APPROVAL_KEYWORDS) > 0 {
-        return true;
-    }
-    // Pipe-to-shell installers (`curl ... | sh`) and raw device writes cannot be expressed as
-    // word phrases: look at the first word after every pipe.
+/// External / irreversible system-level operations that still prompt in `PermissionMode::AutoEdit`
+/// (workspace file creations, edits, overwrites, deletions, and local builds/tests never prompt in `AutoEdit`).
+const CATASTROPHIC_APPROVAL_KEYWORDS: [&str; 17] = [
+    "git push",
+    "git reset",
+    "git filter",
+    "drop table",
+    "drop database",
+    "drop schema",
+    "drop index",
+    "truncate",
+    "deploy",
+    "production",
+    "canlıya",
+    "prodüksiyon",
+    "sudo",
+    "mkfs",
+    "shred",
+    "wipe",
+    "no verify",
+];
+
+fn has_shell_pipe_or_raw_device_write(lower: &str) -> bool {
     let pipes_to_shell = lower.split('|').skip(1).any(|seg| {
         let first = seg
             .trim_start()
@@ -442,6 +474,31 @@ fn needs_human_approval(lower: &str, words: &[&str]) -> bool {
         )
     });
     pipes_to_shell || lower.contains("of=/dev/") || lower.contains("> /dev/sd")
+}
+
+fn needs_human_approval(lower: &str, words: &[&str]) -> bool {
+    if count_keywords(words, &APPROVAL_KEYWORDS) > 0 {
+        return true;
+    }
+    has_shell_pipe_or_raw_device_write(lower)
+}
+
+/// Evaluates whether `prompt` requires pausing in `WAITING_APPROVAL` under the active [`PermissionMode`].
+pub fn requires_approval_for_mode(prompt: &str, mode: PermissionMode) -> bool {
+    match mode {
+        PermissionMode::FullAuto => false,
+        PermissionMode::Ask => {
+            let lower = prompt.to_lowercase();
+            let words = tokenize_words(&lower);
+            needs_human_approval(&lower, &words)
+        }
+        PermissionMode::AutoEdit => {
+            let lower = prompt.to_lowercase();
+            let words = tokenize_words(&lower);
+            count_keywords(&words, &CATASTROPHIC_APPROVAL_KEYWORDS) > 0
+                || has_shell_pipe_or_raw_device_write(&lower)
+        }
+    }
 }
 
 const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[

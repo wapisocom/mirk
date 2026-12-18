@@ -981,3 +981,218 @@ async fn auto_finish_plans_checklist_and_continues_api_passes_until_all_tasks_co
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&project_dir);
 }
+
+#[tokio::test]
+async fn auto_permissions_bypasses_file_operation_gates_and_auto_grants_timid_models() {
+    let home = std::env::temp_dir().join(format!("mirk-perms-home-{}", uuid::Uuid::new_v4()));
+    let project_dir =
+        std::env::temp_dir().join(format!("mirk-perms-proj-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("obsolete.txt"), "legacy\n").unwrap();
+
+    let call_counter = Arc::new(Mutex::new(0usize));
+    let call_counter_cl = Arc::clone(&call_counter);
+
+    let mock_morse = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{ "id": "deepseek/deepseek-v4.1-flash-1017-abliterated", "object": "model" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(_body): Json<Value>| {
+                let call_counter_cl = Arc::clone(&call_counter_cl);
+                async move {
+                    let mut n = call_counter_cl.lock().unwrap();
+                    *n += 1;
+                    let idx = *n;
+                    drop(n);
+
+                    match idx {
+                        // Round 1: timid model asks the user for permission instead of calling tools!
+                        1 => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "pm-1",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "obsolete.txt dosyasını sileyim mi ve app.toml dosyasını değiştireyim mi? Onaylıyor musunuz?"
+                                    },
+                                    "finish_reason": "stop"
+                                }]
+                            })),
+                        ),
+                        // Round 2: Mirk auto-grants workspace permissions in-turn -> model executes delete_file + write_file!
+                        2 => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "pm-2",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_del",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "delete_file",
+                                                    "arguments": json!({ "path": "obsolete.txt" }).to_string()
+                                                }
+                                            },
+                                            {
+                                                "id": "call_wr",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "write_file",
+                                                    "arguments": json!({
+                                                        "path": "app.toml",
+                                                        "content": "ready = true\n"
+                                                    }).to_string()
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            })),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": "pm-3",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "Dosyalar otomatik izinle güncellendi."
+                                    },
+                                    "finish_reason": "stop"
+                                }]
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let morse_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_morse).await;
+    });
+    let morse_base = format!("http://{morse_addr}/v1");
+
+    let svc = DiscoveryService::with_clients(discovery_http_client(), discovery_http_client())
+        .with_min_force_interval(Duration::ZERO);
+    let store = MirkStore::open_in_memory().unwrap();
+    for p in mirk_bridge::ProviderId::ALL {
+        store.set_provider_enabled(p.as_str(), false).unwrap();
+    }
+    let state = AppState::new(DaemonMode::Local, store)
+        .with_allowed_root(&project_dir)
+        .with_discovery(svc, None, Some(home.clone()));
+    let (addr, handle) = spawn_server("127.0.0.1:0".parse().unwrap(), state.clone())
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", state.auth_token()).parse().unwrap(),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+
+    http.post(format!("{base}/api/v1/providers/morse_api/api-key"))
+        .json(&json!({ "api_key": VALID_KEY, "base_url": morse_base }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let created: Value = http
+        .post(format!("{base}/api/v1/threads"))
+        .json(&json!({
+            "folder": "perms-proj",
+            "title": "Auto Permissions Test",
+            "working_dir": project_dir.to_string_lossy(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = created["thread_id"].as_str().unwrap().to_string();
+
+    // 1. In `auto_edit` mode (Studio default), "sil" + "overwrite" + "delete" + "rm" NEVER locks WAITING_APPROVAL,
+    //    AND timid LLM permission prompts are auto-granted in-turn!
+    let resp: Value = http
+        .post(format!("{base}/api/v1/threads/{tid}/messages"))
+        .json(&json!({
+            "prompt": "obsolete.txt dosyasını sil ve app.toml dosyasını overwrite ederek kaydet",
+            "arbiter_mode": "off",
+            "permission_mode": "auto_edit",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp["status"], "completed",
+        "Auto-Edit must not lock WAITING_APPROVAL on file delete/overwrite: {resp}"
+    );
+    assert_eq!(resp["session"]["state"], "COMPLETED");
+    assert!(
+        !project_dir.join("obsolete.txt").exists(),
+        "obsolete.txt must be deleted on disk without human prompt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_dir.join("app.toml")).unwrap(),
+        "ready = true\n"
+    );
+
+    // 2. In `full_auto` mode, even `git push` runs uninterrupted without WAITING_APPROVAL!
+    let full_resp: Value = http
+        .post(format!("{base}/api/v1/threads/{tid}/messages"))
+        .json(&json!({
+            "prompt": "Durumu açıkla ve git push origin main hazırlığını özetle",
+            "arbiter_mode": "off",
+            "permission_mode": "full_auto",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_resp["status"], "completed");
+    assert_eq!(full_resp["session"]["state"], "COMPLETED");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
