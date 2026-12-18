@@ -146,18 +146,18 @@ body.is-desktop-app .win-resize-layer {
 .grip-sw { bottom: 0; left: 0; width: 9px; height: 9px; cursor: nesw-resize; }
 .grip-se { bottom: 0; right: 0; width: 9px; height: 9px; cursor: nwse-resize; }
 
-/* ---------- Cinematic Apple Spring Launch Curtain ---------- */
+/* ---------- Cinematic Apple Spring Launch Curtain (Holds Until Workspace Ready) ---------- */
 .boot-curtain {
   position: fixed;
   inset: 0;
   z-index: 250;
-  background-color: #111114;
+  background-color: var(--bg-sidebar);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 15px;
-  transition: opacity 420ms var(--ease-apple), visibility 420ms var(--ease-apple);
+  gap: 14px;
+  transition: opacity 340ms var(--ease-apple), visibility 340ms var(--ease-apple);
 }
 
 .boot-curtain.is-done {
@@ -190,16 +190,53 @@ body.is-desktop-app .win-resize-layer {
   font-weight: 600;
   letter-spacing: 0.16em;
   text-transform: lowercase;
-  color: #E4E4E7;
+  color: var(--text-primary);
   opacity: 0;
   transform: translateY(4px);
   animation: bootWord 460ms var(--ease-apple) 210ms forwards;
+}
+
+.boot-loader-meta {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  min-width: 190px;
+  opacity: 0;
+  animation: bootMetaIn 380ms var(--ease-apple) 230ms forwards;
+}
+
+.boot-progress-track {
+  width: 156px;
+  height: 3px;
+  border-radius: 999px;
+  background-color: var(--border-strong);
+  overflow: hidden;
+}
+
+.boot-progress-fill {
+  height: 100%;
+  width: 14%;
+  border-radius: 999px;
+  background-color: var(--text-primary);
+  transition: width 260ms var(--ease-apple);
+}
+
+.boot-status-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  color: var(--text-secondary);
+  text-align: center;
+  min-height: 17px;
 }
 
 @keyframes bootWingLeft { to { transform: translateX(0); opacity: 1; } }
 @keyframes bootWingRight { to { transform: translateX(0); opacity: 1; } }
 @keyframes bootApex { to { transform: translateY(0) scale(1); opacity: 1; } }
 @keyframes bootWord { to { transform: translateY(0); opacity: 0.92; } }
+@keyframes bootMetaIn { to { opacity: 1; } }
 
 /* ---------- Unified App Shell + Seamless 38px Desktop Titlebar ---------- */
 .ide-shell {
@@ -1591,12 +1628,23 @@ body.is-desktop-app .app-titlebar {
 }
 
 .composer-textarea:focus {
-  outline: none; /* the focus ring is drawn on the whole composer box below */
+  outline: none;
 }
 
 .composer-box:focus-within {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
+  outline: none;
+}
+
+.ide-shell:not(.is-working) .composer-box:focus-within {
+  border-color: color-mix(in srgb, var(--focus-ring) 46%, var(--border-strong));
+}
+
+.composer-box .selector-pill:focus-visible,
+.composer-box .tb-icon-btn:focus-visible,
+.composer-box .send-circle-btn:focus-visible,
+.composer-box .stop-circle-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--focus-ring) 62%, transparent);
 }
 
 .composer-textarea::placeholder {
@@ -1605,16 +1653,18 @@ body.is-desktop-app .app-titlebar {
 
 .composer-toolbar {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
+  flex-wrap: nowrap;
 }
 
 .composer-pills-left {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
   position: relative;
 }
@@ -1633,8 +1683,31 @@ body.is-desktop-app .app-titlebar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
   cursor: pointer;
-  transition: border-color 140ms var(--ease-apple);
+  transition: border-color 140ms var(--ease-apple), background-color 140ms var(--ease-apple);
+}
+
+.composer-pills-left .selector-pill {
+  height: 27px;
+  padding: 0 9.5px;
+  font-size: 11.5px;
+  gap: 5px;
+  max-width: 100%;
+}
+
+#model-pill-label {
+  max-width: 192px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#arbiter-pill-label {
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .selector-pill:hover {
@@ -1644,25 +1717,33 @@ body.is-desktop-app .app-titlebar {
 .composer-actions-right {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  align-self: flex-end;
 }
 
 .send-circle-btn {
   appearance: none;
   border: none;
-  width: 31px;
-  height: 31px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
   background-color: var(--btn-solid-bg);
   color: var(--btn-solid-fg);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
-  transition: transform 140ms var(--ease-apple);
+  transition: transform 140ms var(--ease-apple), opacity 140ms var(--ease-apple);
 }
 
-.send-circle-btn:hover {
+.send-circle-btn.is-empty {
+  opacity: 0.44;
+}
+
+.send-circle-btn:hover:not(.is-empty) {
   transform: scale(1.05);
 }
 
@@ -2368,13 +2449,14 @@ body.is-desktop-app .app-titlebar {
     transition-delay: 0ms !important;
     scroll-behavior: auto !important;
   }
-  .boot-curtain {
+  .boot-curtain.is-done {
     display: none !important;
   }
   .boot-mark .wing-left,
   .boot-mark .wing-right,
   .boot-mark .apex-diamond,
-  .boot-wordmark {
+  .boot-wordmark,
+  .boot-loader-meta {
     opacity: 1;
     transform: none;
   }
@@ -3235,9 +3317,8 @@ body.is-desktop-app .app-titlebar {
   to { --glow-angle: 360deg; }
 }
 
-.ide-shell.is-working .send-circle-btn {
-  opacity: 0.55;
-  cursor: progress;
+.ide-shell.is-working .send-circle-btn.is-empty {
+  opacity: 0.44;
 }
 
 .ide-shell.is-working #session-live-dot {
@@ -4825,9 +4906,12 @@ html.theme-anim *::after {
   background: var(--bg-elevated);
 }
 
-/* ---------- Workspace Auto-Permissions Pill & Popover ---------- */
+/* ---------- Workspace Auto-Permissions & Effort Popovers ---------- */
+.effort-popover-menu {
+  min-width: 210px;
+}
+
 .permissions-popover-menu {
-  left: 260px;
   min-width: 248px;
 }
 

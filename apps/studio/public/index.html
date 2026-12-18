@@ -24,13 +24,19 @@
     <div class="win-grip grip-se" data-win-resize="se"></div>
   </div>
 
-  <div id="boot-curtain" class="boot-curtain" aria-hidden="true" inert>
-    <svg class="boot-mark" width="52" height="52" viewBox="0 0 48 48" fill="none">
-      <path class="wing-left" d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="#F4F4F6"/>
-      <path class="wing-right" d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="#8E8E98"/>
-      <path class="apex-diamond" d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="#F4F4F6"/>
+  <div id="boot-curtain" class="boot-curtain" role="status" aria-live="polite" aria-label="Loading Mirk Studio">
+    <svg class="boot-mark" width="52" height="52" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+      <path class="wing-left" d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--logo-primary)"/>
+      <path class="wing-right" d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
+      <path class="apex-diamond" d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
     </svg>
     <span class="boot-wordmark">mirk</span>
+    <div class="boot-loader-meta">
+      <div class="boot-progress-track" aria-hidden="true">
+        <div id="boot-progress-fill" class="boot-progress-fill"></div>
+      </div>
+      <span id="boot-status-label" class="boot-status-label">Preparing workspace…</span>
+    </div>
   </div>
 
   <div id="ide-root" class="ide-shell">
@@ -218,7 +224,7 @@
 
                     <button id="permissions-pill-btn" type="button" class="selector-pill is-perm-auto" aria-haspopup="true" aria-expanded="false" aria-controls="permissions-popover" title="Workspace Permissions: Auto-Edit automatically approves all file operations without prompting">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
-                      <span id="permissions-pill-label">Perms: Auto-Edit</span>
+                      <span id="permissions-pill-label">Auto-Edit</span>
                     </button>
 
                     <button id="autofinish-pill-btn" type="button" class="selector-pill is-autofinish-on" aria-pressed="true" title="Auto-Finish Goal Mode: plans checklist steps and keeps running API continuation passes until every task step is completed">
@@ -239,7 +245,7 @@
 
                     <div id="model-popover" class="popover-menu model-popover-menu" role="group" aria-label="Model"></div>
 
-                    <div id="effort-popover" class="popover-menu" style="left:150px;min-width:195px;" role="group" aria-label="Effort">
+                    <div id="effort-popover" class="popover-menu effort-popover-menu" role="group" aria-label="Effort">
                       <button type="button" class="popover-item" data-effort="auto"><span>✦ Auto</span><span style="color:var(--text-muted);font-size:11px;">Recommended</span></button>
                       <button type="button" class="popover-item" data-effort="low"><span>Low</span><span style="color:var(--text-muted);font-size:11px;">Fast · fewer tokens</span></button>
                       <button type="button" class="popover-item" data-effort="medium"><span>Medium</span><span style="color:var(--text-muted);font-size:11px;">Balanced</span></button>

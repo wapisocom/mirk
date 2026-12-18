@@ -47,6 +47,8 @@ const state = {
   threadsTotal: 0,
   threadsNextCursor: null,
   threadsLoadingMore: false,
+  isBooting: true,
+  lastAutoSyncAt: 0,
   isSending: false,
   inFlightRequests: 0,
   usage: [],
@@ -275,6 +277,7 @@ function initAriaSync() {
       ["model-popover", "model-pill-btn"],
       ["effort-popover", "effort-pill-btn"],
       ["arbiter-popover", "arbiter-pill-btn"],
+      ["permissions-popover", "permissions-pill-btn"],
     ].forEach(([popId, btnId]) => {
       const open = document.getElementById(popId)?.classList.contains("is-open");
       document.getElementById(btnId)?.setAttribute("aria-expanded", open ? "true" : "false");
@@ -291,7 +294,7 @@ function initAriaSync() {
   };
   const obs = new MutationObserver(sync);
   document
-    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #arbiter-popover, #ide-root')
+    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #arbiter-popover, #permissions-popover, #ide-root')
     .forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ["class"] }));
   sync();
 
@@ -701,16 +704,36 @@ function applyLeftRailState(collapsed) {
   renderMiniRail();
 }
 
-function runBootCurtain() {
-  const curtain = document.getElementById("boot-curtain");
-  if (!curtain) return;
-  if (prefersReducedMotion.matches) {
-    curtain.classList.add("is-done");
-    return;
+function withBootTimeout(promise, ms = 4500) {
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+function setBootProgress(pct, label) {
+  const fill = document.getElementById("boot-progress-fill");
+  const status = document.getElementById("boot-status-label");
+  if (fill) fill.style.width = `${Math.max(8, Math.min(100, Math.round(pct)))}%`;
+  if (status && label) status.textContent = label;
+}
+
+async function finishBootCurtain(bootStartedAt = Date.now()) {
+  setBootProgress(100, "Ready");
+  const minFloorMs = prefersReducedMotion.matches ? 120 : 720;
+  const elapsed = Date.now() - bootStartedAt;
+  if (elapsed < minFloorMs) {
+    await new Promise((r) => setTimeout(r, minFloorMs - elapsed));
   }
-  setTimeout(() => {
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  state.isBooting = false;
+  state.lastAutoSyncAt = Date.now();
+  const curtain = document.getElementById("boot-curtain");
+  if (curtain) {
     curtain.classList.add("is-done");
-  }, 680);
+    curtain.setAttribute("aria-hidden", "true");
+    curtain.setAttribute("inert", "");
+  }
 }
 
 /* ---------- Providers & models ---------- */
@@ -1360,6 +1383,7 @@ function renderModelList() {
       document.getElementById("model-popover")?.classList.remove("is-open");
       renderComposerPills();
       updateLivePreview();
+      document.getElementById("composer-input")?.focus({ preventScroll: true });
     });
   });
 }
@@ -2196,7 +2220,13 @@ async function loadFoldersAndThreads(selectFirst = false) {
   renderMiniRail();
 
   if (selectFirst && !state.activeThreadId && state.threads.length > 0) {
-    await openThread(state.threads[0].thread_id);
+    let savedId = null;
+    try {
+      savedId = localStorage.getItem("mirk-last-thread-id");
+    } catch (_) {}
+    const target =
+      (savedId && state.threads.find((t) => t.thread_id === savedId)) || state.threads[0];
+    await openThread(target.thread_id);
   } else if (!state.activeThreadId) {
     renderEmptyOrHeader();
     renderMessages();
@@ -2519,6 +2549,9 @@ function applyThreadPayload(data) {
   state.activeThreadId = data.thread.thread_id;
   state.activeFolder = data.thread.folder;
   state.activeSessionId = data.thread.session_id;
+  try {
+    localStorage.setItem("mirk-last-thread-id", data.thread.thread_id);
+  } catch (_) {}
   if (
     isSessionWorking() &&
     state.messages.length > nextMsgs.length &&
@@ -3077,6 +3110,7 @@ function renderComposerPills() {
   }
 
   if (effortLabelEl) {
+    const effortPillBtn = document.getElementById("effort-pill-btn");
     const automaticModel = state.modelOverride === "auto";
     const modelSlug = automaticModel ? r?.selected_model_slug : state.modelOverride;
     const model = state.activeModels.find((m) => m.slug === modelSlug);
@@ -3085,13 +3119,25 @@ function renderComposerPills() {
       ? state.activeModels.length > 0 && state.activeModels.every((m) => m.supports_effort === false)
       : providerDefault;
     if (state.effortOverride === "auto") {
-      const level = providerDefault ? "Provider default" : r?.selected_effort;
+      const level = providerDefault ? null : r?.selected_effort;
       effortLabelEl.textContent = level
-        ? `Effort: Auto · ${level.charAt(0).toUpperCase() + level.slice(1)}`
+        ? `Effort: ${level.charAt(0).toUpperCase() + level.slice(1)}`
         : "Effort: Auto";
+      if (effortPillBtn) {
+        effortPillBtn.title = providerDefault
+          ? "Effort: Auto (model uses provider default reasoning budget)"
+          : level
+          ? `Effort: Auto (routed to ${level})`
+          : "Effort: Auto";
+      }
     } else {
       const level = state.effortOverride;
-      effortLabelEl.textContent = `Effort: ${level.charAt(0).toUpperCase() + level.slice(1)}${unavailable ? " · unavailable" : ""}`;
+      effortLabelEl.textContent = `Effort: ${level.charAt(0).toUpperCase() + level.slice(1)}`;
+      if (effortPillBtn) {
+        effortPillBtn.title = unavailable
+          ? `Effort: ${level} (selected model uses provider default)`
+          : `Pinned effort: ${level}`;
+      }
     }
     document.querySelectorAll("#effort-popover [data-effort]").forEach((button) => {
       button.disabled = unavailable && button.dataset.effort !== "auto";
@@ -3107,24 +3153,24 @@ function renderComposerPills() {
       arbiterPillBtn.title = "External Judge review is turned off (95+ internal self-check stays active)";
     } else if (!arb) {
       arbiterLabelEl.textContent =
-        state.arbiterMode === "always" ? "Judge: Every turn · ≥95" : "Judge: Auto · ≥95";
+        state.arbiterMode === "always" ? "Judge: Always" : "Judge: Auto";
       arbiterPillBtn.classList.remove("is-armed");
       arbiterPillBtn.title =
         state.activeModels.length <= 1 && state.arbiterMode === "auto"
           ? "Connect a dedicated Judge (e.g. Claude Fable) or a second model to enable external review (≥95/100 gate)"
           : "Read-only Judge / Arbiter review (≥95/100 quality gate)";
     } else if (state.arbiterMode === "always") {
-      arbiterLabelEl.textContent = `Judge: ${arb.name} · ≥95`;
+      arbiterLabelEl.textContent = `Judge · ${arb.name}`;
       arbiterPillBtn.classList.add("is-armed");
       arbiterPillBtn.title = `${arb.role_reason} — runs a read-only ≥95/100 review on every turn`;
     } else if (state.livePreviewArbiterWillRun) {
-      arbiterLabelEl.textContent = `Judge: ${arb.name} · ≥95`;
+      arbiterLabelEl.textContent = `Judge · ${arb.name}`;
       arbiterPillBtn.classList.add("is-armed");
       arbiterPillBtn.title = `${arb.role_reason} — armed for this task (≥95/100 quality gate)`;
     } else {
-      arbiterLabelEl.textContent = `Judge: Auto · ${arb.name}`;
+      arbiterLabelEl.textContent = "Judge: Auto";
       arbiterPillBtn.classList.remove("is-armed");
-      arbiterPillBtn.title = `${arb.role_reason} — stands by unless multi-agent, files change, or task is security/algorithms/architecture (≥95/100 gate)`;
+      arbiterPillBtn.title = `Judge: Auto (${arb.name}) — ${arb.role_reason}`;
     }
     document.querySelectorAll("#arbiter-popover [data-arbiter]").forEach((button) => {
       button.classList.toggle("is-selected", button.dataset.arbiter === state.arbiterMode);
@@ -3136,13 +3182,13 @@ function renderComposerPills() {
     permPillBtn.classList.toggle("is-perm-auto", pm === "auto_edit");
     permPillBtn.classList.toggle("is-perm-full", pm === "full_auto");
     if (pm === "full_auto") {
-      permLabelEl.textContent = "Perms: Full Auto";
+      permLabelEl.textContent = "Full Auto";
       permPillBtn.title = "Full Auto Permissions: zero approval prompts for all file, git, and terminal actions";
     } else if (pm === "ask") {
-      permLabelEl.textContent = "Perms: Ask First";
+      permLabelEl.textContent = "Ask First";
       permPillBtn.title = "Ask First Permissions: pause for confirmation before destructive actions";
     } else {
-      permLabelEl.textContent = "Perms: Auto-Edit";
+      permLabelEl.textContent = "Auto-Edit";
       permPillBtn.title = "Auto-Edit Permissions: automatically grants all workspace file read/create/edit/overwrite/delete & local build/test operations";
     }
     document.querySelectorAll("#permissions-popover [data-perm]").forEach((button) => {
@@ -3195,13 +3241,20 @@ function isSessionWorking() {
 
 function syncWorkingChrome() {
   const busy = isSessionWorking();
+  const busyOrGate = busy || state.sessionState === "WAITING_APPROVAL";
+  const hasDraft = Boolean(document.getElementById("composer-input")?.value.trim());
   document.getElementById("ide-root")?.classList.toggle("is-working", busy);
   document.getElementById("header-stage-dot")?.classList.toggle("is-busy", busy);
   document.getElementById("rail-agent-pulse")?.classList.toggle("is-busy", busy);
   const stopBtn = document.getElementById("stop-turn-btn");
   if (stopBtn) {
-    stopBtn.style.display =
-      busy || state.sessionState === "WAITING_APPROVAL" ? "inline-flex" : "none";
+    stopBtn.style.display = busyOrGate ? "inline-flex" : "none";
+  }
+  const sendBtn = document.getElementById("send-message-btn");
+  if (sendBtn) {
+    sendBtn.style.display = busyOrGate && !hasDraft ? "none" : "inline-flex";
+    sendBtn.classList.toggle("is-empty", !hasDraft);
+    sendBtn.title = busyOrGate ? "Queue follow-up message (Enter)" : "Send (Enter)";
   }
 }
 
@@ -3606,6 +3659,7 @@ async function sendPrompt(opts = {}) {
       state.attachedSkills.size > 0 ? Array.from(state.attachedSkills) : null;
 
     input.value = "";
+    syncWorkingChrome();
     if (!alreadyBusy && state.sessionState !== "WAITING_APPROVAL") {
       updateSessionPill("EXECUTING");
       state.messages = [...state.messages, { role: "user", content: prompt }];
@@ -4451,6 +4505,103 @@ function escapeHtml(str) {
     .replaceAll("'", "&#39;");
 }
 
+let historySyncInFlight = false;
+async function performExternalHistorySync({ quiet = false, duringBoot = false } = {}) {
+  if (historySyncInFlight) return;
+  historySyncInFlight = true;
+  state.lastAutoSyncAt = Date.now();
+  const btn = document.getElementById("sync-external-btn");
+  if (!quiet && btn) {
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    btn.setAttribute("aria-busy", "true");
+    renderSyncStatus("busy");
+  }
+  const done = () => {
+    historySyncInFlight = false;
+    if (!quiet && btn) {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      btn.removeAttribute("aria-busy");
+    }
+  };
+  try {
+    const res = await fetch("/api/v1/external-sessions/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data.error || `Sync failed (HTTP ${res.status}).`;
+      saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: msg });
+      renderSyncStatus("error");
+      if (!quiet) showToast(msg, true);
+      done();
+      return;
+    }
+    const added = Number(data.imported_count) || 0;
+    const updated = Number(data.updated_count) || 0;
+    const skipped =
+      (Number(data.skipped_deleted_count) || 0) + (Number(data.skipped_disconnected_count) || 0);
+
+    // During boot, bootstrapStudioBeforeReveal loads folders & threads once right after scan.
+    // On post-boot quiet polls, only touch the DOM when something actually changed.
+    if (!duringBoot && (!quiet || added > 0 || updated > 0 || (state.threads.length === 0 && data.threads?.length > 0))) {
+      await loadFoldersAndThreads(false);
+      if (data.threads?.length > 0 && !state.activeThreadId) {
+        await openThread(data.threads[0].thread_id);
+      } else if (updated > 0 && state.activeThreadId && !isSessionWorking()) {
+        await openThread(state.activeThreadId);
+      }
+    }
+
+    const scan = data.scan || {};
+    const parts = [];
+    if (added) parts.push(`${added} new chat${added === 1 ? "" : "s"}`);
+    if (updated) parts.push(`${updated} updated`);
+    if (data.messages_added) parts.push(`${data.messages_added} messages added`);
+    if (skipped) parts.push(`${skipped} skipped (deleted or disconnected)`);
+    if (scan.truncated_by_limit) parts.push(`${scan.truncated_by_limit} oldest left out (scan limit)`);
+    if (scan.bad_lines) parts.push(`${scan.bad_lines} unreadable lines ignored`);
+    const summary = parts.length ? `Last sync: ${parts.join(" · ")}.` : "Last sync: everything was already up to date.";
+    saveSyncSnapshot({ at: new Date().toISOString(), sources: scan.sources || [], summary });
+    renderSyncStatus();
+    const panel = document.getElementById("history-sources-panel");
+    if (panel && !panel.hidden) renderSourcesPanel();
+    const foundAny = (scan.sources || []).some((x) => x.found);
+    if (!foundAny) {
+      if (!quiet) {
+        toggleSourcesPanel(true);
+        showToast("No chat history folders were found on this computer. See History sources.", true);
+      }
+    } else if ((added || updated) && !duringBoot) {
+      showToast(summary.replace("Last sync: ", "Synced: "));
+    } else if (!quiet) {
+      showToast("Chat history is up to date.");
+    }
+  } catch (_) {
+    saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: "Could not reach the Mirk service." });
+    renderSyncStatus("error");
+    if (!quiet) showToast("Could not reach the Mirk service.", true);
+  }
+  done();
+}
+
+function positionComposerPopover(popEl, triggerBtn) {
+  if (!popEl || !triggerBtn) return;
+  const parent = triggerBtn.offsetParent || document.querySelector(".composer-pills-left");
+  if (!parent) return;
+  const parentWidth = parent.clientWidth || 520;
+  const parentHeight = parent.offsetHeight || 28;
+  const popWidth = popEl.offsetWidth || 240;
+  const maxLeft = Math.max(0, parentWidth - popWidth);
+  const targetLeft = Math.max(0, Math.min(triggerBtn.offsetLeft, maxLeft));
+  const targetBottom = Math.max(33, parentHeight - triggerBtn.offsetTop + 7);
+  popEl.style.left = `${targetLeft}px`;
+  popEl.style.bottom = `${targetBottom}px`;
+}
+
 function bindEvents() {
   const ideRoot = document.getElementById("ide-root");
   const modal = document.getElementById("brain-modal-backdrop");
@@ -4534,6 +4685,8 @@ function bindEvents() {
             ? "model-pill-btn"
             : openPop.id === "arbiter-popover"
             ? "arbiter-pill-btn"
+            : openPop.id === "permissions-popover"
+            ? "permissions-pill-btn"
             : "effort-pill-btn"
         );
         pill?.focus();
@@ -4595,101 +4748,27 @@ function bindEvents() {
     }
   });
 
-  // Sync: scan this computer's agent histories
+  // Sync: initial scan runs inside bootstrapStudioBeforeReveal behind the boot loader.
+  // Subsequent quiet background checks run without spinning icons or re-rendering unchanged trees.
   document.getElementById("sync-status-line")?.addEventListener("click", () => toggleSourcesPanel());
   renderSyncStatus();
-  // Automatic zero-export background sync: startup, returning from another app/terminal, and 45s idle loop
-  let lastAutoSyncAt = 0;
-  const triggerQuietAutoSync = (minIntervalMs = 25000) => {
-    if (document.hidden || state.isSending) return;
-    const now = Date.now();
-    if (now - lastAutoSyncAt < minIntervalMs) return;
-    const b = document.getElementById("sync-external-btn");
-    if (b && !b.disabled) {
-      lastAutoSyncAt = now;
-      b.dataset.quiet = "1";
-      b.click();
-    }
+  const triggerQuietAutoSync = (minIntervalMs = 60000) => {
+    if (state.isBooting || document.hidden || state.isSending || historySyncInFlight) return;
+    if (Date.now() - state.lastAutoSyncAt < minIntervalMs) return;
+    performExternalHistorySync({ quiet: true, duringBoot: false });
   };
-  setTimeout(() => triggerQuietAutoSync(0), 1200);
-  window.addEventListener("focus", () => triggerQuietAutoSync(20000));
+  window.addEventListener("focus", () => triggerQuietAutoSync(60000));
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) triggerQuietAutoSync(20000);
+    if (!document.hidden) triggerQuietAutoSync(60000);
   });
-  setInterval(() => triggerQuietAutoSync(40000), 45000);
+  setInterval(() => triggerQuietAutoSync(85000), 90000);
 
   document.getElementById("sync-external-btn")?.addEventListener("click", async () => {
     const btn = document.getElementById("sync-external-btn");
     if (!btn || btn.disabled) return;
-    // Automatic background sync only speaks up when something changed or failed.
     const quiet = btn.dataset.quiet === "1";
     delete btn.dataset.quiet;
-    lastAutoSyncAt = Date.now();
-    btn.disabled = true;
-    btn.classList.add("is-busy");
-    btn.setAttribute("aria-busy", "true");
-    renderSyncStatus("busy");
-    const done = () => {
-      btn.disabled = false;
-      btn.classList.remove("is-busy");
-      btn.removeAttribute("aria-busy");
-    };
-    try {
-      const res = await fetch("/api/v1/external-sessions/scan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = data.error || `Sync failed (HTTP ${res.status}).`;
-        saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: msg });
-        renderSyncStatus("error");
-        if (!quiet) showToast(msg, true);
-        done();
-        return;
-      }
-      await loadFoldersAndThreads(false);
-      const added = Number(data.imported_count) || 0;
-      const updated = Number(data.updated_count) || 0;
-      const skipped =
-        (Number(data.skipped_deleted_count) || 0) + (Number(data.skipped_disconnected_count) || 0);
-      if (data.threads?.length > 0 && !state.activeThreadId) {
-        await openThread(data.threads[0].thread_id);
-      } else if (updated > 0 && state.activeThreadId) {
-        // The open chat may have grown in another app or terminal: show its new messages live.
-        await openThread(state.activeThreadId);
-      }
-      const scan = data.scan || {};
-      const parts = [];
-      if (added) parts.push(`${added} new chat${added === 1 ? "" : "s"}`);
-      if (updated) parts.push(`${updated} updated`);
-      if (data.messages_added) parts.push(`${data.messages_added} messages added`);
-      if (skipped) parts.push(`${skipped} skipped (deleted or disconnected)`);
-      if (scan.truncated_by_limit) parts.push(`${scan.truncated_by_limit} oldest left out (scan limit)`);
-      if (scan.bad_lines) parts.push(`${scan.bad_lines} unreadable lines ignored`);
-      const summary = parts.length ? `Last sync: ${parts.join(" · ")}.` : "Last sync: everything was already up to date.";
-      saveSyncSnapshot({ at: new Date().toISOString(), sources: scan.sources || [], summary });
-      renderSyncStatus();
-      const panel = document.getElementById("history-sources-panel");
-      if (panel && !panel.hidden) renderSourcesPanel();
-      const foundAny = (scan.sources || []).some((x) => x.found);
-      if (!foundAny) {
-        if (!quiet) {
-          toggleSourcesPanel(true);
-          showToast("No chat history folders were found on this computer. See History sources.", true);
-        }
-      } else if (added || updated) {
-        showToast(summary.replace("Last sync: ", "Synced: "));
-      } else if (!quiet) {
-        showToast("Chat history is up to date.");
-      }
-    } catch (_) {
-      saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: "Could not reach the Mirk service." });
-      renderSyncStatus("error");
-      if (!quiet) showToast("Could not reach the Mirk service.", true);
-    }
-    done();
+    await performExternalHistorySync({ quiet, duringBoot: false });
   });
 
   document.getElementById("open-in-claude-btn")?.addEventListener("click", async (ev) => {
@@ -4780,7 +4859,10 @@ function bindEvents() {
   });
 
   const composer = document.getElementById("composer-input");
-  composer?.addEventListener("input", scheduleLivePreview);
+  composer?.addEventListener("input", () => {
+    syncWorkingChrome();
+    scheduleLivePreview();
+  });
   composer?.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
@@ -4821,11 +4903,13 @@ function bindEvents() {
 
   document.getElementById("model-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    const btn = ev.currentTarget;
     effortPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
     permPop?.classList.remove("is-open");
     modelPop?.classList.toggle("is-open");
     if (modelPop?.classList.contains("is-open")) {
+      positionComposerPopover(modelPop, btn);
       loadUsage(false);
       document.getElementById("model-search")?.focus({ preventScroll: true });
     }
@@ -4833,26 +4917,38 @@ function bindEvents() {
 
   document.getElementById("effort-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    const btn = ev.currentTarget;
     modelPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
     permPop?.classList.remove("is-open");
     effortPop?.classList.toggle("is-open");
+    if (effortPop?.classList.contains("is-open")) {
+      positionComposerPopover(effortPop, btn);
+    }
   });
 
   document.getElementById("arbiter-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    const btn = ev.currentTarget;
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
     permPop?.classList.remove("is-open");
     arbiterPop?.classList.toggle("is-open");
+    if (arbiterPop?.classList.contains("is-open")) {
+      positionComposerPopover(arbiterPop, btn);
+    }
   });
 
   document.getElementById("permissions-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    const btn = ev.currentTarget;
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
     permPop?.classList.toggle("is-open");
+    if (permPop?.classList.contains("is-open")) {
+      positionComposerPopover(permPop, btn);
+    }
   });
 
   effortPop?.querySelectorAll("[data-effort]").forEach((btn) => {
@@ -4860,6 +4956,7 @@ function bindEvents() {
       state.effortOverride = btn.getAttribute("data-effort");
       effortPop.classList.remove("is-open");
       updateLivePreview();
+      composer?.focus({ preventScroll: true });
     });
   });
 
@@ -4873,6 +4970,7 @@ function bindEvents() {
       arbiterPop.classList.remove("is-open");
       renderComposerPills();
       updateLivePreview();
+      composer?.focus({ preventScroll: true });
     });
   });
 
@@ -4886,6 +4984,7 @@ function bindEvents() {
       permPop.classList.remove("is-open");
       renderComposerPills();
       updateLivePreview();
+      composer?.focus({ preventScroll: true });
       showToast(
         next === "full_auto"
           ? "Permissions: Full Auto · Zero prompts for all file, git, and terminal actions."
@@ -5545,23 +5644,53 @@ function bindTerminalDockEvents() {
   });
 }
 
-initDesktopWindowChrome();
-initAriaSync();
-applyTheme(state.theme);
-applyLeftRailState(state.leftCollapsed);
-mountSpatialStageNodes();
-runBootCurtain();
-bindEvents();
-bindTerminalDockEvents();
-bindChatCopyControls();
-connectWebSocket();
-await loadProviders();
-if (state.benchlmCatalog.length < 100) {
-  fetch("/api/v1/models/sync", { method: "POST" })
-    .then((r) => (r.ok ? loadProviders() : null))
-    .catch(() => {});
+async function bootstrapStudioBeforeReveal() {
+  const bootStartedAt = Date.now();
+  const safetyTimer = setTimeout(() => {
+    if (state.isBooting) finishBootCurtain(bootStartedAt);
+  }, 9200);
+
+  try {
+    applyTheme(state.theme);
+    initDesktopWindowChrome();
+    initAriaSync();
+    applyLeftRailState(state.leftCollapsed);
+    mountSpatialStageNodes();
+    bindEvents();
+    bindTerminalDockEvents();
+    bindChatCopyControls();
+    syncWorkingChrome();
+    connectWebSocket();
+
+    setBootProgress(26, "Loading AI providers & models…");
+    await withBootTimeout(loadProviders(), 4500);
+    if (state.benchlmCatalog.length < 100) {
+      await withBootTimeout(
+        fetch("/api/v1/models/sync", { method: "POST" }).then((r) => (r.ok ? loadProviders() : null)),
+        3500
+      );
+    }
+
+    setBootProgress(56, "Syncing chat history & usage…");
+    await Promise.allSettled([
+      withBootTimeout(performExternalHistorySync({ quiet: true, duringBoot: true }), 5000),
+      withBootTimeout(loadUsage(true), 3500),
+    ]);
+
+    setBootProgress(84, "Opening conversations & workspace…");
+    await Promise.allSettled([
+      withBootTimeout(loadFoldersAndThreads(true), 4500),
+      withBootTimeout(loadWorkflowDrawer(), 2500),
+      withBootTimeout(updateLivePreview(), 2500),
+    ]);
+
+    syncWorkingChrome();
+  } finally {
+    clearTimeout(safetyTimer);
+    if (state.isBooting) {
+      await finishBootCurtain(bootStartedAt);
+    }
+  }
 }
-loadUsage(true);
-await loadFoldersAndThreads(true);
-await loadWorkflowDrawer();
-await updateLivePreview();
+
+await bootstrapStudioBeforeReveal();
