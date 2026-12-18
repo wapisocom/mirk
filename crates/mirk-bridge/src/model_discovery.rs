@@ -150,6 +150,20 @@ pub struct DiscoveredModel {
     /// One-line description the provider shows for this model.
     #[serde(default)]
     pub description: Option<String>,
+    /// Secondary "More models" tier (e.g. Claude Desktop / Claude Code overflow & older lines).
+    #[serde(default)]
+    pub more_models: bool,
+    /// Visible in the catalog for transparency, but gated by a restricted access program on
+    /// this account (e.g. Anthropic Cyber Verification Program for Claude Mythos).
+    #[serde(default)]
+    pub restricted: bool,
+    /// Human-readable access requirement shown when `restricted` is true.
+    #[serde(default)]
+    pub restriction_reason: Option<String>,
+    /// Supplemented from the official catalog onto a shorter CLI/API menu: visible (and manually
+    /// pinnable when not `restricted`), while starting switched off for Auto-routing.
+    #[serde(default)]
+    pub supplemental: bool,
 }
 
 impl DiscoveredModel {
@@ -169,12 +183,16 @@ impl DiscoveredModel {
             supports_effort: None,
             effort_levels: Vec::new(),
             description: None,
+            more_models: false,
+            restricted: false,
+            restriction_reason: None,
+            supplemental: false,
         }
     }
 
     /// Default of the user's on/off switch for a model seen for the first time.
     pub fn default_enabled(&self) -> bool {
-        !self.deprecated && !self.snapshot
+        !self.deprecated && !self.snapshot && !self.restricted && !self.supplemental
     }
 }
 
@@ -284,6 +302,8 @@ pub struct ProviderCredentials {
     pub openai_base_url: Option<String>,
     pub gemini_api_key: Option<String>,
     pub ollama_host: Option<String>,
+    pub morse_api_key: Option<String>,
+    pub morse_base_url: Option<String>,
 }
 
 // Manual Debug: never print key material.
@@ -295,19 +315,47 @@ impl std::fmt::Debug for ProviderCredentials {
             .field("openai_base_url", &self.openai_base_url.is_some())
             .field("gemini_api_key", &self.gemini_api_key.is_some())
             .field("ollama_host", &self.ollama_host.is_some())
+            .field("morse_api_key", &self.morse_api_key.is_some())
+            .field("morse_base_url", &self.morse_base_url.is_some())
             .finish()
     }
 }
 
-/// Reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`), `GEMINI_API_KEY` /
-/// `GOOGLE_API_KEY` and `OLLAMA_HOST` from the process environment.
+/// Reads `MORSE_API_KEY` (+ `MORSE_BASE_URL`), `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+/// (+ `OPENAI_BASE_URL`), `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `OLLAMA_HOST`, and any keys saved
+/// through Mirk Studio in `<home>/.mirk/credentials.json`.
 pub fn credentials_from_env() -> ProviderCredentials {
+    let home = crate::sdk_bin::user_home_dir();
+    credentials_from_env_and_home(&home)
+}
+
+/// Reads credentials from `<home>/.mirk/credentials.json` (UI-configured keys take precedence)
+/// with process environment fallbacks.
+pub fn credentials_from_env_and_home(home: &Path) -> ProviderCredentials {
     let mut c = credentials_from_lookup(|k| std::env::var(k).ok());
+    let stored = crate::morse_agent::load_stored_credentials(home);
+    if stored.morse_api_key.is_some() {
+        c.morse_api_key = stored.morse_api_key;
+    }
+    if stored.morse_base_url.is_some() {
+        c.morse_base_url = stored.morse_base_url;
+    }
+    if stored.anthropic_api_key.is_some() {
+        c.anthropic_api_key = stored.anthropic_api_key;
+    }
+    if stored.openai_api_key.is_some() {
+        c.openai_api_key = stored.openai_api_key;
+    }
+    if stored.openai_base_url.is_some() {
+        c.openai_base_url = stored.openai_base_url;
+    }
+    if stored.gemini_api_key.is_some() {
+        c.gemini_api_key = stored.gemini_api_key;
+    }
     if c.gemini_api_key.is_none() {
         // The Gemini CLI also reads its key from `~/.gemini/.env`.
-        let home = crate::sdk_bin::user_home_dir();
         c.gemini_api_key =
-            crate::auth_detect::gemini_key_from_dotenv(&crate::auth_detect::AuthEnv::real(&home));
+            crate::auth_detect::gemini_key_from_dotenv(&crate::auth_detect::AuthEnv::real(home));
     }
     c
 }
@@ -325,6 +373,8 @@ pub fn credentials_from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Provide
         openai_base_url: nonempty("OPENAI_BASE_URL"),
         gemini_api_key: nonempty("GEMINI_API_KEY").or_else(|| nonempty("GOOGLE_API_KEY")),
         ollama_host: nonempty("OLLAMA_HOST"),
+        morse_api_key: nonempty("MORSE_API_KEY"),
+        morse_base_url: nonempty("MORSE_BASE_URL"),
     }
 }
 
@@ -334,8 +384,20 @@ impl ProviderCredentials {
             ProviderId::ClaudeCode => self.anthropic_api_key.is_some(),
             ProviderId::OpenAiCodex => self.openai_api_key.is_some(),
             ProviderId::GoogleGemini => self.gemini_api_key.is_some(),
+            ProviderId::MorseApi => self.morse_api_key.is_some(),
             ProviderId::Antigravity | ProviderId::OllamaLocal => false,
         }
+    }
+
+    pub fn masked_prefix(&self, provider: ProviderId) -> Option<String> {
+        let key = match provider {
+            ProviderId::MorseApi => self.morse_api_key.as_deref(),
+            ProviderId::ClaudeCode => self.anthropic_api_key.as_deref(),
+            ProviderId::OpenAiCodex => self.openai_api_key.as_deref(),
+            ProviderId::GoogleGemini => self.gemini_api_key.as_deref(),
+            ProviderId::Antigravity | ProviderId::OllamaLocal => None,
+        }?;
+        Some(crate::morse_agent::masked_key_prefix(key))
     }
 }
 
@@ -380,6 +442,10 @@ pub fn discoverer_for(
         }),
         ProviderId::OllamaLocal => Box::new(OllamaDiscovery {
             base: ollama_base_from_host(creds.ollama_host.as_deref()),
+        }),
+        ProviderId::MorseApi => Box::new(MorseDiscovery {
+            base: crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref()),
+            api_key: creds.morse_api_key.clone(),
         }),
         ProviderId::Antigravity => Box::new(AntigravityStatic),
     }
@@ -731,13 +797,34 @@ impl AnthropicDiscovery {
         // Unverified optional fields (see module docs).
         m.context_window_tokens = opt_usize(item, "max_input_tokens");
         m.max_output_tokens = opt_usize(item, "max_tokens");
+        let lifecycle = item.get("lifecycle").and_then(Value::as_str);
         m.deprecated = item
             .get("deprecated")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || matches!(lifecycle, Some("deprecated" | "retired"));
         m.supports_thinking = item
             .pointer("/capabilities/thinking/supported")
             .and_then(Value::as_bool);
+        if let Some(eff) = item
+            .pointer("/capabilities/effort/supported")
+            .and_then(Value::as_bool)
+        {
+            m.supports_effort = Some(eff);
+            if eff {
+                let mut levels = Vec::new();
+                for lvl in ["low", "medium", "high", "xhigh", "max"] {
+                    if item
+                        .pointer(&format!("/capabilities/effort/{lvl}/supported"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        levels.push(lvl.to_string());
+                    }
+                }
+                m.effort_levels = levels;
+            }
+        }
         Some(m)
     }
 }
@@ -874,6 +961,518 @@ pub fn claude_offline_models(home: &Path) -> Vec<DiscoveredModel> {
         out.push(d);
     }
     out
+}
+
+fn canonical_claude_key(id: &str) -> String {
+    let trimmed = id.trim().to_ascii_lowercase();
+    if trimmed.ends_with("-preview") {
+        return trimmed;
+    }
+    let norm = mirk_core::normalize_model_id(&trimmed);
+    if let Some(prefix) = norm.strip_suffix("-0") {
+        if prefix
+            .rsplit('-')
+            .next()
+            .is_some_and(|seg| seg.len() == 1 && seg.chars().all(|c| c.is_ascii_digit()))
+        {
+            return prefix.to_string();
+        }
+    }
+    norm
+}
+
+fn is_restricted_mythos_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("mythos")
+}
+
+/// Complete official Anthropic Claude model catalog across primary flagship tiers, the restricted
+/// Claude Mythos cybersecurity/CVP line, active previous-generation "More models", and legacy
+/// Claude 4 releases. Never carries BenchLM scores (scores come strictly from exact BenchLM match).
+pub fn claude_known_catalog_models() -> Vec<DiscoveredModel> {
+    struct Entry {
+        id: &'static str,
+        name: &'static str,
+        ctx: usize,
+        max_out: usize,
+        more_models: bool,
+        deprecated: bool,
+        restricted_reason: Option<&'static str>,
+        effort_levels: &'static [&'static str],
+        source: ModelSource,
+        description: &'static str,
+    }
+
+    const CVP_REASON: &str =
+        "Restricted · Anthropic Cyber Verification Program (CVP: Defense Access) required";
+    const GLASSWING_REASON: &str =
+        "Restricted · Anthropic Project Glasswing / CVP verification required";
+    const EFFORT_5: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    const EFFORT_4: &[&str] = &["low", "medium", "high", "max"];
+    const EFFORT_STD: &[&str] = &["low", "medium", "high"];
+    const NO_EFFORT: &[&str] = &[];
+
+    let entries: &[Entry] = &[
+        // 1. Primary Flagship Lineup
+        Entry {
+            id: "claude-fable-5-2",
+            name: "Claude Fable 5.2",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: false,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_5,
+            source: ModelSource::Fallback,
+            description: "Frontier verification, evaluation & deep multi-step reasoning",
+        },
+        Entry {
+            id: "claude-opus-5-5",
+            name: "Claude Opus 5.5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: false,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_5,
+            source: ModelSource::Fallback,
+            description: "Most intelligent everyday model for complex engineering, architecture & security",
+        },
+        Entry {
+            id: "claude-sonnet-5-5",
+            name: "Claude Sonnet 5.5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: false,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Best balance of frontier coding capability and speed",
+        },
+        Entry {
+            id: "claude-haiku-5-5",
+            name: "Claude Haiku 5.5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: false,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Fastest, ultra-efficient model with 1M context and adaptive thinking",
+        },
+        // 2. Claude Mythos Line (More models · Restricted CVP / Project Glasswing unless entitled)
+        Entry {
+            id: "claude-mythos-5-2",
+            name: "Claude Mythos 5.2",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: Some(CVP_REASON),
+            effort_levels: EFFORT_5,
+            source: ModelSource::Fallback,
+            description: "Frontier cybersecurity & defensive vulnerability research model (CVP: Defense Access)",
+        },
+        Entry {
+            id: "claude-mythos-5-1",
+            name: "Claude Mythos 5.1",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: Some(CVP_REASON),
+            effort_levels: EFFORT_5,
+            source: ModelSource::Fallback,
+            description: "Frontier defensive cyber & deep systems research model (CVP: Defense Access)",
+        },
+        Entry {
+            id: "claude-mythos-5",
+            name: "Claude Mythos 5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: Some(GLASSWING_REASON),
+            effort_levels: EFFORT_5,
+            source: ModelSource::Fallback,
+            description: "First-generation Mythos defensive cybersecurity model (CVP / Project Glasswing)",
+        },
+        Entry {
+            id: "claude-mythos-preview",
+            name: "Claude Mythos Preview",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: Some(GLASSWING_REASON),
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Research preview of Claude Mythos (Project Glasswing)",
+        },
+        // 3. Active Previous-Generation & Specialized Models ("More models")
+        Entry {
+            id: "claude-fable-5-1",
+            name: "Claude Fable 5.1",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_5,
+            source: ModelSource::Fallback,
+            description: "Previous Fable 5.1 frontier reasoning & verification release",
+        },
+        Entry {
+            id: "claude-fable-5",
+            name: "Claude Fable 5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Initial Fable 5 frontier reasoning release",
+        },
+        Entry {
+            id: "claude-opus-5",
+            name: "Claude Opus 5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Claude 5 generation Opus for complex coding and agents",
+        },
+        Entry {
+            id: "claude-sonnet-5",
+            name: "Claude Sonnet 5",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_STD,
+            source: ModelSource::Fallback,
+            description: "Claude 5 generation Sonnet for high-throughput software engineering",
+        },
+        Entry {
+            id: "claude-opus-4-8",
+            name: "Claude Opus 4.8",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Claude 4.8 Opus with 1M context window",
+        },
+        Entry {
+            id: "claude-opus-4-7",
+            name: "Claude Opus 4.7",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Claude 4.7 Opus for long-horizon coding tasks",
+        },
+        Entry {
+            id: "claude-opus-4-6",
+            name: "Claude Opus 4.6",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Fallback,
+            description: "Claude 4.6 Opus with adaptive thinking",
+        },
+        Entry {
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            ctx: 1_000_000,
+            max_out: 64_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_STD,
+            source: ModelSource::Fallback,
+            description: "Claude 4.6 Sonnet for everyday coding and tool use",
+        },
+        Entry {
+            id: "claude-haiku-4-5",
+            name: "Claude Haiku 4.5",
+            ctx: 200_000,
+            max_out: 64_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: NO_EFFORT,
+            source: ModelSource::Fallback,
+            description: "Fast Claude 4.5 Haiku model",
+        },
+        Entry {
+            id: "opusplan",
+            name: "Claude Opus Plan Mode",
+            ctx: 1_000_000,
+            max_out: 128_000,
+            more_models: true,
+            deprecated: false,
+            restricted_reason: None,
+            effort_levels: EFFORT_4,
+            source: ModelSource::Alias,
+            description: "Hybrid Claude Code mode: Opus for architecture planning, Sonnet for code execution",
+        },
+        // 4. Legacy Claude 4 Generation ("More models · Legacy")
+        Entry {
+            id: "claude-opus-4-5",
+            name: "Claude Opus 4.5",
+            ctx: 200_000,
+            max_out: 64_000,
+            more_models: true,
+            deprecated: true,
+            restricted_reason: None,
+            effort_levels: EFFORT_STD,
+            source: ModelSource::Fallback,
+            description: "Legacy Claude 4.5 Opus",
+        },
+        Entry {
+            id: "claude-sonnet-4-5",
+            name: "Claude Sonnet 4.5",
+            ctx: 200_000,
+            max_out: 64_000,
+            more_models: true,
+            deprecated: true,
+            restricted_reason: None,
+            effort_levels: NO_EFFORT,
+            source: ModelSource::Fallback,
+            description: "Legacy Claude 4.5 Sonnet",
+        },
+        Entry {
+            id: "claude-opus-4-1",
+            name: "Claude Opus 4.1",
+            ctx: 200_000,
+            max_out: 32_000,
+            more_models: true,
+            deprecated: true,
+            restricted_reason: None,
+            effort_levels: NO_EFFORT,
+            source: ModelSource::Fallback,
+            description: "Legacy Claude 4.1 Opus",
+        },
+        Entry {
+            id: "claude-opus-4-0",
+            name: "Claude Opus 4",
+            ctx: 200_000,
+            max_out: 32_000,
+            more_models: true,
+            deprecated: true,
+            restricted_reason: None,
+            effort_levels: NO_EFFORT,
+            source: ModelSource::Fallback,
+            description: "Original Claude 4 Opus",
+        },
+        Entry {
+            id: "claude-sonnet-4-0",
+            name: "Claude Sonnet 4",
+            ctx: 200_000,
+            max_out: 64_000,
+            more_models: true,
+            deprecated: true,
+            restricted_reason: None,
+            effort_levels: NO_EFFORT,
+            source: ModelSource::Fallback,
+            description: "Original Claude 4 Sonnet",
+        },
+    ];
+
+    entries
+        .iter()
+        .map(|e| {
+            let mut d = DiscoveredModel::new(e.id, e.name, e.source, RunnableVia::Cli);
+            d.context_window_tokens = Some(e.ctx);
+            d.max_output_tokens = Some(e.max_out);
+            d.supports_thinking = Some(true);
+            d.more_models = e.more_models;
+            d.deprecated = e.deprecated;
+            if let Some(reason) = e.restricted_reason {
+                d.restricted = true;
+                d.restriction_reason = Some(reason.to_string());
+            }
+            if !e.effort_levels.is_empty() {
+                d.supports_effort = Some(true);
+                d.effort_levels = e.effort_levels.iter().map(|s| (*s).to_string()).collect();
+            }
+            d.description = Some(e.description.to_string());
+            d.supplemental = true;
+            d
+        })
+        .collect()
+}
+
+/// Best-effort, read-only check of local Claude Desktop configuration files for any newly
+/// selected `claude-*` model id that has not yet appeared in the static catalog.
+fn claude_desktop_configured_models(home: &Path) -> Vec<DiscoveredModel> {
+    const MAX_CFG_BYTES: u64 = 256 * 1024;
+    let mut dirs = vec![
+        home.join("Library/Application Support/Claude"),
+        home.join(".config/Claude"),
+    ];
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(std::path::PathBuf::from(appdata).join("Claude"));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        for fname in ["config.json", "Preferences", "settings.json"] {
+            let path = dir.join(fname);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_CFG_BYTES {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            for ptr in [
+                "/model",
+                "/selectedModel",
+                "/defaultModel",
+                "/lastUsedModel",
+                "/preferences/model",
+                "/preferences/selectedModel",
+            ] {
+                let Some(id) = val.pointer(ptr).and_then(Value::as_str).map(str::trim) else {
+                    continue;
+                };
+                if id.starts_with("claude-")
+                    && validate_cli_model_id(id)
+                    && !is_restricted_mythos_id(id)
+                    && seen.insert(id.to_string())
+                {
+                    let mut d = DiscoveredModel::new(
+                        id,
+                        &format!("Claude ({id})"),
+                        ModelSource::CliCache,
+                        RunnableVia::Cli,
+                    );
+                    d.supports_thinking = Some(true);
+                    d.more_models = true;
+                    d.supplemental = true;
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Enriches a discovered Claude model list (`initialize` menu, `/v1/models` live response, or
+/// offline CLI aliases) with the complete official Claude Desktop / Platform lineup (including
+/// `"More models"` and the restricted `Claude Mythos` CVP models).
+///
+/// Invariants:
+/// * Models genuinely returned by `/v1/models`, `claude` CLI `initialize`, or `~/.claude/settings.json`
+///   keep their real `source`, `runnable_via`, `restricted = false`, and `supplemental = false`
+///   (so if a CVP-enrolled workspace unlocks `claude-mythos-5-2`, it stays unlocked and runnable!).
+/// * Restricted `Claude Mythos` models NOT returned by the account's live API/CLI stay visible
+///   under `"More models"` with `restricted = true` and a clear CVP reason, while `SmartRouter`
+///   never auto-selects them.
+/// * Non-restricted `"More models"` entries (`Fable 5.1`, `Opus 5`, `Opus 4.8`, `Opus 4.7`,
+///   `Opus 4.6`, `Sonnet 4.6`, `Haiku 4.5`, etc.) are visible and manually selectable via CLI,
+///   with `supplemental = true` so Auto-routing stays focused on verified primary models.
+pub fn supplement_claude_catalog(found: &mut Vec<DiscoveredModel>, home: &Path) {
+    let catalog = claude_known_catalog_models();
+    let cat_by_key: HashMap<String, &DiscoveredModel> = catalog
+        .iter()
+        .map(|c| (canonical_claude_key(&c.api_model_id), c))
+        .collect();
+
+    // Enrich already-discovered models with missing context window / description from the catalog,
+    // and move bare aliases (`fable`, `opus`, `sonnet`, `haiku`) into "More models" so the primary
+    // section shows clean versioned flagships without duplicate names.
+    for existing in found.iter_mut() {
+        if existing.source == ModelSource::Alias
+            && matches!(
+                existing.api_model_id.as_str(),
+                "fable" | "opus" | "sonnet" | "haiku"
+            )
+        {
+            existing.more_models = true;
+            if !existing.display_name.contains("alias") {
+                existing.display_name = format!("{} (CLI alias)", existing.display_name);
+            }
+            continue;
+        }
+        let key = canonical_claude_key(&existing.api_model_id);
+        if let Some(cat) = cat_by_key.get(&key) {
+            if existing.context_window_tokens.is_none() {
+                existing.context_window_tokens = cat.context_window_tokens;
+            }
+            if existing.max_output_tokens.is_none() {
+                existing.max_output_tokens = cat.max_output_tokens;
+            }
+            if existing.description.is_none() {
+                existing.description = cat.description.clone();
+            }
+            if existing.display_name.starts_with("Claude (") {
+                existing.display_name = cat.display_name.clone();
+            }
+        }
+    }
+
+    let mut existing_keys: HashSet<String> = found
+        .iter()
+        .map(|m| canonical_claude_key(&m.api_model_id))
+        .collect();
+
+    let mut additions: Vec<DiscoveredModel> = Vec::new();
+    for c in catalog {
+        let key = canonical_claude_key(&c.api_model_id);
+        if existing_keys.insert(key) {
+            additions.push(c);
+        }
+    }
+    for desk in claude_desktop_configured_models(home) {
+        let key = canonical_claude_key(&desk.api_model_id);
+        if existing_keys.insert(key) {
+            additions.push(desk);
+        }
+    }
+
+    let mut primary: Vec<DiscoveredModel> = Vec::new();
+    let mut mythos_more: Vec<DiscoveredModel> = Vec::new();
+    let mut active_more: Vec<DiscoveredModel> = Vec::new();
+    let mut legacy_more: Vec<DiscoveredModel> = Vec::new();
+
+    for m in found.drain(..).chain(additions) {
+        if !m.more_models {
+            primary.push(m);
+        } else if is_restricted_mythos_id(&m.api_model_id) {
+            mythos_more.push(m);
+        } else if m.deprecated {
+            legacy_more.push(m);
+        } else {
+            active_more.push(m);
+        }
+    }
+
+    found.extend(primary);
+    found.extend(mythos_more);
+    found.extend(active_more);
+    found.extend(legacy_more);
 }
 
 /// Claude with only a CLI login: aliases + settings model, no live listing.
@@ -1602,6 +2201,258 @@ impl ModelDiscovery for OllamaDiscovery {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Morse Private Inference (`https://inference.trymorse.ai/v1`)
+// ---------------------------------------------------------------------------------------------
+
+pub struct MorseDiscovery {
+    pub base: String,
+    pub api_key: Option<String>,
+}
+
+const MORSE_FEATURED_IDS: &[&str] = &[
+    "deepseek/deepseek-v4.1-flash-1017-abliterated",
+    "deepseek/deepseek-v4.1-flash-1214-uncensored",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "deepseek/deepseek-v4-pro-0813",
+    "moonshotai/kimi-k3.1-pro-uncensored",
+    "moonshotai/kimi-k3.1-pro",
+    "z-ai/glm-5.3",
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen3.5-397b-a17b",
+    "minimax/minimax-m3",
+];
+
+pub fn morse_fallback_models() -> Vec<DiscoveredModel> {
+    let mk = |id: &str, name: &str, ctx: usize, thinking: bool, desc: &str| {
+        let mut m = DiscoveredModel::new(id, name, ModelSource::Fallback, RunnableVia::Both);
+        m.context_window_tokens = Some(ctx);
+        m.supports_thinking = Some(thinking);
+        if thinking {
+            m.supports_effort = Some(true);
+            m.effort_levels = vec!["low".into(), "high".into(), "max".into()];
+        }
+        m.description = Some(desc.to_string());
+        m
+    };
+    vec![
+        mk(
+            "deepseek/deepseek-v4.1-flash-1017-abliterated",
+            "DeepSeek V4.1 Flash 1017 Uncensored",
+            1_048_576,
+            true,
+            "Uncensored · Abliterated · Private",
+        ),
+        mk(
+            "deepseek/deepseek-v4.1-flash-1214-uncensored",
+            "DeepSeek V4.1 Flash 1214 Uncensored",
+            1_048_576,
+            true,
+            "Uncensored · Private",
+        ),
+        mk(
+            "moonshotai/kimi-k3.1-pro-uncensored",
+            "Kimi K3.1 Pro Uncensored",
+            1_048_576,
+            true,
+            "Uncensored · Private",
+        ),
+        mk(
+            "moonshotai/kimi-k3.1-pro",
+            "Kimi K3.1 Pro",
+            1_048_576,
+            true,
+            "Private · 1M context",
+        ),
+        mk(
+            "z-ai/glm-5.3",
+            "GLM 5.3",
+            1_048_576,
+            true,
+            "Private · 1M context",
+        ),
+        mk(
+            "z-ai/glm-5.3-flash",
+            "GLM 5.3 Flash",
+            1_048_576,
+            true,
+            "Fast · Private",
+        ),
+        mk(
+            "qwen/qwen3.5-397b-a17b",
+            "Qwen3.5 397B A17B",
+            262_144,
+            true,
+            "Open-weight · Private",
+        ),
+        mk(
+            "minimax/minimax-m3",
+            "MiniMax M3",
+            524_288,
+            true,
+            "Private · 512K context",
+        ),
+        mk(
+            "openai/gpt-oss-120b",
+            "GPT-OSS 120B",
+            131_072,
+            true,
+            "Open-weight · Private",
+        ),
+    ]
+}
+
+impl MorseDiscovery {
+    fn parse_item(item: &Value) -> Option<DiscoveredModel> {
+        let id = item.get("id")?.as_str()?;
+        if !validate_ollama_name(id) {
+            return None;
+        }
+        if item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t != "chat")
+        {
+            return None;
+        }
+        let label = item
+            .get("label")
+            .or_else(|| item.get("display_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = sanitize_display_name(label, id);
+        let mut m = DiscoveredModel::new(id, &name, ModelSource::Live, RunnableVia::Both);
+        m.context_window_tokens = opt_usize(item, "context_length").or_else(|| {
+            item.get("tiers").and_then(Value::as_array).and_then(|arr| {
+                arr.iter()
+                    .filter_map(|t| opt_usize(t, "context_tokens"))
+                    .max()
+            })
+        });
+        m.max_output_tokens = opt_usize(item, "max_output_tokens");
+
+        let mut efforts = Vec::new();
+        if let Some(arr) = item.get("reasoning_efforts").and_then(Value::as_array) {
+            for e in arr.iter().filter_map(Value::as_str) {
+                let norm = match e {
+                    "low" => Some("low"),
+                    "medium" => Some("medium"),
+                    "high" => Some("high"),
+                    "max" | "xhigh" => Some("max"),
+                    _ => None,
+                };
+                if let Some(n) = norm {
+                    if !efforts.iter().any(|x| x == n) {
+                        efforts.push(n.to_string());
+                    }
+                }
+            }
+        }
+        let always_reasons = item.get("always_reasons").and_then(Value::as_bool) == Some(true);
+        if !efforts.is_empty() {
+            m.supports_effort = Some(true);
+            m.supports_thinking = Some(true);
+            m.effort_levels = efforts;
+        } else if always_reasons {
+            m.supports_thinking = Some(true);
+            m.supports_effort = Some(false);
+        }
+
+        let mut tags = Vec::new();
+        if item.get("uncensored").and_then(Value::as_bool) == Some(true) {
+            tags.push("Uncensored");
+        }
+        if item.get("method").and_then(Value::as_str) == Some("abliterated") {
+            tags.push("Abliterated");
+        }
+        if item.get("tools").and_then(Value::as_bool) == Some(false) {
+            tags.push("No tools");
+        }
+        if !tags.is_empty() {
+            m.description = Some(tags.join(" · "));
+        }
+        Some(m)
+    }
+}
+
+impl ModelDiscovery for MorseDiscovery {
+    fn provider(&self) -> ProviderId {
+        ProviderId::MorseApi
+    }
+
+    fn offline_models(&self, _home: &Path) -> Vec<DiscoveredModel> {
+        morse_fallback_models()
+    }
+
+    fn has_credentials(&self) -> bool {
+        self.api_key.is_some()
+    }
+
+    fn fingerprint(&self) -> u64 {
+        match &self.api_key {
+            Some(k) => credential_fingerprint(&["morse-v1", &self.base, k]),
+            None => 0,
+        }
+    }
+
+    fn discover_live<'a>(
+        &'a self,
+        http: &'a reqwest::Client,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, DiscoveryError>> {
+        Box::pin(async move {
+            let Some(key) = self.api_key.as_deref() else {
+                return Err(DiscoveryError::NoCredentials);
+            };
+            if !validate_base_url(&self.base) {
+                return Err(DiscoveryError::Network("invalid base url".to_string()));
+            }
+            let url = format!("{}/models", self.base.trim_end_matches('/'));
+            let body = get_json(
+                http,
+                Request {
+                    url: &url,
+                    query: Vec::new(),
+                    headers: vec![("authorization", format!("Bearer {key}"))],
+                    secret: Some(key),
+                },
+            )
+            .await?;
+            let arr = body
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DiscoveryError::Parse("missing `data` array".to_string()))?;
+
+            let mut out: Vec<DiscoveredModel> = arr
+                .iter()
+                .filter_map(Self::parse_item)
+                .take(MAX_MODELS)
+                .collect();
+            dedupe(&mut out);
+
+            // Order featured flagship models (including DeepSeek Abliterated, Kimi K3.1 Pro,
+            // GLM 5.3, Qwen3.5, MiniMax M3) at the top and place the remaining catalog into
+            // the collapsible `More models` drawer so the selector stays compact.
+            out.sort_by(|a, b| {
+                let rank_a = MORSE_FEATURED_IDS
+                    .iter()
+                    .position(|&x| x == a.api_model_id)
+                    .unwrap_or(usize::MAX);
+                let rank_b = MORSE_FEATURED_IDS
+                    .iter()
+                    .position(|&x| x == b.api_model_id)
+                    .unwrap_or(usize::MAX);
+                rank_a
+                    .cmp(&rank_b)
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
+            for (idx, m) in out.iter_mut().enumerate() {
+                m.more_models = idx >= 8;
+            }
+            Ok(out)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Listing through the provider CLIs (no API key)
 // ---------------------------------------------------------------------------------------------
 
@@ -1645,7 +2496,7 @@ fn cli_fingerprint(provider: ProviderId, key_fp: Option<u64>) -> u64 {
     let bin = crate::providers::provider_cli_binary_quick(provider);
     let mut parts: Vec<String> = vec![
         // Bumped when the shape of discovered lists changes, so cached lists are rebuilt.
-        "discovery-v2".to_string(),
+        "discovery-v3".to_string(),
         bin.as_ref()
             .map(|b| b.to_string_lossy().to_string())
             .unwrap_or_default(),
@@ -2042,6 +2893,7 @@ pub fn parse_claude_initialize_models(
         d.supports_thinking = item
             .get("supportsAdaptiveThinking")
             .and_then(Value::as_bool);
+        d.more_models = item.get("overflow").and_then(Value::as_bool) == Some(true);
         out.push(d);
     }
     if out.is_empty() {
@@ -3564,5 +4416,130 @@ mod cli_listing_tests {
                 .unwrap()
                 .is_none());
         }
+    }
+
+    #[test]
+    fn claude_supplement_surfaces_full_catalog_including_mythos_and_more_models() {
+        let home = std::env::temp_dir().join(format!("mirk-cl-cat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let stdout = concat!(
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"mirk-models\",\"response\":{\"models\":[",
+            "{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-5\",\"displayName\":\"Opus 5.5\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"supportsAdaptiveThinking\":true},",
+            "{\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-5-5\",\"displayName\":\"Sonnet 5.5\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"high\"]},",
+            "{\"value\":\"claude-haiku-4-5-20251001\",\"resolvedModel\":\"claude-haiku-4-5-20251001\",\"displayName\":\"Haiku 4.5\",\"overflow\":true}",
+            "]}}}\n"
+        );
+        let mut list = parse_claude_initialize_models(stdout).unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(list[2].more_models, "overflow CLI item maps to more_models");
+
+        supplement_claude_catalog(&mut list, &home);
+        // 23 unique models (the dated Haiku 4.5 snapshot deduplicates against `claude-haiku-4-5`).
+        assert_eq!(list.len(), 23);
+
+        // Primary flagship models come first (`more_models == false`).
+        let primary: Vec<&str> = list
+            .iter()
+            .filter(|m| !m.more_models)
+            .map(|m| m.api_model_id.as_str())
+            .collect();
+        assert_eq!(
+            primary,
+            [
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5"
+            ]
+        );
+
+        // All 4 Claude Mythos models appear in "More models" and are flagged restricted (CVP).
+        for mythos_id in [
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5",
+            "claude-mythos-preview",
+        ] {
+            let m = list
+                .iter()
+                .find(|x| x.api_model_id == mythos_id)
+                .unwrap_or_else(|| panic!("missing {mythos_id}"));
+            assert!(m.more_models, "{mythos_id} must be in More models");
+            assert!(
+                m.restricted,
+                "{mythos_id} must be restricted when not entitled"
+            );
+            assert!(!m.default_enabled());
+            assert!(m
+                .restriction_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CVP") || r.contains("Glasswing")));
+        }
+
+        // Non-restricted "More models" (`claude-opus-4-8`, `claude-sonnet-4-6`, `claude-fable-5-1`, ...)
+        // are visible and unlocked for manual CLI pinning, while starting switched off for Auto.
+        for active_id in [
+            "claude-fable-5-1",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "opusplan",
+        ] {
+            let m = list.iter().find(|x| x.api_model_id == active_id).unwrap();
+            assert!(m.more_models && !m.restricted && !m.default_enabled());
+        }
+
+        // Scores stay strictly null unless matched in BenchLM (zero invented scores for Mythos).
+        let mut specs = crate::providers::specs_from_discovered(ProviderId::ClaudeCode, &list);
+        crate::providers::apply_benchlm_scores(&mut specs, &mirk_core::embedded_benchlm_catalog());
+        for s in specs.iter().filter(|s| s.api_model_id.contains("mythos")) {
+            assert!(
+                s.overall_score.is_none(),
+                "{} must not have an invented score",
+                s.slug
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_supplement_unlocks_mythos_when_entitled_account_reports_it() {
+        let home = std::env::temp_dir().join(format!("mirk-cl-cvp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut list = vec![
+            DiscoveredModel::new(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                ModelSource::Live,
+                RunnableVia::Both,
+            ),
+            DiscoveredModel::new(
+                "claude-mythos-5-2",
+                "Claude Mythos 5.2",
+                ModelSource::Live,
+                RunnableVia::Both,
+            ),
+        ];
+        supplement_claude_catalog(&mut list, &home);
+
+        let unlocked = list
+            .iter()
+            .find(|m| m.api_model_id == "claude-mythos-5-2")
+            .unwrap();
+        assert!(
+            !unlocked.restricted,
+            "live-entitled Mythos 5.2 must be unlocked"
+        );
+        assert!(unlocked.default_enabled());
+        assert_eq!(unlocked.context_window_tokens, Some(1_000_000));
+
+        let still_gated = list
+            .iter()
+            .find(|m| m.api_model_id == "claude-mythos-5-1")
+            .unwrap();
+        assert!(still_gated.restricted && !still_gated.default_enabled());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

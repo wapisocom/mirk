@@ -1120,8 +1120,8 @@ fn infer_archetype_calibrated(
 
     // 4. Frontier Deep-Reasoning tier: lexical indicator OR top-quantile reasoning-math-agentic tensor
     if [
-        "opus", "carbon", "astra", "titan", "ultra", "reasoner", "thinking", "qwq", "o1", "o3",
-        "o4", "o5", "r1", "r2",
+        "mythos", "opus", "carbon", "astra", "titan", "ultra", "reasoner", "thinking", "qwq", "o1",
+        "o3", "o4", "o5", "r1", "r2",
     ]
     .iter()
     .any(|k| has_tok(tokens, k))
@@ -1296,6 +1296,7 @@ fn adaptive_specialist_affinity(
 ) -> f64 {
     let is_sonnet = has_tok(tokens, "sonnet");
     let is_opus = has_tok(tokens, "opus");
+    let is_mythos = has_tok(tokens, "mythos");
     let is_carbon = has_tok(tokens, "carbon");
     let is_neon = has_tok(tokens, "neon");
     let is_argon = has_tok(tokens, "argon");
@@ -1345,7 +1346,9 @@ fn adaptive_specialist_affinity(
             }
         }
         TaskCategory::SecurityAudit => {
-            if is_opus {
+            if is_mythos {
+                0.38
+            } else if is_opus {
                 0.34
             } else if is_carbon {
                 0.24
@@ -1362,7 +1365,7 @@ fn adaptive_specialist_affinity(
             }
         }
         TaskCategory::Algorithms => {
-            if is_opus || is_carbon {
+            if is_mythos || is_opus || is_carbon {
                 0.28
             } else if archetype == ModelArchetype::FrontierReasoning {
                 0.21
@@ -1377,7 +1380,7 @@ fn adaptive_specialist_affinity(
             }
         }
         TaskCategory::Architecture => {
-            if is_opus || is_carbon {
+            if is_mythos || is_opus || is_carbon {
                 0.25
             } else if archetype == ModelArchetype::FrontierReasoning {
                 0.21

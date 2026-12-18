@@ -340,7 +340,7 @@
       <div id="modal-pane-companies" class="modal-body" role="tabpanel" aria-labelledby="modal-tab-companies">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <div style="font-size:12.5px;color:var(--text-secondary);">
-            Uses the tools you are already signed in to on this computer. No API keys.
+            Uses the tools signed in on this computer or your Morse API key.
           </div>
           <button id="probe-sdks-btn" type="button" class="selector-pill">Re-check</button>
         </div>
@@ -356,14 +356,21 @@
       </div>
 
       <div id="modal-pane-bench" class="modal-body" role="tabpanel" aria-labelledby="modal-tab-bench" style="display:none;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span style="font-size:12px;color:var(--text-secondary);">Scores Auto uses to pick a model · source <a href="https://benchlm.ai" target="_blank" rel="noopener noreferrer" style="color:var(--text-primary);">BenchLM.ai</a></span>
-          <button id="sync-bench-modal-btn" type="button" class="selector-pill">Refresh scores</button>
+        <div class="bench-toolbar">
+          <div class="bench-toolbar-left">
+            <span style="font-size:12px;color:var(--text-secondary);">Scores Auto uses to pick a model · source <a href="https://benchlm.ai" target="_blank" rel="noopener noreferrer" style="color:var(--text-primary);">BenchLM.ai</a></span>
+            <span id="bench-count-badge" class="bench-count-pill">0 models</span>
+          </div>
+          <div class="bench-toolbar-right">
+            <input id="bench-search-input" type="search" class="bench-search-input" autocomplete="off" spellcheck="false" placeholder="Filter models…" aria-label="Filter benchmarked models" />
+            <button id="sync-bench-modal-btn" type="button" class="selector-pill">Refresh scores</button>
+          </div>
         </div>
-        <div style="overflow-x:auto;">
+        <div class="bench-table-scroll">
           <table class="brain-table">
             <thead>
               <tr>
+                <th>#</th>
                 <th>Model</th>
                 <th>Overall</th>
                 <th>Coding</th>

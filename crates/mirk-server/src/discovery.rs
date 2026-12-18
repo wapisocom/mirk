@@ -14,9 +14,9 @@
 use super::{AppState, Duration, HashMap, HashSet, ProviderModelSpec, ProviderProbeReport};
 use chrono::{DateTime, Utc};
 use mirk_bridge::{
-    build_provider_routing_profiles, credentials_from_env, discoverer_for,
-    probe_all_providers_detailed, DiscoveredModel, DiscoveryOutcome, DiscoveryService, ModelSource,
-    ProviderCredentials, ProviderId, ProviderProbeDetail, RunnableVia,
+    build_provider_routing_profiles, credentials_from_env_and_home, discoverer_for,
+    probe_all_providers_detailed_with, DiscoveredModel, DiscoveryOutcome, DiscoveryService,
+    ModelSource, ProviderCredentials, ProviderId, ProviderProbeDetail, RunnableVia,
 };
 use mirk_store::DiscoveredModelInput;
 use std::path::PathBuf;
@@ -37,8 +37,8 @@ const PRUNE_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Everything the server needs to run discovery. Cheap to clone through an `Arc`.
 pub(crate) struct DiscoveryRuntime {
     pub service: DiscoveryService,
-    /// Fixed credentials (tests). `None` = read the process environment on every refresh so a
-    /// removed key is noticed.
+    /// Fixed credentials (tests). `None` = read `<home>/.mirk/credentials.json` + process env on
+    /// every refresh so added/removed keys take effect immediately.
     pub creds_override: Option<ProviderCredentials>,
     pub home_override: Option<PathBuf>,
     bg_running: AtomicBool,
@@ -83,13 +83,13 @@ impl DiscoveryRuntime {
         }
     }
 
-    fn creds(&self) -> ProviderCredentials {
+    pub(crate) fn creds(&self) -> ProviderCredentials {
         self.creds_override
             .clone()
-            .unwrap_or_else(credentials_from_env)
+            .unwrap_or_else(|| credentials_from_env_and_home(&self.home()))
     }
 
-    fn home(&self) -> PathBuf {
+    pub(crate) fn home(&self) -> PathBuf {
         self.home_override.clone().unwrap_or_else(|| {
             std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
@@ -108,9 +108,9 @@ pub struct ProviderRefresh {
     pub outcomes: HashMap<ProviderId, DiscoveryOutcome>,
 }
 
-/// A model can be routed only if a chat can really run through a connected path.
+/// A model can be routed only if a chat can really run through a connected path and is not gated.
 pub fn router_runnable(m: &ProviderModelSpec) -> bool {
-    m.runnable_via != RunnableVia::Api
+    m.runnable_via != RunnableVia::Api && !m.restricted
 }
 
 fn model_input(m: &ProviderModelSpec) -> DiscoveredModelInput {
@@ -184,7 +184,7 @@ impl AppState {
     }
 
     /// Starts one background refresh (TTL-aware, no force) unless one ran very recently.
-    /// Must be called inside a tokio runtime.
+    /// Also calibrates real usage quotas on startup so exhausted models are flagged immediately.
     pub(crate) fn spawn_background_discovery(&self) {
         {
             let mut last = self
@@ -211,11 +211,15 @@ impl AppState {
                 .discover_all(&creds, &home, false)
                 .await;
             let prefs = state.store.provider_preferences().unwrap_or_default();
-            let mut details = probe_all_providers_detailed(&prefs, &outcomes).await;
+            let mut details =
+                probe_all_providers_detailed_with(&prefs, &outcomes, &creds, &home).await;
             state.mark_api_keys(&mut details);
             let reports: Vec<ProviderProbeReport> =
                 details.iter().map(|d| d.report.clone()).collect();
             state.apply_provider_reports(&reports, &outcomes);
+            if state.discovery.creds_override.is_none() {
+                state.refresh_and_broadcast_usage(&reports, false).await;
+            }
             state.discovery.bg_running.store(false, Ordering::SeqCst);
         });
     }
@@ -225,8 +229,10 @@ impl AppState {
     pub(crate) async fn refresh_providers_cached(&self) -> ProviderRefresh {
         self.seed_discovery_from_store();
         let outcomes = self.cached_outcomes();
+        let creds = self.discovery.creds();
+        let home = self.discovery.home();
         let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut details = probe_all_providers_detailed(&prefs, &outcomes).await;
+        let mut details = probe_all_providers_detailed_with(&prefs, &outcomes, &creds, &home).await;
         self.mark_api_keys(&mut details);
         let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
@@ -265,9 +271,8 @@ impl AppState {
         self.finish_refresh(outcomes).await
     }
 
-    /// System-driven forced discovery of one provider (a sign-in just finished): always runs,
-    /// the 10 s limit for person-triggered refreshes does not apply. The other providers are
-    /// read from the cache.
+    /// System-driven forced discovery of one provider (a sign-in or API key update just finished):
+    /// always runs, the 10 s limit for person-triggered refreshes does not apply.
     pub(crate) async fn refresh_provider_system_forced(&self, pid: ProviderId) -> ProviderRefresh {
         self.seed_discovery_from_store();
         let creds = self.discovery.creds();
@@ -285,8 +290,10 @@ impl AppState {
         &self,
         outcomes: HashMap<ProviderId, DiscoveryOutcome>,
     ) -> ProviderRefresh {
+        let creds = self.discovery.creds();
+        let home = self.discovery.home();
         let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut details = probe_all_providers_detailed(&prefs, &outcomes).await;
+        let mut details = probe_all_providers_detailed_with(&prefs, &outcomes, &creds, &home).await;
         self.mark_api_keys(&mut details);
         let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
@@ -298,12 +305,21 @@ impl AppState {
         }
     }
 
-    /// The bridge reads the process environment for `has_api_key`; align it with the
-    /// credentials discovery really used (matters when they are injected).
+    /// Align `has_api_key` / `api_key_prefix` with the active credentials and re-score against the
+    /// latest synced 200-model `benchlm_reference`.
     fn mark_api_keys(&self, details: &mut [ProviderProbeDetail]) {
         let creds = self.discovery.creds();
+        let reference = self
+            .benchlm_reference
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
         for d in details {
             d.report.has_api_key = creds.has_api_key(d.report.provider_id);
+            d.report.api_key_prefix = creds.masked_prefix(d.report.provider_id);
+            if !reference.is_empty() {
+                mirk_bridge::apply_benchlm_scores(&mut d.report.models, &reference);
+            }
         }
     }
 
@@ -327,6 +343,9 @@ impl AppState {
             .lock()
             .map(|c| c.clone())
             .unwrap_or_default();
+        if !reference.is_empty() {
+            mirk_bridge::apply_benchlm_scores(&mut active_models, &reference);
+        }
         let routable: Vec<ProviderModelSpec> = active_models
             .iter()
             .filter(|m| router_runnable(m))
@@ -420,9 +439,29 @@ impl AppState {
         set
     }
 
-    /// Starts the startup refresh and the daily prune of long-unseen models.
+    /// Starts the startup refresh, background 200-model BenchLM leaderboard sync, and daily prune.
     pub(crate) fn spawn_discovery_maintenance(&self) {
         self.spawn_background_discovery();
+        if self.discovery.creds_override.is_none() {
+            let state = self.clone();
+            let mut stop_bench = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let cache_path = crate::auth::default_benchlm_cache_path();
+                let syncer = mirk_adapters::BenchLmSyncClient::default();
+                let snap = tokio::select! {
+                    s = syncer.load_or_sync(&cache_path, false) => s,
+                    _ = stop_bench.wait_for(|s| *s) => return,
+                };
+                if !snap.models.is_empty() {
+                    let _ = state.store.ensure_catalog_connections_seeded(&snap.models);
+                    if let Ok(mut bench_ref) = state.benchlm_reference.lock() {
+                        if snap.models.len() >= bench_ref.len() || !snap.stale {
+                            *bench_ref = snap.models;
+                        }
+                    }
+                }
+            });
+        }
         let store = self.store.clone();
         let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {

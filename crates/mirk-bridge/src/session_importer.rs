@@ -19,6 +19,7 @@ pub enum ExternalAgentSource {
     GeminiCli,
     CursorIde,
     OllamaApp,
+    MorseApi,
 }
 
 impl ExternalAgentSource {
@@ -32,6 +33,7 @@ impl ExternalAgentSource {
             Self::GeminiCli => "gemini_cli",
             Self::CursorIde => "cursor_ide",
             Self::OllamaApp => "ollama_app",
+            Self::MorseApi => "morse_api",
         }
     }
 
@@ -45,6 +47,7 @@ impl ExternalAgentSource {
             Self::GeminiCli => "Gemini CLI",
             Self::CursorIde => "Cursor",
             Self::OllamaApp => "Ollama",
+            Self::MorseApi => "Morse",
         }
     }
 }
@@ -444,6 +447,7 @@ fn redact_sensitive_key_values(input: &str) -> String {
 const TOKEN_PREFIXES: &[(&str, usize, &[u8])] = &[
     ("sk-ant-", 12, b"-_"),
     ("sk-proj-", 12, b"-_"),
+    ("sk_morse_", 10, b"-_"),
     ("sk_live_", 12, b""),
     ("sk_test_", 12, b""),
     ("rk_live_", 12, b""),
@@ -3901,6 +3905,20 @@ pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgent
                 sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
                 discovered.push(sess);
             }
+        }
+    }
+
+    // 6. Morse Private API local session vault (`~/.mirk/morse_sessions/*.jsonl`)
+    let mut morse_dirs: Vec<PathBuf> = Vec::new();
+    for h in &homes {
+        push_unique_dir(&mut morse_dirs, crate::morse_agent::morse_sessions_dir(h));
+    }
+    for mdir in morse_dirs {
+        if mdir.is_dir() {
+            let found = crate::morse_agent::parse_morse_sessions_dir(&mdir, max_files);
+            report.scanned_files += found.len();
+            report.note_source(ExternalAgentSource::MorseApi, &mdir, true, found.len());
+            discovered.extend(found);
         }
     }
 

@@ -80,6 +80,11 @@ pub enum ServerWsEvent {
         session_id: String,
         report: ArbiterReport,
     },
+    UsageUpdated {
+        usage: serde_json::Value,
+        model_status: serde_json::Value,
+        now: i64,
+    },
     Error {
         code: String,
         message: String,

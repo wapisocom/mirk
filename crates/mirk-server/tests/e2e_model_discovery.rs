@@ -309,6 +309,7 @@ fn cli_report(
         desktop_app: None,
         discovery: None,
         has_api_key: false,
+        api_key_prefix: None,
     }
 }
 
@@ -785,4 +786,86 @@ fn js_balance_checker_catches_an_unescaped_quote() {
     assert!(js_balanced("var a = 'it\\'s'; f(`x${1 + (2)}y`, /a[/]b/g);").is_ok());
     assert!(js_balanced("var a = 'it's';").is_err());
     assert!(js_balanced("function f() { return (1; }").is_err());
+}
+
+#[tokio::test]
+async fn supplemented_claude_catalog_exposes_mythos_in_active_models_without_auto_routing_it() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let state = AppState::new(DaemonMode::Local, store);
+    let home = std::env::temp_dir().join(format!("mirk-e2e-mythos-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Simulate a standard signed-in Claude CLI menu that only returned Sonnet 5.5 & Opus 5.5.
+    let mut models = vec![
+        DiscoveredModel::new(
+            "claude-opus-5-5",
+            "Claude Opus 5.5",
+            ModelSource::CliCache,
+            RunnableVia::Cli,
+        ),
+        DiscoveredModel::new(
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5",
+            ModelSource::CliCache,
+            RunnableVia::Cli,
+        ),
+    ];
+    mirk_bridge::supplement_claude_catalog(&mut models, &home);
+    assert!(models.len() >= 22);
+
+    let report = cli_report(ProviderId::ClaudeCode, &models, true);
+    let outcomes = alias_outcome(models.clone());
+    let active = state.apply_provider_reports(std::slice::from_ref(&report), &outcomes);
+
+    // Every Claude model (including Mythos & More models) is visible to the UI picker.
+    assert_eq!(active.len(), models.len());
+    let mythos = active
+        .iter()
+        .find(|m| m.api_model_id == "claude-mythos-5-2")
+        .expect("Claude Mythos 5.2 must be visible in active_models");
+    assert!(mythos.restricted && mythos.more_models);
+
+    let opus_48 = active
+        .iter()
+        .find(|m| m.api_model_id == "claude-opus-4-8")
+        .expect("Claude Opus 4.8 must be visible in More models");
+    assert!(!opus_48.restricted && opus_48.more_models);
+
+    // Auto-Router picks only from the verified account models (`claude-opus-5-5`, `claude-sonnet-5-5`).
+    let picked = submit(&state, 100).expect("verified models exist");
+    assert!(
+        picked == "claude-opus-5-5" || picked == "claude-sonnet-5-5",
+        "unexpected auto pick: {picked}"
+    );
+
+    // Even if the user disables both verified models and tries to turn on restricted Mythos,
+    // `router_runnable` refuses to route to an unentitled restricted model.
+    state
+        .store
+        .set_model_connection("claude-opus-5-5", false)
+        .unwrap();
+    state
+        .store
+        .set_model_connection("claude-sonnet-5-5", false)
+        .unwrap();
+    state
+        .store
+        .set_model_connection(&mythos.slug, true)
+        .unwrap();
+    assert!(
+        submit(&state, 101).is_none(),
+        "restricted Mythos must never be auto-routed when unentitled"
+    );
+
+    // Non-restricted "More models" (`claude-opus-4-8`) CAN be opted into and routed when enabled.
+    state
+        .store
+        .set_model_connection(&opus_48.slug, true)
+        .unwrap();
+    assert_eq!(
+        submit(&state, 102).as_deref(),
+        Some(opus_48.slug.as_str()),
+        "unlocked More models entry is routable when explicitly enabled"
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }

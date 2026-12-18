@@ -21,7 +21,7 @@ use tokio::process::Command;
 use crate::sdk_bin::cli_command;
 use crate::session_importer::redact_sensitive_text;
 
-/// Official AI Company / Agent SDK providers supported by Mirk without API keys.
+/// Official AI Company / Agent SDK & Inference API providers supported by Mirk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderId {
@@ -29,15 +29,17 @@ pub enum ProviderId {
     ClaudeCode,
     OpenAiCodex,
     GoogleGemini,
+    MorseApi,
     OllamaLocal,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Antigravity,
         Self::ClaudeCode,
         Self::OpenAiCodex,
         Self::GoogleGemini,
+        Self::MorseApi,
         Self::OllamaLocal,
     ];
 
@@ -47,6 +49,7 @@ impl ProviderId {
             Self::ClaudeCode => "claude_code",
             Self::OpenAiCodex => "openai_codex",
             Self::GoogleGemini => "google_gemini",
+            Self::MorseApi => "morse_api",
             Self::OllamaLocal => "ollama_local",
         }
     }
@@ -59,6 +62,7 @@ impl ProviderId {
                 Some(Self::OpenAiCodex)
             }
             "google_gemini" | "gemini" | "google" => Some(Self::GoogleGemini),
+            "morse_api" | "morse" | "trymorse" => Some(Self::MorseApi),
             "ollama_local" | "ollama" | "local" => Some(Self::OllamaLocal),
             _ => None,
         }
@@ -70,6 +74,7 @@ impl ProviderId {
             Self::ClaudeCode => "Claude",
             Self::OpenAiCodex => "OpenAI",
             Self::GoogleGemini => "Gemini",
+            Self::MorseApi => "Morse",
             Self::OllamaLocal => "Ollama",
         }
     }
@@ -80,6 +85,7 @@ impl ProviderId {
             Self::ClaudeCode => "Claude Code SDK (@anthropic-ai/claude-code)",
             Self::OpenAiCodex => "OpenAI Codex SDK (@openai/codex · ChatGPT OAuth)",
             Self::GoogleGemini => "Google Gemini SDK (@google/gemini-cli · Google OAuth)",
+            Self::MorseApi => "Morse Private Inference API (inference.trymorse.ai/v1)",
             Self::OllamaLocal => "Ollama Local Runtime (127.0.0.1:11434)",
         }
     }
@@ -91,12 +97,16 @@ impl ProviderId {
             Self::ClaudeCode => &["claude_code", "claude_app"],
             Self::OpenAiCodex => &["codex_cli"],
             Self::GoogleGemini => &["gemini_cli"],
+            Self::MorseApi => &[],
             Self::OllamaLocal => &["ollama_app"],
         }
     }
 
     /// Reverse of [`Self::history_sources`].
     pub fn for_history_source(source_agent: &str) -> Option<Self> {
+        if source_agent == "morse_api" {
+            return Some(Self::MorseApi);
+        }
         Self::ALL
             .into_iter()
             .find(|p| p.history_sources().contains(&source_agent))
@@ -108,6 +118,7 @@ impl ProviderId {
             Self::ClaudeCode => EngineId::ClaudeCode,
             Self::OpenAiCodex => EngineId::Codex,
             Self::GoogleGemini => EngineId::Gemini,
+            Self::MorseApi => EngineId::Codex,
             Self::OllamaLocal => EngineId::LocalLlm,
         }
     }
@@ -153,6 +164,18 @@ pub struct ProviderModelSpec {
     /// One-line description from the provider (e.g. Claude Code's model menu).
     #[serde(default)]
     pub description: Option<String>,
+    /// Secondary "More models" drawer tier.
+    #[serde(default)]
+    pub more_models: bool,
+    /// Visible in the catalog, but gated by a restricted verification program on this account.
+    #[serde(default)]
+    pub restricted: bool,
+    /// Human-readable reason shown when `restricted` is true.
+    #[serde(default)]
+    pub restriction_reason: Option<String>,
+    /// Supplemented from the official catalog onto a shorter CLI/API menu.
+    #[serde(default)]
+    pub supplemental: bool,
 }
 
 impl ProviderModelSpec {
@@ -171,7 +194,10 @@ impl ProviderModelSpec {
                 ProviderId::OpenAiCodex => true,
                 ProviderId::ClaudeCode => {
                     if self.effort_levels.is_empty() {
-                        level != EffortLevel::Max || self.api_model_id.contains("opus")
+                        level != EffortLevel::Max
+                            || self.api_model_id.contains("opus")
+                            || self.api_model_id.contains("fable")
+                            || self.api_model_id.contains("mythos")
                     } else {
                         let want = level.label().to_ascii_lowercase();
                         self.effort_levels.contains(&want)
@@ -179,6 +205,16 @@ impl ProviderModelSpec {
                 }
                 ProviderId::OllamaLocal => {
                     is_gpt_oss(&self.api_model_id) && level != EffortLevel::Max
+                }
+                ProviderId::MorseApi => {
+                    if self.effort_levels.is_empty() {
+                        true
+                    } else {
+                        let want = level.label().to_ascii_lowercase();
+                        self.effort_levels.contains(&want)
+                            || (level == EffortLevel::Medium
+                                && self.effort_levels.iter().any(|e| e == "high"))
+                    }
                 }
                 ProviderId::GoogleGemini | ProviderId::Antigravity => false,
             };
@@ -198,7 +234,7 @@ impl ProviderModelSpec {
 
     /// Whether the user's on/off switch should start enabled for a newly seen model.
     pub fn default_enabled(&self) -> bool {
-        !self.deprecated && !self.snapshot
+        !self.deprecated && !self.snapshot && !self.restricted && !self.supplemental
     }
 
     /// Provider-independent description used for BenchLM matching and routing profiles.
@@ -285,6 +321,7 @@ fn slug_for(provider: ProviderId, api_id: &str) -> String {
         ProviderId::ClaudeCode => "claude-",
         ProviderId::OpenAiCodex => "codex-",
         ProviderId::GoogleGemini => "gemini-",
+        ProviderId::MorseApi => "morse-",
         ProviderId::OllamaLocal => "ollama-",
         ProviderId::Antigravity => "agy-",
     };
@@ -331,6 +368,7 @@ pub fn specs_from_discovered(
                 // Only what Claude Code itself reported: an unverified alias never enables it.
                 ProviderId::ClaudeCode => m.supports_effort == Some(true),
                 ProviderId::OpenAiCodex => m.supports_thinking == Some(true),
+                ProviderId::MorseApi => m.supports_effort == Some(true),
                 ProviderId::OllamaLocal => is_gpt_oss(&m.api_model_id),
                 // Gemini's headless CLI exposes no per-turn effort option. Model-level
                 // thinking support alone does not make it controllable from this CLI.
@@ -344,6 +382,10 @@ pub fn specs_from_discovered(
             stale: m.stale,
             effort_levels: m.effort_levels.clone(),
             description: m.description.clone(),
+            more_models: m.more_models,
+            restricted: m.restricted,
+            restriction_reason: m.restriction_reason.clone(),
+            supplemental: m.supplemental,
         });
     }
     out
@@ -395,10 +437,12 @@ pub struct ProviderProbeReport {
     /// How `models` was obtained. Never contains credentials.
     #[serde(default)]
     pub discovery: Option<ProviderDiscoveryInfo>,
-    /// An API key for this provider is present in the environment (the key itself is never
-    /// exposed).
+    /// An API key for this provider is present (the key itself is never exposed).
     #[serde(default)]
     pub has_api_key: bool,
+    /// Non-secret display prefix of a configured API key (e.g. `sk_morse_4fQx…`).
+    #[serde(default)]
+    pub api_key_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -759,7 +803,7 @@ fn models_for(
     creds: &ProviderCredentials,
     home: &Path,
 ) -> (Vec<ProviderModelSpec>, Option<ProviderDiscoveryInfo>) {
-    let (found, info) = match discovered.get(&provider) {
+    let (mut found, mut info) = match discovered.get(&provider) {
         Some(o) => (
             o.models.clone(),
             Some(ProviderDiscoveryInfo::from_outcome(o)),
@@ -769,6 +813,12 @@ fn models_for(
             (offline, None)
         }
     };
+    if provider == ProviderId::ClaudeCode {
+        crate::model_discovery::supplement_claude_catalog(&mut found, home);
+        if let Some(ref mut inf) = info {
+            inf.count = found.len();
+        }
+    }
     let mut specs = specs_from_discovered(provider, &found);
     apply_benchlm_scores(&mut specs, &embedded_benchlm_catalog());
     (specs, info)
@@ -940,7 +990,7 @@ fn provider_cli_binary_with(provider: ProviderId, quick: bool) -> Option<PathBuf
         ProviderId::OpenAiCodex => ("MIRK_CODEX_BIN", &["codex"]),
         ProviderId::GoogleGemini => ("MIRK_GEMINI_BIN", &["gemini"]),
         ProviderId::OllamaLocal => ("MIRK_OLLAMA_BIN", &["ollama"]),
-        ProviderId::Antigravity => return None,
+        ProviderId::Antigravity | ProviderId::MorseApi => return None,
     };
     let extra: Vec<PathBuf> = std::env::var_os(var)
         .map(PathBuf::from)
@@ -987,6 +1037,7 @@ struct ProbeParts {
     models: Vec<ProviderModelSpec>,
     info: Option<ProviderDiscoveryInfo>,
     has_api_key: bool,
+    api_key_prefix: Option<String>,
     model_hint: Option<String>,
 }
 
@@ -1021,6 +1072,7 @@ impl ProbeParts {
                 desktop_app: self.desktop_app.as_deref().map(display_path),
                 discovery: self.info,
                 has_api_key: self.has_api_key,
+                api_key_prefix: self.api_key_prefix,
             },
         }
     }
@@ -1035,7 +1087,7 @@ fn not_signed_in(detail: &str) -> AuthReport {
     }
 }
 
-/// Probes all 5 official Company SDKs on the host machine in real time without API keys.
+/// Probes all official Company SDKs & Inference APIs on the host machine in real time.
 /// `saved_prefs` maps `provider_id -> enabled` if the user explicitly toggled a provider in SQLite.
 pub async fn probe_all_providers(
     saved_prefs: &std::collections::HashMap<String, bool>,
@@ -1046,8 +1098,6 @@ pub async fn probe_all_providers(
 /// Like [`probe_all_providers`], but model lists come from `discovered` (see
 /// `model_discovery::DiscoveryService`). A provider missing from the map gets its offline
 /// list (CLI cache / aliases / static fallback); Ollama then falls back to a quick local probe.
-/// Sign-in state comes from the CLIs themselves (`claude auth status`, `codex login status`) and
-/// their credential locations; API keys are only checked for presence (`has_api_key`).
 pub async fn probe_all_providers_with_discovery(
     saved_prefs: &std::collections::HashMap<String, bool>,
     discovered: &HashMap<ProviderId, DiscoveryOutcome>,
@@ -1070,7 +1120,19 @@ pub async fn probe_all_providers_detailed(
     discovered: &HashMap<ProviderId, DiscoveryOutcome>,
 ) -> Vec<ProviderProbeDetail> {
     let home = user_home_dir();
-    let creds = credentials_from_env();
+    let creds = crate::model_discovery::credentials_from_env_and_home(&home);
+    probe_all_providers_detailed_with(saved_prefs, discovered, &creds, &home).await
+}
+
+/// Same as [`probe_all_providers_detailed`] with explicit credentials and home directory.
+pub async fn probe_all_providers_detailed_with(
+    saved_prefs: &std::collections::HashMap<String, bool>,
+    discovered: &HashMap<ProviderId, DiscoveryOutcome>,
+    creds: &ProviderCredentials,
+    home: &Path,
+) -> Vec<ProviderProbeDetail> {
+    let home = home.to_path_buf();
+    let creds = creds.clone();
 
     let claude = async {
         let bin = provider_cli_binary_async(ProviderId::ClaudeCode).await;
@@ -1115,6 +1177,7 @@ pub async fn probe_all_providers_detailed(
             models,
             info,
             has_api_key: creds.has_api_key(ProviderId::ClaudeCode),
+            api_key_prefix: creds.masked_prefix(ProviderId::ClaudeCode),
             model_hint: None,
         }
     };
@@ -1156,6 +1219,7 @@ pub async fn probe_all_providers_detailed(
             models,
             info,
             has_api_key: creds.has_api_key(ProviderId::OpenAiCodex),
+            api_key_prefix: creds.masked_prefix(ProviderId::OpenAiCodex),
             model_hint: None,
         }
     };
@@ -1193,6 +1257,7 @@ pub async fn probe_all_providers_detailed(
             models,
             info,
             has_api_key: creds.has_api_key(ProviderId::GoogleGemini),
+            api_key_prefix: creds.masked_prefix(ProviderId::GoogleGemini),
             model_hint,
         }
     };
@@ -1251,6 +1316,49 @@ pub async fn probe_all_providers_detailed(
             models: live_models,
             info,
             has_api_key: false,
+            api_key_prefix: None,
+            model_hint: None,
+        }
+    };
+
+    let morse = {
+        let has_key = creds.has_api_key(ProviderId::MorseApi);
+        let prefix = creds.masked_prefix(ProviderId::MorseApi);
+        let rejected = discovered.get(&ProviderId::MorseApi).and_then(|o| o.error)
+            == Some(DiscoveryErrorKind::Unauthorized);
+        let auth = if has_key && rejected {
+            not_signed_in(
+                "Morse rejected the configured API key (401/403). Paste a valid sk_morse_... key.",
+            )
+        } else if has_key {
+            AuthReport {
+                state: AuthState::Authenticated,
+                source: AuthSource::EnvKey,
+                detail: format!(
+                    "Morse API key active ({}) · native workspace agent ready",
+                    prefix.as_deref().unwrap_or("sk_morse_…")
+                ),
+                needs_setup: false,
+            }
+        } else {
+            not_signed_in(
+                "Paste your Morse API key (sk_morse_...) to unlock 90+ private & uncensored models",
+            )
+        };
+        let (models, info) = models_for(ProviderId::MorseApi, discovered, &creds, &home);
+        ProbeParts {
+            provider: ProviderId::MorseApi,
+            installed: true,
+            auth,
+            version: Some("Built-in Agent API v1".to_string()),
+            bin: None,
+            desktop_app: None,
+            install_hint: "Built into Mirk Studio (no install required)",
+            login_hint: "Create an API key at console.trymorse.ai",
+            models,
+            info,
+            has_api_key: has_key,
+            api_key_prefix: prefix,
             model_hint: None,
         }
     };
@@ -1292,11 +1400,12 @@ pub async fn probe_all_providers_detailed(
             models,
             info,
             has_api_key: false,
+            api_key_prefix: None,
             model_hint: None,
         }
     };
 
-    [agy, claude, codex, gemini, ollama]
+    [agy, claude, codex, gemini, morse, ollama]
         .into_iter()
         .map(|p| p.finish(saved_prefs))
         .collect()
@@ -1768,6 +1877,31 @@ pub async fn execute_provider_chat_turn(
     user_prompt: &str,
     claude_resume: Option<ClaudeResume<'_>>,
 ) -> Result<ProviderTurnOutput> {
+    let creds = credentials_from_env();
+    execute_provider_chat_turn_with_creds(
+        report,
+        model,
+        effort,
+        working_dir,
+        history,
+        user_prompt,
+        claude_resume,
+        &creds,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_provider_chat_turn_with_creds(
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    effort: &str,
+    working_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    claude_resume: Option<ClaudeResume<'_>>,
+    creds: &ProviderCredentials,
+) -> Result<ProviderTurnOutput> {
     if !working_dir.is_absolute() || !working_dir.is_dir() {
         anyhow::bail!(
             "The project directory is unavailable: {}",
@@ -1942,14 +2076,34 @@ pub async fn execute_provider_chat_turn(
 
             run_gemini_print(&bin, &safe_dir, &model.api_model_id, &contextual_prompt).await?
         }
+        ProviderId::MorseApi => {
+            let api_key = creds.morse_api_key.as_deref().context(
+                "Morse API key is not configured. Paste your sk_morse_... key in Providers.",
+            )?;
+            let base =
+                crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref());
+            crate::morse_agent::execute_morse_agent_turn(
+                &base,
+                api_key,
+                model,
+                effort,
+                &safe_dir,
+                history,
+                user_prompt,
+            )
+            .await?
+        }
         ProviderId::Antigravity => {
-            // Route Antigravity models through the locally authenticated Claude or Gemini SDK runtime on the host
-            let claude = if model.api_model_id.contains("claude") {
-                locate_sdk_binary(&["claude"], &[])
-            } else {
-                None
-            };
-            if let Some(bin) = claude {
+            // Route Antigravity models strictly to the matching local CLI family so a Claude model
+            // id is never sent to `gemini` CLI (and vice versa).
+            let is_claude_model = model.api_model_id.contains("claude");
+            if is_claude_model {
+                let mut extra = Vec::new();
+                if let Ok(c) = std::env::var("MIRK_CLAUDE_BIN") {
+                    extra.push(PathBuf::from(c));
+                }
+                let bin = locate_sdk_binary(&["claude"], &extra)
+                    .context("Claude Code CLI is required to run Antigravity Claude models")?;
                 let (text, _, ok, stderr) = run_claude_print(
                     &bin,
                     &safe_dir,
@@ -1961,7 +2115,13 @@ pub async fn execute_provider_chat_turn(
                 )
                 .await?;
                 checked_cli_reply("Claude Code", ok, text, &stderr)?
-            } else if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
+            } else {
+                let mut extra = Vec::new();
+                if let Ok(c) = std::env::var("MIRK_GEMINI_BIN") {
+                    extra.push(PathBuf::from(c));
+                }
+                let gemini_bin = locate_sdk_binary(&["gemini"], &extra)
+                    .context("Gemini CLI is required to run Antigravity Gemini models")?;
                 run_gemini_print(
                     &gemini_bin,
                     &safe_dir,
@@ -1969,8 +2129,6 @@ pub async fn execute_provider_chat_turn(
                     &contextual_prompt,
                 )
                 .await?
-            } else {
-                anyhow::bail!("To run Antigravity models, connect Gemini or Claude in Providers.");
             }
         }
     };
@@ -2174,6 +2332,31 @@ pub async fn execute_arbiter_review_turn(
     worker_reply: &str,
     git_diff: Option<&RealGitDiff>,
 ) -> Result<ArbiterReviewOutput> {
+    let creds = credentials_from_env();
+    execute_arbiter_review_turn_with_creds(
+        report,
+        model,
+        category_label,
+        user_prompt,
+        worker_model_name,
+        worker_reply,
+        git_diff,
+        &creds,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_arbiter_review_turn_with_creds(
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    category_label: &str,
+    user_prompt: &str,
+    worker_model_name: &str,
+    worker_reply: &str,
+    git_diff: Option<&RealGitDiff>,
+    creds: &ProviderCredentials,
+) -> Result<ArbiterReviewOutput> {
     let sandbox_dir = std::env::temp_dir().join("mirk-arbiter-sandbox");
     std::fs::create_dir_all(&sandbox_dir)
         .context("Could not prepare isolated Arbiter sandbox directory")?;
@@ -2311,13 +2494,27 @@ pub async fn execute_arbiter_review_turn(
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             checked_cli_reply("Gemini Arbiter", out.status.success(), stdout, &stderr)?
         }
+        ProviderId::MorseApi => {
+            let api_key = creds
+                .morse_api_key
+                .as_deref()
+                .context("Morse API key not configured for Arbiter review")?;
+            let base =
+                crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref());
+            crate::morse_agent::execute_morse_arbiter_turn(
+                &base,
+                api_key,
+                &model.api_model_id,
+                &review_prompt,
+                ARBITER_REVIEW_TIMEOUT,
+            )
+            .await?
+        }
         ProviderId::Antigravity => {
-            let claude = if model.api_model_id.contains("claude") {
-                locate_sdk_binary(&["claude"], &[])
-            } else {
-                None
-            };
-            if let Some(bin) = claude {
+            let is_claude = model.api_model_id.contains("claude");
+            if is_claude {
+                let bin = locate_sdk_binary(&["claude"], &[])
+                    .context("Claude CLI not found for Antigravity Arbiter review")?;
                 ensure_safe_model_id(&model.api_model_id)?;
                 let mut cmd = cli_command(
                     &bin,
@@ -2343,7 +2540,9 @@ pub async fn execute_arbiter_review_turn(
                 let (text, _) =
                     parse_claude_cli_output(&stdout).unwrap_or_else(|_| (String::new(), None));
                 checked_cli_reply("Claude Arbiter", out.status.success(), text, &stderr)?
-            } else if let Some(gemini_bin) = locate_sdk_binary(&["gemini"], &[]) {
+            } else {
+                let gemini_bin = locate_sdk_binary(&["gemini"], &[])
+                    .context("Gemini CLI not found for Antigravity Arbiter review")?;
                 ensure_safe_model_id(&model.api_model_id)?;
                 let mut cmd = cli_command(&gemini_bin, &["--prompt= ", "-m", &model.api_model_id])?;
                 cmd.current_dir(&sandbox_dir)
@@ -2358,8 +2557,6 @@ pub async fn execute_arbiter_review_turn(
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 checked_cli_reply("Gemini Arbiter", out.status.success(), stdout, &stderr)?
-            } else {
-                anyhow::bail!("No local CLI runtime available for Antigravity Arbiter review");
             }
         }
     };
@@ -2423,6 +2620,10 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             stale: false,
             effort_levels: Vec::new(),
             description: None,
+            more_models: false,
+            restricted: false,
+            restriction_reason: None,
+            supplemental: false,
         };
         let rep = ProviderProbeReport {
             provider_id: ProviderId::ClaudeCode,
@@ -2441,6 +2642,7 @@ printf '{"type":"result","is_error":false,"result":"echo: %s","session_id":"%s"}
             desktop_app: None,
             discovery: None,
             has_api_key: false,
+            api_key_prefix: None,
         };
         (rep, model)
     }
@@ -2828,6 +3030,10 @@ model = "gpt-mini"
             stale: false,
             effort_levels: Vec::new(),
             description: None,
+            more_models: false,
+            restricted: false,
+            restriction_reason: None,
+            supplemental: false,
         };
         let rep = ProviderProbeReport {
             provider_id: ProviderId::GoogleGemini,
@@ -2846,6 +3052,7 @@ model = "gpt-mini"
             desktop_app: None,
             discovery: None,
             has_api_key: false,
+            api_key_prefix: None,
         };
         let history = vec![
             ("user".to_string(), "first\nsecond".to_string()),
@@ -3037,6 +3244,10 @@ mod arbiter_review_tests {
             stale: false,
             effort_levels: Vec::new(),
             description: None,
+            more_models: false,
+            restricted: false,
+            restriction_reason: None,
+            supplemental: false,
         }
     }
 
@@ -3123,6 +3334,7 @@ mod arbiter_review_tests {
             desktop_app: None,
             discovery: None,
             has_api_key: false,
+            api_key_prefix: None,
         };
 
         let out = execute_arbiter_review_turn(

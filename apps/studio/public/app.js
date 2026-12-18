@@ -21,8 +21,12 @@ const state = {
   /** slug -> { enabled, available } from the store (discovered provider models) */
   modelState: {},
   modelSearch: "",
+  moreModelsOpen: {},
+  popoverKeyOpen: {},
+  pendingApiKeyModelId: null,
+  benchSearch: "",
   benchlmCatalog: [],
-  modelOverride: "auto",
+  modelOverride: localStorage.getItem("mirk-model-override") || "auto",
   effortOverride: "auto",
   arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
   livePreviewRouting: null,
@@ -49,6 +53,22 @@ const state = {
 /* ---------- Clean Vector Marks for Companies ---------- */
 function providerBrand(key = "") {
   const s = String(key).toLowerCase();
+  if (
+    s.includes("morse") ||
+    s.includes("deepseek") ||
+    s.includes("kimi") ||
+    s.includes("moonshot") ||
+    s.includes("glm") ||
+    s.includes("minimax") ||
+    s.includes("abliterat")
+  ) {
+    return {
+      company: "Morse",
+      shortTag: "Morse",
+      color: "#F59E0B",
+      svg: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="5.5" cy="12" r="2.3" fill="#F59E0B"/><rect x="10.2" y="9.9" width="9.8" height="4.2" rx="2.1" fill="#F59E0B"/><path d="M5.5 6.2C9.4 4.3 14.6 4.3 18.5 6.2M5.5 17.8C9.4 19.7 14.6 19.7 18.5 17.8" stroke="#F59E0B" stroke-width="1.6" stroke-linecap="round" opacity="0.72"/></svg>`,
+    };
+  }
   if (s.includes("antigravity") || s.startsWith("agy")) {
     return {
       company: "Antigravity",
@@ -113,6 +133,8 @@ function sourceAgentMeta(source = "mirk") {
       return { label: "Cursor", badge: "Cursor", brand: providerBrand("cursor") };
     case "ollama_app":
       return { label: "Ollama", badge: "Ollama", brand: providerBrand("ollama") };
+    case "morse_api":
+      return { label: "Morse", badge: "Morse", brand: providerBrand("morse") };
     default:
       return { label: "Mirk", badge: "Mirk", brand: providerBrand("mirk") };
   }
@@ -308,8 +330,9 @@ const stageEngine = {
     core: { xPct: 0.50, yPct: 0.48, label: "Mirk Orchestrator", sub: "Auto Model & Effort", kind: "core" },
     "sat-mcp": { xPct: 0.50, yPct: 0.18, label: "Devsly MCP · Dynamic Tool Layer", kind: "satellite" },
     "sat-verify": { xPct: 0.50, yPct: 0.78, label: "Verification & State Machine", kind: "satellite" },
-    "sdk-gemini": { xPct: 0.82, yPct: 0.34, label: "Google Gemini SDK", sub: "Checking", brandKey: "gemini", providerId: "google_gemini", kind: "station" },
-    "sdk-ollama": { xPct: 0.82, yPct: 0.62, label: "Ollama Local", sub: "Checking", brandKey: "ollama", providerId: "ollama_local", kind: "station" },
+    "sdk-gemini": { xPct: 0.82, yPct: 0.26, label: "Google Gemini SDK", sub: "Checking", brandKey: "gemini", providerId: "google_gemini", kind: "station" },
+    "sdk-morse": { xPct: 0.82, yPct: 0.48, label: "Morse Private API", sub: "Checking", brandKey: "morse", providerId: "morse_api", kind: "station" },
+    "sdk-ollama": { xPct: 0.82, yPct: 0.70, label: "Ollama Local", sub: "Checking", brandKey: "ollama", providerId: "ollama_local", kind: "station" },
   },
   links: [
     ["sdk-antigravity", "core"],
@@ -318,6 +341,7 @@ const stageEngine = {
     ["core", "sat-mcp"],
     ["core", "sat-verify"],
     ["core", "sdk-gemini"],
+    ["core", "sdk-morse"],
     ["core", "sdk-ollama"],
   ],
 };
@@ -693,17 +717,34 @@ async function loadProviders() {
   applyProvidersPayload(data);
 }
 
+function applyUsageSnapshot(usage, modelStatus) {
+  if (Array.isArray(usage)) state.usage = usage;
+  if (modelStatus && typeof modelStatus === "object") state.modelStatus = modelStatus;
+  if (state.modelOverride !== "auto" && state.modelStatus[state.modelOverride]?.exhausted) {
+    state.modelOverride = "auto";
+    renderComposerPills();
+  }
+}
+
 function applyProvidersPayload(data) {
   if (Array.isArray(data.providers)) state.providers = data.providers;
   if (Array.isArray(data.active_models)) state.activeModels = data.active_models;
   if (Array.isArray(data.benchlm_catalog)) state.benchlmCatalog = data.benchlm_catalog;
   if (data.model_state && typeof data.model_state === "object") state.modelState = data.model_state;
+  if (Array.isArray(data.usage) || (data.model_status && typeof data.model_status === "object")) {
+    applyUsageSnapshot(data.usage, data.model_status);
+  }
 
   // Reset the pinned model when it is gone (provider disconnected, removed from the provider's
   // list, marked unavailable) or cannot run a chat yet (API-only listing).
-  if (state.modelOverride !== "auto") {
+  if (state.modelOverride !== "auto" && state.providers.length > 0) {
     const pinned = state.activeModels.find((m) => m.slug === state.modelOverride);
-    if (!pinned || !isModelSelectable(pinned)) state.modelOverride = "auto";
+    if (!pinned || !isModelSelectable(pinned)) {
+      state.modelOverride = "auto";
+      try {
+        localStorage.setItem("mirk-model-override", "auto");
+      } catch (_) {}
+    }
   }
 
   renderConnectedDock();
@@ -837,7 +878,8 @@ function renderModelPopover() {
   if (!pop) return;
 
   const readyProviders = state.providers.filter((p) => p.ready);
-  if (readyProviders.length === 0) {
+  const morseProv = state.providers.find((p) => p.provider_id === "morse_api");
+  if (readyProviders.length === 0 && !morseProv) {
     pop.innerHTML = `
       <div style="padding:10px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;">
         No provider connected yet. Connect one and its models show up here.
@@ -880,7 +922,10 @@ function renderModelPopover() {
       pop.dataset.kbdBound = "1";
       pop.addEventListener("keydown", (ev) => {
         if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
-        const items = Array.from(pop.querySelectorAll("#model-list .popover-item"));
+        if (document.activeElement?.matches?.(".popover-apikey-input")) return;
+        const items = Array.from(
+          pop.querySelectorAll("#model-list .popover-item, #model-list .popover-more-toggle")
+        );
         const i = items.indexOf(document.activeElement);
         if (i < 0) return;
         ev.preventDefault();
@@ -911,13 +956,14 @@ function formatScore(v) {
 }
 
 function modelAvailability(m) {
+  if (m.restricted) return "restricted";
   const st = state.modelState[m.slug];
   if (st && st.available === false) return "unavailable";
   if (m.runnable_via === "api") return "api_only";
   return "ok";
 }
 
-/** A model the user can pin: available and runnable through a connected chat path. */
+/** A model the user can pin: available, entitled, and runnable through a connected chat path. */
 function isModelSelectable(m) {
   return modelAvailability(m) === "ok";
 }
@@ -946,6 +992,9 @@ function isDedicatedJudgeModel(m) {
 }
 
 function discoveryNotice(prov) {
+  if (prov.provider_id === "morse_api" && !prov.ready) {
+    return null;
+  }
   // An older CLI that cannot list the account's models: the built-in list is shown instead.
   if (prov.model_hint && prov.discovery?.source !== "cli_list") {
     return { cls: "is-warn", text: `Update ${prov.company_name} CLI to list all models`, title: prov.model_hint };
@@ -969,108 +1018,254 @@ function discoveryNotice(prov) {
   return null;
 }
 
+const LOCK_ICON_SVG = `<svg class="model-lock-svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+const CHECK_ICON_SVG = `<svg class="model-check-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+function renderSingleModelItem(m, brandSvg, prov = null) {
+  const needsApiKey = !!(prov && prov.provider_id === "morse_api" && !prov.ready);
+  if (needsApiKey) {
+    const pendingSelected = state.pendingApiKeyModelId === m.api_model_id;
+    const tip = [m.api_model_id, m.description, "Paste your Morse API key (sk_morse_...) above to unlock"]
+      .filter(Boolean)
+      .join(" · ");
+    return `
+      <button type="button" class="popover-item model-row ${pendingSelected ? "is-selected" : ""}"
+        data-needs-apikey="morse_api"
+        data-pending-api-id="${escapeHtml(m.api_model_id)}"
+        data-pending-model-name="${escapeHtml(m.name)}"
+        title="${escapeHtml(tip)}">
+        <span class="model-row-main">
+          <span class="model-row-icon">${brandSvg}</span>
+          <span class="model-label">${escapeHtml(m.name)}</span>
+        </span>
+        <span class="model-right">
+          <span class="model-unavail-pill">${pendingSelected ? "Enter key ↑" : "API key"}</span>
+        </span>
+      </button>`;
+  }
+
+  const st = state.modelStatus[m.slug] || null;
+  const exhausted = !!st?.exhausted;
+  const avail = modelAvailability(m);
+  const disabled = exhausted || avail !== "ok";
+  const selected = state.modelOverride === m.slug;
+
+  let inlineTag = "";
+  if (!disabled) {
+    if (isDedicatedJudgeModel(m)) {
+      inlineTag = `<span class="model-micro-tag" title="Reserved as Judge / Arbiter in Auto mode; click to pin">Judge</span>`;
+    } else if (m.deprecated) {
+      inlineTag = `<span class="model-micro-tag">Legacy</span>`;
+    } else if (m.source === "alias") {
+      inlineTag = `<span class="model-micro-tag">Alias</span>`;
+    }
+  }
+
+  let rightHtml = "";
+  if (avail === "restricted" || avail === "unavailable" || avail === "api_only") {
+    rightHtml = `<span class="model-unavail-pill">${LOCK_ICON_SVG}Unavailable</span>`;
+  } else if (exhausted) {
+    const label = st.resets_at ? `Resets ${formatResetTime(st.resets_at)}` : "Unavailable";
+    rightHtml = `<span class="model-unavail-pill">${escapeHtml(label)}</span>`;
+  } else {
+    const hasScore = m.overall_score !== null && m.overall_score !== undefined && m.overall_score !== "";
+    const pctTag =
+      st && typeof st.remaining_pct === "number"
+        ? `<span class="model-quota-pct">${Math.round(st.remaining_pct)}%</span>`
+        : "";
+    const scoreTag = hasScore
+      ? `<span class="model-score" title="BenchLM overall score">${formatScore(m.overall_score)}</span>`
+      : "";
+    rightHtml = `${pctTag}${scoreTag}${selected ? CHECK_ICON_SVG : ""}`;
+  }
+
+  const tip = exhausted
+    ? `${st.reason || "Usage limit reached"}${st.resets_at ? ` · resets ${formatResetTime(st.resets_at)}` : ""}`
+    : [
+        m.api_model_id,
+        avail === "restricted"
+          ? m.restriction_reason || "Unavailable on current account"
+          : avail === "api_only"
+            ? "Listed via API; CLI chat transport not available"
+            : null,
+        m.description,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+  const unavailNotice = disabled
+    ? `data-restricted-notice="${escapeHtml(
+        `${m.name}: ${
+          exhausted
+            ? st.reason || "Usage limit reached"
+            : m.restriction_reason || "Unavailable on current account"
+        }`
+      )}"`
+    : "";
+
+  return `
+    <button type="button" class="popover-item model-row ${selected ? "is-selected" : ""} ${
+      disabled ? "is-unavailable" : m.deprecated || m.snapshot ? "is-muted" : ""
+    }" data-model-pick="${escapeHtml(m.slug)}" ${disabled ? 'aria-disabled="true"' : ""} ${
+      selected ? 'aria-current="true"' : ""
+    } ${unavailNotice} title="${escapeHtml(tip)}">
+      <span class="model-row-main">
+        <span class="model-row-icon">${brandSvg}</span>
+        <span class="model-label">${escapeHtml(m.name)}</span>
+        ${inlineTag}
+      </span>
+      <span class="model-right">${rightHtml}</span>
+    </button>`;
+}
+
+function summarizeMoreModels(moreModels) {
+  const names = moreModels
+    .slice(0, 3)
+    .map((m) => String(m.name || "").replace(/^Claude\s+/i, ""))
+    .filter(Boolean);
+  return names.length > 0 ? names.join(", ") + (moreModels.length > 3 ? "…" : "") : "";
+}
+
 function renderModelList() {
   const list = document.getElementById("model-list");
   if (!list) return;
   const q = state.modelSearch.trim().toLowerCase();
   const readyProviders = state.providers.filter((p) => p.ready);
+  const listedProviders = state.providers.filter(
+    (p) => p.ready || p.provider_id === "morse_api"
+  );
 
   const selectable = state.activeModels.filter(isModelSelectable).length;
+  const autoSelected = state.modelOverride === "auto";
   let html = `
-    <button type="button" class="popover-item ${
-      state.modelOverride === "auto" ? "is-selected" : ""
-    }" data-model-pick="auto" ${state.modelOverride === "auto" ? 'aria-current="true"' : ""}>
-      <span style="display:inline-flex;align-items:center;gap:7px;">
-        <span aria-hidden="true">✦</span>
-        <strong>Auto (Mirk picks the best model)</strong>
+    <button type="button" class="popover-item model-row model-row-auto ${
+      autoSelected ? "is-selected" : ""
+    }" data-model-pick="auto" ${autoSelected ? 'aria-current="true"' : ""} title="Automatically routes each prompt to the optimal connected model">
+      <span class="model-row-main">
+        <span class="model-auto-spark" aria-hidden="true">✦</span>
+        <span class="model-label">Auto</span>
+        <span class="model-micro-tag">Recommended</span>
       </span>
-      <span style="font-size:11px;color:var(--text-muted);">${selectable} model${
-        selectable === 1 ? "" : "s"
-      }</span>
+      <span class="model-right">
+        <span class="model-score">${selectable}</span>
+        ${autoSelected ? CHECK_ICON_SVG : ""}
+      </span>
     </button>`;
 
   let shown = 0;
-  readyProviders.forEach((prov) => {
+  listedProviders.forEach((prov) => {
     const b = providerBrand(prov.provider_id);
+    const isMorse = prov.provider_id === "morse_api";
     const models = (prov.models || []).filter((m) => {
       if (!q) return true;
-      return [m.name, m.api_model_id, m.slug, prov.company_name]
+      return [m.name, m.api_model_id, m.slug, m.description, m.restriction_reason, prov.company_name]
         .some((s) => String(s || "").toLowerCase().includes(q));
     });
-    if (models.length === 0) return;
+    if (models.length === 0 && !isMorse) return;
 
     const notice = discoveryNotice(prov);
-    html += `<div class="popover-group-label">${escapeHtml(prov.company_name)}${
-      prov.has_api_key ? ' <span class="model-tag is-key" title="API key found in the environment">API key</span>' : ""
-    } <span class="model-group-count">${models.length}</span></div>`;
+    const limitLine = providerLimitLine(prov.provider_id);
+    const flow = connectFlows[prov.provider_id];
+    const showKeyBar = isMorse && (!prov.ready || !!state.popoverKeyOpen[prov.provider_id]);
+    const keyToggleHtml = isMorse && prov.ready
+      ? `<button type="button" class="popover-key-chip" data-popover-key-toggle="${escapeHtml(
+          prov.provider_id
+        )}" title="${escapeHtml(prov.api_key_prefix || "Manage Morse API key")}">${
+          showKeyBar ? "Close" : "API key"
+        }</button>`
+      : "";
+
+    html += `<div class="popover-group-label">
+      <span>${escapeHtml(prov.company_name)}${
+        prov.has_api_key || isMorse ? " · API" : ""
+      }</span>
+      <span class="model-group-count" style="display:inline-flex;align-items:center;gap:5px;">
+        ${
+          isMorse && !prov.ready
+            ? "Paste API key"
+            : limitLine || models.length
+        }
+        ${keyToggleHtml}
+      </span>
+    </div>`;
+
+    if (showKeyBar) {
+      const busy = !!(flow && flow.active);
+      html += `
+        <div class="popover-apikey-bar" data-stop-popover-close="1">
+          <input type="password" class="popover-apikey-input"
+            data-popover-apikey-input="${escapeHtml(prov.provider_id)}"
+            placeholder="Paste Morse API key (sk_morse_...)"
+            autocomplete="off" spellcheck="false" aria-label="Morse API key"
+            ${busy ? "disabled" : ""} />
+          <button type="button" class="popover-apikey-btn"
+            data-popover-save-apikey="${escapeHtml(prov.provider_id)}"
+            ${busy ? "disabled" : ""}>${busy ? "…" : prov.authenticated ? "Save" : "Connect"}</button>
+        </div>`;
+      if (flow && flow.error && flow.text) {
+        html += `<div class="popover-notice is-error" role="status">${escapeHtml(flow.text)}</div>`;
+      }
+    }
+
     if (notice) {
       html += `<div class="popover-notice ${notice.cls}" role="status"${
         notice.title ? ` title="${escapeHtml(notice.title)}"` : ""
       }>${escapeHtml(notice.text)}</div>`;
     }
-    const limitLine = providerLimitLine(prov.provider_id);
-    if (limitLine) html += `<div class="popover-limit-line">${limitLine}</div>`;
 
-    models.forEach((m) => {
+    const primaryModels = q ? models : models.filter((m) => !m.more_models);
+    const moreModels = q ? [] : models.filter((m) => m.more_models);
+
+    if (primaryModels.length === 0 && moreModels.length > 0) {
+      moreModels.forEach((m) => {
+        shown++;
+        html += renderSingleModelItem(m, b.svg, prov);
+      });
+      return;
+    }
+
+    primaryModels.forEach((m) => {
       shown++;
-      const st = state.modelStatus[m.slug] || null;
-      const exhausted = !!st?.exhausted;
-      const avail = modelAvailability(m);
-      const dim = m.deprecated || m.snapshot || avail !== "ok";
-      const disabled = exhausted || avail !== "ok";
-
-      // A live / CLI list is the normal case and needs no badge; only flag lists that may be stale.
-      const src = MODEL_SOURCE_BADGES[m.source] || MODEL_SOURCE_BADGES.fallback;
-      let badges = ["live", "cli_list", "cli_cache"].includes(m.source)
-        ? ""
-        : `<span class="model-tag ${src[1]}" title="${escapeHtml(src[2])}">${escapeHtml(src[0])}</span>`;
-      if (isDedicatedJudgeModel(m)) {
-        badges += `<span class="model-tag is-judge" title="Reserved as read-only Judge / Arbiter in Auto mode; click to pin directly">Judge</span>`;
-      }
-      if (m.deprecated) badges += `<span class="model-tag is-dim">Deprecated</span>`;
-      if (m.snapshot) badges += `<span class="model-tag is-dim" title="Dated snapshot of an alias">Snapshot</span>`;
-      if (avail === "unavailable") badges += `<span class="model-tag is-error">Unavailable</span>`;
-      if (avail === "api_only") {
-        badges += `<span class="model-tag is-dim" title="Listed through the API; chat through an API key is not wired up yet">API only · soon</span>`;
-      }
-      const score = `<span class="model-score" title="${
-        m.overall_score === null || m.overall_score === undefined
-          ? "No BenchLM score for this model"
-          : "BenchLM overall score"
-      }">${formatScore(m.overall_score)}</span>`;
-
-      let limit = "";
-      if (exhausted) {
-        limit = `<span class="limit-badge is-out">${
-          st.resets_at ? `Resets ${formatResetTime(st.resets_at)}` : "Limit reached"
-        }</span>`;
-      } else if (st && typeof st.remaining_pct === "number") {
-        const pct = Math.round(st.remaining_pct);
-        limit = `<span class="limit-badge ${pct <= 15 ? "is-low" : ""}">${pct}% left</span>`;
-      }
-      const tip = exhausted
-        ? `${st.reason || "Limit reached"}${st.resets_at ? ` · resets ${formatResetTime(st.resets_at)}` : ""}`
-        : [m.api_model_id, m.description].filter(Boolean).join(" · ");
-      html += `
-        <button type="button" class="popover-item ${
-          state.modelOverride === m.slug ? "is-selected" : ""
-        } ${exhausted ? "is-exhausted" : ""} ${dim ? "is-dim" : ""}" data-model-pick="${escapeHtml(
-          m.slug
-        )}" ${disabled ? 'aria-disabled="true"' : ""} ${
-          state.modelOverride === m.slug ? 'aria-current="true"' : ""
-        } title="${escapeHtml(tip)}">
-          <span style="display:inline-flex;align-items:center;gap:7px;min-width:0;">
-            ${b.svg}
-            <span class="model-name-col">
-              <span class="model-label">${escapeHtml(m.name)}</span>
-              <span class="model-sub">${escapeHtml(m.api_model_id)}</span>
-              ${badges ? `<span class="model-tags">${badges}</span>` : ""}
-            </span>
-          </span>
-          <span class="model-right">${score}${limit}</span>
-        </button>`;
+      html += renderSingleModelItem(m, b.svg, prov);
     });
+
+    if (moreModels.length > 0) {
+      shown += moreModels.length;
+      const selectedInMore = moreModels.some((m) => m.slug === state.modelOverride);
+      const isOpen = !!state.moreModelsOpen[prov.provider_id] || selectedInMore;
+      const preview = summarizeMoreModels(moreModels);
+      html += `
+        <button type="button" class="popover-more-toggle ${isOpen ? "is-open" : ""}"
+          data-more-toggle="${escapeHtml(prov.provider_id)}"
+          aria-expanded="${isOpen ? "true" : "false"}"
+          title="${escapeHtml(preview ? `Includes ${preview}` : "Show additional models")}">
+          <span class="popover-more-left">
+            <span class="popover-more-chevron" aria-hidden="true">${isOpen ? "▾" : "▸"}</span>
+            <span class="popover-more-title">More models</span>
+          </span>
+          <span class="model-group-count">${moreModels.length}</span>
+        </button>`;
+      if (isOpen) {
+        html += `<div class="popover-more-list">`;
+        moreModels.forEach((m) => {
+          html += renderSingleModelItem(m, b.svg, prov);
+        });
+        html += `</div>`;
+      }
+    }
   });
+
+  if (readyProviders.filter((p) => p.provider_id !== "morse_api").length === 0 && !q) {
+    html += `
+      <div style="padding:6px 6px 2px;border-top:1px solid var(--border-subtle);margin-top:4px;">
+        <button type="button" class="popover-more-toggle" data-popover-open-providers="1">
+          <span class="popover-more-left">
+            <span class="popover-more-title">Connect Claude, Gemini, Codex, Antigravity…</span>
+          </span>
+          <span class="model-group-count">↗</span>
+        </button>
+      </div>`;
+  }
 
   if (q && shown === 0) {
     html += `<div class="popover-notice" role="status">No model matches “${escapeHtml(
@@ -1079,13 +1274,79 @@ function renderModelList() {
   }
 
   list.innerHTML = html;
+
+  list.querySelectorAll("[data-stop-popover-close]").forEach((bar) => {
+    bar.addEventListener("click", (ev) => ev.stopPropagation());
+  });
+  list.querySelectorAll("[data-popover-key-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute("data-popover-key-toggle");
+      if (!pid) return;
+      state.popoverKeyOpen[pid] = !state.popoverKeyOpen[pid];
+      renderModelList();
+      if (state.popoverKeyOpen[pid]) {
+        list.querySelector(`[data-popover-apikey-input="${CSS.escape(pid)}"]`)?.focus();
+      }
+    });
+  });
+  list.querySelectorAll("[data-popover-save-apikey]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute("data-popover-save-apikey");
+      const inp = list.querySelector(`[data-popover-apikey-input="${CSS.escape(pid)}"]`);
+      submitProviderApiKey(pid, inp?.value || "", { fromPopover: true });
+    });
+  });
+  list.querySelectorAll("[data-popover-apikey-input]").forEach((inp) => {
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const pid = inp.getAttribute("data-popover-apikey-input");
+        submitProviderApiKey(pid, inp.value || "", { fromPopover: true });
+      }
+    });
+  });
+  list.querySelectorAll("[data-needs-apikey]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute("data-needs-apikey");
+      const apiId = btn.getAttribute("data-pending-api-id");
+      const name = btn.getAttribute("data-pending-model-name") || "this model";
+      state.pendingApiKeyModelId = apiId;
+      state.popoverKeyOpen[pid] = true;
+      renderModelList();
+      list.querySelector(`[data-popover-apikey-input="${CSS.escape(pid)}"]`)?.focus();
+      showToast(`Paste your Morse API key (sk_morse_...) above to use ${name}.`);
+    });
+  });
+  list.querySelector("[data-popover-open-providers]")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    document.getElementById("model-popover")?.classList.remove("is-open");
+    openBrainModal("companies");
+  });
+  list.querySelectorAll("[data-more-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute("data-more-toggle");
+      if (!pid) return;
+      state.moreModelsOpen[pid] = !state.moreModelsOpen[pid];
+      renderModelList();
+    });
+  });
   list.querySelectorAll("[data-model-pick]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       if (btn.getAttribute("aria-disabled") === "true") {
         ev.stopPropagation();
+        const notice = btn.getAttribute("data-restricted-notice");
+        if (notice) showToast(notice);
         return;
       }
       state.modelOverride = btn.getAttribute("data-model-pick");
+      try {
+        localStorage.setItem("mirk-model-override", state.modelOverride);
+      } catch (_) {}
       const model = state.activeModels.find((m) => m.slug === state.modelOverride);
       if (model?.supports_effort === false) state.effortOverride = "auto";
       document.getElementById("model-popover")?.classList.remove("is-open");
@@ -1097,20 +1358,15 @@ function renderModelList() {
 
 /* ---------- Real usage limits (per company / per model) ---------- */
 async function loadUsage(force = false) {
-  if (!force && Date.now() - state.usageFetchedAt < 60000) return;
+  if (!force && Date.now() - state.usageFetchedAt < 45000) return;
   state.usageFetchedAt = Date.now();
   try {
     const res = await fetch(`/api/v1/providers/usage${force ? "?force=1" : ""}`);
     if (!res.ok) return;
     const data = await res.json();
-    state.usage = Array.isArray(data.usage) ? data.usage : [];
-    state.modelStatus = data.model_status || {};
-    // drop a pinned model that just hit its limit
-    if (state.modelOverride !== "auto" && state.modelStatus[state.modelOverride]?.exhausted) {
-      state.modelOverride = "auto";
-      renderComposerPills();
-    }
+    applyUsageSnapshot(data.usage, data.model_status);
     renderModelPopover();
+    renderConnectionsModal();
   } catch (_) {
     /* keep last known limits */
   }
@@ -1127,30 +1383,122 @@ function formatResetTime(unixSecs) {
 
 function providerLimitLine(providerId) {
   const u = state.usage.find((x) => x.provider_id === providerId);
-  const none = (why) =>
-    `<span class="is-none" title="${escapeHtml(why || "This provider did not report a usage limit")}">Usage limit: none reported</span>`;
-  if (!u) return none();
-  if (u.unlimited) return "Local · no limit";
-  const parts = (u.windows || [])
-    .filter((w) => !w.scope)
-    .map((w) => {
+  if (!u || u.unlimited) return "";
+  const parts = [];
+  if (typeof u.balance_usd === "number" && Number.isFinite(u.balance_usd)) {
+    parts.push(`$${u.balance_usd.toFixed(2)}`);
+  }
+  const winFilter =
+    providerId === "antigravity"
+      ? (w) => !w.scope || w.scope === "claude"
+      : (w) => !w.scope;
+  (u.windows || [])
+    .filter(winFilter)
+    .forEach((w) => {
       const left = Math.max(0, Math.round(100 - w.used_percent));
-      const cls = left <= 0 ? "is-out" : left <= 15 ? "is-low" : "";
-      const reset = w.resets_at ? ` · ${formatResetTime(w.resets_at)}` : "";
-      return `<span class="${cls}">${escapeHtml(w.label)}: ${left}% left${reset}</span>`;
+      parts.push(`${escapeHtml(w.label)} ${left}%`);
     });
-  if (parts.length > 0) return parts.join(" &nbsp;·&nbsp; ");
-  return none(u.note);
+  return parts.length > 0 ? parts.join(" · ") : "";
+}
+
+const editingApiKeyProviders = {};
+
+async function submitProviderApiKey(pid, rawKey, opts = {}) {
+  const key = String(rawKey || "").trim();
+  if (!key) {
+    const msg = "Paste your Morse API key (sk_morse_...) first.";
+    if (opts.fromPopover) showToast(msg, true);
+    else showSdkBanner(msg, true);
+    return;
+  }
+  setConnectFlow(pid, { active: true, error: false, phase: "Verifying…", text: "Validating API key and loading live models…" });
+  renderModelPopover();
+  try {
+    const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/api-key`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: key }),
+    });
+    if (!res.ok) {
+      const errMsg = await responseErrorText(res, "API key verification failed");
+      setConnectFlow(pid, { active: false, error: true, phase: "", text: errMsg });
+      renderModelPopover();
+      if (opts.fromPopover) showToast(errMsg, true);
+      else showSdkBanner(errMsg, true);
+      return;
+    }
+    const data = await res.json();
+    editingApiKeyProviders[pid] = false;
+    state.popoverKeyOpen[pid] = false;
+    setConnectFlow(pid, { active: false, error: false, phase: "Connected", text: "" });
+    applyProvidersPayload(data);
+
+    // If connected from the Models dropdown (or a pending Morse model was clicked), select it immediately!
+    const desiredApiId =
+      state.pendingApiKeyModelId ||
+      (opts.fromPopover && state.modelOverride === "auto"
+        ? "deepseek/deepseek-v4.1-flash-1017-abliterated"
+        : null);
+    state.pendingApiKeyModelId = null;
+    if (desiredApiId) {
+      const target = state.activeModels.find(
+        (m) => m.provider_id === pid && m.api_model_id === desiredApiId && isModelSelectable(m)
+      );
+      if (target) {
+        state.modelOverride = target.slug;
+        try {
+          localStorage.setItem("mirk-model-override", target.slug);
+        } catch (_) {}
+        renderModelPopover();
+        renderComposerPills();
+      }
+    }
+
+    if (opts.fromPopover) {
+      showToast(data.message || "Morse API key connected.");
+    } else {
+      showSdkBanner(data.message || "API key connected.");
+    }
+    await loadWorkflowDrawer();
+    await updateLivePreview();
+  } catch (e) {
+    const msg = `Could not connect API key: ${e?.message || e}`;
+    setConnectFlow(pid, { active: false, error: true, phase: "", text: msg });
+    renderModelPopover();
+    if (opts.fromPopover) showToast(msg, true);
+    else showSdkBanner(msg, true);
+  }
+}
+
+async function removeProviderApiKey(pid) {
+  try {
+    const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/api-key`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      showSdkBanner(await responseErrorText(res, "Could not remove API key"), true);
+      return;
+    }
+    const data = await res.json();
+    editingApiKeyProviders[pid] = false;
+    state.popoverKeyOpen[pid] = false;
+    setConnectFlow(pid, { active: false, error: false, phase: "", text: "" });
+    applyProvidersPayload(data);
+    showSdkBanner("API key removed. Your Morse chat history is kept.");
+    await updateLivePreview();
+  } catch (_) {
+    showSdkBanner("Could not reach the Mirk service.", true);
+  }
 }
 
 function renderConnectionsModal() {
   const list = document.getElementById("companies-toggle-list");
-  const tbody = document.getElementById("brain-bench-tbody");
 
   if (list) {
     list.innerHTML = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
+        const isApiKeyProvider = p.provider_id === "morse_api";
         // Identity badge: from the tri-state `auth_state` (the server never sends who is signed in).
         let badgeHtml = `<span class="sdk-status-badge">Not installed</span>`;
         if (p.installed) {
@@ -1159,11 +1507,11 @@ function renderConnectionsModal() {
               p.auth_detail
             )}">Sign-in unknown</span>`;
           } else if (p.authenticated) {
-            badgeHtml = `<span class="sdk-status-badge is-ok">Signed in</span>`;
+            badgeHtml = `<span class="sdk-status-badge is-ok">${isApiKeyProvider ? "API key active" : "Signed in"}</span>`;
           } else if (p.needs_setup) {
             badgeHtml = `<span class="sdk-status-badge is-warn">Needs one-time setup</span>`;
           } else {
-            badgeHtml = `<span class="sdk-status-badge is-warn">Needs sign-in</span>`;
+            badgeHtml = `<span class="sdk-status-badge is-warn">${isApiKeyProvider ? "API key needed" : "Needs sign-in"}</span>`;
           }
         }
         if (p.ready) {
@@ -1175,7 +1523,35 @@ function renderConnectionsModal() {
         const flow = connectFlows[p.provider_id];
         const pidAttr = escapeHtml(p.provider_id);
         let controlsHtml = "";
-        if (flow && flow.active) {
+        let apiKeyFormHtml = "";
+
+        if (isApiKeyProvider) {
+          const showKeyInput = !p.authenticated || !!editingApiKeyProviders[p.provider_id];
+          if (flow && flow.active) {
+            controlsHtml = `<button type="button" class="selector-pill is-busy" disabled>${escapeHtml(flow.phase || "Verifying…")}</button>`;
+          } else if (p.authenticated) {
+            controlsHtml = `
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" class="mini-sync-pill" data-edit-apikey="${pidAttr}" title="Replace Morse API key">${showKeyInput ? "Cancel" : "Change key"}</button>
+                <button type="button" class="mini-sync-pill" data-clear-apikey="${pidAttr}" title="Remove saved Morse API key">Remove</button>
+                <button type="button" class="apple-switch ${
+                  p.enabled ? "is-on" : ""
+                }" data-toggle-provider="${pidAttr}" aria-label="${escapeHtml(
+              p.company_name
+            )} — toggle connection"></button>
+              </div>`;
+          } else {
+            controlsHtml = `
+              <a class="mini-sync-pill" href="https://console.trymorse.ai" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Get API key ↗</a>`;
+          }
+          if (showKeyInput && !(flow && flow.active)) {
+            apiKeyFormHtml = `
+              <div class="sdk-api-key-bar">
+                <input type="password" class="sdk-api-key-input" data-apikey-input="${pidAttr}" placeholder="Paste Morse API key (sk_morse_...)" autocomplete="off" spellcheck="false" aria-label="Morse API key" />
+                <button type="button" class="selector-pill" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;height:30px;" data-save-apikey="${pidAttr}">Connect</button>
+              </div>`;
+          }
+        } else if (flow && flow.active) {
           controlsHtml = `
             <div style="display:flex;align-items:center;gap:6px;">
               <button type="button" class="selector-pill is-busy" disabled>${escapeHtml(flow.phase)}</button>
@@ -1213,7 +1589,7 @@ function renderConnectionsModal() {
             }</div>`
           : "";
         const historyHtml =
-          p.ready && !(flow && flow.active)
+          p.ready && !isApiKeyProvider && !(flow && flow.active)
             ? `<button type="button" class="mini-sync-pill" data-sdk-history="${pidAttr}" title="Delete the chats Mirk imported from ${escapeHtml(
                 p.company_name
               )} (original files are not touched)">Remove imported chats</button>`
@@ -1222,20 +1598,61 @@ function renderConnectionsModal() {
         // Only a connected provider's models are real choices; a not-installed provider's
         // static list is noise until it is connected.
         const models = p.ready && Array.isArray(p.models) ? p.models : [];
-        const chip = (m) => `<span class="sdk-model-chip">${escapeHtml(m.name)}</span>`;
-        const modelsPreview =
-          models.length === 0
-            ? ""
-            : models.length <= 6
-              ? `<div class="company-sdk-models">${models.map(chip).join("")}</div>`
-              : `<details class="company-sdk-models-more">
-                   <summary><div class="company-sdk-models">${models.slice(0, 6).map(chip).join("")}<span class="sdk-model-chip is-more">+${
-                     models.length - 6
-                   }</span></div></summary>
-                   <div class="company-sdk-models">${models.slice(6).map(chip).join("")}</div>
-                 </details>`;
+        const chip = (m) => {
+          const st = state.modelStatus[m.slug];
+          const exhausted = !!st?.exhausted;
+          const avail = modelAvailability(m);
+          const unavail = exhausted || avail !== "ok";
+          const tip = [
+            m.api_model_id,
+            exhausted
+              ? st.reason || "Usage limit reached"
+              : avail !== "ok"
+                ? m.restriction_reason || "Unavailable on current account"
+                : null,
+            m.description,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          const cls = unavail
+            ? "sdk-model-chip is-unavailable"
+            : m.deprecated
+              ? "sdk-model-chip is-legacy"
+              : "sdk-model-chip";
+          return `<span class="${cls}" title="${escapeHtml(tip)}">${unavail ? LOCK_ICON_SVG : ""}${escapeHtml(
+            m.name
+          )}</span>`;
+        };
+        const primaryChips = models.filter((m) => !m.more_models);
+        const moreChips = models.filter((m) => m.more_models);
+        let modelsPreview = "";
+        if (models.length > 0) {
+          if (moreChips.length > 0 && primaryChips.length > 0) {
+            modelsPreview = `<details class="company-sdk-models-more">
+              <summary><div class="company-sdk-models">${primaryChips.map(chip).join("")}<span class="sdk-model-chip is-more">More models · +${
+                moreChips.length
+              }</span></div></summary>
+              <div class="company-sdk-models">${moreChips.map(chip).join("")}</div>
+            </details>`;
+          } else if (models.length <= 6) {
+            modelsPreview = `<div class="company-sdk-models">${models.map(chip).join("")}</div>`;
+          } else {
+            modelsPreview = `<details class="company-sdk-models-more">
+              <summary><div class="company-sdk-models">${models.slice(0, 6).map(chip).join("")}<span class="sdk-model-chip is-more">+${
+                models.length - 6
+              }</span></div></summary>
+              <div class="company-sdk-models">${models.slice(6).map(chip).join("")}</div>
+            </details>`;
+          }
+        }
+        const unavailCount = models.filter(
+          (m) => modelAvailability(m) !== "ok" || !!state.modelStatus[m.slug]?.exhausted
+        ).length;
+        const limitSummary = providerLimitLine(p.provider_id);
         const subLine = p.ready
-          ? `${models.length} model${models.length === 1 ? "" : "s"}`
+          ? `${models.length} model${models.length === 1 ? "" : "s"}${
+              limitSummary ? ` · ${limitSummary}` : ""
+            }${unavailCount > 0 ? ` · ${unavailCount} unavailable` : ""}`
           : !p.installed
             ? "Not set up on this computer. Connect sets it up."
             : p.auth_detail || p.sdk_label;
@@ -1250,6 +1667,13 @@ function renderConnectionsModal() {
                     <strong style="font-size:13.5px;">${escapeHtml(p.company_name)}</strong>
                     ${badgeHtml}
                     ${
+                      p.api_key_prefix
+                        ? `<span class="sdk-key-prefix-chip" title="Configured API key prefix">${escapeHtml(
+                            p.api_key_prefix
+                          )}</span>`
+                        : ""
+                    }
+                    ${
                       p.desktop_app
                         ? `<span class="sdk-app-chip" title="${escapeHtml(p.desktop_app)}">Desktop app detected</span>`
                         : ""
@@ -1260,6 +1684,7 @@ function renderConnectionsModal() {
               </div>
               ${controlsHtml}
             </div>
+            ${apiKeyFormHtml}
             ${flowLine}
             ${
               p.model_hint && p.installed
@@ -1273,6 +1698,42 @@ function renderConnectionsModal() {
           </div>`;
       })
       .join("");
+
+    list.querySelectorAll("[data-save-apikey]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-save-apikey");
+        const input = list.querySelector(`[data-apikey-input="${CSS.escape(pid)}"]`);
+        submitProviderApiKey(pid, input?.value || "");
+      });
+    });
+
+    list.querySelectorAll("[data-apikey-input]").forEach((inp) => {
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          const pid = inp.getAttribute("data-apikey-input");
+          submitProviderApiKey(pid, inp.value || "");
+        }
+      });
+    });
+
+    list.querySelectorAll("[data-edit-apikey]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-edit-apikey");
+        editingApiKeyProviders[pid] = !editingApiKeyProviders[pid];
+        renderConnectionsModal();
+        if (editingApiKeyProviders[pid]) {
+          list.querySelector(`[data-apikey-input="${CSS.escape(pid)}"]`)?.focus();
+        }
+      });
+    });
+
+    list.querySelectorAll("[data-clear-apikey]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-clear-apikey");
+        removeProviderApiKey(pid);
+      });
+    });
 
     list.querySelectorAll("[data-toggle-provider]").forEach((sw) => {
       sw.addEventListener("click", async () => {
@@ -1367,27 +1828,66 @@ function renderConnectionsModal() {
     });
   }
 
-  if (tbody) {
-    tbody.innerHTML = state.benchlmCatalog
-      .map((m) => {
-        const b = providerBrand(`${m.creator} ${m.name}`);
-        const ctxStr =
-          m.context_window_tokens >= 1000000
-            ? `${(m.context_window_tokens / 1000000).toFixed(0)}M`
-            : `${Math.round(m.context_window_tokens / 1000)}K`;
-        return `
-          <tr>
-            <td style="display:flex;align-items:center;gap:7px;">${b.svg} <strong>${escapeHtml(
-          m.name
-        )}</strong></td>
-            <td>${formatScore(m.overall_score)}</td>
-            <td>${escapeHtml(m.categories?.coding ?? "—")}</td>
-            <td>${escapeHtml(m.categories?.reasoning ?? "—")}</td>
-            <td>${ctxStr}</td>
-          </tr>`;
-      })
-      .join("");
+  renderBenchTable();
+}
+
+function renderBenchTable() {
+  const tbody = document.getElementById("brain-bench-tbody");
+  const countEl = document.getElementById("bench-count-badge");
+  const morseProv = state.providers.find((p) => p.provider_id === "morse_api");
+  const seenIds = new Set(
+    state.benchlmCatalog.flatMap((m) => [m.slug, m.api_model_id].filter(Boolean))
+  );
+  const morseExtras = (morseProv?.models || [])
+    .filter((m) => !seenIds.has(m.slug) && !seenIds.has(m.api_model_id))
+    .map((m) => ({
+      slug: m.slug,
+      api_model_id: m.api_model_id,
+      name: m.name,
+      creator: "Morse",
+      overall_score: m.overall_score,
+      categories: { coding: m.coding_score, reasoning: m.reasoning_score },
+      context_window_tokens: m.context_window_tokens || 128000,
+    }));
+  const combined = state.benchlmCatalog.concat(morseExtras);
+  const total = combined.length;
+  const q = (state.benchSearch || "").trim().toLowerCase();
+  const indexed = combined.map((m, idx) => ({ m, rank: idx + 1 }));
+  const filtered = q
+    ? indexed.filter(({ m }) =>
+        [m.name, m.creator, m.slug, m.api_model_id]
+          .some((s) => String(s || "").toLowerCase().includes(q))
+      )
+    : indexed;
+
+  if (countEl) {
+    countEl.textContent = q ? `${filtered.length} / ${total} models` : `${total} models`;
   }
+  if (!tbody) return;
+  tbody.innerHTML = filtered
+    .map(({ m, rank }) => {
+      const b = providerBrand(`${m.creator} ${m.name}`);
+      const ctxStr =
+        m.context_window_tokens >= 1000000
+          ? `${(m.context_window_tokens / 1000000).toFixed(m.context_window_tokens % 1000000 === 0 ? 0 : 2).replace(/\.?0+$/, "")}M`
+          : `${Math.round(m.context_window_tokens / 1000)}K`;
+      return `
+        <tr>
+          <td class="bench-rank-cell">${rank}</td>
+          <td>
+            <div class="bench-model-cell">
+              <span class="model-row-icon">${b.svg}</span>
+              <span class="bench-model-title">${escapeHtml(m.name)}</span>
+              <span class="bench-creator-sub">${escapeHtml(m.creator || "")}</span>
+            </div>
+          </td>
+          <td class="bench-num-cell">${formatScore(m.overall_score)}</td>
+          <td class="bench-num-cell">${formatScore(m.categories?.coding)}</td>
+          <td class="bench-num-cell">${formatScore(m.categories?.reasoning)}</td>
+          <td class="bench-num-cell">${ctxStr}</td>
+        </tr>`;
+    })
+    .join("");
 }
 
 /**
@@ -1942,7 +2442,7 @@ function shortHomePath(p) {
     return path;
   }
   const m = path.match(
-    /^(.*?)([\\/])((?:\.(?:claude|codex|gemini|config|local|cache)|AppData|Library[\\/]Application Support)(?:[\\/].*)?)$/
+    /^(.*?)([\\/])((?:\.(?:mirk|claude|codex|gemini|config|local|cache)|AppData|Library[\\/]Application Support)(?:[\\/].*)?)$/
   );
   return m ? `~${m[2]}${m[3]}` : path;
 }
@@ -2940,6 +3440,12 @@ function connectWebSocket() {
   ws.addEventListener("message", (ev) => {
     try {
       const msg = JSON.parse(ev.data);
+      if (msg.event === "usage_updated") {
+        state.usageFetchedAt = Date.now();
+        applyUsageSnapshot(msg.usage, msg.model_status);
+        renderModelPopover();
+        renderConnectionsModal();
+      }
       if (msg.session_id === state.activeSessionId && msg.event === "agent_stage_activity") {
         state.liveStagePhase = msg.phase || null;
         state.liveStageDetail = msg.detail || null;
@@ -3656,6 +4162,11 @@ function bindEvents() {
     btn.addEventListener("click", () => openBrainModal(btn.getAttribute("data-mtab")));
   });
 
+  document.getElementById("bench-search-input")?.addEventListener("input", (ev) => {
+    state.benchSearch = ev.target.value || "";
+    renderBenchTable();
+  });
+
   document.getElementById("sync-bench-modal-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
     if (btn.classList.contains("is-busy")) return;
@@ -3720,6 +4231,11 @@ bindEvents();
 bindChatCopyControls();
 connectWebSocket();
 await loadProviders();
+if (state.benchlmCatalog.length < 100) {
+  fetch("/api/v1/models/sync", { method: "POST" })
+    .then((r) => (r.ok ? loadProviders() : null))
+    .catch(() => {});
+}
 loadUsage(true);
 await loadFoldersAndThreads(true);
 await loadWorkflowDrawer();

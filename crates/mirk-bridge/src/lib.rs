@@ -2,6 +2,7 @@ pub mod auth_detect;
 pub mod claude_export;
 pub mod executor;
 pub mod model_discovery;
+pub mod morse_agent;
 pub mod path_norm;
 pub mod provider_setup;
 pub mod providers;
@@ -19,11 +20,21 @@ pub use executor::{
     EngineLaunch, ExecPolicy, JobExecutionSummary, StreamLine, TIMEOUT_EXIT_CODE,
 };
 pub use model_discovery::{
-    credential_fingerprint, credentials_from_env, credentials_from_lookup, discover_provider,
-    discoverer_for, discovery_http_client, ollama_base_from_host, AnthropicDiscovery,
-    AntigravityStatic, ClaudeCliAliases, CodexCliCache, DiscoveredModel, DiscoveryError,
-    DiscoveryErrorKind, DiscoveryOutcome, DiscoveryService, GeminiDiscovery, ModelDiscovery,
-    ModelSource, OllamaDiscovery, OpenAiDiscovery, ProviderCredentials, RunnableVia,
+    claude_known_catalog_models, credential_fingerprint, credentials_from_env,
+    credentials_from_env_and_home, credentials_from_lookup, discover_provider, discoverer_for,
+    discovery_http_client, morse_fallback_models, ollama_base_from_host, supplement_claude_catalog,
+    AnthropicDiscovery, AntigravityStatic, ClaudeCliAliases, CodexCliCache, DiscoveredModel,
+    DiscoveryError, DiscoveryErrorKind, DiscoveryOutcome, DiscoveryService, GeminiDiscovery,
+    ModelDiscovery, ModelSource, MorseDiscovery, OllamaDiscovery, OpenAiDiscovery,
+    ProviderCredentials, RunnableVia,
+};
+pub use morse_agent::{
+    clear_provider_api_key, credentials_vault_path, delete_morse_session_jsonl,
+    execute_morse_agent_turn, execute_morse_arbiter_turn, load_stored_credentials,
+    masked_key_prefix, morse_sessions_dir, normalize_morse_base_url, parse_morse_sessions_dir,
+    persist_morse_session_jsonl, save_provider_api_key, validate_api_key_input,
+    verify_morse_api_key, MorseKeyVerification, MorsePersistedTurn, StoredApiCredentials,
+    MORSE_DEFAULT_BASE,
 };
 pub use path_norm::{
     is_path_hygienic, normalize_path_between_dialects, normalize_path_for_dialect, quote_shell_arg,
@@ -37,12 +48,13 @@ pub use provider_setup::{
 };
 pub use providers::{
     apply_benchlm_scores, build_provider_routing_profiles, execute_arbiter_review_turn,
-    execute_provider_chat_turn, extract_real_git_diff, install_provider_sdk,
+    execute_arbiter_review_turn_with_creds, execute_provider_chat_turn,
+    execute_provider_chat_turn_with_creds, extract_real_git_diff, install_provider_sdk,
     launch_provider_sdk_login, locate_sdk_binary, open_claude_session_in_desktop,
     parse_arbiter_verdict, probe_all_providers, probe_all_providers_detailed,
-    probe_all_providers_with_discovery, specs_from_discovered, ArbiterReviewOutput,
-    ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport,
-    ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
+    probe_all_providers_detailed_with, probe_all_providers_with_discovery, specs_from_discovered,
+    ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,
+    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
     compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,

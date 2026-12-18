@@ -70,6 +70,7 @@ pub(crate) fn provider_name(pid: ProviderId) -> &'static str {
         ProviderId::OpenAiCodex => "Codex",
         ProviderId::GoogleGemini => "Gemini",
         ProviderId::Antigravity => "Antigravity",
+        ProviderId::MorseApi => "Morse",
         ProviderId::OllamaLocal => "Ollama",
     }
 }
@@ -257,6 +258,7 @@ async fn run_connect_job(
                 ProviderId::ClaudeCode => "claude",
                 ProviderId::OpenAiCodex => "codex",
                 ProviderId::Antigravity => "antigravity",
+                ProviderId::MorseApi => "morse",
                 ProviderId::OllamaLocal => "ollama",
             };
             // Antigravity / Ollama installs are a download the person completes: they press

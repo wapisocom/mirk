@@ -43,8 +43,8 @@ fn signature(pid: ProviderId) -> Option<Signature> {
             names: &["antigravity"],
             markers: &["antigravity"],
         }),
-        // A local model server is not a session that a reinstall or sign-in could reset.
-        ProviderId::OllamaLocal => None,
+        // A local model server or built-in API runtime is not a session a reinstall could reset.
+        ProviderId::OllamaLocal | ProviderId::MorseApi => None,
     }
 }
 

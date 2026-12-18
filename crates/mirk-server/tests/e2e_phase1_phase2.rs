@@ -508,7 +508,7 @@ echo 'Codex SDK: queued reply'
         .await
         .unwrap();
     let providers = prov_json["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 5);
+    assert_eq!(providers.len(), mirk_bridge::ProviderId::ALL.len());
     let gemini_prov = providers
         .iter()
         .find(|p| p["provider_id"] == "google_gemini")

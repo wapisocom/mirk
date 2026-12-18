@@ -112,9 +112,9 @@ impl Default for BenchLmSyncClient {
 impl BenchLmSyncClient {
     pub fn new(api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("mirk-router/0.1 (+https://github.com/wapisocom/mirk)")
-            .connect_timeout(std::time::Duration::from_millis(3000))
-            .timeout(std::time::Duration::from_millis(6000))
+            .user_agent("mirk-router/0.5 (+https://github.com/wapisocom/mirk)")
+            .connect_timeout(std::time::Duration::from_millis(4000))
+            .timeout(std::time::Duration::from_millis(14000))
             .build()
             .unwrap_or_default();
         Self {
@@ -172,8 +172,10 @@ impl BenchLmSyncClient {
 
     pub async fn fetch_live_snapshot(&self) -> Result<BenchLmSnapshot> {
         let mut lb_req = self.http.get(&self.leaderboard_url);
+        let mut pr_req = self.http.get(&self.pricing_url);
         if let Some(ref key) = self.api_key {
             lb_req = lb_req.bearer_auth(key);
+            pr_req = pr_req.bearer_auth(key);
         }
         let lb_text = lb_req
             .send()
@@ -183,7 +185,7 @@ impl BenchLmSyncClient {
             .text()
             .await?;
 
-        let pricing_text = match self.http.get(&self.pricing_url).send().await {
+        let pricing_text = match pr_req.send().await {
             Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
             _ => None,
         };
@@ -286,6 +288,20 @@ mod tests {
                     },
                     "inputPrice": 8.0,
                     "outputPrice": 40.0
+                },
+                {
+                    "rank": 19,
+                    "model": "Step 5",
+                    "creator": "StepFun",
+                    "sourceType": "Proprietary",
+                    "overallScore": 72.4,
+                    "evidenceStatus": "estimated",
+                    "interval90": {
+                        "lower": 59.94,
+                        "upper": 84.82,
+                        "scope": "posterior-calibrated-90-estimated"
+                    },
+                    "categoryScores": { "agentic": 72.5, "coding": 76.3 }
                 }
             ]
         }"#;
@@ -312,6 +328,11 @@ mod tests {
         assert_eq!(m.output_price_per_m, 38.0);
         assert_eq!(m.context_window_tokens, 1_000_000);
         assert_eq!(m.categories.coding, Some(92.3));
+
+        let step = &snap.models[1];
+        assert_eq!(step.slug, "step-5");
+        assert_eq!(step.interval_90, Some((59.94, 84.82)));
+        assert_eq!(step.evidence, mirk_core::EvidenceConfidence::Estimated);
     }
 
     #[test]

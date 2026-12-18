@@ -743,6 +743,10 @@ impl MirkStore {
                      context_window, source, runnable_via, available, discovered_at, benchlm_match)
                  VALUES (?1, ?2, 'provider_discovery', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?3, ?10)
                  ON CONFLICT(slug) DO UPDATE SET
+                    enabled = CASE
+                        WHEN connected_models.provider_id IS NULL THEN excluded.enabled
+                        ELSE connected_models.enabled
+                    END,
                     auth_source = 'provider_discovery',
                     provider_id = excluded.provider_id,
                     api_model_id = excluded.api_model_id,
@@ -1153,6 +1157,37 @@ impl MirkStore {
              ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
             params![external_session_id, thread_id, Utc::now().to_rfc3339()],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Tags a Mirk-created chat thread as a Morse conversation (`source_agent = 'morse_api'`)
+    /// and links its local Morse vault session id (`morse:<thread_id>`) so history sync never
+    /// creates duplicate rows while allowing full recovery if the database is ever reset.
+    pub fn tag_thread_morse_session(&self, thread_id: &str) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ext = format!("morse:{thread_id}");
+        tx.execute(
+            "UPDATE chat_threads
+                SET source_agent = CASE WHEN source_agent = 'mirk' THEN 'morse_api' ELSE source_agent END,
+                    external_session_id = COALESCE(external_session_id, ?2)
+              WHERE thread_id = ?1",
+            params![thread_id, ext],
+        )?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chat_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        if exists > 0 {
+            tx.execute(
+                "INSERT INTO linked_external_sessions (external_session_id, thread_id, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
+                params![ext, thread_id, Utc::now().to_rfc3339()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

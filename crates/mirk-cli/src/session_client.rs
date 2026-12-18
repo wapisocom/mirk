@@ -264,6 +264,12 @@ pub async fn watch_session(
             match frame {
                 Some(Ok(Message::Text(txt))) => {
                     attempt = 0;
+                    if matches!(
+                        serde_json::from_str::<mirk_core::protocol::ServerWsEvent>(&txt),
+                        Ok(mirk_core::protocol::ServerWsEvent::UsageUpdated { .. })
+                    ) {
+                        continue;
+                    }
                     out(&format_event(&txt));
                     seen += 1;
                     if max_events.map(|m| seen >= m).unwrap_or(false) {

@@ -23,13 +23,15 @@ use mirk_adapters::{
     BENCHLM_ATTRIBUTION,
 };
 use mirk_bridge::{
-    compile_handoff_capsule, credentials_from_env, discover_cloud_agent_sessions,
-    discover_default_local_agent_sessions_with_report, execute_arbiter_review_turn,
-    execute_provider_chat_turn, normalize_timestamp, open_claude_session_in_desktop,
-    parse_claude_export_bytes, parse_raw_transcript_payload_all, probe_all_providers,
-    scan_external_transcript_directory_with_report, ExternalAgentSource, ImportedAgentSession,
-    ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport, RealGitDiff,
-    ScanReport,
+    clear_provider_api_key, compile_handoff_capsule, credentials_from_env,
+    delete_morse_session_jsonl, discover_cloud_agent_sessions,
+    discover_default_local_agent_sessions_with_report, execute_arbiter_review_turn_with_creds,
+    execute_provider_chat_turn_with_creds, masked_key_prefix, normalize_morse_base_url,
+    normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
+    parse_raw_transcript_payload_all, persist_morse_session_jsonl, save_provider_api_key,
+    scan_external_transcript_directory_with_report, validate_api_key_input, verify_morse_api_key,
+    ExternalAgentSource, ImportedAgentSession, MorsePersistedTurn, ProviderId, ProviderModelSpec,
+    ProviderProbeDetail, ProviderProbeReport, RealGitDiff, ScanReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
@@ -259,11 +261,19 @@ impl AppState {
         let _ = import_real_local_sessions_on_boot(&store);
         let (events_tx, _) = broadcast::channel(1024);
         let (shutdown_tx, _) = watch::channel(false);
+        let mut initial_benchlm = embedded_benchlm_catalog();
+        if let Ok(raw) = std::fs::read_to_string(default_benchlm_cache_path()) {
+            if let Ok(snap) = serde_json::from_str::<mirk_adapters::BenchLmSnapshot>(&raw) {
+                if snap.models.len() >= initial_benchlm.len() {
+                    initial_benchlm = snap.models;
+                }
+            }
+        }
         Self {
             mode,
             store,
             router: Arc::new(Mutex::new(SmartRouter::new())),
-            benchlm_reference: Arc::new(Mutex::new(embedded_benchlm_catalog())),
+            benchlm_reference: Arc::new(Mutex::new(initial_benchlm)),
             skills: Arc::new(Mutex::new(SkillEngine::with_devsly_catalog())),
             breakers: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
@@ -412,6 +422,44 @@ impl AppState {
         )
     }
 
+    pub(crate) fn broadcast_usage_snapshot(&self, reports: &[ProviderProbeReport]) {
+        let usage = self.cached_usage();
+        let model_status = self.model_limit_status(reports);
+        if usage.is_empty() && model_status.is_empty() {
+            return;
+        }
+        let _ = self.events_tx.send(ServerWsEvent::UsageUpdated {
+            usage: serde_json::to_value(&usage).unwrap_or(serde_json::Value::Array(Vec::new())),
+            model_status: serde_json::to_value(&model_status)
+                .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
+            now: Utc::now().timestamp(),
+        });
+    }
+
+    pub(crate) async fn refresh_and_broadcast_usage(
+        &self,
+        reports: &[ProviderProbeReport],
+        force: bool,
+    ) -> Vec<ProviderUsage> {
+        let usage = self.refresh_usage(reports, force).await;
+        self.broadcast_usage_snapshot(reports);
+        usage
+    }
+
+    async fn ensure_usage_warmed(&self, reports: &[ProviderProbeReport]) {
+        if self.discovery.creds_override.is_some() {
+            return;
+        }
+        let empty = self
+            .usage_cache
+            .lock()
+            .map(|c| c.is_none())
+            .unwrap_or(false);
+        if empty {
+            self.refresh_and_broadcast_usage(reports, false).await;
+        }
+    }
+
     /// Fetches real usage (5 min cache unless `force`), keeping the last good value on errors.
     async fn refresh_usage(
         &self,
@@ -431,11 +479,16 @@ impl AppState {
         let previous = self.cached_usage();
         let mut fresh = fetch_provider_usage(reports).await;
         for u in &mut fresh {
-            if u.windows.is_empty() && u.model_remaining.is_empty() && !u.unlimited {
+            if u.windows.is_empty()
+                && u.model_remaining.is_empty()
+                && u.balance_usd.is_none()
+                && !u.unlimited
+            {
                 if let Some(prev) = previous.iter().find(|p| p.provider_id == u.provider_id) {
                     u.windows = prev.windows.clone();
                     u.model_remaining = prev.model_remaining.clone();
                     u.model_resets = prev.model_resets.clone();
+                    u.balance_usd = prev.balance_usd;
                 }
             }
         }
@@ -445,27 +498,53 @@ impl AppState {
         fresh
     }
 
-    /// Records a runtime limit hit for a model (and its siblings when the limit is account-wide).
+    /// Records a runtime limit hit for a model AND propagates account-wide exhaustion across
+    /// shared underlying runtimes (e.g. Claude Code <-> Antigravity Claude models, or Morse account
+    /// balance) and broadcasts live updated ratios to Studio immediately.
     fn mark_limit_hit(
         &self,
+        all_reports: &[ProviderProbeReport],
         report: &ProviderProbeReport,
         model: &ProviderModelSpec,
         until: i64,
         text: &str,
     ) {
         let lower = text.to_lowercase();
-        let account_wide = matches!(
-            report.provider_id,
-            ProviderId::ClaudeCode | ProviderId::OpenAiCodex
-        );
-        let reason = "Usage limit reached".to_string();
+        let is_claude_backend = report.provider_id == ProviderId::ClaudeCode
+            || (report.provider_id == ProviderId::Antigravity
+                && (model.api_model_id.to_lowercase().contains("claude")
+                    || lower.contains("claude")));
+        let is_morse_balance = report.provider_id == ProviderId::MorseApi
+            && (lower.contains("insufficient_balance")
+                || lower.contains("key_spend_limit_reached")
+                || lower.contains("credits"));
+        let reason = if is_morse_balance {
+            "Insufficient Morse balance".to_string()
+        } else {
+            "Usage limit reached".to_string()
+        };
+
         if let Ok(mut m) = self.exhausted_models.lock() {
-            if account_wide {
-                let opus_only = lower.contains("opus");
-                for sib in &report.models {
-                    if !opus_only || sib.api_model_id.to_lowercase().contains("opus") {
-                        m.insert(sib.slug.clone(), (until, reason.clone()));
+            if is_claude_backend {
+                let opus_only = lower.contains("opus") && !lower.contains("weekly limit");
+                for rep in all_reports {
+                    if matches!(
+                        rep.provider_id,
+                        ProviderId::ClaudeCode | ProviderId::Antigravity
+                    ) {
+                        for sib in &rep.models {
+                            let sib_lower = sib.api_model_id.to_lowercase();
+                            let sib_is_claude = rep.provider_id == ProviderId::ClaudeCode
+                                || sib_lower.contains("claude");
+                            if sib_is_claude && (!opus_only || sib_lower.contains("opus")) {
+                                m.insert(sib.slug.clone(), (until, reason.clone()));
+                            }
+                        }
                     }
+                }
+            } else if report.provider_id == ProviderId::OpenAiCodex || is_morse_balance {
+                for sib in &report.models {
+                    m.insert(sib.slug.clone(), (until, reason.clone()));
                 }
             }
             m.insert(model.slug.clone(), (until, reason));
@@ -476,6 +555,7 @@ impl AppState {
                 *at = std::time::Instant::now() - std::time::Duration::from_secs(3600);
             }
         }
+        self.broadcast_usage_snapshot(all_reports);
     }
 
     pub fn connected_agents(&self) -> Vec<ConnectedAgentInfo> {
@@ -1194,6 +1274,9 @@ impl AppState {
 
 /// A local chat history may be imported only while its company connection is enabled.
 fn history_source_allowed(source_agent: &str, prefs: &HashMap<String, bool>) -> bool {
+    if source_agent == "morse_api" {
+        return true;
+    }
     ProviderId::for_history_source(source_agent)
         .map(|p| prefs.get(p.as_str()).copied().unwrap_or(true))
         .unwrap_or(true)
@@ -1381,6 +1464,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/providers/:provider_id/job",
             get(provider_jobs::get_provider_job_handler)
                 .delete(provider_jobs::cancel_provider_job_handler),
+        )
+        .route(
+            "/api/v1/providers/:provider_id/api-key",
+            post(set_provider_api_key_handler).delete(delete_provider_api_key_handler),
         )
         .route(
             "/api/v1/providers/:provider_id/history",
@@ -1964,19 +2051,23 @@ async fn health_handler(State(state): State<AppState>, headers: HeaderMap) -> Js
 }
 
 async fn get_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let (providers, active_models) = refresh_live_provider_details(&state).await;
+    let refreshed = state.refresh_providers_cached().await;
     let benchlm_catalog = state
         .benchlm_reference
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default();
+    let usage = state.cached_usage();
+    let model_status = state.model_limit_status(&refreshed.reports);
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "providers": providers,
-            "active_models": active_models,
+            "providers": refreshed.details,
+            "active_models": refreshed.active_models,
             "benchlm_catalog": benchlm_catalog,
             "model_state": state.model_state_json(),
+            "usage": usage,
+            "model_status": model_status,
         })),
     )
 }
@@ -1988,6 +2079,13 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
     // Explicit user action: force live discovery (the bridge rate-limits it to 1 per 10 s).
     let refreshed = state.refresh_providers_forced().await;
     let discovery = discovery_summary(&refreshed.reports);
+    if state.discovery.creds_override.is_none() {
+        state
+            .refresh_and_broadcast_usage(&refreshed.reports, true)
+            .await;
+    }
+    let usage = state.cached_usage();
+    let model_status = state.model_limit_status(&refreshed.reports);
     let (providers, active_models) = (refreshed.details, refreshed.active_models);
     let benchlm_catalog = state
         .benchlm_reference
@@ -2003,8 +2101,163 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
             "discovery": discovery,
             "model_state": state.model_state_json(),
             "imported_sessions": imported_sessions,
+            "usage": usage,
+            "model_status": model_status,
         })),
     )
+}
+
+#[derive(Deserialize)]
+struct SetProviderApiKeyBody {
+    api_key: String,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+async fn set_provider_api_key_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(body): Json<SetProviderApiKeyBody>,
+) -> impl IntoResponse {
+    let Some(pid) = ProviderId::from_slug(&provider_id) else {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown provider id");
+    };
+    let clean_key = match validate_api_key_input(&body.api_key) {
+        Ok(k) => k,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+
+    let mut balance_usd: Option<f64> = None;
+    let mut prefix = masked_key_prefix(&clean_key);
+    if pid == ProviderId::MorseApi {
+        let current_creds = state.discovery.creds();
+        let base = normalize_morse_base_url(
+            body.base_url
+                .as_deref()
+                .or(current_creds.morse_base_url.as_deref()),
+        );
+        match verify_morse_api_key(&base, &clean_key).await {
+            Ok(ver) => {
+                prefix = ver.prefix;
+                balance_usd = ver.balance_usd;
+            }
+            Err(err) => {
+                return json_error(StatusCode::UNAUTHORIZED, &err.to_string());
+            }
+        }
+    }
+
+    let home = state.discovery.home();
+    if let Err(err) = save_provider_api_key(&home, pid, &clean_key, body.base_url.as_deref()) {
+        return internal_error("Saving the API key", &err);
+    }
+    if let Err(err) = state.store.set_provider_enabled(pid.as_str(), true) {
+        return internal_error("Enabling the provider", &err);
+    }
+    // Clear any prior runtime exhaustion for this provider when a fresh key is saved.
+    if let Ok(mut m) = state.exhausted_models.lock() {
+        let slug_prefix = match pid {
+            ProviderId::MorseApi => "morse-",
+            ProviderId::ClaudeCode => "claude-",
+            ProviderId::OpenAiCodex => "codex-",
+            ProviderId::GoogleGemini => "gemini-",
+            _ => "",
+        };
+        if !slug_prefix.is_empty() {
+            m.retain(|k, _| !k.starts_with(slug_prefix));
+        }
+    }
+
+    info!(
+        target: "mirk::audit",
+        "provider api key configured: provider={} prefix={prefix}",
+        pid.as_str()
+    );
+
+    let refreshed = state.refresh_provider_system_forced(pid).await;
+    if state.discovery.creds_override.is_none() {
+        state
+            .refresh_and_broadcast_usage(&refreshed.reports, true)
+            .await;
+    }
+    let usage = state.cached_usage();
+    let model_status = state.model_limit_status(&refreshed.reports);
+    let benchlm_catalog = state
+        .benchlm_reference
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let model_count = refreshed
+        .reports
+        .iter()
+        .find(|r| r.provider_id == pid)
+        .map(|r| r.models.len())
+        .unwrap_or(0);
+    let bal_note = balance_usd
+        .map(|b| format!(" · Balance ${b:.2}"))
+        .unwrap_or_default();
+    let message = format!(
+        "Connected · {} ({prefix}) · {model_count} models ready{bal_note}.",
+        pid.company_name()
+    );
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "message": message,
+            "prefix": prefix,
+            "balance_usd": balance_usd,
+            "providers": refreshed.details,
+            "active_models": refreshed.active_models,
+            "benchlm_catalog": benchlm_catalog,
+            "model_state": state.model_state_json(),
+            "usage": usage,
+            "model_status": model_status,
+        })),
+    )
+        .into_response()
+}
+
+async fn delete_provider_api_key_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(pid) = ProviderId::from_slug(&provider_id) else {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown provider id");
+    };
+    let home = state.discovery.home();
+    if let Err(err) = clear_provider_api_key(&home, pid) {
+        return internal_error("Removing the API key", &err);
+    }
+    let _ = state.store.set_provider_enabled(pid.as_str(), false);
+    info!(
+        target: "mirk::audit",
+        "provider api key removed: provider={}",
+        pid.as_str()
+    );
+    let refreshed = state.refresh_providers_cached().await;
+    state.broadcast_usage_snapshot(&refreshed.reports);
+    let usage = state.cached_usage();
+    let model_status = state.model_limit_status(&refreshed.reports);
+    let benchlm_catalog = state
+        .benchlm_reference
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "providers": refreshed.details,
+            "active_models": refreshed.active_models,
+            "benchlm_catalog": benchlm_catalog,
+            "model_state": state.model_state_json(),
+            "usage": usage,
+            "model_status": model_status,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2016,12 +2269,11 @@ async fn providers_usage_handler(
     State(state): State<AppState>,
     Query(q): Query<UsageQuery>,
 ) -> impl IntoResponse {
-    let prefs = state.store.provider_preferences().unwrap_or_default();
-    let reports = probe_all_providers(&prefs).await;
+    let refreshed = state.refresh_providers_cached().await;
     let usage = state
-        .refresh_usage(&reports, q.force.unwrap_or(0) == 1)
+        .refresh_and_broadcast_usage(&refreshed.reports, q.force.unwrap_or(0) == 1)
         .await;
-    let model_status = state.model_limit_status(&reports);
+    let model_status = state.model_limit_status(&refreshed.reports);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -2497,6 +2749,7 @@ async fn route_preview_handler(
         .map(build_dynamic_schemas_for_selection)
         .unwrap_or_default();
 
+    state.ensure_usage_warmed(&providers).await;
     let limit_status = state.model_limit_status(&providers);
     let is_exhausted = |slug: &str| limit_status.get(slug).map(|s| s.exhausted).unwrap_or(false);
 
@@ -2795,6 +3048,7 @@ async fn delete_thread_handler(
     if let Err(err) = state.store.delete_thread(&thread_id) {
         return internal_error("Deleting the thread", &err);
     }
+    delete_morse_session_jsonl(&state.discovery.home(), &thread_id);
     (
         StatusCode::OK,
         Json(serde_json::json!({ "deleted": thread_id })),
@@ -3113,6 +3367,7 @@ async fn run_chat_message(
         );
     }
 
+    state.ensure_usage_warmed(&providers).await;
     let limit_status = state.model_limit_status(&providers);
     let is_exhausted = |slug: &str| limit_status.get(slug).map(|s| s.exhausted).unwrap_or(false);
     // Enabled + available + router-runnable (API-only models are not runnable through the
@@ -3152,6 +3407,18 @@ async fn run_chat_message(
                 pinned_fallback_note = Some(
                     "The selected model hit its limit; switched to automatic selection".to_string(),
                 );
+            } else if let Some(m) = active_models
+                .iter()
+                .find(|m| &m.slug == pinned && m.restricted)
+            {
+                let why = m
+                    .restriction_reason
+                    .as_deref()
+                    .unwrap_or("Restricted on current account");
+                pinned_fallback_note = Some(format!(
+                    "{} ({why}); switched to automatic selection",
+                    m.name
+                ));
             } else {
                 // Gone from the provider's list, API-only (no chat path yet) or not connected.
                 pinned_fallback_note = Some(
@@ -3410,8 +3677,13 @@ async fn run_chat_message(
     let history_pairs: Vec<(String, String)> = prior_messages
         .iter()
         .filter(|m| {
-            let control_message = m.message_id.starts_with("gate-")
-                || (m.role == "user" && m.content == DEFAULT_HANDOFF_REQUEST);
+            if m.message_id.starts_with("gate-") {
+                return false;
+            }
+            if !body.handoff && m.message_id.starts_with("error-") {
+                return false;
+            }
+            let control_message = m.role == "user" && m.content == DEFAULT_HANDOFF_REQUEST;
             !body.handoff || !control_message
         })
         .map(|m| {
@@ -3642,8 +3914,9 @@ Write in the exact same human language as the Overarching User Request.\n",
 
             let step_history: &[(String, String)] = if idx == 0 { &history_pairs } else { &[] };
             let mut failover_from: Option<String> = None;
+            let active_creds = state.discovery.creds();
 
-            let mut step_outcome = execute_provider_chat_turn(
+            let mut step_outcome = execute_provider_chat_turn_with_creds(
                 &step_provider,
                 &step_spec,
                 &step_effort,
@@ -3651,6 +3924,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                 step_history,
                 &step_prompt,
                 None,
+                &active_creds,
             )
             .await;
 
@@ -3658,7 +3932,13 @@ Write in the exact same human language as the Overarching User Request.\n",
             if let Err(ref first_err) = step_outcome {
                 let err_str = first_err.to_string();
                 if let Some(until) = detect_limit_error(&err_str, Utc::now().timestamp()) {
-                    state.mark_limit_hit(&step_provider, &step_spec, until, &err_str);
+                    state.mark_limit_hit(&providers, &step_provider, &step_spec, until, &err_str);
+                    let fresh_limits = state.model_limit_status(&providers);
+                    for (slug, st) in fresh_limits {
+                        if st.exhausted {
+                            runtime_excluded.insert(slug);
+                        }
+                    }
                 }
                 runtime_excluded.insert(step_spec.slug.clone());
                 let rem: HashSet<String> = allowed_slugs
@@ -3695,7 +3975,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 .map_or("Provider default", EffortLevel::label)
                                 .to_string();
                             let prev_name = step_spec.name.clone();
-                            let retry = execute_provider_chat_turn(
+                            let retry = execute_provider_chat_turn_with_creds(
                                 &alt_prov,
                                 &alt_spec,
                                 &alt_effort,
@@ -3703,6 +3983,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 step_history,
                                 &step_prompt,
                                 None,
+                                &active_creds,
                             )
                             .await;
                             if retry.is_ok() {
@@ -3793,7 +4074,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             agent_source: chosen_provider.provider_id.as_str().to_string(),
             model_name: chosen_spec.name.clone(),
             phase: "writing".to_string(),
-            detail: format!("Running {} SDK...", chosen_provider.company_name),
+            detail: format!("Working with {}…", chosen_spec.name),
             subagent_label: rec_skills.first().map(|s| format!("devsly::{s}")),
             progress_pct: 55,
         });
@@ -3831,7 +4112,8 @@ Write in the exact same human language as the Overarching User Request.\n",
                     fork: !state.store.is_external_session_linked(sid).unwrap_or(false),
                 });
 
-        let mut single_res = execute_provider_chat_turn(
+        let active_creds = state.discovery.creds();
+        let mut single_res = execute_provider_chat_turn_with_creds(
             &chosen_provider,
             &chosen_spec,
             &chosen_effort,
@@ -3839,18 +4121,22 @@ Write in the exact same human language as the Overarching User Request.\n",
             if body.handoff { &[] } else { &history_pairs },
             handoff_prompt.as_deref().unwrap_or(&body.prompt),
             claude_resume,
+            &active_creds,
         )
         .await;
 
-        // Automatic rate-limit failover in Auto mode
+        // Automatic rate-limit failover across all remaining non-exhausted providers/models
         if let Err(ref first_err) = single_res {
             let err_str = first_err.to_string();
             let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
             if let Some(until) = hit_limit {
-                state.mark_limit_hit(&chosen_provider, &chosen_spec, until, &err_str);
+                state.mark_limit_hit(&providers, &chosen_provider, &chosen_spec, until, &err_str);
             }
             if !is_pinned_active && !body.handoff && hit_limit.is_some() {
-                let mut rem = allowed_slugs.clone();
+                let fresh_limits = state.model_limit_status(&providers);
+                let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
+                    fresh_limits.get(slug).map(|s| s.exhausted).unwrap_or(false)
+                });
                 rem.remove(&chosen_spec.slug);
                 if !rem.is_empty() {
                     let fallback_rt = state.router.lock().ok().and_then(|r| {
@@ -3881,7 +4167,16 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 .flatten()
                                 .map_or("Provider default", EffortLevel::label)
                                 .to_string();
-                            let retry = execute_provider_chat_turn(
+                            let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                                session_id: thread.session_id.clone(),
+                                agent_source: alt_prov.provider_id.as_str().to_string(),
+                                model_name: alt_spec.name.clone(),
+                                phase: "writing".to_string(),
+                                detail: format!("Switched to {}…", alt_spec.name),
+                                subagent_label: None,
+                                progress_pct: 60,
+                            });
+                            let retry = execute_provider_chat_turn_with_creds(
                                 &alt_prov,
                                 &alt_spec,
                                 &alt_effort,
@@ -3889,6 +4184,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 &history_pairs,
                                 &body.prompt,
                                 None,
+                                &active_creds,
                             )
                             .await;
                             if retry.is_ok() {
@@ -3989,7 +4285,8 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 progress_pct: 86,
                             });
 
-                            match execute_arbiter_review_turn(
+                            let judge_creds = state.discovery.creds();
+                            match execute_arbiter_review_turn_with_creds(
                                 judge_provider,
                                 judge_spec,
                                 profile.category.label(),
@@ -3997,6 +4294,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 &worker_attribution,
                                 &current_content,
                                 current_diff.as_ref(),
+                                &judge_creds,
                             )
                             .await
                             {
@@ -4045,32 +4343,36 @@ Produce the complete, corrected deliverable addressing every finding above while
                                             review.summary,
                                             issues_list
                                         );
-                                        if let Ok(refined_out) = execute_provider_chat_turn(
-                                            &final_worker_provider,
-                                            &final_worker_spec,
-                                            &final_worker_effort,
-                                            &working_dir,
-                                            &[],
-                                            &refine_prompt,
-                                            None,
-                                        )
-                                        .await
+                                        if let Ok(refined_out) =
+                                            execute_provider_chat_turn_with_creds(
+                                                &final_worker_provider,
+                                                &final_worker_spec,
+                                                &final_worker_effort,
+                                                &working_dir,
+                                                &[],
+                                                &refine_prompt,
+                                                None,
+                                                &judge_creds,
+                                            )
+                                            .await
                                         {
                                             current_content = refined_out.content;
                                             if refined_out.git_diff.is_some() {
                                                 current_diff = refined_out.git_diff;
                                             }
                                             refinement_applied = true;
-                                            if let Ok(re_review) = execute_arbiter_review_turn(
-                                                judge_provider,
-                                                judge_spec,
-                                                profile.category.label(),
-                                                &body.prompt,
-                                                &worker_attribution,
-                                                &current_content,
-                                                current_diff.as_ref(),
-                                            )
-                                            .await
+                                            if let Ok(re_review) =
+                                                execute_arbiter_review_turn_with_creds(
+                                                    judge_provider,
+                                                    judge_spec,
+                                                    profile.category.label(),
+                                                    &body.prompt,
+                                                    &worker_attribution,
+                                                    &current_content,
+                                                    current_diff.as_ref(),
+                                                    &judge_creds,
+                                                )
+                                                .await
                                             {
                                                 review = re_review;
                                             }
@@ -4096,6 +4398,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                                         detect_limit_error(&err_str, Utc::now().timestamp())
                                     {
                                         state.mark_limit_hit(
+                                            &providers,
                                             judge_provider,
                                             judge_spec,
                                             until,
@@ -4304,7 +4607,7 @@ Produce the complete, corrected deliverable addressing every finding above while
         Err((failed_provider, failed_spec, err_text)) => {
             let limit_until = detect_limit_error(&err_text, Utc::now().timestamp());
             if let Some(until) = limit_until {
-                state.mark_limit_hit(&failed_provider, &failed_spec, until, &err_text);
+                state.mark_limit_hit(&providers, &failed_provider, &failed_spec, until, &err_text);
             }
             let text = match limit_until {
                 Some(until) => {
@@ -4316,15 +4619,14 @@ Produce the complete, corrected deliverable addressing every finding above while
                         })
                         .unwrap_or_else(|| "soon".to_string());
                     format!(
-                        "**{} · {} usage limit reached.** Estimated reset: {when}.\n\nMirk will skip this model in automatic selection until the limit resets; it appears struck through in the model list. Pick another model or company to continue.\n\n`{}`",
+                        "**{} · {} usage limit reached** (resets {when}).\n\nQuota ratios have been updated automatically and exhausted models are marked **Unavailable**. Connect another provider (such as **Morse API**, **OpenAI**, **Gemini**, or **Ollama**) or select an available model to continue.",
                         failed_provider.company_name,
                         failed_spec.name,
-                        err_text.chars().take(220).collect::<String>()
                     )
                 }
                 None => format!(
-                    "**{} SDK error:** {}\n\nCheck it in **Providers** (Re-check or Reconnect).",
-                    failed_provider.company_name, err_text
+                    "**{} ({}):** {}",
+                    failed_provider.company_name, failed_spec.name, err_text
                 ),
             };
             chosen_provider = failed_provider;
@@ -4332,6 +4634,14 @@ Produce the complete, corrected deliverable addressing every finding above while
             (text, None, "failed", failed_spec.name)
         }
     };
+
+    if state.discovery.creds_override.is_none() {
+        let st_bg = state.clone();
+        let reps_bg = providers.clone();
+        tokio::spawn(async move {
+            st_bg.refresh_and_broadcast_usage(&reps_bg, true).await;
+        });
+    }
 
     let task = ThreadTaskItem {
         task_id: task_id.clone(),
@@ -4418,6 +4728,14 @@ Produce the complete, corrected deliverable addressing every finding above while
     ) {
         return internal_error("Recording the chat outcome", &err);
     }
+
+    if task_status != "failed"
+        && (chosen_provider.provider_id == ProviderId::MorseApi
+            || thread.source_agent == "morse_api")
+    {
+        let _ = state.store.tag_thread_morse_session(&thread_id);
+    }
+
     let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
         session_id: thread.session_id.clone(),
         agent_source: chosen_provider.provider_id.as_str().to_string(),
@@ -4435,6 +4753,40 @@ Produce the complete, corrected deliverable addressing every finding above while
 
     let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
     let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+
+    if task_status != "failed"
+        && (chosen_provider.provider_id == ProviderId::MorseApi
+            || updated_thread
+                .as_ref()
+                .is_some_and(|t| t.source_agent == "morse_api"))
+    {
+        if let Some(ref ut) = updated_thread {
+            let persisted_turns: Vec<MorsePersistedTurn> = messages
+                .iter()
+                .filter(|m| {
+                    (m.role == "user" || m.role == "assistant")
+                        && !m.message_id.starts_with("gate-")
+                        && !m.message_id.starts_with("error-")
+                })
+                .map(|m| MorsePersistedTurn {
+                    message_id: m.message_id.clone(),
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                    model_name: m.model_name.clone(),
+                    created_at: Some(m.created_at.clone()),
+                    touched_files: m.code_diff.iter().map(|d| d.file_path.clone()).collect(),
+                })
+                .collect();
+            let _ = persist_morse_session_jsonl(
+                &state.discovery.home(),
+                &thread_id,
+                &ut.folder,
+                ut.working_dir.as_deref(),
+                &ut.title,
+                &persisted_turns,
+            );
+        }
+    }
     let tasks = state
         .store
         .list_thread_tasks(&thread_id)
@@ -4873,6 +5225,7 @@ fn handoff_source(
             "codex_cli" => "Codex CLI",
             "gemini_cli" => "Gemini CLI",
             "cursor_ide" => "Cursor",
+            "morse_api" => "Morse",
             _ => "Previous agent",
         });
     (label.to_string(), source_provider)
@@ -5259,6 +5612,7 @@ async fn handle_client_ws(
     let subscribed_session = Arc::new(Mutex::new(None::<String>));
     let sub_reader = Arc::clone(&subscribed_session);
 
+    let send_origin = origin;
     let send_task = tokio::spawn(async move {
         loop {
             let outbound = tokio::select! {
@@ -5268,6 +5622,11 @@ async fn handle_client_ws(
                 },
                 b = bcast_rx.recv() => match b {
                     Ok(bmsg) => {
+                        if matches!(bmsg, ServerWsEvent::UsageUpdated { .. })
+                            && send_origin == ClientOrigin::Cli
+                        {
+                            continue;
+                        }
                         let filter_sid = sub_reader.lock().ok().and_then(|g| g.clone());
                         let matches_sub = match (&filter_sid, &bmsg) {
                             (None, _) => true,

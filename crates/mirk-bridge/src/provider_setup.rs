@@ -251,6 +251,27 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
                 needs_setup: false,
             }
         }
+        ProviderId::MorseApi => {
+            let creds = crate::model_discovery::credentials_from_env_and_home(&home);
+            let has_key = creds.has_api_key(ProviderId::MorseApi);
+            let state = if has_key {
+                AuthState::Authenticated
+            } else {
+                AuthState::NotAuthenticated
+            };
+            ProviderAuthStatus {
+                provider_id: provider,
+                installed: true,
+                state,
+                authenticated: has_key,
+                detail: if has_key {
+                    "Morse API key active".to_string()
+                } else {
+                    "Paste your Morse API key (sk_morse_...) in Providers".to_string()
+                },
+                needs_setup: false,
+            }
+        }
     }
 }
 
@@ -344,6 +365,7 @@ fn provider_label(p: ProviderId) -> &'static str {
         ProviderId::OpenAiCodex => "Codex",
         ProviderId::GoogleGemini => "Gemini CLI",
         ProviderId::Antigravity => "Antigravity",
+        ProviderId::MorseApi => "Morse",
         ProviderId::OllamaLocal => "Ollama",
     }
 }
@@ -363,6 +385,7 @@ fn cli_command_name(p: ProviderId) -> &'static str {
         ProviderId::OpenAiCodex => "codex",
         ProviderId::GoogleGemini => "gemini",
         ProviderId::Antigravity => "agy",
+        ProviderId::MorseApi => "morse",
         ProviderId::OllamaLocal => "ollama",
     }
 }
@@ -487,6 +510,13 @@ pub async fn install_provider_sdk_with(
             )
             .next(NextStep::Verify))
         }
+        ProviderId::MorseApi => Ok(SdkActionDetail::new(
+            provider,
+            "install",
+            true,
+            "Morse API support is built right into Mirk Studio. Paste your sk_morse_... API key to connect.",
+        )
+        .next(NextStep::Login)),
         ProviderId::ClaudeCode | ProviderId::OpenAiCodex | ProviderId::GoogleGemini => {
             if provider == ProviderId::ClaudeCode && opts.npm_bin.is_none() {
                 let native = install_claude_code_native(opts.timeout).await;
@@ -1214,6 +1244,16 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
                 .await?
             }
         },
+        ProviderId::MorseApi => {
+            open_system_url("https://console.trymorse.ai");
+            SdkActionDetail::new(
+                provider,
+                "login",
+                true,
+                "Opened console.trymorse.ai. Create an sk_morse_... API key and paste it in the Morse card.",
+            )
+            .next(NextStep::Verify)
+        }
     })
 }
 
