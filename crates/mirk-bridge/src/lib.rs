@@ -31,10 +31,11 @@ pub use model_discovery::{
 pub use morse_agent::{
     clear_provider_api_key, compact_conversation_history, credentials_vault_path,
     delete_morse_session_jsonl, execute_morse_agent_turn, execute_morse_agent_turn_streaming,
-    execute_morse_arbiter_turn, load_stored_credentials, masked_key_prefix, morse_sessions_dir,
-    normalize_morse_base_url, parse_morse_sessions_dir, persist_morse_session_jsonl,
-    save_provider_api_key, validate_api_key_input, verify_morse_api_key, CompactedHistory,
-    MorseKeyVerification, MorseLiveProgress, MorsePersistedTurn, StoredApiCredentials,
+    execute_morse_agent_turn_streaming_with_diff, execute_morse_arbiter_turn,
+    load_stored_credentials, masked_key_prefix, morse_sessions_dir, normalize_morse_base_url,
+    parse_morse_sessions_dir, persist_morse_session_jsonl, save_provider_api_key,
+    validate_api_key_input, verify_morse_api_key, CompactedHistory, MorseKeyVerification,
+    MorseLiveProgress, MorsePersistedTurn, MorseTurnOutcome, StoredApiCredentials,
     MORSE_DEFAULT_BASE,
 };
 pub use path_norm::{

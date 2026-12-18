@@ -3191,21 +3191,25 @@ function parseWorkspaceActionBadge(rawText) {
     const p = splitPathParts(arg);
     return { pastVerb: "Read", activeVerb: "Reading", target: p.base, dir: p.dir };
   }
-  if (fn === "edit_file" || fn === "write_file") {
+  if (fn === "edit_file" || fn === "write_file" || fn === "create_file" || fn === "replace_in_file" || fn === "patch_file") {
     const p = splitPathParts(arg);
-    return { pastVerb: "Edited", activeVerb: "Editing", target: p.base, dir: p.dir };
+    return { pastVerb: "Saved", activeVerb: "Saving", target: p.base, dir: p.dir, failed: false };
+  }
+  if (fn === "edit_failed") {
+    const p = splitPathParts(arg);
+    return { pastVerb: "Edit failed", activeVerb: "Retrying edit", target: p.base, dir: p.dir, failed: true };
   }
   if (fn === "list_dir") {
     const p = splitPathParts(arg);
-    return { pastVerb: "Explored", activeVerb: "Exploring", target: p.base, dir: p.dir };
+    return { pastVerb: "Explored", activeVerb: "Exploring", target: p.base, dir: p.dir, failed: false };
   }
   if (fn === "search_files") {
-    return { pastVerb: "Searched", activeVerb: "Searching", target: arg || "workspace", dir: "" };
+    return { pastVerb: "Searched", activeVerb: "Searching", target: arg || "workspace", dir: "", failed: false };
   }
   if (fn === "run_command") {
-    return { pastVerb: "Ran", activeVerb: "Running", target: arg || "command", dir: "" };
+    return { pastVerb: "Ran", activeVerb: "Running", target: arg || "command", dir: "", failed: false };
   }
-  return { pastVerb: fn, activeVerb: fn, target: arg, dir: "" };
+  return { pastVerb: fn, activeVerb: fn, target: arg, dir: "", failed: false };
 }
 
 function formatLiveStepStatus(detailText, fallbackVerb = "Working") {
@@ -3215,6 +3219,7 @@ function formatLiveStepStatus(detailText, fallbackVerb = "Working") {
   if (parsed) {
     return { verb: parsed.activeVerb, target: parsed.target, dir: parsed.dir };
   }
+  if (/verifying workspace/i.test(raw)) return { verb: "Verifying save on disk…", target: "", dir: "" };
   if (/thinking/i.test(raw)) return { verb: "Thinking…", target: "", dir: "" };
   if (/writing/i.test(raw)) return { verb: "Writing response…", target: "", dir: "" };
   if (/compacting|auto-compacted/i.test(raw)) return { verb: "Compacting context…", target: "", dir: "" };
@@ -4158,7 +4163,10 @@ function renderThoughtDetailsInner(joined) {
         const dirTag = st.dir
           ? `<span class="thought-step-dir">${escapeHtml(st.dir)}</span>`
           : "";
-        return `<div class="thought-step-row"><span class="thought-step-check" aria-hidden="true">✓</span><span class="thought-step-verb">${escapeHtml(
+        const iconSpan = st.failed
+          ? `<span class="thought-step-check" style="color:var(--status-warn, #f59e0b);" aria-hidden="true">✕</span>`
+          : `<span class="thought-step-check" aria-hidden="true">✓</span>`;
+        return `<div class="thought-step-row">${iconSpan}<span class="thought-step-verb">${escapeHtml(
           st.pastVerb
         )}</span>${fileTag}${dirTag}${countTag}</div>`;
       })

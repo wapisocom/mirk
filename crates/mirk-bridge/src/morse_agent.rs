@@ -7,7 +7,7 @@
 //! direct questions AND reading, searching, creating, editing files, and running commands inside
 //! the active project workspace without needing any external CLI or Python setup.
 
-use crate::providers::{ProviderId, ProviderModelSpec};
+use crate::providers::{ProviderId, ProviderModelSpec, RealGitDiff};
 use crate::sdk_bin::apply_no_window_tokio;
 use crate::session_importer::{
     redact_sensitive_text, ExternalAgentSource, ImportedAgentSession, ImportedTurn,
@@ -29,7 +29,7 @@ const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MORSE_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(50);
 const MORSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_AGENT_TOOL_ROUNDS: usize = 16;
+const MAX_AGENT_TOOL_ROUNDS: usize = 24;
 const MAX_FILE_READ_BYTES: usize = 28_672;
 const MAX_CMD_OUTPUT_BYTES: usize = 16_384;
 const COMPACT_RECENT_MESSAGES: usize = 6;
@@ -480,7 +480,7 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace an exact string block in an existing workspace file.",
+                "description": "Modify an existing workspace file on disk by replacing `old_text` with `new_text` (or replacing lines `start_line`..=`end_line`). Do NOT include line-number prefixes like `12: ` from read_file inside `old_text` or `new_text`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -490,14 +490,22 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
                         },
                         "old_text": {
                             "type": "string",
-                            "description": "Exact existing text to replace."
+                            "description": "Existing text block to replace (without line numbers)."
                         },
                         "new_text": {
                             "type": "string",
-                            "description": "Replacement text."
+                            "description": "Replacement text block (without line numbers)."
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "description": "Optional 1-indexed starting line number when replacing a line range."
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "description": "Optional 1-indexed ending line number (inclusive) when replacing a line range."
                         }
                     },
-                    "required": ["path", "old_text", "new_text"]
+                    "required": ["path", "new_text"]
                 }
             }
         }),
@@ -521,9 +529,20 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
     ]
 }
 
-/// Resolves a candidate path strictly inside `workspace_root`, rejecting any `..` or symlink escape.
+fn looks_like_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Resolves a candidate path strictly inside `workspace_root`, rejecting any `..` or symlink escape,
+/// and collapsing redundant leading `<workspace_folder_name>/` prefixes when models repeat the root name.
 fn resolve_workspace_path(workspace_root: &Path, raw: &str) -> Result<PathBuf> {
-    let trimmed = raw.trim();
+    let trimmed = raw
+        .trim()
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
     if trimmed.contains('\0') {
         anyhow::bail!("Path contains a NUL byte");
     }
@@ -534,10 +553,37 @@ fn resolve_workspace_path(workspace_root: &Path, raw: &str) -> Result<PathBuf> {
         root.clone()
     } else {
         let p = Path::new(trimmed);
-        if p.is_absolute() {
+        if p.is_absolute() || looks_like_windows_drive_path(trimmed) {
             p.to_path_buf()
         } else {
-            root.join(p)
+            let slash_norm = trimmed.replace('\\', "/");
+            let rel_clean = slash_norm.trim_start_matches("./");
+            let direct = root.join(rel_clean);
+            if !direct.exists() {
+                if let Some((first_seg, rest)) = rel_clean.split_once('/') {
+                    let root_name_matches = root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|rn| rn.eq_ignore_ascii_case(first_seg));
+                    if root_name_matches && !root.join(first_seg).exists() && !rest.is_empty() {
+                        let stripped = root.join(rest);
+                        let stripped_parent_exists = stripped
+                            .parent()
+                            .is_some_and(|par| par == root || par.exists());
+                        if stripped.exists() || stripped_parent_exists {
+                            stripped
+                        } else {
+                            direct
+                        }
+                    } else {
+                        direct
+                    }
+                } else {
+                    direct
+                }
+            } else {
+                direct
+            }
         }
     };
 
@@ -584,6 +630,494 @@ fn resolve_workspace_path(workspace_root: &Path, raw: &str) -> Result<PathBuf> {
         );
     }
     Ok(resolved)
+}
+
+fn relative_display_path(workspace_root: &Path, resolved_file: &Path) -> String {
+    let root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    resolved_file
+        .strip_prefix(&root)
+        .unwrap_or(resolved_file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Tracks every on-disk file write verified during a single Morse agent turn so Mirk can:
+/// 1) verify that bytes actually changed on disk (preventing false "fixed & saved" claims), and
+/// 2) surface a real unified `RealGitDiff` card even in non-Git folders on Windows.
+#[derive(Default)]
+struct WorkspaceEditTracker {
+    file_order: Vec<String>,
+    before_by_file: HashMap<String, Option<String>>,
+    after_by_file: HashMap<String, String>,
+    write_attempts: usize,
+    last_write_error: Option<String>,
+    read_or_search_count: usize,
+}
+
+impl WorkspaceEditTracker {
+    fn snapshot_before(&mut self, rel_path: &str, file: &Path) {
+        if !self.before_by_file.contains_key(rel_path) {
+            let existing = std::fs::read(file)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
+            self.before_by_file.insert(rel_path.to_string(), existing);
+        }
+    }
+
+    fn record_verified_write(&mut self, rel_path: &str, verified_content: String) {
+        if !self.after_by_file.contains_key(rel_path) {
+            self.file_order.push(rel_path.to_string());
+        }
+        self.after_by_file
+            .insert(rel_path.to_string(), verified_content);
+    }
+
+    fn verified_changed_files(&self) -> Vec<String> {
+        self.file_order
+            .iter()
+            .filter(|rel| {
+                let before = self
+                    .before_by_file
+                    .get(rel.as_str())
+                    .and_then(|v| v.as_deref());
+                let after = self.after_by_file.get(rel.as_str()).map(String::as_str);
+                before != after
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn build_verified_diff(&self) -> Option<RealGitDiff> {
+        let changed = self.verified_changed_files();
+        if changed.is_empty() {
+            return None;
+        }
+        let primary_path = if changed.len() == 1 {
+            changed[0].clone()
+        } else {
+            format!("{} (+{} more)", changed[0], changed.len() - 1)
+        };
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        let mut diff_lines: Vec<String> = Vec::new();
+
+        for rel in &changed {
+            let before_norm = self
+                .before_by_file
+                .get(rel.as_str())
+                .and_then(|v| v.as_deref())
+                .unwrap_or("")
+                .replace("\r\n", "\n");
+            let after_norm = self
+                .after_by_file
+                .get(rel.as_str())
+                .map(String::as_str)
+                .unwrap_or("")
+                .replace("\r\n", "\n");
+            let b_lines: Vec<&str> = if before_norm.is_empty() {
+                Vec::new()
+            } else {
+                before_norm.lines().collect()
+            };
+            let a_lines: Vec<&str> = if after_norm.is_empty() {
+                Vec::new()
+            } else {
+                after_norm.lines().collect()
+            };
+
+            let mut prefix = 0usize;
+            while prefix < b_lines.len()
+                && prefix < a_lines.len()
+                && b_lines[prefix] == a_lines[prefix]
+            {
+                prefix += 1;
+            }
+            let mut b_end = b_lines.len();
+            let mut a_end = a_lines.len();
+            while b_end > prefix && a_end > prefix && b_lines[b_end - 1] == a_lines[a_end - 1] {
+                b_end -= 1;
+                a_end -= 1;
+            }
+
+            let del_slice = &b_lines[prefix..b_end];
+            let add_slice = &a_lines[prefix..a_end];
+            deletions += del_slice.len();
+            additions += add_slice.len();
+
+            if changed.len() > 1 && diff_lines.len() < 36 {
+                diff_lines.push(redact_sensitive_text(&format!("@@ {rel} @@")));
+            } else if diff_lines.len() < 36 {
+                diff_lines.push(format!(
+                    "@@ -{},{} +{},{} @@",
+                    prefix + 1,
+                    del_slice.len(),
+                    prefix + 1,
+                    add_slice.len()
+                ));
+            }
+            let ctx_start = prefix.saturating_sub(1);
+            for &ctx in &b_lines[ctx_start..prefix] {
+                if diff_lines.len() < 36 {
+                    diff_lines.push(redact_sensitive_text(&format!(" {ctx}")));
+                }
+            }
+            for &d in del_slice {
+                if diff_lines.len() < 36 {
+                    diff_lines.push(redact_sensitive_text(&format!("-{d}")));
+                }
+            }
+            for &a in add_slice {
+                if diff_lines.len() < 36 {
+                    diff_lines.push(redact_sensitive_text(&format!("+{a}")));
+                }
+            }
+            let ctx_after_end = (a_end + 1).min(a_lines.len());
+            for &ctx in &a_lines[a_end..ctx_after_end] {
+                if diff_lines.len() < 36 {
+                    diff_lines.push(redact_sensitive_text(&format!(" {ctx}")));
+                }
+            }
+        }
+
+        if additions == 0 && deletions == 0 {
+            return None;
+        }
+        Some(RealGitDiff {
+            file_path: redact_sensitive_text(&primary_path),
+            additions,
+            deletions,
+            lines: diff_lines,
+        })
+    }
+}
+
+/// Writes `content` to `file`, syncs the file handle, and reads back the bytes from disk to
+/// guarantee the save actually persisted on the OS filesystem.
+fn write_and_verify_on_disk(file: &Path, content: &str) -> std::result::Result<(), String> {
+    {
+        use std::io::Write;
+        let mut fh = std::fs::File::create(file).map_err(|e| e.to_string())?;
+        fh.write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        fh.flush().map_err(|e| e.to_string())?;
+        let _ = fh.sync_all();
+    }
+    let read_back =
+        std::fs::read(file).map_err(|e| format!("read-back verification failed: {e}"))?;
+    if read_back != content.as_bytes() {
+        return Err(format!(
+            "disk verification mismatch (expected {} bytes, found {} bytes)",
+            content.len(),
+            read_back.len()
+        ));
+    }
+    Ok(())
+}
+
+fn arg_str_any<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(s) = args.get(k).and_then(Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn arg_usize_any(args: &Value, keys: &[&str]) -> Option<usize> {
+    for &k in keys {
+        if let Some(v) = args.get(k) {
+            if let Some(n) = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            {
+                return Some(n as usize);
+            }
+        }
+    }
+    None
+}
+
+fn strip_single_outer_xml_newline(s: &str) -> &str {
+    let after_lead = s
+        .strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s);
+    after_lead
+        .strip_suffix("\r\n")
+        .or_else(|| after_lead.strip_suffix('\n'))
+        .unwrap_or(after_lead)
+}
+
+fn decode_basic_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Strips `read_file` line-number prefixes (e.g. `12: fn main()` or `  12 | fn main()`) when at
+/// least half of non-empty lines carry sequential/numeric prefixes.
+fn strip_read_file_line_prefixes(block: &str) -> Option<String> {
+    let lines: Vec<&str> = block.split('\n').collect();
+    let non_empty: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    fn parse_prefixed(line: &str) -> Option<&str> {
+        let trimmed_start = line.trim_start_matches(' ');
+        let digits_len = trimmed_start
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 || digits_len > 6 {
+            return None;
+        }
+        let rest = &trimmed_start[digits_len..];
+        if let Some(after) = rest.strip_prefix(": ") {
+            return Some(after);
+        }
+        if rest == ":" {
+            return Some("");
+        }
+        if let Some(after) = rest.strip_prefix(" | ") {
+            return Some(after);
+        }
+        None
+    }
+
+    let matched = non_empty
+        .iter()
+        .filter(|l| parse_prefixed(l).is_some())
+        .count();
+    if matched * 2 < non_empty.len() || matched == 0 {
+        return None;
+    }
+    let stripped: Vec<&str> = lines
+        .into_iter()
+        .map(|l| parse_prefixed(l).unwrap_or(l))
+        .collect();
+    Some(stripped.join("\n"))
+}
+
+fn leading_ws(s: &str) -> &str {
+    let n = s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    &s[..n]
+}
+
+fn match_and_replace_by_lines(cur_lf: &str, old_lf: &str, new_lf: &str) -> Option<String> {
+    let old_trimmed_outer = strip_single_outer_xml_newline(old_lf);
+    let new_trimmed_outer = strip_single_outer_xml_newline(new_lf);
+    let cur_lines: Vec<&str> = cur_lf.split('\n').collect();
+    let old_lines: Vec<&str> = old_trimmed_outer.split('\n').collect();
+    if old_lines.is_empty()
+        || old_lines.len() > cur_lines.len()
+        || old_lines.iter().all(|l| l.trim().is_empty())
+    {
+        return None;
+    }
+
+    // Pass A: match ignoring trailing spaces on each line.
+    let mut hits_trim_end = Vec::new();
+    for start in 0..=(cur_lines.len() - old_lines.len()) {
+        if (0..old_lines.len()).all(|i| cur_lines[start + i].trim_end() == old_lines[i].trim_end())
+        {
+            hits_trim_end.push(start);
+        }
+    }
+    if hits_trim_end.len() == 1 {
+        let start = hits_trim_end[0];
+        let new_lines: Vec<&str> = new_trimmed_outer.split('\n').collect();
+        let mut out = Vec::with_capacity(cur_lines.len() + new_lines.len());
+        out.extend_from_slice(&cur_lines[..start]);
+        out.extend_from_slice(&new_lines);
+        out.extend_from_slice(&cur_lines[start + old_lines.len()..]);
+        return Some(out.join("\n"));
+    }
+
+    // Pass B: match ignoring leading/trailing whitespace when unique, re-indenting `new_text`
+    // by the base indentation delta so formatting stays clean.
+    let mut hits_trimmed = Vec::new();
+    for start in 0..=(cur_lines.len() - old_lines.len()) {
+        if (0..old_lines.len()).all(|i| cur_lines[start + i].trim() == old_lines[i].trim()) {
+            hits_trimmed.push(start);
+        }
+    }
+    if hits_trimmed.len() == 1 {
+        let start = hits_trimmed[0];
+        let first_non_empty = (0..old_lines.len())
+            .find(|&i| !old_lines[i].trim().is_empty())
+            .unwrap_or(0);
+        let file_indent = leading_ws(cur_lines[start + first_non_empty]);
+        let old_indent = leading_ws(old_lines[first_non_empty]);
+
+        let new_lines: Vec<String> = new_trimmed_outer
+            .split('\n')
+            .map(|nl| {
+                if nl.trim().is_empty() {
+                    String::new()
+                } else if let Some(stripped) = nl.strip_prefix(old_indent) {
+                    format!("{file_indent}{stripped}")
+                } else {
+                    nl.to_string()
+                }
+            })
+            .collect();
+
+        let mut out: Vec<String> = Vec::with_capacity(cur_lines.len() + new_lines.len());
+        out.extend(cur_lines[..start].iter().map(|s| (*s).to_string()));
+        out.extend(new_lines);
+        out.extend(
+            cur_lines[start + old_lines.len()..]
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+        return Some(out.join("\n"));
+    }
+
+    None
+}
+
+fn replace_line_range(
+    current: &str,
+    start_line: usize,
+    end_line: usize,
+    new_text: &str,
+) -> std::result::Result<String, String> {
+    if start_line == 0 || end_line < start_line {
+        return Err(format!(
+            "Invalid line range `{start_line}..={end_line}` (1-indexed inclusive required)."
+        ));
+    }
+    let had_crlf = current.contains("\r\n");
+    let had_trailing_nl = current.ends_with('\n');
+    let cur_lf = current.replace("\r\n", "\n");
+    let mut lines: Vec<String> = cur_lf.lines().map(str::to_string).collect();
+    if start_line > lines.len() + 1 || end_line > lines.len() {
+        return Err(format!(
+            "Line range `{start_line}..={end_line}` exceeds file length ({} lines).",
+            lines.len()
+        ));
+    }
+    let new_lf = new_text.replace("\r\n", "\n");
+    let clean_new = strip_single_outer_xml_newline(&new_lf);
+    let clean_new =
+        strip_read_file_line_prefixes(clean_new).unwrap_or_else(|| clean_new.to_string());
+    let repl_lines: Vec<String> = if clean_new.is_empty() {
+        Vec::new()
+    } else {
+        clean_new.split('\n').map(str::to_string).collect()
+    };
+    lines.splice((start_line - 1)..end_line, repl_lines);
+    let mut joined = lines.join("\n");
+    if had_trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    if had_crlf {
+        joined = joined.replace('\n', "\r\n");
+    }
+    if joined == current {
+        Err(
+            "No changes made on disk: line-range replacement produced identical content."
+                .to_string(),
+        )
+    } else {
+        Ok(joined)
+    }
+}
+
+/// 5-tier smart file editor handling exact blocks, CRLF, DSML outer newlines, XML entities,
+/// `read_file` `12: ` line-number prefixes, and unique indentation/trailing-space drift.
+fn apply_smart_edit(
+    current: &str,
+    old_text: &str,
+    new_text: &str,
+) -> std::result::Result<String, String> {
+    if current.contains(old_text) {
+        let updated = current.replacen(old_text, new_text, 1);
+        if updated == current {
+            return Err(
+                "No changes made on disk: `new_text` is identical to `old_text`.".to_string(),
+            );
+        }
+        return Ok(updated);
+    }
+
+    let had_crlf = current.contains("\r\n");
+    let finish = |lf_res: String| -> std::result::Result<String, String> {
+        let final_str = if had_crlf {
+            lf_res.replace('\n', "\r\n")
+        } else {
+            lf_res
+        };
+        if final_str == current {
+            Err("No changes made on disk: resulting file content is unchanged.".to_string())
+        } else {
+            Ok(final_str)
+        }
+    };
+
+    let cur_lf = current.replace("\r\n", "\n");
+    let old_lf = old_text.replace("\r\n", "\n");
+    let new_lf = new_text.replace("\r\n", "\n");
+
+    // Tier 2a: direct LF match or outer XML-newline trimmed match.
+    if cur_lf.contains(&old_lf) {
+        return finish(cur_lf.replacen(&old_lf, &new_lf, 1));
+    }
+    let old_trim_nl = strip_single_outer_xml_newline(&old_lf);
+    let new_trim_nl = strip_single_outer_xml_newline(&new_lf);
+    if !old_trim_nl.is_empty() && cur_lf.contains(old_trim_nl) {
+        return finish(cur_lf.replacen(old_trim_nl, new_trim_nl, 1));
+    }
+
+    // Tier 2b: XML-entity decoded (`&lt;`, `&gt;`, `&amp;`, `&quot;`) emitted inside DSML/XML tags.
+    if old_lf.contains('&') {
+        let old_dec = decode_basic_xml_entities(old_trim_nl);
+        let new_dec = decode_basic_xml_entities(new_trim_nl);
+        if !old_dec.is_empty() && cur_lf.contains(&old_dec) {
+            return finish(cur_lf.replacen(&old_dec, &new_dec, 1));
+        }
+    }
+
+    // Tier 3: `read_file` line-number prefixes (`12: ...`) accidentally copied into `old_text`.
+    if let Some(old_no_nums) = strip_read_file_line_prefixes(old_trim_nl) {
+        let new_no_nums =
+            strip_read_file_line_prefixes(new_trim_nl).unwrap_or_else(|| new_trim_nl.to_string());
+        if !old_no_nums.is_empty() && cur_lf.contains(&old_no_nums) {
+            return finish(cur_lf.replacen(&old_no_nums, &new_no_nums, 1));
+        }
+        if let Some(by_lines) = match_and_replace_by_lines(&cur_lf, &old_no_nums, &new_no_nums) {
+            return finish(by_lines);
+        }
+    }
+
+    // Tier 4: line-by-line trailing-whitespace & indentation-preserving unique block match.
+    if let Some(by_lines) = match_and_replace_by_lines(&cur_lf, &old_lf, &new_lf) {
+        return finish(by_lines);
+    }
+    if old_lf.contains('&') {
+        let old_dec = decode_basic_xml_entities(&old_lf);
+        let new_dec = decode_basic_xml_entities(&new_lf);
+        if let Some(by_lines) = match_and_replace_by_lines(&cur_lf, &old_dec, &new_dec) {
+            return finish(by_lines);
+        }
+    }
+
+    let preview: String = cur_lf
+        .lines()
+        .enumerate()
+        .take(45)
+        .map(|(i, l)| format!("{}: {}", i + 1, l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "`old_text` did not match any block in the file (nothing was saved). Copy exact lines WITHOUT `12: ` line numbers, or use `write_file` with complete file content. File preview:\n{}",
+        redact_sensitive_text(&preview)
+    ))
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -658,10 +1192,16 @@ fn search_single_file(root: &Path, file: &Path, query: &str, hits: &mut Vec<Stri
     }
 }
 
-async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value) -> Value {
+async fn execute_workspace_tool(
+    workspace_root: &Path,
+    name: &str,
+    args: &Value,
+    tracker: &mut WorkspaceEditTracker,
+) -> Value {
     match name {
         "list_dir" => {
-            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            tracker.read_or_search_count += 1;
+            let rel = arg_str_any(args, &["path", "dir", "directory"]).unwrap_or(".");
             let dir = match resolve_workspace_path(workspace_root, rel) {
                 Ok(p) => p,
                 Err(e) => return json!({ "ok": false, "error": e.to_string() }),
@@ -689,13 +1229,19 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             omitted_build_dirs.sort();
             json!({
                 "ok": true,
-                "path": rel,
+                "path": relative_display_path(workspace_root, &dir),
                 "entries": entries,
                 "omitted_build_dirs": omitted_build_dirs
             })
         }
         "read_file" => {
-            let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {
+            tracker.read_or_search_count += 1;
+            let Some(rel) = arg_str_any(
+                args,
+                &["path", "file_path", "file", "filename", "target_file"],
+            )
+            .map(str::trim)
+            .filter(|s| !s.is_empty()) else {
                 return json!({ "ok": false, "error": "Missing `path`" });
             };
             let file = match resolve_workspace_path(workspace_root, rel) {
@@ -711,19 +1257,11 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
-            let as_num = |k: &str| -> Option<usize> {
-                args.get(k)
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                    })
-                    .map(|n| n as usize)
-            };
-            let start = as_num("start_line")
+            let start = arg_usize_any(args, &["start_line", "start", "from_line"])
                 .map(|n| n.saturating_sub(1))
                 .unwrap_or(0)
                 .min(total);
-            let end = as_num("end_line")
+            let end = arg_usize_any(args, &["end_line", "end", "to_line"])
                 .map(|n| n.min(total))
                 .unwrap_or_else(|| (start + 350).min(total))
                 .max(start);
@@ -738,24 +1276,21 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             }
             json!({
                 "ok": true,
-                "path": rel,
+                "path": relative_display_path(workspace_root, &file),
                 "total_lines": total,
                 "shown_range": [start + 1, end],
                 "content": redact_sensitive_text(&out)
             })
         }
         "search_files" => {
-            let Some(query) = args
-                .get("query")
-                .and_then(Value::as_str)
+            tracker.read_or_search_count += 1;
+            let Some(query) = arg_str_any(args, &["query", "pattern", "search", "text"])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
                 return json!({ "ok": false, "error": "Missing non-empty `query`" });
             };
-            let rel = args
-                .get("path")
-                .and_then(Value::as_str)
+            let rel = arg_str_any(args, &["path", "dir", "directory"])
                 .map(str::trim)
                 .unwrap_or(".");
             let target = match resolve_workspace_path(workspace_root, rel) {
@@ -769,74 +1304,164 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
             search_workspace_recursive(&root, &target, query, 6, &mut hits);
             json!({ "ok": true, "matches": hits })
         }
-        "write_file" => {
-            let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {
-                return json!({ "ok": false, "error": "Missing `path`" });
+        "write_file" | "create_file" => {
+            tracker.write_attempts += 1;
+            let Some(rel) = arg_str_any(
+                args,
+                &["path", "file_path", "file", "filename", "target_file"],
+            )
+            .map(str::trim)
+            .filter(|s| !s.is_empty()) else {
+                let err = "Missing `path` in write_file".to_string();
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
             };
-            let Some(content) = args.get("content").and_then(Value::as_str) else {
-                return json!({ "ok": false, "error": "Missing `content`" });
+            let Some(raw_content) =
+                arg_str_any(args, &["content", "contents", "text", "code", "new_text"])
+            else {
+                let err = format!("Missing `content` in write_file for `{rel}`");
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
             };
             let file = match resolve_workspace_path(workspace_root, rel) {
                 Ok(p) => p,
-                Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => {
+                    let err = e.to_string();
+                    tracker.last_write_error = Some(err.clone());
+                    return json!({ "ok": false, "error": err });
+                }
             };
             if let Some(parent) = file.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
-                    return json!({ "ok": false, "error": format!("Cannot create parent directory: {e}") });
+                    let err = format!("Cannot create parent directory: {e}");
+                    tracker.last_write_error = Some(err.clone());
+                    return json!({ "ok": false, "error": err });
                 }
             }
-            match std::fs::write(&file, content) {
-                Ok(()) => json!({ "ok": true, "path": rel, "bytes_written": content.len() }),
-                Err(e) => json!({ "ok": false, "error": format!("Cannot write `{rel}`: {e}") }),
+            let rel_disp = relative_display_path(workspace_root, &file);
+            tracker.snapshot_before(&rel_disp, &file);
+            match write_and_verify_on_disk(&file, raw_content) {
+                Ok(()) => {
+                    tracker.record_verified_write(&rel_disp, raw_content.to_string());
+                    json!({
+                        "ok": true,
+                        "saved_on_disk": true,
+                        "path": rel_disp,
+                        "bytes_written": raw_content.len()
+                    })
+                }
+                Err(e) => {
+                    let err = format!("Cannot write `{rel_disp}`: {e}");
+                    tracker.last_write_error = Some(err.clone());
+                    json!({ "ok": false, "error": err })
+                }
             }
         }
-        "edit_file" => {
-            let Some(rel) = args.get("path").and_then(Value::as_str).map(str::trim) else {
-                return json!({ "ok": false, "error": "Missing `path`" });
+        "edit_file" | "replace_in_file" | "patch_file" => {
+            tracker.write_attempts += 1;
+            let Some(rel) = arg_str_any(
+                args,
+                &["path", "file_path", "file", "filename", "target_file"],
+            )
+            .map(str::trim)
+            .filter(|s| !s.is_empty()) else {
+                let err = "Missing `path` in edit_file".to_string();
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
             };
-            let Some(old_text) = args.get("old_text").and_then(Value::as_str) else {
-                return json!({ "ok": false, "error": "Missing `old_text`" });
+            let old_opt = arg_str_any(
+                args,
+                &[
+                    "old_text",
+                    "old_str",
+                    "old_string",
+                    "search",
+                    "target",
+                    "target_content",
+                    "original",
+                ],
+            );
+            let Some(new_text) = arg_str_any(
+                args,
+                &[
+                    "new_text",
+                    "new_str",
+                    "new_string",
+                    "replace",
+                    "replacement",
+                    "replacement_content",
+                    "content",
+                ],
+            ) else {
+                let err = format!("Missing `new_text` in edit_file for `{rel}`");
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "error": err });
             };
-            let Some(new_text) = args.get("new_text").and_then(Value::as_str) else {
-                return json!({ "ok": false, "error": "Missing `new_text`" });
-            };
-            if old_text.is_empty() {
-                return json!({ "ok": false, "error": "`old_text` must not be empty" });
-            }
             let file = match resolve_workspace_path(workspace_root, rel) {
                 Ok(p) => p,
-                Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => {
+                    let err = e.to_string();
+                    tracker.last_write_error = Some(err.clone());
+                    return json!({ "ok": false, "error": err });
+                }
             };
+            let rel_disp = relative_display_path(workspace_root, &file);
             let current = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
-                    return json!({ "ok": false, "error": format!("Cannot read `{rel}`: {e}") })
+                    let err = format!("Cannot read `{rel_disp}`: {e}");
+                    tracker.last_write_error = Some(err.clone());
+                    return json!({ "ok": false, "error": err });
                 }
             };
-            let updated = if current.contains(old_text) {
-                current.replacen(old_text, new_text, 1)
+
+            let start_ln = arg_usize_any(args, &["start_line", "start"]);
+            let end_ln = arg_usize_any(args, &["end_line", "end"]);
+
+            let updated_res = if let Some(old_text) = old_opt.filter(|s| !s.is_empty()) {
+                match apply_smart_edit(&current, old_text, new_text) {
+                    Ok(u) => Ok(u),
+                    Err(e) => {
+                        // Fallback if valid `start_line`..=`end_line` were also provided!
+                        if let (Some(s1), Some(e1)) = (start_ln, end_ln) {
+                            replace_line_range(&current, s1, e1, new_text).map_err(|_| e)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            } else if let (Some(s1), Some(e1)) = (start_ln, end_ln) {
+                replace_line_range(&current, s1, e1, new_text)
             } else {
-                // Handle Windows CRLF (`\r\n`) files when the model provides LF (`\n`) snippets.
-                let had_crlf = current.contains("\r\n");
-                let cur_lf = current.replace("\r\n", "\n");
-                let old_lf = old_text.replace("\r\n", "\n");
-                let new_lf = new_text.replace("\r\n", "\n");
-                if !cur_lf.contains(&old_lf) {
-                    return json!({
-                        "ok": false,
-                        "error": "`old_text` was not found in the file. Read the file first to get exact lines."
-                    });
-                }
-                let replaced = cur_lf.replacen(&old_lf, &new_lf, 1);
-                if had_crlf {
-                    replaced.replace('\n', "\r\n")
-                } else {
-                    replaced
+                Err(
+                    "`old_text` (or `start_line` + `end_line`) is required in edit_file"
+                        .to_string(),
+                )
+            };
+
+            let updated = match updated_res {
+                Ok(u) => u,
+                Err(err) => {
+                    tracker.last_write_error = Some(format!("{rel_disp}: {err}"));
+                    return json!({ "ok": false, "path": rel_disp, "error": err });
                 }
             };
-            match std::fs::write(&file, updated) {
-                Ok(()) => json!({ "ok": true, "path": rel }),
-                Err(e) => json!({ "ok": false, "error": format!("Cannot save `{rel}`: {e}") }),
+
+            tracker.snapshot_before(&rel_disp, &file);
+            match write_and_verify_on_disk(&file, &updated) {
+                Ok(()) => {
+                    tracker.record_verified_write(&rel_disp, updated);
+                    json!({
+                        "ok": true,
+                        "saved_on_disk": true,
+                        "path": rel_disp
+                    })
+                }
+                Err(e) => {
+                    let err = format!("Cannot save `{rel_disp}`: {e}");
+                    tracker.last_write_error = Some(err.clone());
+                    json!({ "ok": false, "error": err })
+                }
             }
         }
         "run_command" => {
@@ -1290,6 +1915,14 @@ fn compact_older_tool_rounds(messages: &mut [Value]) {
     }
 }
 
+/// Full turn output from Morse's workspace-sandboxed agent runtime, pairing the final Markdown
+/// reply with a real unified [`RealGitDiff`] verified on disk (works even in non-Git folders).
+#[derive(Debug, Clone)]
+pub struct MorseTurnOutcome {
+    pub content: String,
+    pub verified_diff: Option<RealGitDiff>,
+}
+
 /// Executes a full Mirk turn over Morse's OpenAI-compatible `/v1/chat/completions` API,
 /// seamlessly handling direct Q&A AND multi-step workspace coding tools (`read_file`, `edit_file`,
 /// `write_file`, `search_files`, `list_dir`, `run_command`).
@@ -1328,6 +1961,153 @@ pub async fn execute_morse_agent_turn_streaming(
     user_prompt: &str,
     on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Result<String> {
+    execute_morse_agent_turn_streaming_with_diff(
+        base_url,
+        api_key,
+        model,
+        effort_label,
+        workspace_dir,
+        history,
+        user_prompt,
+        on_progress,
+    )
+    .await
+    .map(|out| out.content)
+}
+
+fn prompt_requests_file_edit(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let read_only_guards = [
+        "değiştirme",
+        "degistirme",
+        "dokunma",
+        "kaydetme",
+        "sadece açıkla",
+        "sadece acikla",
+        "sadece analiz",
+        "don't edit",
+        "do not edit",
+        "don't modify",
+        "do not modify",
+        "read only",
+        "read-only",
+        "just explain",
+    ];
+    if read_only_guards.iter().any(|g| lower.contains(g)) {
+        return false;
+    }
+    let edit_keywords = [
+        "düzelt",
+        "duzelt",
+        "düzenle",
+        "duzenle",
+        "değiştir",
+        "degistir",
+        "güncelle",
+        "guncelle",
+        "kaydet",
+        "uygula",
+        "entegre",
+        "oluştur",
+        "olustur",
+        "ekle",
+        "kaldır",
+        "kaldir",
+        "kodla",
+        "yeniden yaz",
+        "fix",
+        "edit",
+        "modify",
+        "update",
+        "patch",
+        "refactor",
+        "implement",
+        "rewrite",
+        "save",
+        "replace",
+    ];
+    edit_keywords.iter().any(|kw| lower.contains(kw))
+}
+
+fn reply_claims_file_saved(reply: &str) -> bool {
+    let lower = reply.to_lowercase();
+    let claim_phrases = [
+        "düzelttim",
+        "duzelttim",
+        "düzenledim",
+        "duzenledim",
+        "güncelledim",
+        "guncelledim",
+        "kaydettim",
+        "değiştirdim",
+        "degistirdim",
+        "düzeltildi",
+        "duzeltildi",
+        "güncellendi",
+        "guncellendi",
+        "kaydedildi",
+        "uyguladım",
+        "uyguladim",
+        "ekledim",
+        "i fixed",
+        "i updated",
+        "i edited",
+        "i modified",
+        "i saved",
+        "has been fixed",
+        "has been updated",
+        "changes saved",
+        "updated the file",
+    ];
+    claim_phrases.iter().any(|p| lower.contains(p))
+}
+
+fn is_write_tool_name(fn_name: &str) -> bool {
+    matches!(
+        fn_name,
+        "edit_file" | "write_file" | "create_file" | "replace_in_file" | "patch_file"
+    )
+}
+
+fn finalize_answer_with_save_audit(
+    answer: &str,
+    thoughts: &[String],
+    steps: &[String],
+    tracker: &WorkspaceEditTracker,
+) -> MorseTurnOutcome {
+    let verified_diff = tracker.build_verified_diff();
+    let final_body = if tracker.write_attempts > 0 && tracker.verified_changed_files().is_empty() {
+        let detail = tracker
+            .last_write_error
+            .as_deref()
+            .unwrap_or("`edit_file` / `write_file` did not modify any bytes on disk.");
+        format!(
+            "> **Warning — File was NOT saved to disk:** {}\n\n{}",
+            redact_sensitive_text(detail),
+            answer.trim()
+        )
+    } else {
+        answer.to_string()
+    };
+    MorseTurnOutcome {
+        content: attach_thought_header(&final_body, thoughts, steps),
+        verified_diff,
+    }
+}
+
+/// Streaming Morse agent execution returning both the final Markdown reply and a real verified
+/// on-disk [`RealGitDiff`] whenever workspace files were created or modified.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_morse_agent_turn_streaming_with_diff(
+    base_url: &str,
+    api_key: &str,
+    model: &ProviderModelSpec,
+    effort_label: &str,
+    workspace_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    on_progress: Option<MorseProgressCallback<'_>>,
+) -> Result<MorseTurnOutcome> {
     let base = normalize_morse_base_url(Some(base_url));
     let key = validate_api_key_input(api_key)?;
     let client = morse_http_client();
@@ -1346,9 +2126,18 @@ pub async fn execute_morse_agent_turn_streaming(
     }
 
     let mut system_prompt = format!(
-        "You are running inside Mirk Studio connected to workspace `{}`.\n\
-- Answer general, research, security, or conceptual questions directly and concisely without unnecessary tool calls.\n\
-- When inspecting or editing project files, batch independent `read_file` / `search_files` / `list_dir` calls together in a single response whenever possible to minimize round-trips, apply requested fixes with `edit_file` or `write_file`, and avoid slow full builds unless needed to verify code changes.\n\
+        "You are running inside Mirk Studio connected to project workspace `{}`.\n\
+Available workspace tools:\n\
+- `list_dir(path)` — list files/folders in a directory (`.` for root).\n\
+- `read_file(path, start_line?, end_line?)` — read file lines (returned as `1: ...`, `2: ...`).\n\
+- `search_files(query, path?)` — search text across workspace files.\n\
+- `edit_file(path, old_text, new_text)` — modify an existing file on disk. NEVER include `12: ` line-number prefixes from `read_file` in `old_text` or `new_text`.\n\
+- `write_file(path, content)` — create or overwrite a file on disk with complete content.\n\
+- `run_command(command)` — run a non-interactive shell command inside the workspace.\n\n\
+Rules:\n\
+- Answer general, research, or conceptual questions directly without unnecessary tool calls.\n\
+- Batch independent `read_file` / `search_files` / `list_dir` calls together in one turn to minimize round-trips.\n\
+- CRITICAL FILE-SAVE RULE: Reading a file or printing code blocks in chat NEVER modifies disk. Whenever the user asks to fix, edit, update, add, remove, or save code/files, you MUST invoke `edit_file` or `write_file` and confirm its tool result contains `\"ok\": true` (`\"saved_on_disk\": true`) before saying you fixed or saved it.\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
@@ -1357,7 +2146,7 @@ pub async fn execute_morse_agent_turn_streaming(
         system_prompt.push_str(summary);
     }
 
-    let mut messages: Vec<Value> = Vec::with_capacity(compacted.recent_messages.len() + 8);
+    let mut messages: Vec<Value> = Vec::with_capacity(compacted.recent_messages.len() + 10);
     messages.push(json!({
         "role": "system",
         "content": system_prompt,
@@ -1387,6 +2176,9 @@ pub async fn execute_morse_agent_turn_streaming(
     let tools = morse_workspace_tools_schema();
     let mut collected_thoughts: Vec<String> = Vec::new();
     let mut executed_steps: Vec<String> = Vec::new();
+    let mut tracker = WorkspaceEditTracker::default();
+    let mut save_gate_nudged = false;
+    let mut saw_inline_tool_syntax = false;
 
     for round in 0..MAX_AGENT_TOOL_ROUNDS {
         if round >= 2 {
@@ -1443,10 +2235,14 @@ pub async fn execute_morse_agent_turn_streaming(
             .cloned()
             .unwrap_or_default();
 
-        // Intercept inline DSML (`< | DSML | calls>`) and `<tool_call>` blocks emitted directly
-        // inside `message.content` by open-weight / abliterated DeepSeek, Qwen, or GLM models!
+        // Intercept inline DSML (`< | DSML | calls>`), plain XML `<invoke>`, and `<tool_call>` blocks
+        // emitted directly inside `message.content` by DeepSeek, Qwen, GLM, Kimi, or MiniMax models!
         let (cleaned_content, inline_calls) =
             extract_inline_tool_calls(&body_without_think, round + 1);
+        let used_inline_calls = native_tool_calls.is_empty() && !inline_calls.is_empty();
+        if used_inline_calls {
+            saw_inline_tool_syntax = true;
+        }
         let tool_calls = if !native_tool_calls.is_empty() {
             native_tool_calls
         } else {
@@ -1454,24 +2250,76 @@ pub async fn execute_morse_agent_turn_streaming(
         };
 
         if tool_calls.is_empty() {
+            let no_disk_writes_yet = tracker.verified_changed_files().is_empty();
+            let needs_save_verification = no_disk_writes_yet
+                && !save_gate_nudged
+                && (tracker.write_attempts > 0
+                    || (prompt_requests_file_edit(user_prompt)
+                        && (tracker.read_or_search_count > 0
+                            || reply_claims_file_saved(&cleaned_content))));
+
+            if needs_save_verification {
+                save_gate_nudged = true;
+                if let Some(cb) = on_progress {
+                    cb(MorseLiveProgress::Stage {
+                        phase: "writing".to_string(),
+                        detail: "Verifying workspace changes on disk…".to_string(),
+                    });
+                }
+                let err_hint = tracker
+                    .last_write_error
+                    .as_deref()
+                    .map(|e| format!(" Last write error: {e}"))
+                    .unwrap_or_default();
+                let syntax_hint = if !allow_tools || saw_inline_tool_syntax {
+                    "\nIf native tool calls are unavailable, emit `<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"...\",\"old_text\":\"...\",\"new_text\":\"...\"}}</tool_call>` or `<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"...\",\"content\":\"...\"}}</tool_call>`."
+                } else {
+                    ""
+                };
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": if cleaned_content.is_empty() {
+                        "I inspected the workspace.".to_string()
+                    } else {
+                        cleaned_content.clone()
+                    },
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[WORKSPACE SAVE VERIFICATION: 0 files were modified on disk so far.{err_hint} \
+Reading files or printing code in chat does NOT save changes to disk. \
+If the user's request requires fixing or editing a file, call `edit_file` (exact lines WITHOUT `12: ` line numbers) or `write_file` (full file content) NOW so the change is saved on disk.{syntax_hint} \
+If genuinely no file modification is needed, clearly state that no files were modified.]"
+                    ),
+                }));
+                continue;
+            }
+
             if !cleaned_content.is_empty() {
-                return Ok(attach_thought_header(
+                return Ok(finalize_answer_with_save_audit(
                     &cleaned_content,
                     &collected_thoughts,
                     &executed_steps,
+                    &tracker,
                 ));
             }
             if round > 0 {
                 break;
             }
-            return Ok(attach_thought_header(
+            return Ok(finalize_answer_with_save_audit(
                 &raw_content,
                 &collected_thoughts,
                 &executed_steps,
+                &tracker,
             ));
         }
 
-        if allow_tools && !load_model_wire_caps(&base, &model.api_model_id).flatten_tools {
+        let use_native_tool_wire = allow_tools
+            && !used_inline_calls
+            && !load_model_wire_caps(&base, &model.api_model_id).flatten_tools;
+
+        if use_native_tool_wire {
             let content_val = if cleaned_content.is_empty() {
                 Value::Null
             } else {
@@ -1499,19 +2347,28 @@ pub async fn execute_morse_agent_turn_streaming(
                     .get("arguments")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                let parsed_args: Value =
-                    serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                let parsed_args = parse_tool_arguments_resilient(raw_args);
 
-                let step_desc = describe_tool_step(fn_name, &parsed_args);
-                executed_steps.push(step_desc.clone());
+                let preview_desc = describe_tool_step(fn_name, &parsed_args, true);
                 if let Some(cb) = on_progress {
                     cb(MorseLiveProgress::Stage {
                         phase: "writing".to_string(),
-                        detail: format!("{} · {}", model.name, step_desc.trim_start_matches("• ")),
+                        detail: format!(
+                            "{} · {}",
+                            model.name,
+                            preview_desc.trim_start_matches("• ")
+                        ),
                     });
                 }
                 let tool_result =
-                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
+                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args, &mut tracker)
+                        .await;
+                let ok = tool_result
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
+
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -1519,14 +2376,7 @@ pub async fn execute_morse_agent_turn_streaming(
                 }));
             }
         } else {
-            messages.push(json!({
-                "role": "assistant",
-                "content": if cleaned_content.is_empty() {
-                    "Inspecting workspace files...".to_string()
-                } else {
-                    cleaned_content
-                },
-            }));
+            let mut called_labels = Vec::with_capacity(tool_calls.len());
             let mut summary_blocks = Vec::with_capacity(tool_calls.len());
             for call in &tool_calls {
                 let fn_obj = call.get("function").unwrap_or(&Value::Null);
@@ -1535,35 +2385,56 @@ pub async fn execute_morse_agent_turn_streaming(
                     .get("arguments")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                let parsed_args: Value =
-                    serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
-                let step_desc = describe_tool_step(fn_name, &parsed_args);
-                executed_steps.push(step_desc.clone());
+                let parsed_args = parse_tool_arguments_resilient(raw_args);
+                let preview_desc = describe_tool_step(fn_name, &parsed_args, true);
+                called_labels.push(preview_desc.trim_start_matches("• ").to_string());
                 if let Some(cb) = on_progress {
                     cb(MorseLiveProgress::Stage {
                         phase: "writing".to_string(),
-                        detail: format!("{} · {}", model.name, step_desc.trim_start_matches("• ")),
+                        detail: format!(
+                            "{} · {}",
+                            model.name,
+                            preview_desc.trim_start_matches("• ")
+                        ),
                     });
                 }
                 let tool_result =
-                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
+                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args, &mut tracker)
+                        .await;
+                let ok = tool_result
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
                 summary_blocks.push(format!("[Tool `{fn_name}` result]\n{tool_result}"));
             }
+            let assistant_note = if cleaned_content.is_empty() {
+                format!("Called workspace tools: {}", called_labels.join(", "))
+            } else {
+                format!(
+                    "{cleaned_content}\n\n[Called workspace tools: {}]",
+                    called_labels.join(", ")
+                )
+            };
+            messages.push(json!({
+                "role": "assistant",
+                "content": assistant_note,
+            }));
             messages.push(json!({
                 "role": "user",
                 "content": format!(
-                    "{}\n\nContinue based on the tool outputs above. If all edits/inspections are done, give your complete final answer without tool tags.",
+                    "{}\n\nContinue based on the tool outputs above. If an `edit_file` returned `\"ok\": false`, fix the arguments (without `12: ` line numbers) or use `write_file` so the file is actually saved on disk (`\"saved_on_disk\": true`). Once all required disk edits are verified, give your complete final answer without tool tags.",
                     summary_blocks.join("\n\n")
                 ),
             }));
         }
     }
 
-    // Final synthesis call with tools disabled if the agent hit MAX_AGENT_TOOL_ROUNDS or empty reply.
+    // Final synthesis call if the agent hit MAX_AGENT_TOOL_ROUNDS or produced an empty post-tool reply.
     compact_older_tool_rounds(&mut messages);
     messages.push(json!({
         "role": "user",
-        "content": "Provide your complete final answer summarizing what you read and any changes you made, in the user's language, with no tool call tags.",
+        "content": "Provide your complete final answer summarizing what you read and ONLY the file changes that actually returned `\"saved_on_disk\": true`, in the user's language, with no tool call tags.",
     }));
     let mut allow_final_tools = false;
     let final_ctx = MorseStreamUiContext {
@@ -1604,11 +2475,36 @@ pub async fn execute_morse_agent_turn_streaming(
     for t in more_thoughts {
         collected_thoughts.push(redact_sensitive_text(&t));
     }
-    let (clean_final, _) = extract_inline_tool_calls(&final_no_think, 999);
-    Ok(attach_thought_header(
-        &clean_final,
+    let (clean_final, late_calls) = extract_inline_tool_calls(&final_no_think, 999);
+    // Execute any late `edit_file` / `write_file` calls instead of silently discarding them!
+    for call in &late_calls {
+        let fn_obj = call.get("function").unwrap_or(&Value::Null);
+        let fn_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
+        if is_write_tool_name(fn_name) {
+            let raw_args = fn_obj
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let parsed_args = parse_tool_arguments_resilient(raw_args);
+            let res =
+                execute_workspace_tool(workspace_dir, fn_name, &parsed_args, &mut tracker).await;
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
+        }
+    }
+    let final_text = if clean_final.is_empty() && !tracker.verified_changed_files().is_empty() {
+        format!(
+            "Updated and saved on disk: `{}`.",
+            tracker.verified_changed_files().join("`, `")
+        )
+    } else {
+        clean_final
+    };
+    Ok(finalize_answer_with_save_audit(
+        &final_text,
         &collected_thoughts,
         &executed_steps,
+        &tracker,
     ))
 }
 
@@ -1638,13 +2534,26 @@ fn split_think_blocks(raw: &str) -> (Vec<String>, String) {
     (thoughts, out.trim().to_string())
 }
 
-fn describe_tool_step(fn_name: &str, args: &Value) -> String {
-    let target = args
-        .get("path")
-        .or_else(|| args.get("query"))
-        .or_else(|| args.get("command"))
-        .and_then(Value::as_str)
-        .unwrap_or(".");
+fn describe_tool_step(fn_name: &str, args: &Value, succeeded: bool) -> String {
+    let target = arg_str_any(
+        args,
+        &[
+            "path",
+            "file_path",
+            "file",
+            "filename",
+            "target_file",
+            "query",
+            "pattern",
+            "command",
+        ],
+    )
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or(".");
+    if !succeeded && is_write_tool_name(fn_name) {
+        return format!("• edit_failed({target})");
+    }
     format!("• {fn_name}({target})")
 }
 
@@ -1734,10 +2643,58 @@ fn extract_message_text(msg: &Value) -> String {
     String::new()
 }
 
-/// Parses a DeepSeek DSML tag starting at `s[idx..]` (where `s.as_bytes()[idx] == b'<'`),
-/// handling all delimiter styles: `< | DSML | ...>`, `<|DSML|...>`, and `<｜DSML｜...>`.
+/// Repairs JSON tool arguments when open-weight models emit markdown fences or raw unescaped
+/// newline/tab characters inside JSON string literals.
+fn parse_tool_arguments_resilient(raw: &str) -> Value {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest)
+            .trim_start();
+        s = rest.strip_suffix("```").unwrap_or(rest).trim();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        return v;
+    }
+    let mut repaired = String::with_capacity(s.len() + 16);
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_str {
+            if escaped {
+                repaired.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                repaired.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                repaired.push(ch);
+                in_str = false;
+            } else if ch == '\n' {
+                repaired.push_str("\\n");
+            } else if ch == '\r' {
+                repaired.push_str("\\r");
+            } else if ch == '\t' {
+                repaired.push_str("\\t");
+            } else {
+                repaired.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_str = true;
+            }
+            repaired.push(ch);
+        }
+    }
+    serde_json::from_str::<Value>(&repaired).unwrap_or_else(|_| json!({}))
+}
+
+/// Parses a DeepSeek DSML tag (`< | DSML | ...>`, `<|DSML|...>`, `<｜DSML｜...>`) OR a plain XML
+/// tool tag (`<function_calls>`, `<invoke ...>`, `<parameter ...>`) starting at `s[idx..]`.
 /// Returns `(byte_index_after_gt, is_closing_tag, trimmed_tag_body)`.
-fn parse_dsml_tag_at(s: &str, idx: usize) -> Option<(usize, bool, &str)> {
+fn parse_dsml_or_xml_tool_tag_at(s: &str, idx: usize) -> Option<(usize, bool, &str)> {
     let bytes = s.as_bytes();
     if bytes.get(idx) != Some(&b'<') {
         return None;
@@ -1760,26 +2717,51 @@ fn parse_dsml_tag_at(s: &str, idx: usize) -> Option<(usize, bool, &str)> {
             .or_else(|| rest.strip_prefix('｜'))
             .map(|r| pos + (rest.len() - r.len()))
     };
-    p = skip_pipe(p)?;
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-        p += 1;
-    }
-    let dsml_slice = s.get(p..p + 4)?;
-    if !dsml_slice.eq_ignore_ascii_case("dsml") {
+    if let Some(mut dp) = skip_pipe(p) {
+        while dp < bytes.len() && bytes[dp].is_ascii_whitespace() {
+            dp += 1;
+        }
+        if let Some(dsml_slice) = s.get(dp..dp + 4) {
+            if dsml_slice.eq_ignore_ascii_case("dsml") {
+                dp += 4;
+                while dp < bytes.len() && bytes[dp].is_ascii_whitespace() {
+                    dp += 1;
+                }
+                if let Some(mut after_p2) = skip_pipe(dp) {
+                    while after_p2 < bytes.len() && bytes[after_p2].is_ascii_whitespace() {
+                        after_p2 += 1;
+                    }
+                    let gt_rel = s.get(after_p2..)?.find('>')?;
+                    let end_gt = after_p2 + gt_rel;
+                    return Some((end_gt + 1, is_close, s[after_p2..end_gt].trim()));
+                }
+            }
+        }
         return None;
     }
-    p += 4;
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-        p += 1;
-    }
-    p = skip_pipe(p)?;
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-        p += 1;
-    }
+
+    // Plain XML `<function_calls>`, `<invoke name="...">`, `<parameter name="...">`
     let gt_rel = s.get(p..)?.find('>')?;
     let end_gt = p + gt_rel;
     let body = s[p..end_gt].trim();
-    Some((end_gt + 1, is_close, body))
+    let lower = body.to_ascii_lowercase();
+    let is_known_xml = lower == "function_calls"
+        || lower == "antml:function_calls"
+        || lower == "invoke"
+        || lower == "antml:invoke"
+        || lower == "parameter"
+        || lower == "antml:parameter"
+        || (!is_close
+            && ((lower.starts_with("invoke ") || lower.starts_with("antml:invoke "))
+                && lower.contains("name=")))
+        || (!is_close
+            && ((lower.starts_with("parameter ") || lower.starts_with("antml:parameter "))
+                && lower.contains("name=")));
+    if !is_known_xml {
+        return None;
+    }
+    let clean_body = body.strip_prefix("antml:").unwrap_or(body);
+    Some((end_gt + 1, is_close, clean_body))
 }
 
 fn extract_tag_attr(tag_body: &str, attr_name: &str) -> Option<String> {
@@ -1800,9 +2782,30 @@ fn extract_tag_attr(tag_body: &str, attr_name: &str) -> Option<String> {
     }
 }
 
+fn normalize_dsml_param_value(param_name: &str, raw_val: &str) -> String {
+    let pname = param_name.to_ascii_lowercase();
+    if matches!(
+        pname.as_str(),
+        "path" | "file_path" | "file" | "filename" | "target_file" | "query" | "command"
+    ) {
+        return raw_val.trim().to_string();
+    }
+    if matches!(pname.as_str(), "content" | "contents" | "code" | "text") {
+        // Strip at most one leading formatting newline immediately after `<parameter ...>` while
+        // preserving intentional trailing newline at EOF!
+        return raw_val
+            .strip_prefix("\r\n")
+            .or_else(|| raw_val.strip_prefix('\n'))
+            .unwrap_or(raw_val)
+            .to_string();
+    }
+    strip_single_outer_xml_newline(raw_val).to_string()
+}
+
 /// Extracts inline tool calls emitted in `message.content` — covering DeepSeek DSML
-/// (`< | DSML | calls>`, `<｜DSML｜function_calls>`, `<|DSML|invoke ...>`) AND XML
-/// `<tool_call>{...}</tool_call>` blocks — returning `(cleaned_visible_text, synthesized_tool_calls)`.
+/// (`< | DSML | calls>`, `<｜DSML｜function_calls>`, `<|DSML|invoke ...>`), plain XML
+/// `<function_calls><invoke ...>`, AND `<tool_call>{...}</tool_call>` blocks — returning
+/// `(cleaned_visible_text, synthesized_tool_calls)`.
 pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec<Value>) {
     let mut cleaned = String::with_capacity(raw.len());
     let mut calls: Vec<Value> = Vec::new();
@@ -1811,7 +2814,7 @@ pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec
 
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
-            if let Some((after_tag, is_close, body)) = parse_dsml_tag_at(raw, pos) {
+            if let Some((after_tag, is_close, body)) = parse_dsml_or_xml_tool_tag_at(raw, pos) {
                 let body_lower = body.to_ascii_lowercase();
                 if body_lower == "calls" || body_lower == "function_calls" {
                     pos = after_tag;
@@ -1823,7 +2826,8 @@ pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec
                     let mut cursor = after_tag;
                     while cursor < bytes.len() {
                         if bytes[cursor] == b'<' {
-                            if let Some((p_after, p_close, p_body)) = parse_dsml_tag_at(raw, cursor)
+                            if let Some((p_after, p_close, p_body)) =
+                                parse_dsml_or_xml_tool_tag_at(raw, cursor)
                             {
                                 let p_lower = p_body.to_ascii_lowercase();
                                 if p_close && p_lower == "invoke" {
@@ -1834,13 +2838,12 @@ pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec
                                     let param_name =
                                         extract_tag_attr(p_body, "name").unwrap_or_default();
                                     let string_attr = extract_tag_attr(p_body, "string");
-                                    // Scan strictly for the closing DSML `parameter` tag so arbitrary `<` / `>` inside code or Markdown never break parsing!
                                     let mut val_end = p_after;
                                     let mut next_cursor = bytes.len();
                                     while val_end < bytes.len() {
                                         if bytes[val_end] == b'<' {
                                             if let Some((c_after, c_close, c_body)) =
-                                                parse_dsml_tag_at(raw, val_end)
+                                                parse_dsml_or_xml_tool_tag_at(raw, val_end)
                                             {
                                                 if c_close
                                                     && c_body.eq_ignore_ascii_case("parameter")
@@ -1860,10 +2863,16 @@ pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec
                                         {
                                             serde_json::from_str::<Value>(raw_val.trim())
                                                 .unwrap_or_else(|_| {
-                                                    Value::String(raw_val.to_string())
+                                                    Value::String(normalize_dsml_param_value(
+                                                        &param_name,
+                                                        raw_val,
+                                                    ))
                                                 })
                                         } else {
-                                            Value::String(raw_val.to_string())
+                                            Value::String(normalize_dsml_param_value(
+                                                &param_name,
+                                                raw_val,
+                                            ))
                                         };
                                         args_map.insert(param_name, parsed_val);
                                     }
@@ -1890,16 +2899,17 @@ pub(crate) fn extract_inline_tool_calls(raw: &str, round: usize) -> (String, Vec
                     pos = cursor;
                     continue;
                 }
-                // Any other stray DSML tag is stripped cleanly.
                 pos = after_tag;
                 continue;
             }
 
-            // Also support `<tool_call>{...}</tool_call>` blocks (Qwen / GLM / Hermes style).
+            // Also support `<tool_call>{...}</tool_call>` blocks (Qwen / GLM / Hermes style),
+            // including raw multiline code strings inside JSON!
             if let Some(rest) = raw.get(pos..).and_then(|s| s.strip_prefix("<tool_call>")) {
                 if let Some(close_rel) = rest.find("</tool_call>") {
                     let inner = rest[..close_rel].trim();
-                    if let Ok(v) = serde_json::from_str::<Value>(inner) {
+                    let v = parse_tool_arguments_resilient(inner);
+                    if v.is_object() {
                         let fn_name = v
                             .get("name")
                             .and_then(Value::as_str)
@@ -2990,6 +4000,166 @@ mod tests {
             !drafts.lock().unwrap().is_empty(),
             "Live SSE drafts must be emitted during streaming"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn smart_edit_handles_line_numbers_multiline_dsml_and_redundant_root_prefix() {
+        let parent = std::env::temp_dir().join(format!("mirk-smart-edit-{}", uuid::Uuid::new_v4()));
+        let dir = parent.join("wallet_hunter");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/config.rs"),
+            "pub struct Config {\n    pub timeout: u64,\n    pub retries: u32,\n}\n",
+        )
+        .unwrap();
+
+        let step_counter = Arc::new(Mutex::new(0usize));
+        let sc = Arc::clone(&step_counter);
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |State(cnt): State<Arc<Mutex<usize>>>, Json(_body): Json<Value>| async move {
+                        let mut g = cnt.lock().unwrap();
+                        *g += 1;
+                        let step = *g;
+                        drop(g);
+                        let content = if step == 1 {
+                            "< | DSML | calls>\n\
+                             < | DSML | invoke name=\"edit_file\">\n\
+                             < | DSML | parameter name=\"path\" string=\"true\">\nwallet_hunter/src/config.rs\n</ | DSML | parameter>\n\
+                             < | DSML | parameter name=\"old_text\" string=\"true\">\n\
+2:     pub timeout: u64,\n\
+3:     pub retries: u32,\n\
+</ | DSML | parameter>\n\
+                             < | DSML | parameter name=\"new_text\" string=\"true\">\n\
+    pub timeout_ms: u64,\n\
+    pub max_retries: u32,\n\
+</ | DSML | parameter>\n\
+                             </ | DSML | invoke>\n\
+                             </ | DSML | calls>"
+                        } else {
+                            "`src/config.rs` güncellendi ve kaydedildi."
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{ "message": { "role": "assistant", "content": content } }]
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(sc);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}/v1");
+        let spec = dummy_morse_spec("deepseek/deepseek-v4.1-flash-1017-abliterated");
+        let outcome = execute_morse_agent_turn_streaming_with_diff(
+            &base,
+            "sk_morse_4fQx1234567890abcdef",
+            &spec,
+            "High",
+            &dir,
+            &[],
+            "config.rs içindeki alanları düzelt",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let saved = std::fs::read_to_string(dir.join("src/config.rs")).unwrap();
+        assert!(saved.contains("pub timeout_ms: u64,"));
+        assert!(saved.contains("pub max_retries: u32,"));
+        assert!(!saved.contains("2:"));
+        assert!(!dir.join("wallet_hunter").exists());
+
+        let diff = outcome
+            .verified_diff
+            .expect("Non-git folder edit must produce a verified RealGitDiff");
+        assert_eq!(diff.file_path, "src/config.rs");
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 2);
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[tokio::test]
+    async fn save_verification_gate_catches_premature_fixed_claim_and_saves_to_disk() {
+        let dir = std::env::temp_dir().join(format!("mirk-save-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.py"), "PORT = 8000\nDEBUG = True\n").unwrap();
+
+        let step_counter = Arc::new(Mutex::new(0usize));
+        let sc = Arc::clone(&step_counter);
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |State(cnt): State<Arc<Mutex<usize>>>, Json(_body): Json<Value>| async move {
+                        let mut g = cnt.lock().unwrap();
+                        *g += 1;
+                        let step = *g;
+                        drop(g);
+                        let content = match step {
+                            1 => {
+                                "< | DSML | calls>\n\
+                                 < | DSML | invoke name=\"read_file\">\n\
+                                 < | DSML | parameter name=\"path\" string=\"true\">app.py</ | DSML | parameter>\n\
+                                 </ | DSML | invoke>\n\
+                                 </ | DSML | calls>"
+                            }
+                            // Premature hallucinated claim without calling edit_file!
+                            2 => "Dosyayı okudum ve DEBUG ayarını False olarak düzelttim!",
+                            // Caught by Mirk's Save Verification Gate -> actually calls edit_file (with aliases + raw newline in JSON)
+                            3 => {
+                                "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"file_path\":\"app.py\",\"old_str\":\"DEBUG = True\",\"new_str\":\"DEBUG = False\"}}</tool_call>"
+                            }
+                            _ => "`app.py` içinde `DEBUG = False` olarak düzeltildi ve diske kaydedildi.",
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{ "message": { "role": "assistant", "content": content } }]
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(sc);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}/v1");
+        let spec = dummy_morse_spec("deepseek/deepseek-v4.1-flash-1017-abliterated");
+        let outcome = execute_morse_agent_turn_streaming_with_diff(
+            &base,
+            "sk_morse_4fQx1234567890abcdef",
+            &spec,
+            "High",
+            &dir,
+            &[],
+            "app.py içindeki DEBUG değerini False olarak düzelt",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let disk = std::fs::read_to_string(dir.join("app.py")).unwrap();
+        assert_eq!(disk, "PORT = 8000\nDEBUG = False\n");
+        assert!(outcome.verified_diff.is_some());
+        assert_eq!(*step_counter.lock().unwrap(), 4);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

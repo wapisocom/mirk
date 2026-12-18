@@ -1955,6 +1955,7 @@ pub async fn execute_provider_chat_turn_streaming(
 
     let contextual_prompt = build_contextual_prompt(history, user_prompt);
     let mut provider_session_id: Option<String> = None;
+    let mut verified_turn_diff: Option<RealGitDiff> = None;
 
     let reply_text = match report.provider_id {
         ProviderId::OllamaLocal => {
@@ -2108,7 +2109,7 @@ pub async fn execute_provider_chat_turn_streaming(
             )?;
             let base =
                 crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref());
-            crate::morse_agent::execute_morse_agent_turn_streaming(
+            let outcome = crate::morse_agent::execute_morse_agent_turn_streaming_with_diff(
                 &base,
                 api_key,
                 model,
@@ -2118,7 +2119,9 @@ pub async fn execute_provider_chat_turn_streaming(
                 user_prompt,
                 on_morse_progress,
             )
-            .await?
+            .await?;
+            verified_turn_diff = outcome.verified_diff;
+            outcome.content
         }
         ProviderId::Antigravity => {
             // Route Antigravity models strictly to the matching local CLI family so a Claude model
@@ -2163,7 +2166,10 @@ pub async fn execute_provider_chat_turn_streaming(
     if reply_text.trim().is_empty() {
         anyhow::bail!("The provider returned an empty reply");
     }
-    let git_diff = extract_real_git_diff(&safe_dir).await;
+    let git_diff = match verified_turn_diff {
+        Some(d) => Some(d),
+        None => extract_real_git_diff(&safe_dir).await,
+    };
 
     Ok(ProviderTurnOutput {
         content: redact_sensitive_text(&reply_text),
