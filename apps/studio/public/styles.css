@@ -4117,3 +4117,77 @@ html.theme-anim *::after {
   font-family: var(--font-sans, inherit);
 }
 
+/* ---------- Stop Turn Button & Inline Queued Cards ---------- */
+.stop-circle-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.38);
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.stop-circle-btn:hover {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.62);
+}
+
+.msg-queued-card {
+  align-self: flex-end;
+  max-width: min(78%, 620px);
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background: rgba(127, 127, 138, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.msg-queued-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.msg-queued-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.msg-queued-btn {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.msg-queued-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.msg-queued-text {
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+

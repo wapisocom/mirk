@@ -194,7 +194,7 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     }
 
     // `creds_override = None` so `AppState` reads `<home>/.mirk/credentials.json` live!
-    let state = AppState::new(DaemonMode::Local, store)
+    let state = AppState::new(DaemonMode::Local, store.clone())
         .with_allowed_root(&project_dir)
         .with_discovery(svc, None, Some(home.clone()));
     let (addr, handle) = spawn_server("127.0.0.1:0".parse().unwrap(), state.clone())
@@ -347,6 +347,55 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     );
     assert_eq!(parsed_vault[0].turns.len(), 2);
 
+    // 3b. Simulate an interrupted/crashed pre-reboot session wedged in `EXECUTING` with zero active
+    // worker in memory: sending a new chat message must self-heal immediately (HTTP 200, NEVER stuck in `queued`).
+    let thread_session_id = turn_res["thread"]["session_id"].as_str().unwrap();
+    store
+        .submit_command(
+            thread_session_id,
+            "t-zombie-pre-reboot",
+            "Interrupted turn before reboot",
+            mirk_core::ClientOrigin::DesktopStudio,
+            false,
+        )
+        .unwrap();
+    store
+        .apply_event(
+            thread_session_id,
+            mirk_core::SessionEvent::PlanReady {
+                selected_engine: mirk_bridge::ProviderId::MorseApi.engine_family(),
+                recommended_skills: vec![],
+                skills_need_confirm: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_or_create_session(thread_session_id)
+            .unwrap()
+            .state,
+        mirk_core::SessionState::Executing
+    );
+
+    let healed_http = http
+        .post(format!("{base}/api/v1/threads/{tid}/messages"))
+        .json(&json!({
+            "prompt": "Verify session works immediately after interrupt",
+            "model_override": deepseek_slug,
+            "arbiter_mode": "off",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        healed_http.status(),
+        reqwest::StatusCode::OK,
+        "Stranded session must self-heal and execute immediately instead of returning 202 queued"
+    );
+    let healed_json: Value = healed_http.json().await.unwrap();
+    assert_ne!(healed_json["status"], "queued");
+    assert_eq!(healed_json["messages"].as_array().unwrap().len(), 4);
+
     // 4. Removing the key disconnects Morse cleanly while KEEPING all Morse chat history intact!
     let del_res: Value = http
         .delete(format!("{base}/api/v1/providers/morse_api/api-key"))
@@ -377,7 +426,7 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .await
         .unwrap();
     assert_eq!(kept_detail["thread"]["source_agent"], "morse_api");
-    assert_eq!(kept_detail["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(kept_detail["messages"].as_array().unwrap().len(), 4);
     assert!(vault_dir.join(format!("{tid}.jsonl")).is_file());
 
     handle.abort();

@@ -1991,6 +1991,170 @@ impl MirkStore {
         )
     }
 
+    /// Recovers sessions left locked (`EXECUTING`, `VERIFYING`, `WAITING_SKILL_CONFIRM`,
+    /// `WAITING_APPROVAL`, or claimed/non-chat `PLANNING`) or holding stale `pending_queue`
+    /// commands after an application close, crash, or operating system reboot.
+    ///
+    /// A single fresh, unclaimed `PLANNING` chat turn with an empty backlog is left untouched so
+    /// [`MirkStore::unclaimed_chat_turns`] can still dispatch it when pre-seeded before server start.
+    pub fn recover_interrupted_sessions_on_boot(&self) -> Result<usize> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT session_id, snapshot_json FROM sessions")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut recovered = 0usize;
+        for (session_id, json) in rows {
+            let Ok(mut machine) = serde_json::from_str::<SessionMachine>(&json) else {
+                continue;
+            };
+            let fresh_unclaimed_chat = machine.state == SessionState::Planning
+                && machine.pending_queue.is_empty()
+                && machine
+                    .active_task
+                    .as_ref()
+                    .and_then(|t| t.chat.as_ref())
+                    .is_some_and(|c| !c.claimed);
+            if fresh_unclaimed_chat {
+                continue;
+            }
+            if !machine.state.is_locked() && machine.pending_queue.is_empty() {
+                continue;
+            }
+
+            let prev_hist_len = machine.history.len();
+            let from = machine.state;
+            let cleared_queue = machine.pending_queue.len();
+
+            tx.execute(
+                "UPDATE chat_messages SET needs_approval = 0
+                 WHERE needs_approval != 0
+                   AND thread_id IN (SELECT thread_id FROM chat_threads WHERE session_id = ?1)",
+                params![session_id],
+            )?;
+            tx.execute(
+                "UPDATE thread_tasks
+                 SET status = CASE WHEN status = 'waiting_approval' THEN 'cancelled' ELSE 'failed' END
+                 WHERE status IN ('in_progress', 'pending', 'waiting_approval')
+                   AND thread_id IN (SELECT thread_id FROM chat_threads WHERE session_id = ?1)",
+                params![session_id],
+            )?;
+
+            machine.active_task = None;
+            machine.pending_queue.clear();
+            machine.verification_attempts = 0;
+            machine.unverified_escalation = false;
+            machine.state = SessionState::Idle;
+            machine.transition_seq += 1;
+            machine.history.push(TransitionRecord {
+                seq: machine.transition_seq,
+                from,
+                to: SessionState::Idle,
+                event_name: "BootRecoveryReset".to_string(),
+                note: format!(
+                    "Recovered interrupted session ({}) and cleared {} stale queued command(s) after restart",
+                    from.as_str(),
+                    cleared_queue
+                ),
+                timestamp: Utc::now(),
+            });
+
+            Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
+            recovered += 1;
+        }
+
+        tx.commit()?;
+        Ok(recovered)
+    }
+
+    /// Cancels/unlocks the active turn on `session_id` (optionally clearing `pending_queue`),
+    /// returning the updated machine and the next FIFO command if `clear_queue == false` and
+    /// queued work was promoted into `PLANNING`.
+    pub fn force_reset_session(
+        &self,
+        session_id: &str,
+        clear_queue: bool,
+        reason: &str,
+    ) -> Result<(SessionMachine, Option<(PendingCommand, TransitionRecord)>)> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let prev_hist_len = machine.history.len();
+
+        tx.execute(
+            "UPDATE chat_messages SET needs_approval = 0
+             WHERE needs_approval != 0
+               AND thread_id IN (SELECT thread_id FROM chat_threads WHERE session_id = ?1)",
+            params![session_id],
+        )?;
+        if let Some(active) = &machine.active_task {
+            let step_pattern = format!("{}-step-%", active.task_id);
+            tx.execute(
+                "UPDATE thread_tasks SET status = 'cancelled'
+                 WHERE (task_id = ?1 OR task_id LIKE ?2)
+                   AND status IN ('in_progress', 'pending', 'waiting_approval')",
+                params![active.task_id, step_pattern],
+            )?;
+        }
+        tx.execute(
+            "UPDATE thread_tasks SET status = 'cancelled'
+             WHERE status IN ('in_progress', 'waiting_approval')
+               AND thread_id IN (SELECT thread_id FROM chat_threads WHERE session_id = ?1)",
+            params![session_id],
+        )?;
+
+        if clear_queue {
+            machine.pending_queue.clear();
+        }
+        if machine.state != SessionState::Idle || machine.active_task.is_some() || clear_queue {
+            let from = machine.state;
+            machine.active_task = None;
+            machine.verification_attempts = 0;
+            machine.unverified_escalation = false;
+            machine.state = SessionState::Idle;
+            machine.transition_seq += 1;
+            machine.history.push(TransitionRecord {
+                seq: machine.transition_seq,
+                from,
+                to: SessionState::Idle,
+                event_name: "SessionReset".to_string(),
+                note: reason.to_string(),
+                timestamp: Utc::now(),
+            });
+        }
+
+        let promoted = if !clear_queue && !machine.pending_queue.is_empty() {
+            machine.drain_next_queued_if_ready()?
+        } else {
+            None
+        };
+        Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
+        tx.commit()?;
+        Ok((machine, promoted))
+    }
+
+    /// Removes a single queued command (`queue_id`) from `session_id`'s `pending_queue`.
+    pub fn remove_queued_command(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<(SessionMachine, bool)> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let before = machine.pending_queue.len();
+        machine.pending_queue.retain(|cmd| cmd.queue_id != queue_id);
+        let removed = machine.pending_queue.len() != before;
+        if removed {
+            Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
+        }
+        tx.commit()?;
+        Ok((machine, removed))
+    }
+
     pub fn unclaimed_chat_turns(&self) -> Result<Vec<(String, String)>> {
         let guard = self.lock();
         let mut stmt = guard.prepare(
@@ -3518,5 +3682,114 @@ mod tests {
         })
         .join();
         assert!(store.list_threads().is_ok());
+    }
+
+    #[test]
+    fn boot_recovery_unlocks_interrupted_sessions_and_clears_stale_queue() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let thread = store
+            .create_thread("chat-reboot", "project", "Reboot Test")
+            .unwrap();
+        let sid = &thread.session_id;
+        let chat = mirk_core::state_machine::ChatTurn {
+            thread_id: thread.thread_id.clone(),
+            request: serde_json::json!({"prompt": "Before shutdown"}),
+            approval: Default::default(),
+            claimed: true,
+            needs_resubmission: false,
+        };
+        store
+            .submit_with_chat(
+                sid,
+                "t-before-shutdown",
+                "Before shutdown",
+                ClientOrigin::DesktopStudio,
+                false,
+                Some(chat),
+            )
+            .unwrap();
+        store
+            .apply_event(
+                sid,
+                SessionEvent::PlanReady {
+                    selected_engine: mirk_core::EngineId::ClaudeCode,
+                    recommended_skills: vec![],
+                    skills_need_confirm: false,
+                },
+            )
+            .unwrap();
+        // Simulate messages typed after reboot that got trapped in pending_queue
+        store
+            .submit_command(
+                sid,
+                "t-stuck-1",
+                "Stuck after reboot 1",
+                ClientOrigin::DesktopStudio,
+                false,
+            )
+            .unwrap();
+        store
+            .submit_command(
+                sid,
+                "t-stuck-2",
+                "Stuck after reboot 2",
+                ClientOrigin::DesktopStudio,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_or_create_session(sid).unwrap().state,
+            SessionState::Executing
+        );
+        assert_eq!(
+            store
+                .get_or_create_session(sid)
+                .unwrap()
+                .pending_queue
+                .len(),
+            2
+        );
+
+        let recovered = store.recover_interrupted_sessions_on_boot().unwrap();
+        assert_eq!(recovered, 1);
+
+        let after_boot = store.get_or_create_session(sid).unwrap();
+        assert_eq!(after_boot.state, SessionState::Idle);
+        assert!(after_boot.active_task.is_none());
+        assert!(after_boot.pending_queue.is_empty());
+
+        // Next user message transitions immediately instead of entering pending_queue!
+        let (_, outcome) = store
+            .submit_command(
+                sid,
+                "t-fresh",
+                "Fresh message after reboot",
+                ClientOrigin::DesktopStudio,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(outcome, DispatchOutcome::Transitioned { .. }));
+
+        // Queue item removal & force_reset_session promotion also work deterministically
+        let (_, q1) = store
+            .submit_command(sid, "t-q1", "Queue 1", ClientOrigin::DesktopStudio, false)
+            .unwrap();
+        let (_, q2) = store
+            .submit_command(sid, "t-q2", "Queue 2", ClientOrigin::DesktopStudio, false)
+            .unwrap();
+        let DispatchOutcome::Queued { command: c1, .. } = q1 else {
+            panic!("expected queued");
+        };
+        assert!(matches!(q2, DispatchOutcome::Queued { .. }));
+        let (after_rm, removed) = store.remove_queued_command(sid, &c1.queue_id).unwrap();
+        assert!(removed);
+        assert_eq!(after_rm.pending_queue.len(), 1);
+
+        let (promoted_machine, promoted) = store
+            .force_reset_session(sid, false, "User clicked Run now")
+            .unwrap();
+        assert_eq!(promoted_machine.state, SessionState::Planning);
+        assert_eq!(promoted.unwrap().0.task_id, "t-q2");
+        assert!(promoted_machine.pending_queue.is_empty());
     }
 }

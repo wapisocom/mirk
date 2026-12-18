@@ -45,6 +45,7 @@ const state = {
   threadsNextCursor: null,
   threadsLoadingMore: false,
   isSending: false,
+  inFlightRequests: 0,
   usage: [],
   modelStatus: {},
   usageFetchedAt: 0,
@@ -2554,6 +2555,7 @@ function applyThreadPayload(data) {
   renderMiniRail();
   renderMessages();
   renderTasksDrawer();
+  ensureSessionWatchdog();
 }
 
 async function createNewThread(folder) {
@@ -2695,7 +2697,7 @@ function renderMessages() {
   const col = document.getElementById("chat-messages-column");
   if (!col) return;
 
-  if (state.messages.length === 0) {
+  if (state.messages.length === 0 && state.pendingQueue.length === 0) {
     renderMessages._prev = { key: `${state.activeThreadId || ""}`, count: 0 };
     const ready = state.providers.filter((p) => p.ready);
     const snap = loadSyncSnapshot();
@@ -2850,7 +2852,7 @@ function renderMessages() {
           </div>
         </div>`;
     })
-    .join("") + pendingReplyHtml();
+    .join("") + pendingReplyHtml() + pendingQueueHtml();
 
   // Screen readers: announce a newly arrived reply in the thread that is already open.
   const announceKey = `${state.activeThreadId || ""}`;
@@ -2876,32 +2878,68 @@ function renderMessages() {
   col.querySelectorAll("[data-approve-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
-      await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "approve_action",
-          approver: "User",
-          origin: "desktop_studio",
-        }),
-      });
+      btn.disabled = true;
+      btn.textContent = "Approving…";
+      try {
+        const sRes = await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}`);
+        const sJson = sRes.ok ? await sRes.json() : {};
+        const evRes = await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "approve_action",
+            approver: "User",
+            origin: "desktop_studio",
+            nonce: sJson.approval_nonce || null,
+          }),
+        });
+        if (!evRes.ok) {
+          const errJson = await evRes.json().catch(() => ({}));
+          showToast(errJson.error || "Could not approve action.", true);
+        } else {
+          updateSessionPill("EXECUTING");
+        }
+      } catch (_) {
+        showToast("Could not reach the Mirk service.", true);
+      }
       await openThread(state.activeThreadId);
+      ensureSessionWatchdog();
     });
   });
 
   col.querySelectorAll("[data-reject-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
-      await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "reject_action",
-          reason: "Cancelled by user",
-          origin: "desktop_studio",
-        }),
-      });
+      btn.disabled = true;
+      try {
+        await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "reject_action",
+            reason: "Cancelled by user",
+            origin: "desktop_studio",
+          }),
+        });
+      } catch (_) {}
       await openThread(state.activeThreadId);
+      ensureSessionWatchdog();
+    });
+  });
+
+  col.querySelectorAll("[data-queue-run-now]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      await cancelActiveTurn({ clearQueue: false });
+    });
+  });
+
+  col.querySelectorAll("[data-queue-remove]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const qid = btn.getAttribute("data-queue-remove");
+      if (!qid) return;
+      btn.disabled = true;
+      await cancelActiveTurn({ queueId: qid });
     });
   });
 
@@ -3088,10 +3126,35 @@ function renderBackgroundSkillSuggestions() {
   });
 }
 
+function isSessionWorking() {
+  return (
+    state.isSending ||
+    state.sessionState === "PLANNING" ||
+    state.sessionState === "EXECUTING" ||
+    state.sessionState === "VERIFYING"
+  );
+}
+
+function syncWorkingChrome() {
+  const busy = isSessionWorking();
+  document.getElementById("ide-root")?.classList.toggle("is-working", busy);
+  document.getElementById("header-stage-dot")?.classList.toggle("is-busy", busy);
+  document.getElementById("rail-agent-pulse")?.classList.toggle("is-busy", busy);
+  const stopBtn = document.getElementById("stop-turn-btn");
+  if (stopBtn) {
+    stopBtn.style.display =
+      busy || state.sessionState === "WAITING_APPROVAL" ? "inline-flex" : "none";
+  }
+}
+
 /** Placeholder shown while a turn runs: the model Mirk routed to, and an animated indicator. */
 function pendingReplyHtml() {
   const last = state.messages[state.messages.length - 1];
-  if (!state.isSending || !last || last.role !== "user") return "";
+  if (!isSessionWorking()) return "";
+  if (!last && !state.isSending) return "";
+  if (last && last.role !== "user" && !["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState)) {
+    return "";
+  }
   const r = state.livePreviewRouting;
   if (state.liveStagePhase === "verifying" || state.liveStagePhase === "relaying" || state.liveStagePhase === "refining") {
     const activeName =
@@ -3123,20 +3186,75 @@ function pendingReplyHtml() {
     </div>`;
 }
 
+function pendingQueueHtml() {
+  if (!Array.isArray(state.pendingQueue) || state.pendingQueue.length === 0) return "";
+  const waitHint =
+    state.sessionState === "WAITING_APPROVAL"
+      ? "Waiting for approval above"
+      : "Runs next automatically";
+  return state.pendingQueue
+    .map(
+      (q, i) => `
+      <div class="msg-queued-card" role="status" aria-live="polite">
+        <div class="msg-queued-head">
+          <span><strong>Queued #${i + 1}</strong> · ${escapeHtml(waitHint)}</span>
+          <span class="msg-queued-actions">
+            ${
+              i === 0
+                ? '<button type="button" class="msg-queued-btn" data-queue-run-now="1" title="Stop current blocker and run this queued message immediately">Run now</button>'
+                : ""
+            }
+            <button type="button" class="msg-queued-btn" data-queue-remove="${escapeHtml(
+              q.queue_id || ""
+            )}" title="Remove from queue">Remove</button>
+          </span>
+        </div>
+        <div class="msg-queued-text">${escapeHtml(q.prompt || "")}</div>
+      </div>`
+    )
+    .join("");
+}
+
+async function cancelActiveTurn(opts = {}) {
+  const threadId = state.activeThreadId;
+  if (!threadId) return;
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clear_queue: !!opts.clearQueue,
+        queue_id: opts.queueId || null,
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      applyThreadPayload(data);
+      ensureSessionWatchdog();
+      if (!opts.queueId) {
+        showToast(state.pendingQueue.length > 0 || isSessionWorking() ? "Running next queued message…" : "Turn stopped.");
+      }
+    }
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  }
+}
+
 /* ---------- Send Message ---------- */
 async function sendPrompt() {
-  if (state.isSending) return;
   const input = document.getElementById("composer-input");
   const prompt = input?.value.trim();
   if (!prompt) return;
 
+  const alreadyBusy = isSessionWorking();
+  state.inFlightRequests += 1;
   state.isSending = true;
-  state.liveStagePhase = null;
-  state.liveStageDetail = null;
-  state.liveStageModel = null;
-  document.getElementById("ide-root")?.classList.add("is-working");
-  document.getElementById("header-stage-dot")?.classList.add("is-busy");
-  document.getElementById("rail-agent-pulse")?.classList.add("is-busy");
+  if (!alreadyBusy) {
+    state.liveStagePhase = null;
+    state.liveStageDetail = null;
+    state.liveStageModel = null;
+  }
+  syncWorkingChrome();
   if (previewTimer) {
     clearTimeout(previewTimer);
     previewTimer = null;
@@ -3146,15 +3264,17 @@ async function sendPrompt() {
     if (!state.activeThreadId) {
       await createNewThread(state.activeFolder || "workspace");
     }
+    const targetThreadId = state.activeThreadId;
 
     const pickedSkills =
       state.attachedSkills.size > 0 ? Array.from(state.attachedSkills) : null;
 
     input.value = "";
-    updateSessionPill("EXECUTING");
-
-    state.messages = [...state.messages, { role: "user", content: prompt }];
-    renderMessages();
+    if (!alreadyBusy && state.sessionState !== "WAITING_APPROVAL") {
+      updateSessionPill("EXECUTING");
+      state.messages = [...state.messages, { role: "user", content: prompt }];
+      renderMessages();
+    }
 
     const payload = {
       prompt,
@@ -3168,7 +3288,7 @@ async function sendPrompt() {
     renderBackgroundSkillSuggestions();
 
     const res = await fetch(
-      `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/messages`,
+      `/api/v1/threads/${encodeURIComponent(targetThreadId)}/messages`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3178,27 +3298,38 @@ async function sendPrompt() {
 
     if (res.ok) {
       const data = await res.json();
-      applyThreadPayload(data);
+      if (state.activeThreadId === targetThreadId) {
+        applyThreadPayload(data);
+        if (data.status === "queued") {
+          ensureSessionWatchdog();
+        }
+      }
       await loadFoldersAndThreads(false);
     } else {
-      await openThread(state.activeThreadId);
+      if (state.activeThreadId === targetThreadId) {
+        await openThread(targetThreadId);
+      }
       await loadFoldersAndThreads(false);
     }
     // limits may have changed after a real SDK turn
     state.usageFetchedAt = 0;
     loadUsage(false);
   } catch (_) {
-    updateSessionPill("IDLE");
+    if (state.inFlightRequests <= 1) {
+      updateSessionPill("IDLE");
+    }
     showToast("Could not reach the Mirk service.", true);
   } finally {
-    document.getElementById("ide-root")?.classList.remove("is-working");
-    document.getElementById("header-stage-dot")?.classList.remove("is-busy");
-    document.getElementById("rail-agent-pulse")?.classList.remove("is-busy");
-    state.isSending = false;
-    state.liveStagePhase = null;
-    state.liveStageDetail = null;
-    state.liveStageModel = null;
+    state.inFlightRequests = Math.max(0, state.inFlightRequests - 1);
+    state.isSending = state.inFlightRequests > 0;
+    if (!isSessionWorking()) {
+      state.liveStagePhase = null;
+      state.liveStageDetail = null;
+      state.liveStageModel = null;
+    }
+    syncWorkingChrome();
     renderMessages();
+    ensureSessionWatchdog();
     updateLivePreview();
   }
 }
@@ -3435,6 +3566,32 @@ async function refreshActiveChat(sessionId) {
   } catch (_) {}
 }
 
+let sessionWatchdogTimer = null;
+function ensureSessionWatchdog() {
+  const needsWatch =
+    ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
+    (Array.isArray(state.pendingQueue) && state.pendingQueue.length > 0);
+  if (!needsWatch) {
+    if (sessionWatchdogTimer) {
+      clearInterval(sessionWatchdogTimer);
+      sessionWatchdogTimer = null;
+    }
+    return;
+  }
+  if (sessionWatchdogTimer) return;
+  sessionWatchdogTimer = setInterval(() => {
+    const stillActive =
+      ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
+      (Array.isArray(state.pendingQueue) && state.pendingQueue.length > 0);
+    if (!stillActive || !state.activeSessionId) {
+      clearInterval(sessionWatchdogTimer);
+      sessionWatchdogTimer = null;
+      return;
+    }
+    refreshActiveChat(state.activeSessionId);
+  }, 2400);
+}
+
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/client`);
@@ -3459,7 +3616,7 @@ function connectWebSocket() {
         state.liveStagePhase = msg.phase || null;
         state.liveStageDetail = msg.detail || null;
         state.liveStageModel = msg.model_name || null;
-        if (state.isSending) renderMessages();
+        if (isSessionWorking()) renderMessages();
         if (state.stageTakeover) {
           const step = msg.phase === "verifying" ? "JUDGE" : String(msg.phase || "LIVE").toUpperCase();
           setHudStatus(step, msg.detail || `${msg.model_name || "Agent"} active`);
@@ -3470,11 +3627,19 @@ function connectWebSocket() {
       }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
+        if (msg.event === "session_snapshot" && Array.isArray(msg.pending_queue)) {
+          state.pendingQueue = msg.pending_queue;
+        }
         updateSessionPill(msg.state);
+        if (msg.event === "session_snapshot") {
+          renderMessages();
+          renderTasksDrawer();
+        }
         if (msg.event === "state_transitioned" &&
-            ["WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
+            ["PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
           refreshActiveChat(msg.session_id);
         }
+        ensureSessionWatchdog();
       }
     } catch (_) {}
   });
@@ -3498,6 +3663,7 @@ function subscribeWebSocketSession(sessionId) {
 
 function updateSessionPill(st) {
   state.sessionState = st;
+  syncWorkingChrome();
   const dot = document.getElementById("session-live-dot");
   if (!dot) return;
   const map = {
@@ -4076,6 +4242,9 @@ function bindEvents() {
   });
 
   document.getElementById("send-message-btn")?.addEventListener("click", sendPrompt);
+  document.getElementById("stop-turn-btn")?.addEventListener("click", () => {
+    cancelActiveTurn({ clearQueue: false });
+  });
 
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");

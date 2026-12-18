@@ -189,6 +189,8 @@ pub struct AppState {
     jobs: Arc<Mutex<HashMap<String, PendingJob>>>,
     approval_nonces: Arc<Mutex<HashMap<String, ApprovalNonce>>>,
     chat_workers: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    in_flight_chats: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    chat_abort_handles: Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>>,
     /// Bearer token every `/api` and `/ws` request must present.
     auth_token: Arc<str>,
     limiter: Arc<auth::RateLimiter>,
@@ -281,6 +283,8 @@ impl AppState {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             approval_nonces: Arc::new(Mutex::new(HashMap::new())),
             chat_workers: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_chats: Arc::new(Mutex::new(HashMap::new())),
+            chat_abort_handles: Arc::new(Mutex::new(HashMap::new())),
             auth_token: Arc::from(token),
             limiter: Arc::new(auth::RateLimiter::new(600, Duration::from_secs(10))),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
@@ -1524,6 +1528,10 @@ pub fn build_router(state: AppState) -> Router {
             post(post_thread_message_handler),
         )
         .route(
+            "/api/v1/threads/:thread_id/cancel",
+            post(cancel_thread_turn_handler),
+        )
+        .route(
             "/api/v1/threads/:thread_id/handoff",
             post(handoff_thread_handler),
         )
@@ -1833,6 +1841,10 @@ where
     let app = build_router(state.clone());
     // Startup model discovery (background) + daily prune of long-unseen models.
     state.spawn_discovery_maintenance();
+    let recovered = state.store.recover_interrupted_sessions_on_boot()?;
+    if recovered > 0 {
+        info!("mirkd boot recovery unlocked {recovered} interrupted session(s)");
+    }
     for (session_id, task_id) in state.store.unclaimed_chat_turns()? {
         drop(state.spawn_chat_turn(session_id, task_id));
     }
@@ -3078,6 +3090,117 @@ async fn post_thread_message_handler(
     submit_chat_message(thread_id, state, body).await
 }
 
+#[derive(Clone, Default, Deserialize)]
+struct CancelThreadBody {
+    #[serde(default)]
+    clear_queue: bool,
+    #[serde(default)]
+    queue_id: Option<String>,
+}
+
+async fn cancel_thread_turn_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+    body: Option<Json<CancelThreadBody>>,
+) -> axum::response::Response {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Thread not found" })),
+        )
+            .into_response();
+    };
+
+    if let Some(qid) = body
+        .queue_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (machine, removed) = match state.store.remove_queued_command(&thread.session_id, qid) {
+            Ok(res) => res,
+            Err(err) => return internal_error("Removing queued message", &err),
+        };
+        state.broadcast_session_snapshot(&machine);
+        let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+        let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+        let tasks = state
+            .store
+            .list_thread_tasks(&thread_id)
+            .unwrap_or_default();
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "queue_updated",
+                "removed": removed,
+                "thread": updated_thread,
+                "messages": messages,
+                "tasks": tasks,
+                "session": machine,
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some((_, abort_handle)) = state
+        .chat_abort_handles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&thread.session_id)
+    {
+        abort_handle.abort();
+    }
+    state
+        .in_flight_chats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&thread.session_id);
+
+    let (machine, promoted) = match state.store.force_reset_session(
+        &thread.session_id,
+        body.clear_queue,
+        "Stopped by user",
+    ) {
+        Ok(res) => res,
+        Err(err) => return internal_error("Cancelling active turn", &err),
+    };
+    if let Ok(mut nonces) = state.approval_nonces.lock() {
+        nonces.remove(&thread.session_id);
+    }
+    state.broadcast_session_snapshot(&machine);
+
+    if let Some((next_cmd, next_rec)) = promoted {
+        let _ = state.events_tx.send(ServerWsEvent::StateTransitioned {
+            session_id: thread.session_id.clone(),
+            record: next_rec,
+            state: machine.state,
+            pending_count: machine.pending_queue.len(),
+        });
+        if next_cmd.chat.is_some() {
+            drop(state.spawn_chat_turn(thread.session_id.clone(), next_cmd.task_id));
+        }
+    }
+
+    let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+    let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+    let tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "cancelled",
+            "thread": updated_thread,
+            "messages": messages,
+            "tasks": tasks,
+            "session": machine,
+        })),
+    )
+        .into_response()
+}
+
 async fn submit_chat_message(
     thread_id: String,
     state: AppState,
@@ -3096,6 +3219,8 @@ async fn submit_chat_message(
             &format!("prompt must be 1-{MAX_PROMPT_CHARS} characters"),
         );
     }
+
+    state.heal_stranded_chat_session(&thread.session_id);
 
     let task_id = new_id("t");
     let chat = ChatTurn {
@@ -3146,13 +3271,164 @@ async fn submit_chat_message(
             .into_response();
     }
 
-    match state.spawn_chat_turn(thread.session_id, task_id).await {
+    let session_id = thread.session_id.clone();
+    match state.spawn_chat_turn(session_id.clone(), task_id).await {
         Ok(response) => response,
+        Err(err) if err.is_cancelled() => {
+            let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+            let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+            let tasks = state
+                .store
+                .list_thread_tasks(&thread_id)
+                .unwrap_or_default();
+            let session = state.store.get_or_create_session(&session_id).ok();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "cancelled",
+                    "thread": updated_thread,
+                    "messages": messages,
+                    "tasks": tasks,
+                    "session": session,
+                })),
+            )
+                .into_response()
+        }
         Err(err) => internal_error("Running the chat request", &err),
     }
 }
 
+/// Ensures an interrupted, panicked, or aborted chat worker never leaves `session_id` wedged in
+/// `PLANNING`/`EXECUTING`/`VERIFYING`, and always drains any subsequent FIFO queued turns.
+struct ChatTurnExecutionGuard {
+    state: AppState,
+    session_id: String,
+    task_id: String,
+    finished_cleanly: bool,
+}
+
+impl Drop for ChatTurnExecutionGuard {
+    fn drop(&mut self) {
+        {
+            let mut active = self
+                .state
+                .in_flight_chats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = active.get_mut(&self.session_id) {
+                set.remove(&self.task_id);
+                if set.is_empty() {
+                    active.remove(&self.session_id);
+                }
+            }
+        }
+        {
+            let mut aborts = self
+                .state
+                .chat_abort_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if aborts
+                .get(&self.session_id)
+                .is_some_and(|(tid, _)| tid == &self.task_id)
+            {
+                aborts.remove(&self.session_id);
+            }
+        }
+        if !self.finished_cleanly {
+            if let Ok(machine) = self.state.store.get_or_create_session(&self.session_id) {
+                if machine
+                    .active_task
+                    .as_ref()
+                    .is_some_and(|t| t.task_id == self.task_id)
+                    && matches!(
+                        machine.state,
+                        SessionState::Planning
+                            | SessionState::WaitingSkillConfirm
+                            | SessionState::Executing
+                            | SessionState::Verifying
+                    )
+                {
+                    let _ = self.state.apply_event_at(
+                        &self.session_id,
+                        SessionEvent::TaskFailed {
+                            reason: "Chat turn interrupted".to_string(),
+                        },
+                        Some(machine.transition_seq),
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl AppState {
+    fn broadcast_session_snapshot(&self, machine: &mirk_core::SessionMachine) {
+        let _ = self.events_tx.send(ServerWsEvent::SessionSnapshot {
+            session_id: machine.session_id.clone(),
+            state: machine.state,
+            transition_seq: machine.transition_seq,
+            pending_queue: machine.pending_queue.iter().cloned().collect(),
+            last_arbiter_score: machine.last_arbiter_score,
+        });
+    }
+
+    /// Detects and unlocks a session whose persisted SQLite state claims to be mid-execution
+    /// (`PLANNING`, `WAITING_SKILL_CONFIRM`, `EXECUTING`, `VERIFYING`) or holding an idle queue
+    /// when zero live workers or bridge jobs exist in memory for that session.
+    fn heal_stranded_chat_session(&self, session_id: &str) {
+        let has_chat_worker = self
+            .in_flight_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|set| !set.is_empty());
+        if has_chat_worker {
+            return;
+        }
+        let has_bridge_job = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|j| j.session_id == session_id);
+        if has_bridge_job {
+            return;
+        }
+        let Ok(machine) = self.store.get_or_create_session(session_id) else {
+            return;
+        };
+        let stranded_active = matches!(
+            machine.state,
+            SessionState::Planning
+                | SessionState::WaitingSkillConfirm
+                | SessionState::Executing
+                | SessionState::Verifying
+        );
+        let stranded_idle_backlog = !machine.state.is_locked() && !machine.pending_queue.is_empty();
+        if !stranded_active && !stranded_idle_backlog {
+            return;
+        }
+        if let Ok((healed, promoted)) = self.store.force_reset_session(
+            session_id,
+            false,
+            "Recovered stranded session state automatically",
+        ) {
+            self.broadcast_session_snapshot(&healed);
+            if let Some((next_cmd, next_rec)) = promoted {
+                let _ = self.events_tx.send(ServerWsEvent::StateTransitioned {
+                    session_id: session_id.to_string(),
+                    record: next_rec,
+                    state: healed.state,
+                    pending_count: healed.pending_queue.len(),
+                });
+                if next_cmd.chat.is_some() {
+                    drop(self.spawn_chat_turn(session_id.to_string(), next_cmd.task_id));
+                }
+            }
+        }
+    }
+
     /// Serialize transcript writes and provider work for an individual session. A dropped
     /// HTTP connection does not cancel the provider or strand later messages.
     fn spawn_chat_turn(
@@ -3161,6 +3437,12 @@ impl AppState {
         task_id: String,
     ) -> tokio::task::JoinHandle<axum::response::Response> {
         let state = self.clone();
+        self.in_flight_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.clone())
+            .or_default()
+            .insert(task_id.clone());
         let lock = {
             let mut workers = self.chat_workers.lock().unwrap_or_else(|e| e.into_inner());
             workers.retain(|_, worker| worker.strong_count() != 0);
@@ -3171,13 +3453,29 @@ impl AppState {
                 lock
             })
         };
-        tokio::spawn(async move {
+        let abort_map = Arc::clone(&self.chat_abort_handles);
+        let session_for_abort = session_id.clone();
+        let task_for_abort = task_id.clone();
+        let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<tokio::task::AbortHandle>();
+        let handle = tokio::spawn(async move {
+            let mut exec_guard = ChatTurnExecutionGuard {
+                state: state.clone(),
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                finished_cleanly: false,
+            };
             let _guard = lock.lock().await;
+            if let Ok(my_abort) = abort_rx.try_recv() {
+                if let Ok(mut aborts) = abort_map.lock() {
+                    aborts.insert(session_id.clone(), (task_id.clone(), my_abort));
+                }
+            }
             let chat = match state.store.claim_chat_turn(&session_id, &task_id) {
                 Ok(chat) => chat,
                 Err(err) => return internal_error("Loading queued chat", &err),
             };
             let Some(chat) = chat else {
+                exec_guard.finished_cleanly = true;
                 return json_error(
                     StatusCode::CONFLICT,
                     "This turn is no longer pending execution",
@@ -3206,31 +3504,41 @@ impl AppState {
                 (_, Err(err)) => internal_error("Reading the saved chat request", &err),
                 _ => json_error(StatusCode::NOT_FOUND, "Chat thread no longer exists"),
             };
-            if !response.status().is_success() {
-                if let Ok(machine) = state.store.get_or_create_session(&session_id) {
-                    if machine
-                        .active_task
-                        .as_ref()
-                        .is_some_and(|t| t.task_id == task_id)
-                        && matches!(
-                            machine.state,
-                            SessionState::Planning
-                                | SessionState::Executing
-                                | SessionState::Verifying
-                        )
-                    {
-                        let _ = state.apply_event_at(
-                            &session_id,
-                            SessionEvent::TaskFailed {
-                                reason: format!("Chat turn stopped ({})", response.status()),
-                            },
-                            Some(machine.transition_seq),
-                        );
-                    }
+            if response.status().is_success() {
+                exec_guard.finished_cleanly = true;
+            } else if let Ok(machine) = state.store.get_or_create_session(&session_id) {
+                if machine
+                    .active_task
+                    .as_ref()
+                    .is_some_and(|t| t.task_id == task_id)
+                    && matches!(
+                        machine.state,
+                        SessionState::Planning
+                            | SessionState::WaitingSkillConfirm
+                            | SessionState::Executing
+                            | SessionState::Verifying
+                    )
+                {
+                    let _ = state.apply_event_at(
+                        &session_id,
+                        SessionEvent::TaskFailed {
+                            reason: format!("Chat turn stopped ({})", response.status()),
+                        },
+                        Some(machine.transition_seq),
+                    );
                 }
+                exec_guard.finished_cleanly = true;
             }
             response
-        })
+        });
+        let abort_handle = handle.abort_handle();
+        let _ = abort_tx.send(abort_handle.clone());
+        if let Ok(mut aborts) = self.chat_abort_handles.lock() {
+            aborts
+                .entry(session_for_abort)
+                .or_insert_with(|| (task_for_abort, abort_handle));
+        }
+        handle
     }
 }
 
