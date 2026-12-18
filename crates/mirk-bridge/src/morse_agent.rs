@@ -13,19 +13,80 @@ use crate::session_importer::{
     redact_sensitive_text, ExternalAgentSource, ImportedAgentSession, ImportedTurn,
 };
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const MORSE_DEFAULT_BASE: &str = "https://inference.trymorse.ai/v1";
-const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(360);
-const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(45);
-const MAX_AGENT_TOOL_ROUNDS: usize = 25;
-const MAX_FILE_READ_BYTES: usize = 65_536;
-const MAX_CMD_OUTPUT_BYTES: usize = 24_576;
+const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(180);
+const MORSE_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(50);
+const MORSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
+const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_AGENT_TOOL_ROUNDS: usize = 16;
+const MAX_FILE_READ_BYTES: usize = 28_672;
+const MAX_CMD_OUTPUT_BYTES: usize = 16_384;
+const COMPACT_RECENT_MESSAGES: usize = 6;
+const COMPACT_TRIGGER_CHARS: usize = 16_000;
+const COMPACT_RECENT_MSG_CAP: usize = 6_000;
+const COMPACT_SUMMARY_MAX_CHARS: usize = 3_200;
+
+fn morse_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(25))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .timeout(MORSE_TURN_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MorseModelWireCaps {
+    allow_tools: bool,
+    allow_effort: bool,
+    flatten_tools: bool,
+}
+
+impl Default for MorseModelWireCaps {
+    fn default() -> Self {
+        Self {
+            allow_tools: true,
+            allow_effort: true,
+            flatten_tools: false,
+        }
+    }
+}
+
+fn morse_caps_cache() -> &'static Mutex<HashMap<String, MorseModelWireCaps>> {
+    static CAPS: OnceLock<Mutex<HashMap<String, MorseModelWireCaps>>> = OnceLock::new();
+    CAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_model_wire_caps(base: &str, model_id: &str) -> MorseModelWireCaps {
+    let key = format!("{base}::{model_id}");
+    morse_caps_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).copied())
+        .unwrap_or_default()
+}
+
+fn save_model_wire_caps(base: &str, model_id: &str, caps: MorseModelWireCaps) {
+    let key = format!("{base}::{model_id}");
+    if let Ok(mut m) = morse_caps_cache().lock() {
+        m.insert(key, caps);
+    }
+}
 
 /// Local user-entered API keys persisted in `~/.mirk/credentials.json` (`0600` on Unix).
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -652,7 +713,7 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
                 .min(total);
             let end = as_num("end_line")
                 .map(|n| n.min(total))
-                .unwrap_or_else(|| (start + 500).min(total))
+                .unwrap_or_else(|| (start + 350).min(total))
                 .max(start);
             let mut out = String::new();
             for (idx, line) in lines[start..end].iter().enumerate() {
@@ -791,29 +852,96 @@ async fn execute_workspace_tool(workspace_root: &Path, name: &str, args: &Value)
                 .kill_on_drop(true);
             apply_no_window_tokio(&mut cmd);
 
-            match tokio::time::timeout(MORSE_TOOL_CMD_TIMEOUT, cmd.output()).await {
-                Ok(Ok(out)) => {
-                    let stdout: String = String::from_utf8_lossy(&out.stdout)
+            let mut child = match cmd.spawn() {
+                Ok(ch) => ch,
+                Err(e) => {
+                    return json!({ "ok": false, "error": format!("Command failed to spawn: {e}") })
+                }
+            };
+            struct ChildTreeKillGuard {
+                pid: Option<u32>,
+                disarmed: bool,
+            }
+            impl Drop for ChildTreeKillGuard {
+                fn drop(&mut self) {
+                    if self.disarmed {
+                        return;
+                    }
+                    let Some(pid) = self.pid else {
+                        return;
+                    };
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &pid.to_string()])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &pid.to_string()])
+                            .output();
+                    }
+                }
+            }
+            let mut kill_guard = ChildTreeKillGuard {
+                pid: child.id(),
+                disarmed: false,
+            };
+            let mut stdout_pipe = child.stdout.take();
+            let mut stderr_pipe = child.stderr.take();
+            let wait_fut = async {
+                let read_out = async {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut s) = stdout_pipe {
+                        let _ = s
+                            .take((MAX_CMD_OUTPUT_BYTES * 2) as u64)
+                            .read_to_end(&mut buf)
+                            .await;
+                    }
+                    buf
+                };
+                let read_err = async {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut s) = stderr_pipe {
+                        let _ = s
+                            .take((MAX_CMD_OUTPUT_BYTES * 2) as u64)
+                            .read_to_end(&mut buf)
+                            .await;
+                    }
+                    buf
+                };
+                let (out_bytes, err_bytes, status) = tokio::join!(read_out, read_err, child.wait());
+                status.map(|st| (st, out_bytes, err_bytes))
+            };
+
+            match tokio::time::timeout(MORSE_TOOL_CMD_TIMEOUT, wait_fut).await {
+                Ok(Ok((status, out_bytes, err_bytes))) => {
+                    kill_guard.disarmed = true;
+                    let stdout: String = String::from_utf8_lossy(&out_bytes)
                         .chars()
                         .take(MAX_CMD_OUTPUT_BYTES)
                         .collect();
-                    let stderr: String = String::from_utf8_lossy(&out.stderr)
+                    let stderr: String = String::from_utf8_lossy(&err_bytes)
                         .chars()
                         .take(MAX_CMD_OUTPUT_BYTES)
                         .collect();
                     json!({
-                        "ok": out.status.success(),
-                        "exit_code": out.status.code().unwrap_or(-1),
+                        "ok": status.success(),
+                        "exit_code": status.code().unwrap_or(-1),
                         "stdout": redact_sensitive_text(stdout.trim()),
                         "stderr": redact_sensitive_text(stderr.trim()),
                     })
                 }
                 Ok(Err(e)) => {
-                    json!({ "ok": false, "error": format!("Command failed to spawn: {e}") })
+                    json!({ "ok": false, "error": format!("Command execution failed: {e}") })
                 }
                 Err(_) => json!({
                     "ok": false,
-                    "error": format!("Command timed out after {}s", MORSE_TOOL_CMD_TIMEOUT.as_secs())
+                    "error": format!("Command timed out after {}s (process tree terminated)", MORSE_TOOL_CMD_TIMEOUT.as_secs())
                 }),
             }
         }
@@ -911,6 +1039,245 @@ fn format_morse_http_failure(
     }
 }
 
+/// Real-time streaming event emitted while a Morse API turn is thinking, calling tools, or writing.
+#[derive(Debug, Clone)]
+pub enum MorseLiveProgress {
+    Stage {
+        phase: String,
+        detail: String,
+    },
+    Draft {
+        draft_markdown: String,
+        detail: String,
+    },
+}
+
+pub type MorseProgressCallback<'a> = &'a (dyn Fn(MorseLiveProgress) + Send + Sync);
+
+/// Result of deterministic conversation history compaction.
+#[derive(Debug, Clone)]
+pub struct CompactedHistory {
+    pub summary_capsule: Option<String>,
+    pub recent_messages: Vec<(String, String)>,
+    pub raw_chars: usize,
+    pub compacted_chars: usize,
+    pub compacted_turn_count: usize,
+    pub saved_pct: u8,
+}
+
+fn clip_middle_preserving_ends(text: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= head_chars + tail_chars + 80 {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(tail_chars)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!(
+        "{}\n…[compacted {} chars]…\n{}",
+        head.trim_end(),
+        total.saturating_sub(head_chars + tail_chars),
+        tail.trim_start()
+    )
+}
+
+fn extract_mentioned_paths(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    const EXTS: &[&str] = &[
+        ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".md", ".toml", ".json", ".yaml", ".yml",
+        ".html", ".css", ".go", ".java", ".c", ".cpp", ".h", ".sql", ".sh", ".ps1",
+    ];
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+            )
+    }) {
+        let tok = raw_tok.trim_matches(|c: char| c == ':' || c == '.');
+        if tok.len() < 3 || tok.len() > 110 || tok.contains("://") {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if EXTS.iter().any(|ext| lower.ends_with(ext)) && seen.insert(tok.to_string()) {
+            out.push(tok.to_string());
+            if out.len() >= 16 {
+                return;
+            }
+        }
+    }
+}
+
+/// Deterministically compacts long chat histories so API turns stay fast on Morse's TEE enclave
+/// while preserving recent turns verbatim and older goals, file paths, and outcomes in a compact capsule.
+pub fn compact_conversation_history(history: &[(String, String)]) -> CompactedHistory {
+    let mut cleaned: Vec<(String, String)> = Vec::with_capacity(history.len());
+    let mut raw_chars = 0usize;
+    for (role, content) in history {
+        if (role != "user" && role != "assistant") || content.trim().is_empty() {
+            continue;
+        }
+        raw_chars += content.len();
+        let (_, no_think) = split_think_blocks(content);
+        let (clean_body, _) = extract_inline_tool_calls(&no_think, 0);
+        if !clean_body.is_empty() {
+            cleaned.push((role.clone(), clean_body));
+        }
+    }
+
+    let cleaned_chars: usize = cleaned.iter().map(|(_, c)| c.len()).sum();
+    if cleaned.len() <= COMPACT_RECENT_MESSAGES && cleaned_chars <= COMPACT_TRIGGER_CHARS {
+        return CompactedHistory {
+            summary_capsule: None,
+            recent_messages: cleaned,
+            raw_chars,
+            compacted_chars: cleaned_chars,
+            compacted_turn_count: 0,
+            saved_pct: if raw_chars > cleaned_chars && raw_chars > 0 {
+                (((raw_chars - cleaned_chars) * 100) / raw_chars).min(95) as u8
+            } else {
+                0
+            },
+        };
+    }
+
+    let keep_n = if cleaned_chars > COMPACT_TRIGGER_CHARS * 2 && cleaned.len() > 4 {
+        4
+    } else {
+        COMPACT_RECENT_MESSAGES.min(cleaned.len())
+    };
+    let split_at = cleaned.len().saturating_sub(keep_n);
+    let (older, recent_slice) = cleaned.split_at(split_at);
+
+    let recent_messages: Vec<(String, String)> = recent_slice
+        .iter()
+        .map(|(role, text)| {
+            (
+                role.clone(),
+                clip_middle_preserving_ends(
+                    text,
+                    COMPACT_RECENT_MSG_CAP * 2 / 3,
+                    COMPACT_RECENT_MSG_CAP / 3,
+                ),
+            )
+        })
+        .collect();
+
+    if older.is_empty() {
+        let comp_chars: usize = recent_messages.iter().map(|(_, c)| c.len()).sum();
+        let saved = if raw_chars > comp_chars && raw_chars > 0 {
+            (((raw_chars - comp_chars) * 100) / raw_chars).min(95) as u8
+        } else {
+            0
+        };
+        return CompactedHistory {
+            summary_capsule: None,
+            recent_messages,
+            raw_chars,
+            compacted_chars: comp_chars,
+            compacted_turn_count: 0,
+            saved_pct: saved,
+        };
+    }
+
+    let mut files = Vec::new();
+    let mut seen_files = HashSet::new();
+    let mut bullets = Vec::new();
+    for (role, text) in older {
+        extract_mentioned_paths(text, &mut files, &mut seen_files);
+        let one_line = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if one_line.is_empty() {
+            continue;
+        }
+        if role == "user" {
+            let snippet = clip_middle_preserving_ends(&one_line, 140, 60);
+            bullets.push(format!("- User asked: {snippet}"));
+        } else {
+            let snippet = clip_middle_preserving_ends(&one_line, 150, 90);
+            bullets.push(format!("- Assistant outcome: {snippet}"));
+        }
+    }
+
+    // Keep the freshest summary lines within `COMPACT_SUMMARY_MAX_CHARS`.
+    let mut kept_bullets = Vec::new();
+    let mut used = 240usize;
+    for b in bullets.into_iter().rev() {
+        if used + b.len() > COMPACT_SUMMARY_MAX_CHARS {
+            break;
+        }
+        used += b.len() + 1;
+        kept_bullets.push(b);
+    }
+    kept_bullets.reverse();
+
+    let mut summary = format!(
+        "[Compacted Conversation Memory — {} earlier message(s)]\n",
+        older.len()
+    );
+    if !files.is_empty() {
+        summary.push_str(&format!("Referenced files: {}\n", files.join(", ")));
+    }
+    summary.push_str(&kept_bullets.join("\n"));
+
+    let comp_chars = summary.len() + recent_messages.iter().map(|(_, c)| c.len()).sum::<usize>();
+    let saved = if raw_chars > comp_chars && raw_chars > 0 {
+        (((raw_chars - comp_chars) * 100) / raw_chars).min(95) as u8
+    } else {
+        0
+    };
+
+    CompactedHistory {
+        summary_capsule: Some(summary),
+        recent_messages,
+        raw_chars,
+        compacted_chars: comp_chars,
+        compacted_turn_count: older.len(),
+        saved_pct: saved,
+    }
+}
+
+/// Compacts tool results and reasoning traces from older tool rounds (`2+` steps behind the latest
+/// round) so multi-file inspections don't re-prefill tens of kilobytes on every subsequent round.
+fn compact_older_tool_rounds(messages: &mut [Value]) {
+    let len = messages.len();
+    if len <= 6 {
+        return;
+    }
+    let cutoff = len.saturating_sub(4);
+    for msg in &mut messages[1..cutoff] {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+        } else if role == "tool" {
+            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                if content.len() > 2_000 {
+                    let slim = clip_middle_preserving_ends(content, 1_050, 450);
+                    msg["content"] = Value::String(slim);
+                }
+            }
+        } else if role == "user" {
+            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                if content.starts_with("[Tool `") && content.len() > 2_400 {
+                    let slim = clip_middle_preserving_ends(content, 1_200, 500);
+                    msg["content"] = Value::String(slim);
+                }
+            }
+        }
+    }
+}
+
 /// Executes a full Mirk turn over Morse's OpenAI-compatible `/v1/chat/completions` API,
 /// seamlessly handling direct Q&A AND multi-step workspace coding tools (`read_file`, `edit_file`,
 /// `write_file`, `search_files`, `list_dir`, `run_command`).
@@ -923,58 +1290,105 @@ pub async fn execute_morse_agent_turn(
     history: &[(String, String)],
     user_prompt: &str,
 ) -> Result<String> {
+    execute_morse_agent_turn_streaming(
+        base_url,
+        api_key,
+        model,
+        effort_label,
+        workspace_dir,
+        history,
+        user_prompt,
+        None,
+    )
+    .await
+}
+
+/// Streaming variant of [`execute_morse_agent_turn`] that pushes real-time SSE thinking, tool-step,
+/// and live answer drafts to Mirk Studio while automatically compacting long conversation histories.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_morse_agent_turn_streaming(
+    base_url: &str,
+    api_key: &str,
+    model: &ProviderModelSpec,
+    effort_label: &str,
+    workspace_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    on_progress: Option<MorseProgressCallback<'_>>,
+) -> Result<String> {
     let base = normalize_morse_base_url(Some(base_url));
     let key = validate_api_key_input(api_key)?;
-    let client = reqwest::Client::builder()
-        .timeout(MORSE_TURN_TIMEOUT)
-        .build()?;
+    let client = morse_http_client();
 
-    let system_prompt = format!(
+    let compacted = compact_conversation_history(history);
+    if compacted.compacted_turn_count > 0 {
+        if let Some(cb) = on_progress {
+            cb(MorseLiveProgress::Stage {
+                phase: "compacting".to_string(),
+                detail: format!(
+                    "Auto-compacted {} earlier message(s) (saved {}% context)…",
+                    compacted.compacted_turn_count, compacted.saved_pct
+                ),
+            });
+        }
+    }
+
+    let mut system_prompt = format!(
         "You are running inside Mirk Studio connected to workspace `{}`.\n\
-- Answer general, research, security, or conceptual questions directly and thoroughly.\n\
-- When the user asks to inspect, create, edit, fix, debug, or test files in the project workspace, use your workspace tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `run_command`) to read the files, apply any requested fixes directly on disk, and then write a clear, complete summary of your findings and changes.\n\
+- Answer general, research, security, or conceptual questions directly and concisely without unnecessary tool calls.\n\
+- When inspecting or editing project files, batch independent `read_file` / `search_files` / `list_dir` calls together in a single response whenever possible to minimize round-trips, apply requested fixes with `edit_file` or `write_file`, and avoid slow full builds unless needed to verify code changes.\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
+    if let Some(summary) = &compacted.summary_capsule {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(summary);
+    }
 
-    let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 8);
+    let mut messages: Vec<Value> = Vec::with_capacity(compacted.recent_messages.len() + 8);
     messages.push(json!({
         "role": "system",
         "content": system_prompt,
     }));
-    let recent: Vec<&(String, String)> = history
-        .iter()
-        .rev()
-        .filter(|(r, c)| (r == "user" || r == "assistant") && !c.trim().is_empty())
-        .take(32)
-        .collect();
-    for (role, content) in recent.into_iter().rev() {
-        let (_, no_think) = split_think_blocks(content);
-        let (clean_hist, _) = extract_inline_tool_calls(&no_think, 0);
-        if !clean_hist.is_empty() {
-            messages.push(json!({
-                "role": role,
-                "content": clean_hist,
-            }));
-        }
+    for (role, content) in compacted.recent_messages {
+        messages.push(json!({
+            "role": role,
+            "content": content,
+        }));
     }
     messages.push(json!({
         "role": "user",
         "content": user_prompt,
     }));
 
-    let mut allow_tools = !model
-        .description
-        .as_deref()
-        .is_some_and(|d| d.contains("No tools"));
-    let mut effort_param = map_effort_for_morse(model, effort_label);
+    let cached_caps = load_model_wire_caps(&base, &model.api_model_id);
+    let mut allow_tools = cached_caps.allow_tools
+        && !model
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("No tools"));
+    let mut effort_param = if cached_caps.allow_effort {
+        map_effort_for_morse(model, effort_label)
+    } else {
+        None
+    };
     let tools = morse_workspace_tools_schema();
     let mut collected_thoughts: Vec<String> = Vec::new();
     let mut executed_steps: Vec<String> = Vec::new();
 
     for round in 0..MAX_AGENT_TOOL_ROUNDS {
+        if round >= 2 {
+            compact_older_tool_rounds(&mut messages);
+        }
+
+        let stream_ctx = MorseStreamUiContext {
+            model_name: &model.name,
+            prior_thoughts: &collected_thoughts,
+            executed_steps: &executed_steps,
+            on_progress,
+        };
         let resp_val = send_morse_chat_with_fallback(
-            &client,
+            client,
             &base,
             &key,
             &model.api_model_id,
@@ -982,6 +1396,8 @@ pub async fn execute_morse_agent_turn(
             if allow_tools { Some(&tools) } else { None },
             &mut allow_tools,
             &mut effort_param,
+            None,
+            Some(&stream_ctx),
         )
         .await?;
 
@@ -1033,7 +1449,6 @@ pub async fn execute_morse_agent_turn(
                     &executed_steps,
                 ));
             }
-            // If the model produced no visible text after tool execution, ask for the final summary once.
             if round > 0 {
                 break;
             }
@@ -1044,7 +1459,7 @@ pub async fn execute_morse_agent_turn(
             ));
         }
 
-        if allow_tools {
+        if allow_tools && !load_model_wire_caps(&base, &model.api_model_id).flatten_tools {
             let content_val = if cleaned_content.is_empty() {
                 Value::Null
             } else {
@@ -1075,7 +1490,14 @@ pub async fn execute_morse_agent_turn(
                 let parsed_args: Value =
                     serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
-                executed_steps.push(describe_tool_step(fn_name, &parsed_args));
+                let step_desc = describe_tool_step(fn_name, &parsed_args);
+                executed_steps.push(step_desc.clone());
+                if let Some(cb) = on_progress {
+                    cb(MorseLiveProgress::Stage {
+                        phase: "writing".to_string(),
+                        detail: format!("{} · {}", model.name, step_desc.trim_start_matches("• ")),
+                    });
+                }
                 let tool_result =
                     execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
                 messages.push(json!({
@@ -1085,7 +1507,6 @@ pub async fn execute_morse_agent_turn(
                 }));
             }
         } else {
-            // Plain message fallback for TEE / non-tool templates that still emitted inline DSML.
             messages.push(json!({
                 "role": "assistant",
                 "content": if cleaned_content.is_empty() {
@@ -1104,7 +1525,14 @@ pub async fn execute_morse_agent_turn(
                     .unwrap_or("{}");
                 let parsed_args: Value =
                     serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
-                executed_steps.push(describe_tool_step(fn_name, &parsed_args));
+                let step_desc = describe_tool_step(fn_name, &parsed_args);
+                executed_steps.push(step_desc.clone());
+                if let Some(cb) = on_progress {
+                    cb(MorseLiveProgress::Stage {
+                        phase: "writing".to_string(),
+                        detail: format!("{} · {}", model.name, step_desc.trim_start_matches("• ")),
+                    });
+                }
                 let tool_result =
                     execute_workspace_tool(workspace_dir, fn_name, &parsed_args).await;
                 summary_blocks.push(format!("[Tool `{fn_name}` result]\n{tool_result}"));
@@ -1120,13 +1548,20 @@ pub async fn execute_morse_agent_turn(
     }
 
     // Final synthesis call with tools disabled if the agent hit MAX_AGENT_TOOL_ROUNDS or empty reply.
+    compact_older_tool_rounds(&mut messages);
     messages.push(json!({
         "role": "user",
         "content": "Provide your complete final answer summarizing what you read and any changes you made, in the user's language, with no tool call tags.",
     }));
     let mut allow_final_tools = false;
+    let final_ctx = MorseStreamUiContext {
+        model_name: &model.name,
+        prior_thoughts: &collected_thoughts,
+        executed_steps: &executed_steps,
+        on_progress,
+    };
     let final_val = send_morse_chat_with_fallback(
-        &client,
+        client,
         &base,
         &key,
         &model.api_model_id,
@@ -1134,6 +1569,8 @@ pub async fn execute_morse_agent_turn(
         None,
         &mut allow_final_tools,
         &mut effort_param,
+        None,
+        Some(&final_ctx),
     )
     .await?;
 
@@ -1218,7 +1655,8 @@ fn attach_thought_header(answer: &str, thoughts: &[String], steps: &[String]) ->
     )
 }
 
-/// Strictly read-only single-shot Morse completion for Mirk's 95+ Arbiter (`Hakem`) review.
+/// Strictly read-only single-shot Morse completion for Mirk's 95+ Arbiter (`Hakem`) review,
+/// bounded with low reasoning effort and `max_tokens: 900` so Judge checks return in seconds.
 pub async fn execute_morse_arbiter_turn(
     base_url: &str,
     api_key: &str,
@@ -1228,13 +1666,20 @@ pub async fn execute_morse_arbiter_turn(
 ) -> Result<String> {
     let base = normalize_morse_base_url(Some(base_url));
     let key = validate_api_key_input(api_key)?;
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout.min(Duration::from_secs(45)))
+        .build()?;
     let messages = vec![json!({
         "role": "user",
         "content": review_prompt,
     })];
     let mut allow_tools = false;
-    let mut effort_param = None;
+    let mut effort_param = if load_model_wire_caps(&base, model_id).allow_effort {
+        Some("low".to_string())
+    } else {
+        None
+    };
     let resp_val = send_morse_chat_with_fallback(
         &client,
         &base,
@@ -1244,6 +1689,8 @@ pub async fn execute_morse_arbiter_turn(
         None,
         &mut allow_tools,
         &mut effort_param,
+        Some(900),
+        None,
     )
     .await?;
     let msg = resp_val
@@ -1532,6 +1979,233 @@ fn flatten_tool_messages(messages: &[Value]) -> Vec<Value> {
     out
 }
 
+struct MorseStreamUiContext<'a> {
+    model_name: &'a str,
+    prior_thoughts: &'a [String],
+    executed_steps: &'a [String],
+    on_progress: Option<MorseProgressCallback<'a>>,
+}
+
+fn strip_live_dsml_preview(raw: &str) -> String {
+    let (mut cleaned, _) = extract_inline_tool_calls(raw, 0);
+    if let Some(last_lt) = cleaned.rfind('<') {
+        let tail = cleaned[last_lt..].to_ascii_lowercase();
+        let compact_tail: String = tail.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact_tail.starts_with("<|dsml")
+            || compact_tail.starts_with("<｜dsml")
+            || compact_tail.starts_with("</|dsml")
+            || compact_tail.starts_with("</｜dsml")
+            || compact_tail.starts_with("<tool_call")
+        {
+            cleaned.truncate(last_lt);
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+fn emit_live_stream_draft(ctx: &MorseStreamUiContext<'_>, acc_reasoning: &str, acc_content: &str) {
+    let Some(cb) = ctx.on_progress else {
+        return;
+    };
+    let (inline_thinks, body_no_think) = split_think_blocks(acc_content);
+    let visible = strip_live_dsml_preview(&body_no_think);
+    let mut live_thoughts: Vec<String> = ctx.prior_thoughts.to_vec();
+    if !acc_reasoning.trim().is_empty() {
+        live_thoughts.push(redact_sensitive_text(acc_reasoning.trim()));
+    }
+    for t in inline_thinks {
+        if !t.trim().is_empty() {
+            live_thoughts.push(redact_sensitive_text(t.trim()));
+        }
+    }
+    let detail = if !visible.is_empty() {
+        format!("{} writing…", ctx.model_name)
+    } else if !live_thoughts.is_empty() {
+        format!("{} thinking…", ctx.model_name)
+    } else {
+        format!("Working with {}…", ctx.model_name)
+    };
+    let draft = attach_thought_header(&visible, &live_thoughts, ctx.executed_steps);
+    if !draft.trim().is_empty() {
+        cb(MorseLiveProgress::Draft {
+            draft_markdown: redact_sensitive_text(&draft),
+            detail,
+        });
+    } else {
+        cb(MorseLiveProgress::Stage {
+            phase: "thinking".to_string(),
+            detail,
+        });
+    }
+}
+
+async fn read_morse_completion_response(
+    resp: reqwest::Response,
+    stream_ctx: Option<&MorseStreamUiContext<'_>>,
+) -> Result<Value> {
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if !is_sse {
+        return tokio::time::timeout(MORSE_FIRST_BYTE_TIMEOUT, resp.json::<Value>())
+            .await
+            .context("Morse API timed out while reading JSON completion")?
+            .context("Unreadable JSON response from Morse API");
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut acc_content = String::new();
+    let mut acc_reasoning = String::new();
+    let mut acc_tools: Vec<(String, String, String)> = Vec::new();
+    let mut full_msg_override: Option<Value> = None;
+    let mut last_emit = Instant::now()
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or_else(Instant::now);
+    let mut got_any_chunk = false;
+
+    loop {
+        let wait_limit = if got_any_chunk {
+            MORSE_STREAM_IDLE_TIMEOUT
+        } else {
+            MORSE_FIRST_BYTE_TIMEOUT
+        };
+        let next_item = tokio::time::timeout(wait_limit, stream.next())
+            .await
+            .context("Morse stream stalled without sending tokens")?;
+        let Some(chunk_res) = next_item else {
+            break;
+        };
+        let bytes = chunk_res.context("Morse SSE stream connection interrupted")?;
+        got_any_chunk = true;
+        line_buf.extend_from_slice(&bytes);
+
+        let mut done = false;
+        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = line_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data_str == "[DONE]" {
+                done = true;
+                break;
+            }
+            let Ok(chunk_val) = serde_json::from_str::<Value>(data_str) else {
+                continue;
+            };
+            let Some(choice) = chunk_val
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            else {
+                continue;
+            };
+            if let Some(full_msg) = choice.get("message").filter(|v| v.is_object()) {
+                full_msg_override = Some(full_msg.clone());
+                continue;
+            }
+            let Some(delta) = choice.get("delta") else {
+                continue;
+            };
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                acc_reasoning.push_str(rc);
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                acc_content.push_str(c);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if idx >= 64 {
+                        continue;
+                    }
+                    if acc_tools.len() <= idx {
+                        acc_tools.resize_with(idx + 1, Default::default);
+                    }
+                    let slot = &mut acc_tools[idx];
+                    if let Some(id) = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        slot.0 = id.to_string();
+                    }
+                    if let Some(fn_obj) = tc.get("function") {
+                        if let Some(n) = fn_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            slot.1.push_str(n);
+                        }
+                        if let Some(a) = fn_obj.get("arguments").and_then(Value::as_str) {
+                            slot.2.push_str(a);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ctx) = stream_ctx {
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                emit_live_stream_draft(ctx, &acc_reasoning, &acc_content);
+                last_emit = Instant::now();
+            }
+        }
+        if done {
+            break;
+        }
+    }
+
+    if let Some(ctx) = stream_ctx {
+        emit_live_stream_draft(ctx, &acc_reasoning, &acc_content);
+    }
+
+    if let Some(msg) = full_msg_override {
+        return Ok(json!({ "choices": [{ "message": msg }] }));
+    }
+
+    let tool_calls_json: Vec<Value> = acc_tools
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, name, _))| !name.is_empty())
+        .map(|(i, (id, name, args))| {
+            json!({
+                "id": if id.is_empty() { format!("call_stream_{i}") } else { id },
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": if args.trim().is_empty() { "{}".to_string() } else { args },
+                }
+            })
+        })
+        .collect();
+
+    let mut msg_obj = json!({
+        "role": "assistant",
+        "content": if acc_content.is_empty() { Value::Null } else { Value::String(acc_content) },
+    });
+    if !acc_reasoning.trim().is_empty() {
+        msg_obj["reasoning_content"] = Value::String(acc_reasoning);
+    }
+    if !tool_calls_json.is_empty() {
+        msg_obj["tool_calls"] = Value::Array(tool_calls_json);
+    }
+    Ok(json!({ "choices": [{ "message": msg_obj }] }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_morse_chat_with_fallback(
     client: &reqwest::Client,
@@ -1542,13 +2216,26 @@ async fn send_morse_chat_with_fallback(
     tools: Option<&[Value]>,
     allow_tools_out: &mut bool,
     effort_out: &mut Option<String>,
+    max_tokens: Option<u32>,
+    stream_ctx: Option<&MorseStreamUiContext<'_>>,
 ) -> Result<Value> {
     let url = format!("{base}/chat/completions");
-    let mut cur_tools = tools;
-    let mut cur_effort = effort_out.clone();
-    let mut flatten_msgs = false;
+    let mut caps = load_model_wire_caps(base, model_id);
+    let mut cur_tools = if caps.allow_tools { tools } else { None };
+    if !caps.allow_tools {
+        *allow_tools_out = false;
+    }
+    let mut cur_effort = if caps.allow_effort {
+        effort_out.clone()
+    } else {
+        *effort_out = None;
+        None
+    };
+    let mut flatten_msgs = caps.flatten_tools;
+    let use_stream = stream_ctx.is_some();
+    let mut transient_retried = false;
 
-    for attempt in 0..4 {
+    for attempt in 0..5 {
         let send_msgs: std::borrow::Cow<'_, [Value]> = if flatten_msgs {
             std::borrow::Cow::Owned(flatten_tool_messages(messages))
         } else {
@@ -1558,6 +2245,12 @@ async fn send_morse_chat_with_fallback(
             "model": model_id,
             "messages": send_msgs,
         });
+        if use_stream {
+            payload["stream"] = Value::Bool(true);
+        }
+        if let Some(mt) = max_tokens {
+            payload["max_tokens"] = Value::from(mt);
+        }
         if let Some(t) = cur_tools {
             if !t.is_empty() {
                 payload["tools"] = Value::from(t);
@@ -1568,20 +2261,59 @@ async fn send_morse_chat_with_fallback(
             payload["reasoning_effort"] = Value::from(eff);
         }
 
-        let resp = client
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&payload)
-            .send()
-            .await
-            .context("Could not connect to Morse Inference API")?;
+        let send_res = tokio::time::timeout(
+            MORSE_FIRST_BYTE_TIMEOUT,
+            client.post(&url).bearer_auth(api_key).json(&payload).send(),
+        )
+        .await;
+
+        let resp = match send_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) if !transient_retried => {
+                transient_retried = true;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = err;
+                continue;
+            }
+            Err(_) if !transient_retried => {
+                transient_retried = true;
+                if let Some(ctx) = stream_ctx {
+                    if let Some(cb) = ctx.on_progress {
+                        cb(MorseLiveProgress::Stage {
+                            phase: "writing".to_string(),
+                            detail: format!("{} stalled — retrying fast connection…", ctx.model_name),
+                        });
+                    }
+                }
+                continue;
+            }
+            Ok(Err(err)) => return Err(err).context("Could not connect to Morse Inference API"),
+            Err(_) => anyhow::bail!(
+                "Morse Inference API did not respond within {}s. Try sending again or switching to a Flash model.",
+                MORSE_FIRST_BYTE_TIMEOUT.as_secs()
+            ),
+        };
 
         let status = resp.status();
         if status.is_success() {
-            return resp
-                .json::<Value>()
-                .await
-                .context("Unreadable JSON response from Morse API");
+            match read_morse_completion_response(resp, stream_ctx).await {
+                Ok(val) => {
+                    save_model_wire_caps(base, model_id, caps);
+                    return Ok(val);
+                }
+                Err(err) if !transient_retried => {
+                    transient_retried = true;
+                    let _ = err;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if matches!(status.as_u16(), 502..=504) && !transient_retried {
+            transient_retried = true;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
         }
 
         let retry_after = resp
@@ -1591,19 +2323,23 @@ async fn send_morse_chat_with_fallback(
             .map(str::to_string);
         let body = resp.text().await.unwrap_or_default();
 
-        // Automatically adapt if this specific model/key refuses `tools`, `reasoning_effort`, or `role: "tool"`.
-        if status.as_u16() == 400 && attempt < 3 {
+        // Automatically adapt and remember if this model refuses `tools`, `reasoning_effort`, or `role: "tool"`.
+        if status.as_u16() == 400 && attempt < 4 {
             let lower = body.to_ascii_lowercase();
             let mentions_tools = lower.contains("tool");
             let mentions_effort = lower.contains("reasoning") || lower.contains("effort");
             if mentions_tools && cur_tools.is_some() {
                 cur_tools = None;
                 *allow_tools_out = false;
+                caps.allow_tools = false;
+                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
             if mentions_effort && cur_effort.is_some() {
                 cur_effort = None;
                 *effort_out = None;
+                caps.allow_effort = false;
+                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
             let has_tool_roles = messages.iter().any(|m| {
@@ -1614,6 +2350,9 @@ async fn send_morse_chat_with_fallback(
                 flatten_msgs = true;
                 cur_tools = None;
                 *allow_tools_out = false;
+                caps.allow_tools = false;
+                caps.flatten_tools = true;
+                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
             if cur_tools.is_some() || cur_effort.is_some() {
@@ -1621,6 +2360,9 @@ async fn send_morse_chat_with_fallback(
                 cur_effort = None;
                 *allow_tools_out = false;
                 *effort_out = None;
+                caps.allow_tools = false;
+                caps.allow_effort = false;
+                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
         }
@@ -2152,6 +2894,90 @@ mod tests {
         assert!(disk.contains("y^2 = x^3 + 7"));
         assert!(disk.contains("\r\n"), "Windows CRLF line endings preserved");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compacts_long_history_and_streams_sse_deltas_live() {
+        use axum::{http::header, response::IntoResponse, routing::post, Router};
+
+        let mut long_hist = Vec::new();
+        for i in 1..=12 {
+            long_hist.push((
+                "user".to_string(),
+                format!("Inspect src/config.rs and src/net.rs step {i}"),
+            ));
+            long_hist.push((
+                "assistant".to_string(),
+                format!(
+                    "<think>long internal trace {i}</think>\n\nReviewed `src/config.rs` and `src/net.rs`: {}",
+                    "detailed explanation ".repeat(80)
+                ),
+            ));
+        }
+        let compacted = compact_conversation_history(&long_hist);
+        assert!(compacted.summary_capsule.is_some());
+        assert_eq!(compacted.recent_messages.len(), 6);
+        assert!(compacted.compacted_turn_count >= 18);
+        assert!(compacted.saved_pct >= 50);
+        let summary = compacted.summary_capsule.unwrap();
+        assert!(summary.contains("src/config.rs"));
+        assert!(!summary.contains("long internal trace"));
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                let sse_body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Analyzing config.rs... \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Fast \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"streamed reply!\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    sse_body,
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mirk-sse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let drafts: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drafts_clone = std::sync::Arc::clone(&drafts);
+        let cb = move |ev: MorseLiveProgress| {
+            if let MorseLiveProgress::Draft { draft_markdown, .. } = ev {
+                drafts_clone.lock().unwrap().push(draft_markdown);
+            }
+        };
+
+        let base = format!("http://{addr}/v1");
+        let spec = dummy_morse_spec("deepseek/deepseek-v4.1-flash-1017-abliterated");
+        let reply = execute_morse_agent_turn_streaming(
+            &base,
+            "sk_morse_4fQx1234567890abcdef",
+            &spec,
+            "Low",
+            &dir,
+            &long_hist,
+            "Give final summary",
+            Some(&cb),
+        )
+        .await
+        .unwrap();
+
+        assert!(reply.contains("Analyzing config.rs..."));
+        assert!(reply.contains("Fast streamed reply!"));
+        assert!(
+            !drafts.lock().unwrap().is_empty(),
+            "Live SSE drafts must be emitted during streaming"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

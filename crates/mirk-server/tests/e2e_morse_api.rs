@@ -396,6 +396,20 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     assert_ne!(healed_json["status"], "queued");
     assert_eq!(healed_json["messages"].as_array().unwrap().len(), 4);
 
+    // 3c. Explicit Context Compaction (`POST /api/v1/threads/:id/compact`) summarizes the thread cleanly
+    let compact_res: Value = http
+        .post(format!("{base}/api/v1/threads/{tid}/compact"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compact_res["status"], "compacted");
+    assert_eq!(compact_res["messages"].as_array().unwrap().len(), 5);
+
     // 4. Removing the key disconnects Morse cleanly while KEEPING all Morse chat history intact!
     let del_res: Value = http
         .delete(format!("{base}/api/v1/providers/morse_api/api-key"))
@@ -426,7 +440,7 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .await
         .unwrap();
     assert_eq!(kept_detail["thread"]["source_agent"], "morse_api");
-    assert_eq!(kept_detail["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(kept_detail["messages"].as_array().unwrap().len(), 5);
     assert!(vault_dir.join(format!("{tid}.jsonl")).is_file());
 
     handle.abort();

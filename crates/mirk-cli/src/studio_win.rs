@@ -60,8 +60,11 @@ fn terminate_stale_mirk(port: u16) {
         .lines()
         .filter_map(|line| {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            // Proto  Local  Foreign  State(localized)  PID — listening sockets have foreign 0.0.0.0:0
-            if cols.len() >= 5 && cols[1].ends_with(&local) && cols[2] == "0.0.0.0:0" {
+            // Proto  Local  Foreign  State(localized)  PID
+            if cols.len() >= 5
+                && cols[1].ends_with(&local)
+                && matches!(cols[2], "0.0.0.0:0" | "[::]:0" | "*:*")
+            {
                 cols.last()?.parse::<u32>().ok()
             } else {
                 None
@@ -81,7 +84,7 @@ fn terminate_stale_mirk(port: u16) {
             .unwrap_or_default();
         if image.contains("mirk") {
             let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
+                .args(["/F", "/T", "/PID", &pid.to_string()])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
         }

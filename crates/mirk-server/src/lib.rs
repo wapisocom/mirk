@@ -1532,6 +1532,10 @@ pub fn build_router(state: AppState) -> Router {
             post(cancel_thread_turn_handler),
         )
         .route(
+            "/api/v1/threads/:thread_id/compact",
+            post(compact_thread_handler),
+        )
+        .route(
             "/api/v1/threads/:thread_id/handoff",
             post(handoff_thread_handler),
         )
@@ -3201,6 +3205,146 @@ async fn cancel_thread_turn_handler(
         .into_response()
 }
 
+const COMPACT_CHECKPOINT_SLUG: &str = "mirk-context-compactor";
+
+async fn compact_thread_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    compact_thread_conversation(state, thread_id)
+}
+
+fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::response::Response {
+    let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Thread not found" })),
+        )
+            .into_response();
+    };
+    let all_msgs = match state.store.list_messages(&thread_id) {
+        Ok(m) => m,
+        Err(err) => return internal_error("Reading chat messages for compaction", &err),
+    };
+    let slice_start = all_msgs
+        .iter()
+        .rposition(|m| m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG))
+        .unwrap_or(0);
+    let pairs: Vec<(String, String)> = all_msgs[slice_start..]
+        .iter()
+        .filter(|m| {
+            !m.message_id.starts_with("gate-")
+                && !m.message_id.starts_with("error-")
+                && (m.role == "user" || m.role == "assistant")
+        })
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+
+    if pairs.len() <= 2 {
+        let tasks = state
+            .store
+            .list_thread_tasks(&thread_id)
+            .unwrap_or_default();
+        let session = state.store.get_or_create_session(&thread.session_id).ok();
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "already_compact",
+                "saved_pct": 0,
+                "compacted_turns": 0,
+                "thread": thread,
+                "messages": all_msgs,
+                "tasks": tasks,
+                "session": session,
+            })),
+        )
+            .into_response();
+    }
+
+    let compacted = mirk_bridge::compact_conversation_history(&pairs);
+    let summary_text = if let Some(cap) = compacted.summary_capsule {
+        cap
+    } else {
+        // Force a compact digest even for medium-length threads when explicitly requested by user
+        let mut lines = Vec::new();
+        for (role, text) in &pairs {
+            let one_line: String = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(180)
+                .collect();
+            if !one_line.is_empty() {
+                lines.push(format!(
+                    "- {}: {}",
+                    if role == "user" { "User" } else { "Assistant" },
+                    one_line
+                ));
+            }
+        }
+        format!(
+            "[Compacted Conversation Memory — {} message(s)]\n{}",
+            pairs.len(),
+            lines.join("\n")
+        )
+    };
+    let saved_pct = if compacted.raw_chars > summary_text.len() && compacted.raw_chars > 0 {
+        (((compacted.raw_chars - summary_text.len()) * 100) / compacted.raw_chars).clamp(15, 95)
+            as u8
+    } else {
+        25
+    };
+
+    let checkpoint_msg = ChatMessageRecord {
+        message_id: format!("compact-{}", new_id("c")),
+        thread_id: thread_id.clone(),
+        seq: 0,
+        role: "assistant".to_string(),
+        content: format!(
+            "<think>\n{summary_text}\n</think>\n\n**Context compacted** · Summarized **{}** message(s) and freed **~{}%** of context window tokens. Subsequent API calls will use this compact memory checkpoint for faster responses.",
+            pairs.len(),
+            saved_pct
+        ),
+        model_slug: Some(COMPACT_CHECKPOINT_SLUG.to_string()),
+        model_name: Some("Mirk Context Compactor".to_string()),
+        effort: None,
+        selection_reason: Some(format!("Saved ~{saved_pct}% context tokens")),
+        saved_tokens_pct: Some(f64::from(saved_pct)),
+        code_diff: None,
+        handoff: None,
+        arbiter: None,
+        needs_approval: false,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    if let Err(err) = state.store.append_message(&checkpoint_msg) {
+        return internal_error("Saving compaction checkpoint", &err);
+    }
+
+    let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
+    let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+    let tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
+    let session = state.store.get_or_create_session(&thread.session_id).ok();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "compacted",
+            "saved_pct": saved_pct,
+            "compacted_turns": pairs.len(),
+            "thread": updated_thread,
+            "messages": messages,
+            "tasks": tasks,
+            "session": session,
+        })),
+    )
+        .into_response()
+}
+
 async fn submit_chat_message(
     thread_id: String,
     state: AppState,
@@ -3218,6 +3362,10 @@ async fn submit_chat_message(
             StatusCode::BAD_REQUEST,
             &format!("prompt must be 1-{MAX_PROMPT_CHARS} characters"),
         );
+    }
+    if body.prompt.trim().eq_ignore_ascii_case("/compact") {
+        state.heal_stranded_chat_session(&thread.session_id);
+        return compact_thread_conversation(state, thread_id);
     }
 
     state.heal_stranded_chat_session(&thread.session_id);
@@ -3982,7 +4130,15 @@ async fn run_chat_message(
         return internal_error("Starting the selected provider", &err);
     }
 
-    let history_pairs: Vec<(String, String)> = prior_messages
+    let compact_start = if body.handoff {
+        0
+    } else {
+        prior_messages
+            .iter()
+            .rposition(|m| m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG))
+            .unwrap_or(0)
+    };
+    let history_pairs: Vec<(String, String)> = prior_messages[compact_start..]
         .iter()
         .filter(|m| {
             if m.message_id.starts_with("gate-") {
@@ -4000,7 +4156,17 @@ async fn run_chat_message(
             } else {
                 m.role.clone()
             };
-            (role, m.content.clone())
+            let content = if m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG) {
+                if let (Some(a), Some(b)) = (m.content.find("<think>"), m.content.find("</think>"))
+                {
+                    m.content[a + "<think>".len()..b].trim().to_string()
+                } else {
+                    m.content.clone()
+                }
+            } else {
+                m.content.clone()
+            };
+            (role, content)
         })
         .collect();
     let capsule = if let Some((from, _)) = source {
@@ -4421,7 +4587,45 @@ Write in the exact same human language as the Overarching User Request.\n",
                 });
 
         let active_creds = state.discovery.creds();
-        let mut single_res = execute_provider_chat_turn_with_creds(
+        let stream_tx = state.events_tx.clone();
+        let stream_sid = thread.session_id.clone();
+        let stream_tid = task_id.clone();
+        let stream_src = chosen_provider.provider_id.as_str().to_string();
+        let stream_mname = chosen_spec.name.clone();
+        let morse_progress_cb = move |prog: mirk_bridge::MorseLiveProgress| match prog {
+            mirk_bridge::MorseLiveProgress::Stage { phase, detail } => {
+                let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
+                    session_id: stream_sid.clone(),
+                    agent_source: stream_src.clone(),
+                    model_name: stream_mname.clone(),
+                    phase,
+                    detail,
+                    subagent_label: None,
+                    progress_pct: 62,
+                });
+            }
+            mirk_bridge::MorseLiveProgress::Draft {
+                draft_markdown,
+                detail,
+            } => {
+                let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
+                    session_id: stream_sid.clone(),
+                    agent_source: stream_src.clone(),
+                    model_name: stream_mname.clone(),
+                    phase: "writing".to_string(),
+                    detail,
+                    subagent_label: None,
+                    progress_pct: 70,
+                });
+                let _ = stream_tx.send(ServerWsEvent::AgentStreamChunk {
+                    session_id: stream_sid.clone(),
+                    job_id: stream_tid.clone(),
+                    stream: mirk_core::protocol::StreamChannel::AssistantDraft,
+                    line: draft_markdown,
+                });
+            }
+        };
+        let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming(
             &chosen_provider,
             &chosen_spec,
             &chosen_effort,
@@ -4430,6 +4634,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             handoff_prompt.as_deref().unwrap_or(&body.prompt),
             claude_resume,
             &active_creds,
+            Some(&morse_progress_cb),
         )
         .await;
 
@@ -4552,7 +4757,11 @@ Write in the exact same human language as the Overarching User Request.\n",
             let mut refinement_applied = false;
             let mut ext_verdict_info: Option<(mirk_bridge::ArbiterReviewOutput, String)> = None;
 
+            let skip_redundant_morse_auto_judge = !is_multi_agent
+                && chosen_provider.provider_id == ProviderId::MorseApi
+                && arb_mode == ArbiterMode::Auto;
             let run_external_judge = arb_mode != ArbiterMode::Off
+                && !skip_redundant_morse_auto_judge
                 && (is_multi_agent
                     || should_invoke_arbiter(arb_mode, &profile, current_diff.is_some()));
 

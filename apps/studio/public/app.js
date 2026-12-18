@@ -36,6 +36,7 @@ const state = {
   liveStagePhase: null,
   liveStageDetail: null,
   liveStageModel: null,
+  liveStreamDraft: null,
   recommendedSkills: [],
   attachedSkills: new Set(),
   workflowData: null,
@@ -3147,7 +3148,7 @@ function syncWorkingChrome() {
   }
 }
 
-/** Placeholder shown while a turn runs: the model Mirk routed to, and an animated indicator. */
+/** Placeholder shown while a turn runs: the model Mirk routed to, live SSE draft, and an animated indicator. */
 function pendingReplyHtml() {
   const last = state.messages[state.messages.length - 1];
   if (!isSessionWorking()) return "";
@@ -3156,6 +3157,9 @@ function pendingReplyHtml() {
     return "";
   }
   const r = state.livePreviewRouting;
+  const liveDraftHtml = state.liveStreamDraft
+    ? `<div class="ai-prose">${formatMarkdownLite(state.liveStreamDraft)}</div>`
+    : "";
   if (state.liveStagePhase === "verifying" || state.liveStagePhase === "relaying" || state.liveStagePhase === "refining") {
     const activeName =
       state.liveStageModel ||
@@ -3171,6 +3175,7 @@ function pendingReplyHtml() {
     return `
       <div class="msg-ai-wrap msg-pending is-new" aria-live="polite">
         <div class="ai-meta-row"><span class="ai-provider-chip">${jb.svg}${escapeHtml(`${prefix}${activeName}`)}</span></div>
+        ${liveDraftHtml}
         <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">${escapeHtml(caption)}</span></div>
       </div>`;
   }
@@ -3182,6 +3187,7 @@ function pendingReplyHtml() {
   return `
     <div class="msg-ai-wrap msg-pending is-new" aria-live="polite">
       <div class="ai-meta-row"><span class="ai-provider-chip">${b.svg}${escapeHtml(state.liveStageModel || name)}</span></div>
+      ${liveDraftHtml}
       <div class="pending-line"><span class="pending-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="pending-text">${escapeHtml(detail)}</span></div>
     </div>`;
 }
@@ -3229,14 +3235,51 @@ async function cancelActiveTurn(opts = {}) {
     });
     if (res.ok) {
       const data = await res.json();
+      state.liveStreamDraft = null;
       applyThreadPayload(data);
       ensureSessionWatchdog();
       if (!opts.queueId) {
-        showToast(state.pendingQueue.length > 0 || isSessionWorking() ? "Running next queued message…" : "Turn stopped.");
+        showToast(
+          opts.clearQueue
+            ? "Stopped turn and cleared queue."
+            : state.pendingQueue.length > 0 || isSessionWorking()
+            ? "Running next queued message…"
+            : "Turn stopped."
+        );
       }
     }
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
+  }
+}
+
+async function compactActiveThread() {
+  const threadId = state.activeThreadId;
+  if (!threadId) {
+    showToast("Open a conversation with messages to compact.");
+    return;
+  }
+  const btn = document.getElementById("compact-context-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/compact`, {
+      method: "POST",
+    });
+    if (res.ok) {
+      const data = await res.json();
+      applyThreadPayload(data);
+      if (data.status === "already_compact") {
+        showToast("Conversation context is already compact.");
+      } else {
+        showToast(`Context compacted · Saved ~${data.saved_pct || 25}% tokens`);
+      }
+    } else {
+      showToast("Could not compact conversation.", true);
+    }
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -3253,6 +3296,7 @@ async function sendPrompt() {
     state.liveStagePhase = null;
     state.liveStageDetail = null;
     state.liveStageModel = null;
+    state.liveStreamDraft = null;
   }
   syncWorkingChrome();
   if (previewTimer) {
@@ -3299,6 +3343,9 @@ async function sendPrompt() {
     if (res.ok) {
       const data = await res.json();
       if (state.activeThreadId === targetThreadId) {
+        if (data.status !== "queued") {
+          state.liveStreamDraft = null;
+        }
         applyThreadPayload(data);
         if (data.status === "queued") {
           ensureSessionWatchdog();
@@ -3307,6 +3354,7 @@ async function sendPrompt() {
       await loadFoldersAndThreads(false);
     } else {
       if (state.activeThreadId === targetThreadId) {
+        state.liveStreamDraft = null;
         await openThread(targetThreadId);
       }
       await loadFoldersAndThreads(false);
@@ -3326,6 +3374,7 @@ async function sendPrompt() {
       state.liveStagePhase = null;
       state.liveStageDetail = null;
       state.liveStageModel = null;
+      state.liveStreamDraft = null;
     }
     syncWorkingChrome();
     renderMessages();
@@ -3407,14 +3456,35 @@ function renderTasksDrawer() {
       qSec.style.display = "none";
     } else {
       qSec.style.display = "block";
-      qBox.innerHTML = state.pendingQueue
-        .map(
-          (q) =>
-            `<div class="task-row"><span class="subtle-meta-pill">#${Number(q.seq_no) || 0}</span><span class="task-title">${escapeHtml(
-              q.prompt
-            )}</span></div>`
-        )
-        .join("");
+      const headerActions = `
+        <div style="display:flex;gap:6px;margin-bottom:6px;">
+          <button type="button" class="msg-queued-btn" data-drawer-queue-run="1">Run next</button>
+          <button type="button" class="msg-queued-btn" data-drawer-queue-clear="1">Clear all</button>
+        </div>`;
+      qBox.innerHTML =
+        headerActions +
+        state.pendingQueue
+          .map(
+            (q, i) =>
+              `<div class="task-row" style="align-items:center;"><span class="subtle-meta-pill">#${i + 1}</span><span class="task-title" style="flex:1;">${escapeHtml(
+                q.prompt
+              )}</span><button type="button" class="msg-queued-btn" data-drawer-queue-rm="${escapeHtml(
+                q.queue_id || ""
+              )}" title="Remove">✕</button></div>`
+          )
+          .join("");
+      qBox.querySelector("[data-drawer-queue-run]")?.addEventListener("click", () => {
+        cancelActiveTurn({ clearQueue: false });
+      });
+      qBox.querySelector("[data-drawer-queue-clear]")?.addEventListener("click", () => {
+        cancelActiveTurn({ clearQueue: true });
+      });
+      qBox.querySelectorAll("[data-drawer-queue-rm]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const qid = btn.getAttribute("data-drawer-queue-rm");
+          if (qid) cancelActiveTurn({ queueId: qid });
+        });
+      });
     }
   }
 }
@@ -3625,10 +3695,19 @@ function connectWebSocket() {
           }
         }
       }
+      if (msg.session_id === state.activeSessionId && msg.event === "agent_stream_chunk") {
+        if (msg.stream === "assistant_draft" && typeof msg.line === "string") {
+          state.liveStreamDraft = msg.line;
+          if (isSessionWorking()) renderMessages();
+        }
+      }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
         if (msg.event === "session_snapshot" && Array.isArray(msg.pending_queue)) {
           state.pendingQueue = msg.pending_queue;
+        }
+        if (["WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state)) {
+          state.liveStreamDraft = null;
         }
         updateSessionPill(msg.state);
         if (msg.event === "session_snapshot") {
@@ -4245,6 +4324,7 @@ function bindEvents() {
   document.getElementById("stop-turn-btn")?.addEventListener("click", () => {
     cancelActiveTurn({ clearQueue: false });
   });
+  document.getElementById("compact-context-btn")?.addEventListener("click", compactActiveThread);
 
   const modelPop = document.getElementById("model-popover");
   const effortPop = document.getElementById("effort-popover");

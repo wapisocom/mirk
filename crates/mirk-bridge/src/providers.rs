@@ -1902,6 +1902,32 @@ pub async fn execute_provider_chat_turn_with_creds(
     claude_resume: Option<ClaudeResume<'_>>,
     creds: &ProviderCredentials,
 ) -> Result<ProviderTurnOutput> {
+    execute_provider_chat_turn_streaming(
+        report,
+        model,
+        effort,
+        working_dir,
+        history,
+        user_prompt,
+        claude_resume,
+        creds,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_provider_chat_turn_streaming(
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    effort: &str,
+    working_dir: &Path,
+    history: &[(String, String)],
+    user_prompt: &str,
+    claude_resume: Option<ClaudeResume<'_>>,
+    creds: &ProviderCredentials,
+    on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
+) -> Result<ProviderTurnOutput> {
     if !working_dir.is_absolute() || !working_dir.is_dir() {
         anyhow::bail!(
             "The project directory is unavailable: {}",
@@ -2082,7 +2108,7 @@ pub async fn execute_provider_chat_turn_with_creds(
             )?;
             let base =
                 crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref());
-            crate::morse_agent::execute_morse_agent_turn(
+            crate::morse_agent::execute_morse_agent_turn_streaming(
                 &base,
                 api_key,
                 model,
@@ -2090,6 +2116,7 @@ pub async fn execute_provider_chat_turn_with_creds(
                 &safe_dir,
                 history,
                 user_prompt,
+                on_morse_progress,
             )
             .await?
         }

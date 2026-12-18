@@ -98,6 +98,7 @@ pub enum StreamChannel {
     Stdout,
     Stderr,
     System,
+    AssistantDraft,
 }
 
 /// Outbound Bridge Agent (`mirk agent`) -> `mirkd` Hub WebSocket frames.
