@@ -3,6 +3,7 @@ mod discovery;
 pub mod measure;
 pub mod paths;
 mod provider_jobs;
+pub mod terminal;
 mod turn_checks;
 
 use anyhow::Result;
@@ -213,6 +214,8 @@ pub struct AppState {
     provider_jobs: Arc<Mutex<provider_jobs::JobMap>>,
     /// How the Connect flow waits for a sign-in (tests shorten it).
     login_poll: mirk_bridge::LoginPollOptions,
+    /// Shared AI-synced workspace terminal sessions per chat thread.
+    pub terminals: terminal::WorkspaceTerminalHub,
 }
 
 /// Boxed launcher for `install` / `login` (see [`AppState::with_provider_action_runner`]).
@@ -299,6 +302,7 @@ impl AppState {
             provider_runner: None,
             provider_jobs: Arc::new(Mutex::new(HashMap::new())),
             login_poll: mirk_bridge::LoginPollOptions::default(),
+            terminals: terminal::WorkspaceTerminalHub::new(),
         }
     }
 
@@ -1534,6 +1538,26 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/threads/:thread_id/compact",
             post(compact_thread_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/terminal",
+            get(get_thread_terminal_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/terminal/exec",
+            post(exec_thread_terminal_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/terminal/kill",
+            post(kill_thread_terminal_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/terminal/clear",
+            post(clear_thread_terminal_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/terminal/shell",
+            post(set_thread_terminal_shell_handler),
         )
         .route(
             "/api/v1/threads/:thread_id/handoff",
@@ -3064,12 +3088,129 @@ async fn delete_thread_handler(
     if let Err(err) = state.store.delete_thread(&thread_id) {
         return internal_error("Deleting the thread", &err);
     }
+    state.terminals.remove_thread(&thread_id);
     delete_morse_session_jsonl(&state.discovery.home(), &thread_id);
     (
         StatusCode::OK,
         Json(serde_json::json!({ "deleted": thread_id })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct ExecThreadTerminalBody {
+    command: String,
+    #[serde(default)]
+    shell: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetThreadTerminalShellBody {
+    shell: String,
+}
+
+fn resolve_local_terminal_target(
+    state: &AppState,
+    thread_id: &str,
+) -> std::result::Result<(mirk_store::ChatThreadSummary, PathBuf), axum::response::Response> {
+    if state.mode == DaemonMode::Hub {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Integrated workspace terminal is only available in local desktop mode.",
+        ));
+    }
+    if !valid_ident(thread_id) {
+        return Err(json_error(StatusCode::BAD_REQUEST, "Invalid thread id"));
+    }
+    let Some(thread) = state.store.get_thread(thread_id).ok().flatten() else {
+        return Err(json_error(StatusCode::NOT_FOUND, "Thread not found"));
+    };
+    let working_dir = state
+        .thread_working_dir(&thread)
+        .map_err(|err| json_error(StatusCode::CONFLICT, &err.to_string()))?;
+    Ok((thread, working_dir))
+}
+
+async fn get_thread_terminal_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let (_, working_dir) = match resolve_local_terminal_target(&state, &thread_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let snap = state.terminals.snapshot(&thread_id, &working_dir);
+    (StatusCode::OK, Json(snap)).into_response()
+}
+
+async fn set_thread_terminal_shell_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(body): Json<SetThreadTerminalShellBody>,
+) -> impl IntoResponse {
+    let (_, working_dir) = match resolve_local_terminal_target(&state, &thread_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let snap = state
+        .terminals
+        .set_shell(&thread_id, &working_dir, Some(&body.shell));
+    (StatusCode::OK, Json(snap)).into_response()
+}
+
+async fn exec_thread_terminal_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(body): Json<ExecThreadTerminalBody>,
+) -> impl IntoResponse {
+    let (thread, working_dir) = match resolve_local_terminal_target(&state, &thread_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.terminals.spawn_user_command(
+        thread_id,
+        thread.session_id,
+        working_dir,
+        Arc::clone(&state.allowed_roots),
+        body.command,
+        body.shell,
+        state.events_tx.clone(),
+    ) {
+        Ok(started) => (StatusCode::ACCEPTED, Json(started)).into_response(),
+        Err(why) => json_error(StatusCode::CONFLICT, &why),
+    }
+}
+
+async fn kill_thread_terminal_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    if let Err(resp) = resolve_local_terminal_target(&state, &thread_id) {
+        return resp;
+    }
+    let killed = state.terminals.kill_active(&thread_id);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "killed": killed })),
+    )
+        .into_response()
+}
+
+async fn clear_thread_terminal_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let (thread, working_dir) = match resolve_local_terminal_target(&state, &thread_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let snap = state.terminals.clear(
+        &thread_id,
+        &thread.session_id,
+        &working_dir,
+        &state.events_tx,
+    );
+    (StatusCode::OK, Json(snap)).into_response()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -4198,6 +4339,9 @@ async fn run_chat_message(
     let mut final_worker_spec = chosen_spec.clone();
     let mut final_worker_provider = chosen_provider.clone();
     let mut final_worker_effort = chosen_effort.clone();
+    let terminal_context_capsule = state
+        .terminals
+        .build_ai_context_capsule(&thread_id, &working_dir);
 
     let turn_execution: Result<
         (String, Option<RealGitDiff>),
@@ -4342,6 +4486,10 @@ Overarching User Request:\n{}\n",
 Write in the exact same human language as the Overarching User Request.\n",
                     step.subtask.objective
                 ));
+                if let Some(ref term_ctx) = terminal_context_capsule {
+                    p.push('\n');
+                    p.push_str(term_ctx);
+                }
                 (p, 0usize)
             } else {
                 let baton = compile_relay_baton(
@@ -4592,6 +4740,9 @@ Write in the exact same human language as the Overarching User Request.\n",
         let stream_tid = task_id.clone();
         let stream_src = chosen_provider.provider_id.as_str().to_string();
         let stream_mname = chosen_spec.name.clone();
+        let term_hub_cb = state.terminals.clone();
+        let term_thread_id = thread_id.clone();
+        let term_wdir = working_dir.clone();
         let morse_progress_cb = move |prog: mirk_bridge::MorseLiveProgress| match prog {
             mirk_bridge::MorseLiveProgress::Stage { phase, detail } => {
                 let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
@@ -4624,6 +4775,20 @@ Write in the exact same human language as the Overarching User Request.\n",
                     line: draft_markdown,
                 });
             }
+            ref term_ev @ mirk_bridge::MorseLiveProgress::TerminalCommand { .. } => {
+                term_hub_cb.record_ai_progress(
+                    &term_thread_id,
+                    &stream_sid,
+                    &term_wdir,
+                    term_ev,
+                    &stream_tx,
+                );
+            }
+        };
+        let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
+        let effective_single_prompt = match terminal_context_capsule.as_deref() {
+            Some(term_ctx) => format!("{term_ctx}\n[USER REQUEST]\n{base_single_prompt}"),
+            None => base_single_prompt.to_string(),
         };
         let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming(
             &chosen_provider,
@@ -4631,7 +4796,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             &chosen_effort,
             &working_dir,
             if body.handoff { &[] } else { &history_pairs },
-            handoff_prompt.as_deref().unwrap_or(&body.prompt),
+            &effective_single_prompt,
             claude_resume,
             &active_creds,
             Some(&morse_progress_cb),
@@ -4695,7 +4860,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 &alt_effort,
                                 &working_dir,
                                 &history_pairs,
-                                &body.prompt,
+                                &effective_single_prompt,
                                 None,
                                 &active_creds,
                             )
@@ -6139,8 +6304,11 @@ async fn handle_client_ws(
                 },
                 b = bcast_rx.recv() => match b {
                     Ok(bmsg) => {
-                        if matches!(bmsg, ServerWsEvent::UsageUpdated { .. })
-                            && send_origin == ClientOrigin::Cli
+                        if matches!(
+                            bmsg,
+                            ServerWsEvent::UsageUpdated { .. }
+                                | ServerWsEvent::TerminalEvent { .. }
+                        ) && send_origin == ClientOrigin::Cli
                         {
                             continue;
                         }
@@ -6152,7 +6320,8 @@ async fn handle_client_ws(
                             | (Some(sid), ServerWsEvent::AgentStreamChunk { session_id, .. })
                             | (Some(sid), ServerWsEvent::AgentStageActivity { session_id, .. })
                             | (Some(sid), ServerWsEvent::ArbiterEvaluated { session_id, .. })
-                            | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. }) => {
+                            | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. })
+                            | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. }) => {
                                 sid == session_id
                             }
                             _ => true,

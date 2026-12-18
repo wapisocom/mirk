@@ -1197,6 +1197,7 @@ async fn execute_workspace_tool(
     name: &str,
     args: &Value,
     tracker: &mut WorkspaceEditTracker,
+    on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Value {
     match name {
         "list_dir" => {
@@ -1465,17 +1466,28 @@ async fn execute_workspace_tool(
             }
         }
         "run_command" => {
-            let Some(cmd_str) = args
-                .get("command")
-                .and_then(Value::as_str)
+            let Some(cmd_str) = arg_str_any(args, &["command", "cmd"])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
                 return json!({ "ok": false, "error": "Missing `command`" });
             };
+            let cmd_id = format!("ai-cmd-{}", uuid::Uuid::new_v4());
+            let cwd_str = workspace_root.display().to_string();
+            let safe_cmd_display = redact_sensitive_text(cmd_str);
+            let started_at = Instant::now();
+
             let mut cmd = if cfg!(target_os = "windows") {
-                let mut c = Command::new("cmd");
-                c.args(["/C", cmd_str]);
+                let mut c = Command::new("powershell");
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    cmd_str,
+                ]);
                 c
             } else {
                 let mut c = Command::new("sh");
@@ -1491,10 +1503,40 @@ async fn execute_workspace_tool(
 
             let mut child = match cmd.spawn() {
                 Ok(ch) => ch,
+                Err(_) if cfg!(target_os = "windows") => {
+                    let mut fallback = Command::new("cmd");
+                    fallback
+                        .args(["/C", cmd_str])
+                        .current_dir(workspace_root)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    apply_no_window_tokio(&mut fallback);
+                    match fallback.spawn() {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            return json!({ "ok": false, "error": format!("Command failed to spawn: {e}") });
+                        }
+                    }
+                }
                 Err(e) => {
                     return json!({ "ok": false, "error": format!("Command failed to spawn: {e}") })
                 }
             };
+
+            if let Some(cb) = on_progress {
+                cb(MorseLiveProgress::TerminalCommand {
+                    cmd_id: cmd_id.clone(),
+                    phase: "started".to_string(),
+                    cwd: cwd_str.clone(),
+                    command: safe_cmd_display.clone(),
+                    chunk: None,
+                    exit_code: None,
+                    duration_ms: None,
+                });
+            }
+
             struct ChildTreeKillGuard {
                 pid: Option<u32>,
                 disarmed: bool,
@@ -1534,20 +1576,58 @@ async fn execute_workspace_tool(
                 let read_out = async {
                     let mut buf = Vec::new();
                     if let Some(ref mut s) = stdout_pipe {
-                        let _ = s
-                            .take((MAX_CMD_OUTPUT_BYTES * 2) as u64)
-                            .read_to_end(&mut buf)
-                            .await;
+                        let mut chunk = [0u8; 2048];
+                        while buf.len() < MAX_CMD_OUTPUT_BYTES * 2 {
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(cb) = on_progress {
+                                        let piece = redact_sensitive_text(
+                                            &String::from_utf8_lossy(&chunk[..n]),
+                                        );
+                                        cb(MorseLiveProgress::TerminalCommand {
+                                            cmd_id: cmd_id.clone(),
+                                            phase: "stdout".to_string(),
+                                            cwd: cwd_str.clone(),
+                                            command: safe_cmd_display.clone(),
+                                            chunk: Some(piece),
+                                            exit_code: None,
+                                            duration_ms: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                     buf
                 };
                 let read_err = async {
                     let mut buf = Vec::new();
                     if let Some(ref mut s) = stderr_pipe {
-                        let _ = s
-                            .take((MAX_CMD_OUTPUT_BYTES * 2) as u64)
-                            .read_to_end(&mut buf)
-                            .await;
+                        let mut chunk = [0u8; 2048];
+                        while buf.len() < MAX_CMD_OUTPUT_BYTES * 2 {
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(cb) = on_progress {
+                                        let piece = redact_sensitive_text(
+                                            &String::from_utf8_lossy(&chunk[..n]),
+                                        );
+                                        cb(MorseLiveProgress::TerminalCommand {
+                                            cmd_id: cmd_id.clone(),
+                                            phase: "stderr".to_string(),
+                                            cwd: cwd_str.clone(),
+                                            command: safe_cmd_display.clone(),
+                                            chunk: Some(piece),
+                                            exit_code: None,
+                                            duration_ms: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                     buf
                 };
@@ -1555,9 +1635,22 @@ async fn execute_workspace_tool(
                 status.map(|st| (st, out_bytes, err_bytes))
             };
 
+            let elapsed_ms = || started_at.elapsed().as_millis() as u64;
             match tokio::time::timeout(MORSE_TOOL_CMD_TIMEOUT, wait_fut).await {
                 Ok(Ok((status, out_bytes, err_bytes))) => {
                     kill_guard.disarmed = true;
+                    let code = status.code().unwrap_or(-1);
+                    if let Some(cb) = on_progress {
+                        cb(MorseLiveProgress::TerminalCommand {
+                            cmd_id,
+                            phase: "exited".to_string(),
+                            cwd: cwd_str,
+                            command: safe_cmd_display,
+                            chunk: None,
+                            exit_code: Some(code),
+                            duration_ms: Some(elapsed_ms()),
+                        });
+                    }
                     let stdout: String = String::from_utf8_lossy(&out_bytes)
                         .chars()
                         .take(MAX_CMD_OUTPUT_BYTES)
@@ -1568,18 +1661,45 @@ async fn execute_workspace_tool(
                         .collect();
                     json!({
                         "ok": status.success(),
-                        "exit_code": status.code().unwrap_or(-1),
+                        "exit_code": code,
                         "stdout": redact_sensitive_text(stdout.trim()),
                         "stderr": redact_sensitive_text(stderr.trim()),
                     })
                 }
                 Ok(Err(e)) => {
+                    if let Some(cb) = on_progress {
+                        cb(MorseLiveProgress::TerminalCommand {
+                            cmd_id,
+                            phase: "exited".to_string(),
+                            cwd: cwd_str,
+                            command: safe_cmd_display,
+                            chunk: Some(format!("\n[Execution failed: {e}]\n")),
+                            exit_code: Some(-1),
+                            duration_ms: Some(elapsed_ms()),
+                        });
+                    }
                     json!({ "ok": false, "error": format!("Command execution failed: {e}") })
                 }
-                Err(_) => json!({
-                    "ok": false,
-                    "error": format!("Command timed out after {}s (process tree terminated)", MORSE_TOOL_CMD_TIMEOUT.as_secs())
-                }),
+                Err(_) => {
+                    if let Some(cb) = on_progress {
+                        cb(MorseLiveProgress::TerminalCommand {
+                            cmd_id,
+                            phase: "exited".to_string(),
+                            cwd: cwd_str,
+                            command: safe_cmd_display,
+                            chunk: Some(format!(
+                                "\n[Command timed out after {}s — process tree terminated]\n",
+                                MORSE_TOOL_CMD_TIMEOUT.as_secs()
+                            )),
+                            exit_code: Some(-1),
+                            duration_ms: Some(elapsed_ms()),
+                        });
+                    }
+                    json!({
+                        "ok": false,
+                        "error": format!("Command timed out after {}s (process tree terminated)", MORSE_TOOL_CMD_TIMEOUT.as_secs())
+                    })
+                }
             }
         }
         other => json!({ "ok": false, "error": format!("Unknown tool `{other}`") }),
@@ -1686,6 +1806,15 @@ pub enum MorseLiveProgress {
     Draft {
         draft_markdown: String,
         detail: String,
+    },
+    TerminalCommand {
+        cmd_id: String,
+        phase: String,
+        cwd: String,
+        command: String,
+        chunk: Option<String>,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
     },
 }
 
@@ -2360,9 +2489,14 @@ If genuinely no file modification is needed, clearly state that no files were mo
                         ),
                     });
                 }
-                let tool_result =
-                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args, &mut tracker)
-                        .await;
+                let tool_result = execute_workspace_tool(
+                    workspace_dir,
+                    fn_name,
+                    &parsed_args,
+                    &mut tracker,
+                    on_progress,
+                )
+                .await;
                 let ok = tool_result
                     .get("ok")
                     .and_then(Value::as_bool)
@@ -2398,9 +2532,14 @@ If genuinely no file modification is needed, clearly state that no files were mo
                         ),
                     });
                 }
-                let tool_result =
-                    execute_workspace_tool(workspace_dir, fn_name, &parsed_args, &mut tracker)
-                        .await;
+                let tool_result = execute_workspace_tool(
+                    workspace_dir,
+                    fn_name,
+                    &parsed_args,
+                    &mut tracker,
+                    on_progress,
+                )
+                .await;
                 let ok = tool_result
                     .get("ok")
                     .and_then(Value::as_bool)
@@ -2486,8 +2625,14 @@ If genuinely no file modification is needed, clearly state that no files were mo
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
             let parsed_args = parse_tool_arguments_resilient(raw_args);
-            let res =
-                execute_workspace_tool(workspace_dir, fn_name, &parsed_args, &mut tracker).await;
+            let res = execute_workspace_tool(
+                workspace_dir,
+                fn_name,
+                &parsed_args,
+                &mut tracker,
+                on_progress,
+            )
+            .await;
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
         }

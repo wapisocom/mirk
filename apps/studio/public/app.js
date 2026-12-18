@@ -2576,6 +2576,9 @@ function applyThreadPayload(data) {
   } else {
     renderMessages();
   }
+  if (prevThreadId !== data.thread.thread_id) {
+    syncTerminalForActiveThread();
+  }
   renderTasksDrawer();
   ensureSessionWatchdog();
 }
@@ -3944,6 +3947,9 @@ function connectWebSocket() {
           if (isSessionWorking()) updateLivePendingDom();
         }
       }
+      if (msg.event === "terminal_event" && msg.thread_id === state.activeThreadId) {
+        handleTerminalWsEvent(msg);
+      }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
         let queueChanged = false;
@@ -4427,6 +4433,11 @@ function bindEvents() {
       ev.preventDefault();
       createNewThread(state.activeFolder);
     }
+    if ((ev.metaKey || ev.ctrlKey) && (ev.key === "`" || ev.code === "Backquote")) {
+      ev.preventDefault();
+      if (state.stageTakeover) toggleImmersiveStage(false);
+      toggleTerminalDock();
+    }
   });
 
   document.getElementById("theme-switch-btn")?.addEventListener("click", () => {
@@ -4835,6 +4846,493 @@ function bindEvents() {
   });
 }
 
+/* ---------- Integrated AI-Synced Workspace Terminal Dock ---------- */
+const termState = {
+  open: false,
+  height: Math.max(145, Math.min(540, Number(localStorage.getItem("mirk_term_h")) || 252)),
+  threadId: null,
+  cwd: "",
+  workspaceRoot: "",
+  shell: "powershell",
+  availableShells: ["powershell", "cmd"],
+  runningCmdId: null,
+  entries: [],
+  cmdHistory: [],
+  histIdx: -1,
+};
+
+const ANSI_STRIP_CTRL_RE = new RegExp("\\u001b\\[[0-9;?]*[A-Za-ln-z]|\\u001b\\][^\\u0007]*\\u0007", "g");
+const ANSI_SGR_RE = new RegExp("\\u001b\\[([0-9;]*)m", "g");
+
+function renderAnsiHtml(rawText) {
+  const cleaned = String(rawText || "").replace(ANSI_STRIP_CTRL_RE, "");
+  let result = "";
+  let lastIdx = 0;
+  let openCls = [];
+  ANSI_SGR_RE.lastIndex = 0;
+  let m;
+  while ((m = ANSI_SGR_RE.exec(cleaned)) !== null) {
+    if (m.index > lastIdx) {
+      const seg = escapeHtml(cleaned.slice(lastIdx, m.index));
+      result += openCls.length > 0 ? `<span class="${openCls.join(" ")}">${seg}</span>` : seg;
+    }
+    const codes = (m[1] || "0").split(";").map((n) => Number(n) || 0);
+    for (const c of codes) {
+      if (c === 0) openCls = [];
+      else if (c === 1 && !openCls.includes("ansi-bold")) openCls.push("ansi-bold");
+      else if (c === 2 && !openCls.includes("ansi-dim")) openCls.push("ansi-dim");
+      else if (c === 39) openCls = openCls.filter((k) => k === "ansi-bold" || k === "ansi-dim");
+      else {
+        const colorMap = {
+          31: "ansi-red", 91: "ansi-red",
+          32: "ansi-green", 92: "ansi-green",
+          33: "ansi-yellow", 93: "ansi-yellow",
+          34: "ansi-blue", 94: "ansi-blue",
+          35: "ansi-magenta", 95: "ansi-magenta",
+          36: "ansi-cyan", 96: "ansi-cyan",
+        };
+        if (colorMap[c]) {
+          openCls = openCls.filter((k) => k === "ansi-bold" || k === "ansi-dim");
+          openCls.push(colorMap[c]);
+        }
+      }
+    }
+    lastIdx = ANSI_SGR_RE.lastIndex;
+  }
+  if (lastIdx < cleaned.length) {
+    const seg = escapeHtml(cleaned.slice(lastIdx));
+    result += openCls.length > 0 ? `<span class="${openCls.join(" ")}">${seg}</span>` : seg;
+  }
+  return result;
+}
+
+function shellPromptSigil(shell) {
+  const s = String(shell || "").toLowerCase();
+  if (s === "powershell") return "PS>";
+  if (s === "cmd") return ">";
+  return "$";
+}
+
+function latestFailedTerminalEntry() {
+  for (let i = termState.entries.length - 1; i >= 0; i--) {
+    const e = termState.entries[i];
+    if (!e.running && typeof e.exit_code === "number" && e.exit_code !== 0 && e.exit_code !== 130) {
+      return e;
+    }
+  }
+  return null;
+}
+
+function syncTerminalChrome() {
+  const dock = document.getElementById("workspace-terminal-dock");
+  const topBtn = document.getElementById("toggle-terminal-top-btn");
+  const pillBtn = document.getElementById("toggle-terminal-pill-btn");
+  const dot = document.getElementById("terminal-pill-dot");
+  const cwdEl = document.getElementById("terminal-cwd-badge");
+  const prefixEl = document.getElementById("terminal-prompt-prefix");
+  const killBtn = document.getElementById("terminal-kill-btn");
+  const runBtn = document.getElementById("terminal-run-btn");
+  const fixBtn = document.getElementById("terminal-fix-ai-btn");
+  const shellSel = document.getElementById("terminal-shell-select");
+
+  if (dock) {
+    dock.hidden = !termState.open;
+    dock.style.height = `${termState.height}px`;
+  }
+  topBtn?.setAttribute("aria-expanded", termState.open ? "true" : "false");
+  pillBtn?.setAttribute("aria-expanded", termState.open ? "true" : "false");
+
+  const anyRunning = Boolean(termState.runningCmdId) || termState.entries.some((e) => e.running);
+  const failedEntry = latestFailedTerminalEntry();
+
+  if (dot) {
+    if (anyRunning) {
+      dot.style.display = "";
+      dot.className = "terminal-pill-dot is-running";
+    } else if (failedEntry) {
+      dot.style.display = "";
+      dot.className = "terminal-pill-dot is-failed";
+    } else if (termState.entries.length > 0) {
+      dot.style.display = "";
+      dot.className = "terminal-pill-dot";
+    } else {
+      dot.style.display = "none";
+    }
+  }
+
+  if (cwdEl) {
+    const disp = termState.cwd || state.activeThread?.working_dir || state.activeFolder || "workspace";
+    cwdEl.textContent = disp;
+    cwdEl.title = disp;
+  }
+  if (prefixEl) {
+    prefixEl.textContent = shellPromptSigil(termState.shell);
+  }
+  if (shellSel) {
+    const avail = Array.isArray(termState.availableShells) && termState.availableShells.length > 0
+      ? termState.availableShells
+      : ["powershell", "cmd"];
+    const sig = avail.join(",");
+    if (shellSel.dataset.availSig !== sig) {
+      shellSel.dataset.availSig = sig;
+      const labels = { powershell: "PowerShell", cmd: "CMD", bash: "Bash", sh: "Sh" };
+      shellSel.innerHTML = avail
+        .map((sh) => `<option value="${escapeHtml(sh)}">${escapeHtml(labels[sh] || sh)}</option>`)
+        .join("");
+    }
+    if (avail.includes(termState.shell)) {
+      shellSel.value = termState.shell;
+    }
+  }
+  if (killBtn) {
+    killBtn.style.display = termState.runningCmdId ? "inline-flex" : "none";
+  }
+  if (runBtn) {
+    runBtn.disabled = Boolean(termState.runningCmdId);
+  }
+  if (fixBtn) {
+    fixBtn.style.display = !anyRunning && failedEntry ? "inline-flex" : "none";
+  }
+}
+
+function renderTerminalEntryCardHtml(entry) {
+  const failed = !entry.running && typeof entry.exit_code === "number" && entry.exit_code !== 0 && entry.exit_code !== 130;
+  const sigil = shellPromptSigil(entry.shell || termState.shell);
+  const aiBadge = entry.source === "ai" ? `<span class="term-source-ai">AI</span>` : "";
+  let statusPill = "";
+  if (entry.running) {
+    statusPill = `<span class="term-exit-pill is-running">Running…</span>`;
+  } else if (typeof entry.exit_code === "number") {
+    const dur = typeof entry.duration_ms === "number"
+      ? entry.duration_ms >= 1000
+        ? ` · ${(entry.duration_ms / 1000).toFixed(1)}s`
+        : ` · ${entry.duration_ms}ms`
+      : "";
+    const cls = entry.exit_code === 0 ? "is-ok" : "is-err";
+    statusPill = `<span class="term-exit-pill ${cls}">exit ${entry.exit_code}${escapeHtml(dur)}</span>`;
+  }
+  const inlineFix = failed
+    ? `<button type="button" class="term-inline-fix-btn" data-term-fix-id="${escapeHtml(entry.cmd_id)}">✦ Fix with AI</button>`
+    : "";
+
+  return `
+    <div class="term-entry-card ${failed ? "is-failed" : ""}" data-term-card="${escapeHtml(entry.cmd_id)}">
+      <div class="term-entry-head">
+        <div class="term-cmd-line">
+          <span class="term-prompt-sigil">${escapeHtml(sigil)}</span>
+          ${aiBadge}
+          <span class="term-cmd-text" title="${escapeHtml(entry.command || "")}">${escapeHtml(entry.command || "")}</span>
+        </div>
+        <div class="term-entry-meta">
+          ${inlineFix}
+          ${statusPill}
+        </div>
+      </div>
+      <pre class="term-entry-output" data-term-out="${escapeHtml(entry.cmd_id)}">${renderAnsiHtml(entry.output || "")}</pre>
+    </div>`;
+}
+
+function renderTerminalEntries() {
+  syncTerminalChrome();
+  const scroller = document.getElementById("terminal-output-scroller");
+  if (!scroller) return;
+  if (!Array.isArray(termState.entries) || termState.entries.length === 0) {
+    const dirDisp = termState.cwd || state.activeThread?.working_dir || state.activeFolder || "workspace";
+    scroller.innerHTML = `<div class="term-empty-hint">Ready in <code>${escapeHtml(dirDisp)}</code> — commands, outputs &amp; errors here are automatically shared with Mirk AI.</div>`;
+    return;
+  }
+  scroller.innerHTML = termState.entries.map(renderTerminalEntryCardHtml).join("");
+  scroller.scrollTop = scroller.scrollHeight;
+}
+
+async function syncTerminalForActiveThread() {
+  const tid = state.activeThreadId;
+  if (!tid) return;
+  termState.threadId = tid;
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal`);
+    if (!res.ok) {
+      if (tid === state.activeThreadId) {
+        termState.entries = [];
+        termState.runningCmdId = null;
+        termState.cwd = state.activeThread?.working_dir || "";
+        renderTerminalEntries();
+      }
+      return;
+    }
+    const snap = await res.json();
+    if (tid !== state.activeThreadId) return;
+    termState.cwd = snap.cwd || "";
+    termState.workspaceRoot = snap.workspace_root || "";
+    termState.shell = snap.shell || termState.shell;
+    if (Array.isArray(snap.available_shells) && snap.available_shells.length > 0) {
+      termState.availableShells = snap.available_shells;
+    }
+    termState.runningCmdId = snap.running_cmd_id || null;
+    termState.entries = Array.isArray(snap.entries) ? snap.entries : [];
+    renderTerminalEntries();
+  } catch (_) {}
+}
+
+function setTerminalDockOpen(nextOpen, focusInput = true) {
+  termState.open = Boolean(nextOpen);
+  syncTerminalChrome();
+  if (termState.open) {
+    syncTerminalForActiveThread();
+    if (focusInput) {
+      setTimeout(() => document.getElementById("terminal-cmd-input")?.focus(), 20);
+    }
+  }
+}
+
+function toggleTerminalDock() {
+  setTerminalDockOpen(!termState.open, true);
+}
+
+function handleTerminalWsEvent(msg) {
+  if (!msg || msg.thread_id !== state.activeThreadId) return;
+  if (msg.cwd) termState.cwd = msg.cwd;
+  if (msg.shell) termState.shell = msg.shell;
+
+  if (msg.phase === "cleared") {
+    termState.entries = [];
+    termState.runningCmdId = null;
+    renderTerminalEntries();
+    return;
+  }
+
+  const scroller = document.getElementById("terminal-output-scroller");
+  const nearBottom =
+    !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
+
+  let entry = termState.entries.find((e) => e.cmd_id === msg.cmd_id);
+  if (msg.phase === "started") {
+    if (msg.source === "ai" && !termState.open) {
+      setTerminalDockOpen(true, false);
+    }
+    if (!entry) {
+      entry = {
+        cmd_id: msg.cmd_id,
+        source: msg.source || "user",
+        shell: msg.shell || termState.shell,
+        cwd: msg.cwd || termState.cwd,
+        command: msg.command || "",
+        output: msg.chunk || "",
+        exit_code: null,
+        running: true,
+        duration_ms: null,
+      };
+      termState.entries.push(entry);
+      if (termState.entries.length > 24) termState.entries.shift();
+    }
+    if (msg.source === "user") {
+      termState.runningCmdId = msg.cmd_id;
+    }
+    renderTerminalEntries();
+    return;
+  }
+
+  if (!entry && msg.cmd_id) {
+    entry = {
+      cmd_id: msg.cmd_id,
+      source: msg.source || "user",
+      shell: msg.shell || termState.shell,
+      cwd: msg.cwd || termState.cwd,
+      command: msg.command || "",
+      output: "",
+      exit_code: null,
+      running: msg.phase !== "exited",
+      duration_ms: null,
+    };
+    termState.entries.push(entry);
+    renderTerminalEntries();
+  }
+
+  if (!entry) return;
+
+  if (msg.phase === "stdout" || msg.phase === "stderr") {
+    if (msg.chunk) {
+      entry.output = (entry.output || "") + msg.chunk;
+      const pre = scroller?.querySelector(`[data-term-out="${CSS.escape(entry.cmd_id)}"]`);
+      if (pre) {
+        pre.innerHTML = renderAnsiHtml(entry.output);
+        if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
+      } else {
+        renderTerminalEntries();
+      }
+    }
+    syncTerminalChrome();
+    return;
+  }
+
+  if (msg.phase === "exited") {
+    if (msg.chunk) entry.output = (entry.output || "") + msg.chunk;
+    entry.running = false;
+    entry.exit_code = typeof msg.exit_code === "number" ? msg.exit_code : -1;
+    entry.duration_ms = typeof msg.duration_ms === "number" ? msg.duration_ms : null;
+    if (termState.runningCmdId === entry.cmd_id) {
+      termState.runningCmdId = null;
+    }
+    const card = scroller?.querySelector(`[data-term-card="${CSS.escape(entry.cmd_id)}"]`);
+    if (card) {
+      const tmp = document.createElement("div");
+      tmp.innerHTML = renderTerminalEntryCardHtml(entry).trim();
+      if (tmp.firstElementChild) card.replaceWith(tmp.firstElementChild);
+      if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
+      syncTerminalChrome();
+    } else {
+      renderTerminalEntries();
+    }
+  }
+}
+
+async function execUserTerminalCommand() {
+  const input = document.getElementById("terminal-cmd-input");
+  const tid = state.activeThreadId;
+  if (!input || !tid) return;
+  const cmd = input.value.trim();
+  if (!cmd) return;
+  if (termState.cmdHistory[termState.cmdHistory.length - 1] !== cmd) {
+    termState.cmdHistory.push(cmd);
+    if (termState.cmdHistory.length > 60) termState.cmdHistory.shift();
+  }
+  termState.histIdx = -1;
+  input.value = "";
+
+  const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/exec`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ command: cmd, shell: termState.shell }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    showToast(err.error || "Could not execute terminal command.", true);
+    input.value = cmd;
+    return;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (data.cwd) termState.cwd = data.cwd;
+  if (data.shell) termState.shell = data.shell;
+  if (data.status === "started" && data.cmd_id) {
+    termState.runningCmdId = data.cmd_id;
+  }
+  syncTerminalChrome();
+}
+
+async function killActiveTerminalCommand() {
+  const tid = state.activeThreadId;
+  if (!tid) return;
+  await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/kill`, { method: "POST" }).catch(() => {});
+}
+
+async function clearActiveTerminal() {
+  const tid = state.activeThreadId;
+  if (!tid) return;
+  const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/clear`, { method: "POST" }).catch(() => null);
+  if (res && res.ok) {
+    termState.entries = [];
+    renderTerminalEntries();
+  }
+}
+
+async function fixTerminalFailureWithAi(cmdId) {
+  const entry = cmdId
+    ? termState.entries.find((e) => e.cmd_id === cmdId)
+    : latestFailedTerminalEntry();
+  if (!entry) return;
+  const composer = document.getElementById("composer-input");
+  if (!composer) return;
+  composer.value = `Fix the error caused by \`${entry.command}\` (exit code ${entry.exit_code}) in the workspace files and save the fix to disk.`;
+  updateLivePreview();
+  await sendPrompt();
+}
+
+function bindTerminalDockEvents() {
+  document.getElementById("toggle-terminal-top-btn")?.addEventListener("click", toggleTerminalDock);
+  document.getElementById("toggle-terminal-pill-btn")?.addEventListener("click", toggleTerminalDock);
+  document.getElementById("terminal-close-btn")?.addEventListener("click", () => setTerminalDockOpen(false, false));
+  document.getElementById("terminal-kill-btn")?.addEventListener("click", killActiveTerminalCommand);
+  document.getElementById("terminal-clear-btn")?.addEventListener("click", clearActiveTerminal);
+  document.getElementById("terminal-fix-ai-btn")?.addEventListener("click", () => fixTerminalFailureWithAi(null));
+
+  document.getElementById("terminal-output-scroller")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest?.("[data-term-fix-id]");
+    if (btn) {
+      fixTerminalFailureWithAi(btn.getAttribute("data-term-fix-id"));
+    }
+  });
+
+  document.getElementById("terminal-shell-select")?.addEventListener("change", async (ev) => {
+    const nextShell = ev.target.value;
+    termState.shell = nextShell;
+    syncTerminalChrome();
+    if (state.activeThreadId) {
+      await fetch(`/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/terminal/shell`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shell: nextShell }),
+      }).catch(() => {});
+    }
+  });
+
+  document.getElementById("terminal-input-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    execUserTerminalCommand();
+  });
+
+  const cmdInput = document.getElementById("terminal-cmd-input");
+  cmdInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowUp") {
+      if (termState.cmdHistory.length === 0) return;
+      ev.preventDefault();
+      if (termState.histIdx === -1) termState.histIdx = termState.cmdHistory.length - 1;
+      else if (termState.histIdx > 0) termState.histIdx -= 1;
+      cmdInput.value = termState.cmdHistory[termState.histIdx] || "";
+    } else if (ev.key === "ArrowDown") {
+      if (termState.histIdx === -1) return;
+      ev.preventDefault();
+      if (termState.histIdx < termState.cmdHistory.length - 1) {
+        termState.histIdx += 1;
+        cmdInput.value = termState.cmdHistory[termState.histIdx] || "";
+      } else {
+        termState.histIdx = -1;
+        cmdInput.value = "";
+      }
+    } else if (ev.ctrlKey && ev.key.toLowerCase() === "c") {
+      const hasSel = cmdInput.selectionStart !== cmdInput.selectionEnd;
+      if (!hasSel && termState.runningCmdId) {
+        ev.preventDefault();
+        killActiveTerminalCommand();
+      }
+    } else if (ev.ctrlKey && ev.key.toLowerCase() === "l") {
+      ev.preventDefault();
+      clearActiveTerminal();
+    }
+  });
+
+  const handle = document.getElementById("terminal-resize-handle");
+  handle?.addEventListener("mousedown", (ev) => {
+    ev.preventDefault();
+    const startY = ev.clientY;
+    const startH = termState.height;
+    handle.classList.add("is-dragging");
+    const onMove = (mev) => {
+      const maxH = Math.floor(window.innerHeight * 0.62);
+      termState.height = Math.max(145, Math.min(maxH, startH + (startY - mev.clientY)));
+      const dock = document.getElementById("workspace-terminal-dock");
+      if (dock) dock.style.height = `${termState.height}px`;
+    };
+    const onUp = () => {
+      handle.classList.remove("is-dragging");
+      localStorage.setItem("mirk_term_h", String(termState.height));
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+}
+
 initDesktopWindowChrome();
 initAriaSync();
 applyTheme(state.theme);
@@ -4842,6 +5340,7 @@ applyLeftRailState(state.leftCollapsed);
 mountSpatialStageNodes();
 runBootCurtain();
 bindEvents();
+bindTerminalDockEvents();
 bindChatCopyControls();
 connectWebSocket();
 await loadProviders();

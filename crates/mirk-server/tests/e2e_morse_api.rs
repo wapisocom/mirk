@@ -447,3 +447,234 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&project_dir);
 }
+
+#[tokio::test]
+async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() {
+    let home = std::env::temp_dir().join(format!("mirk-term-home-{}", uuid::Uuid::new_v4()));
+    let project_dir = std::env::temp_dir().join(format!("mirk-term-proj-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(project_dir.join("sub")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Mock Morse backend that asserts it received the terminal error snapshot and calls `run_command`.
+    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_prompts);
+    let app = Router::new()
+        .route(
+            "/v1/key",
+            get(|| async {
+                Json(json!({
+                    "object": "key",
+                    "prefix": "sk_morse_9aBc",
+                    "status": "active",
+                    "account": { "balance_micros": 0 }
+                }))
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "deepseek/deepseek-v4.1-flash-1017-abliterated",
+                        "name": "DeepSeek V4.1 Flash",
+                        "context_length": 131072,
+                        "supported_parameters": ["tools"]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |State(log): State<Arc<Mutex<Vec<String>>>>, Json(body): Json<Value>| async move {
+                    let mut g = log.lock().unwrap();
+                    let dump = body["messages"].to_string();
+                    g.push(dump);
+                    let turn = g.len();
+                    drop(g);
+                    if turn == 1 {
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo AI_VERIFY_OK\"}}</tool_call>"
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Terminaldeki `FATAL_COMPILE_ERR_991` hatası doğrulandı."
+                                }
+                            }]
+                        }))
+                    }
+                },
+            ),
+        )
+        .with_state(seen_clone);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let morse_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let morse_base = format!("http://{morse_addr}/v1");
+
+    // Hub mode must forbid host terminal endpoints with 403.
+    {
+        let hub_store = MirkStore::open_in_memory().unwrap();
+        let hub_state = AppState::with_token(DaemonMode::Hub, hub_store, "h".repeat(36)).unwrap();
+        let (haddr, hhandle) = spawn_server("127.0.0.1:0".parse().unwrap(), hub_state.clone())
+            .await
+            .unwrap();
+        let mut hheaders = reqwest::header::HeaderMap::new();
+        hheaders.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", hub_state.auth_token())
+                .parse()
+                .unwrap(),
+        );
+        let hclient = reqwest::Client::builder()
+            .default_headers(hheaders)
+            .build()
+            .unwrap();
+        let hub_resp = hclient
+            .get(format!("http://{haddr}/api/v1/threads/t1/terminal"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hub_resp.status(), reqwest::StatusCode::FORBIDDEN);
+        hhandle.abort();
+    }
+
+    let svc = DiscoveryService::with_clients(discovery_http_client(), discovery_http_client())
+        .with_min_force_interval(Duration::ZERO);
+
+    let store = MirkStore::open_in_memory().unwrap();
+    for p in mirk_bridge::ProviderId::ALL {
+        store.set_provider_enabled(p.as_str(), false).unwrap();
+    }
+    let state = AppState::new(DaemonMode::Local, store)
+        .with_allowed_root(&project_dir)
+        .with_discovery(svc, None, Some(home.clone()));
+    let (addr, handle) = spawn_server("127.0.0.1:0".parse().unwrap(), state.clone())
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", state.auth_token()).parse().unwrap(),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+
+    http.post(format!("{base}/api/v1/providers/morse_api/api-key"))
+        .json(&json!({ "api_key": VALID_KEY, "base_url": morse_base }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let created: Value = http
+        .post(format!("{base}/api/v1/threads"))
+        .json(&json!({
+            "folder": "term-proj",
+            "title": "Terminal Sync",
+            "working_dir": project_dir.to_string_lossy(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = created["thread_id"].as_str().unwrap().to_string();
+
+    // 1. Built-in `cd sub` updates persistent CWD inside workspace
+    let cd_res: Value = http
+        .post(format!("{base}/api/v1/threads/{tid}/terminal/exec"))
+        .json(&json!({ "command": "cd sub" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cd_res["cwd"].as_str().unwrap().ends_with("sub"));
+
+    // 2. Run a failing user terminal command
+    http.post(format!("{base}/api/v1/threads/{tid}/terminal/exec"))
+        .json(&json!({ "command": "echo FATAL_COMPILE_ERR_991 && exit 1" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Wait briefly for the async shell command to exit
+    for _ in 0..30 {
+        let snap: Value = http
+            .get(format!("{base}/api/v1/threads/{tid}/terminal"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snap["running_cmd_id"].is_null() && snap["entries"].as_array().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Send a short chat turn WITHOUT pasting the error — AI automatically receives the terminal snapshot AND mirrors its own `run_command` back into the terminal!
+    http.post(format!("{base}/api/v1/threads/{tid}/messages"))
+        .json(&json!({
+            "prompt": "terminaldeki son durumu kontrol et",
+            "arbiter_mode": "off",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let prompts = seen_prompts.lock().unwrap().clone();
+    assert!(
+        prompts[0].contains("FATAL_COMPILE_ERR_991"),
+        "AI turn must automatically receive recent workspace terminal output and exit status"
+    );
+
+    let final_term: Value = http
+        .get(format!("{base}/api/v1/threads/{tid}/terminal"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = final_term["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| {
+            e["source"] == "ai" && e["output"].as_str().unwrap_or("").contains("AI_VERIFY_OK")
+        }),
+        "AI `run_command` execution must be mirrored into the integrated workspace terminal"
+    );
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
