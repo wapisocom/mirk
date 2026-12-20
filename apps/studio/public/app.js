@@ -335,8 +335,8 @@ const stageEngine = {
     "sdk-claude": { xPct: 0.18, yPct: 0.48, label: "Claude Code SDK", sub: "Checking", brandKey: "claude", providerId: "claude_code", kind: "station" },
     "sdk-codex": { xPct: 0.18, yPct: 0.70, label: "OpenAI Codex SDK", sub: "Checking", brandKey: "openai", providerId: "openai_codex", kind: "station" },
     core: { xPct: 0.50, yPct: 0.48, label: "Mirk Orchestrator", sub: "Auto Model & Effort", kind: "core" },
-    "sat-mcp": { xPct: 0.50, yPct: 0.18, label: "Devsly MCP · Dynamic Tool Layer", kind: "satellite" },
-    "sat-verify": { xPct: 0.50, yPct: 0.78, label: "Verification & State Machine", kind: "satellite" },
+    "sat-mcp": { xPct: 0.50, yPct: 0.18, label: "Tools · Terminal & MCP", kind: "satellite" },
+    "sat-verify": { xPct: 0.50, yPct: 0.78, label: "Arbiter · Verification", kind: "satellite" },
     "sdk-gemini": { xPct: 0.82, yPct: 0.26, label: "Google Gemini SDK", sub: "Checking", brandKey: "gemini", providerId: "google_gemini", kind: "station" },
     "sdk-morse": { xPct: 0.82, yPct: 0.48, label: "Morse Private API", sub: "Checking", brandKey: "morse", providerId: "morse_api", kind: "station" },
     "sdk-ollama": { xPct: 0.82, yPct: 0.70, label: "Ollama Local", sub: "Checking", brandKey: "ollama", providerId: "ollama_local", kind: "station" },
@@ -402,19 +402,24 @@ function mountSpatialStageNodes() {
   syncStageStationStatuses();
   container.querySelectorAll("[data-stage-station]").forEach((card) => {
     card.addEventListener("click", () => {
-      playStageWorkflowSequence();
+      describeStageStation(card.getAttribute("data-stage-station"));
     });
   });
 }
 
 function syncStageStationStatuses() {
+  const live = stageLive.turn;
   Object.entries(stageEngine.nodes).forEach(([id, n]) => {
     if (!n.providerId) return;
     const rep = state.providers.find((p) => p.provider_id === n.providerId);
     const el = document.getElementById(`snode-${id}`);
     const sub = document.getElementById(`snode-sub-${id}`);
     if (!el || !sub) return;
-    if (rep?.ready) {
+    if (live && live.node === id && !live.endedAt) {
+      // The station doing the work right now shows what it is doing, with which model.
+      el.classList.remove("is-offline-node");
+      sub.textContent = `${stagePhaseLabel(live.phase)} · ${live.model || "working"}`;
+    } else if (rep?.ready) {
       el.classList.remove("is-offline-node");
       sub.textContent = `Connected · ${rep.models.length} models`;
     } else if (rep?.installed) {
@@ -438,7 +443,7 @@ function clearStageSeq() {
   stageEngine.seqTimers.forEach((t) => clearTimeout(t));
   stageEngine.seqTimers = [];
   document.querySelectorAll(".spatial-station").forEach((el) => {
-    el.classList.remove("is-active-node", "is-verified-node");
+    el.classList.remove("is-active-node", "is-verified-node", "is-failed-node");
   });
   document.querySelectorAll(".spatial-satellite").forEach((el) => {
     el.classList.remove("is-firing");
@@ -467,50 +472,521 @@ function spawnRipple(nodeId, color) {
   });
 }
 
-function playStageWorkflowSequence() {
-  clearStageSeq();
-  const readyIds = Object.entries(stageEngine.nodes)
-    .filter(([, n]) => n.providerId && state.providers.some((p) => p.provider_id === n.providerId && p.ready))
-    .map(([id]) => id);
+/* ---------- Live Stage: driven by the real session events ----------
+ * Every value shown on the stage comes from the daemon's WebSocket events for the active chat
+ * (agent_stage_activity, agent_stream_chunk, terminal_event, tasks_updated, arbiter_evaluated,
+ * state_transitioned). Events are recorded even while the stage is closed, so opening it mid-turn
+ * shows the current state, and the last turn can be replayed from its recorded events.
+ */
+const STAGE_NODE_BY_PROVIDER = {
+  antigravity: "sdk-antigravity",
+  claude_code: "sdk-claude",
+  openai_codex: "sdk-codex",
+  google_gemini: "sdk-gemini",
+  morse_api: "sdk-morse",
+  ollama_local: "sdk-ollama",
+};
 
-  if (readyIds.length === 0) {
-    setHudStatus("SDK REQUIRED", "No company SDK connected yet. Use 'Company connections' to connect one.");
-    spawnRipple("core", "#FBBF24");
+const STAGE_PHASE_LABELS = {
+  routing: "Routing",
+  planning: "Planning",
+  thinking: "Thinking",
+  compacting: "Compacting",
+  writing: "Writing",
+  relaying: "Handoff",
+  verifying: "Arbiter review",
+  refining: "Refining",
+  approval: "Needs approval",
+  completed: "Done",
+  failed: "Failed",
+};
+
+const STAGE_COLORS = {
+  route: "#60A5FA",
+  work: "#D97757",
+  tool: "#A78BFA",
+  verify: "#34D399",
+  warn: "#FBBF24",
+  fail: "#F87171",
+};
+
+const stageLive = {
+  turn: null,
+  lastTurn: null,
+  lastDraftPacketAt: 0,
+  ticker: null,
+  replaying: false,
+  renderQueued: false,
+};
+
+function stagePhaseLabel(phase) {
+  if (!phase) return "Idle";
+  return STAGE_PHASE_LABELS[phase] || phase.charAt(0).toUpperCase() + phase.slice(1);
+}
+
+function stageClip(text, max) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function stageProviderName(providerId) {
+  const p = state.providers.find((x) => x.provider_id === providerId);
+  return p?.company_name || stageEngine.nodes[STAGE_NODE_BY_PROVIDER[providerId]]?.label || providerId || "Agent";
+}
+
+function stageFormatDuration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+function stageStartTurn(prompt) {
+  stageLive.turn = {
+    startedAt: Date.now(),
+    endedAt: null,
+    outcome: null,
+    prompt: prompt || "",
+    providerId: null,
+    node: null,
+    model: null,
+    phase: "routing",
+    detail: "",
+    progress: 4,
+    draftChars: 0,
+    tools: 0,
+    toolsFailed: 0,
+    handoffs: 0,
+    checklist: null,
+    score: null,
+    passed: null,
+    events: [],
+  };
+  if (state.stageTakeover && !stageLive.replaying) clearStageSeq();
+  stageEnsureTicker();
+  return stageLive.turn;
+}
+
+function stageEnsureTurn() {
+  return stageLive.turn && !stageLive.turn.endedAt ? stageLive.turn : stageStartTurn("");
+}
+
+/**
+ * Closing events can arrive in either order (the session's COMPLETED transition, then the
+ * provider's "completed" activity, then a late Arbiter score). Those belong to the turn that just
+ * ended, so they are attached to it instead of opening an empty new turn.
+ */
+function stageRecentlyEndedTurn(withinMs = 20000) {
+  const t = stageLive.turn;
+  return t && t.endedAt && Date.now() - t.endedAt < withinMs ? t : null;
+}
+
+/** Records one real event on the current turn and plays its visual effect. */
+function stageRecord(kind, text, fx = {}) {
+  const turn = stageLive.turn;
+  if (!turn) return;
+  const ev = { at: Date.now() - turn.startedAt, kind, text, fx };
+  turn.events.push(ev);
+  if (turn.events.length > 400) turn.events.splice(0, turn.events.length - 400);
+  if (!stageLive.replaying) {
+    stageApplyFx(fx);
+    setHudStatus(stagePhaseLabel(turn.phase).toUpperCase(), text);
+  }
+  stageScheduleRender();
+}
+
+/** Plays a recorded effect: packets along the links, ripples, node highlights. */
+function stageApplyFx(fx) {
+  if (!fx || !state.stageTakeover) return;
+  (fx.packets || []).forEach(([from, to, color, dur]) => {
+    if (stageEngine.nodes[from] && stageEngine.nodes[to]) spawnSignalPacket(from, to, color, dur || 620);
+  });
+  if (fx.ripple && stageEngine.nodes[fx.ripple[0]]) spawnRipple(fx.ripple[0], fx.ripple[1]);
+  if (fx.active) {
+    document.querySelectorAll(".spatial-station.is-active-node").forEach((el) => {
+      if (el.id !== `snode-${fx.active}`) el.classList.remove("is-active-node");
+    });
+    const el = document.getElementById(`snode-${fx.active}`);
+    el?.classList.remove("is-verified-node", "is-failed-node");
+    el?.classList.add("is-active-node");
+  }
+  if (fx.verified) {
+    const el = document.getElementById(`snode-${fx.verified}`);
+    el?.classList.remove("is-active-node", "is-failed-node");
+    el?.classList.add("is-verified-node");
+  }
+  if (fx.failed) {
+    const el = document.getElementById(`snode-${fx.failed}`);
+    el?.classList.remove("is-active-node", "is-verified-node");
+    el?.classList.add("is-failed-node");
+  }
+  if (fx.firing) {
+    const sat = document.getElementById(`snode-${fx.firing}`);
+    sat?.classList.add("is-firing");
+    const timer = setTimeout(() => sat?.classList.remove("is-firing"), 1600);
+    stageEngine.seqTimers.push(timer);
+  }
+  const core = document.getElementById("snode-core");
+  if (fx.coreBusy === true) core?.classList.add("is-compressing");
+  if (fx.coreBusy === false) core?.classList.remove("is-compressing");
+}
+
+function stageOnPromptSent(prompt, queued) {
+  if (queued && stageLive.turn && !stageLive.turn.endedAt) {
+    stageRecord("prompt", `Queued: ${stageClip(prompt, 80)}`, { ripple: ["core", STAGE_COLORS.warn] });
+    return;
+  }
+  stageStartTurn(prompt);
+  stageRecord("prompt", `You: ${stageClip(prompt, 90)}`, {
+    ripple: ["core", STAGE_COLORS.route],
+    coreBusy: true,
+  });
+}
+
+function stageOnActivity(msg) {
+  const closing = msg.phase === "completed" || msg.phase === "failed";
+  if (closing && !(stageLive.turn && !stageLive.turn.endedAt)) {
+    // The turn was already closed by the session transition: just note the provider's own word.
+    const ended = stageRecentlyEndedTurn();
+    if (ended && msg.detail && !ended.events.some((e) => e.text.startsWith(String(msg.detail)))) {
+      ended.events.push({ at: Date.now() - ended.startedAt, kind: msg.phase === "failed" ? "fail" : "done", text: String(msg.detail), fx: {} });
+      stageScheduleRender();
+    }
+    return;
+  }
+  const turn = stageEnsureTurn();
+  const node = STAGE_NODE_BY_PROVIDER[msg.agent_source] || null;
+  const prevNode = turn.node;
+  const phase = String(msg.phase || "writing");
+  const detail = String(msg.detail || "");
+  const samePhase = phase === turn.phase && detail === turn.detail && node === prevNode;
+
+  turn.providerId = msg.agent_source || turn.providerId;
+  turn.model = msg.model_name || turn.model;
+  turn.phase = phase;
+  turn.detail = detail;
+  if (Number.isFinite(msg.progress_pct)) turn.progress = Math.max(turn.progress, msg.progress_pct);
+  if (node) turn.node = node;
+  if (samePhase) {
+    stageScheduleRender();
     return;
   }
 
-  const firstId = readyIds[0];
-  const secondId = readyIds[1] || readyIds[0];
-
-  document.getElementById(`snode-${firstId}`)?.classList.add("is-active-node");
-  setHudStatus("01 / 03", "Analyzing project context and routing to the best company SDK...");
-  spawnSignalPacket(firstId, "core", "#60A5FA", 620, () => {
-    document.getElementById("snode-core")?.classList.add("is-compressing");
-    spawnRipple("core", "#F4F4F6");
-  });
-
-  stageEngine.seqTimers.push(
-    setTimeout(() => {
-      document.getElementById("snode-sat-mcp")?.classList.add("is-firing");
-      setHudStatus("02 / 03", "Running the selected model and Devsly MCP tools in parallel...");
-      spawnSignalPacket("core", "sat-mcp", "#34D399", 540, () => spawnRipple("sat-mcp", "#34D399"));
-      spawnSignalPacket("core", secondId, "#D97757", 640, () => {
-        document.getElementById(`snode-${secondId}`)?.classList.add("is-active-node");
-        spawnRipple(secondId, "#D97757");
+  const who = turn.model || stageProviderName(turn.providerId);
+  const text = detail || `${who} · ${stagePhaseLabel(phase)}`;
+  switch (phase) {
+    case "relaying":
+      turn.handoffs += 1;
+      stageRecord("handoff", text, {
+        packets: [
+          [prevNode || "core", "core", STAGE_COLORS.work, 560],
+          ["core", node || "core", STAGE_COLORS.route, 720],
+        ],
+        active: node,
       });
-    }, 660)
-  );
+      break;
+    case "verifying":
+      stageRecord("verify", text, {
+        packets: [["core", "sat-verify", STAGE_COLORS.verify, 640]],
+        ripple: node ? [node, STAGE_COLORS.warn] : null,
+        firing: "sat-verify",
+      });
+      break;
+    case "refining":
+      stageRecord("refine", text, {
+        packets: [
+          ["sat-verify", "core", STAGE_COLORS.warn, 560],
+          ["core", node || "core", STAGE_COLORS.work, 640],
+        ],
+        active: node,
+      });
+      break;
+    case "completed":
+      stageFinishTurn("completed", text);
+      break;
+    case "failed":
+      stageFinishTurn("failed", text);
+      break;
+    case "compacting":
+    case "thinking":
+      stageRecord("think", text, { ripple: [node || "core", STAGE_COLORS.route], active: node });
+      break;
+    default:
+      stageRecord(
+        node && node !== prevNode ? "route" : "work",
+        text,
+        node && node !== prevNode
+          ? { packets: [["core", node, STAGE_COLORS.route, 720]], active: node, coreBusy: false }
+          : { active: node }
+      );
+  }
+  syncStageStationStatuses();
+}
 
-  stageEngine.seqTimers.push(
-    setTimeout(() => {
-      document.getElementById("snode-core")?.classList.remove("is-compressing");
-      document.getElementById("snode-sat-verify")?.classList.add("is-firing");
-      document.getElementById(`snode-${secondId}`)?.classList.replace("is-active-node", "is-verified-node");
-      spawnSignalPacket("core", "sat-verify", "#34D399", 520, () => spawnRipple("sat-verify", "#34D399"));
-      setHudStatus("ACTIVE", `${readyIds.length} connected company SDK(s) ready to work together.`);
-    }, 1450)
+function stageOnDraft(line) {
+  const turn = stageLive.turn;
+  if (!turn || turn.endedAt) return;
+  turn.draftChars = String(line || "").length;
+  const now = performance.now();
+  // Streaming tokens flow back from the working station to the orchestrator (throttled).
+  if (state.stageTakeover && !stageLive.replaying && turn.node && now - stageLive.lastDraftPacketAt > 650) {
+    stageLive.lastDraftPacketAt = now;
+    spawnSignalPacket(turn.node, "core", STAGE_COLORS.work, 560);
+  }
+  stageScheduleRender();
+}
+
+function stageOnTerminal(msg) {
+  if (msg.source !== "ai") return;
+  const turn = stageLive.turn;
+  if (!turn || turn.endedAt) return;
+  if (msg.phase === "started") {
+    turn.tools += 1;
+    stageRecord("tool", `$ ${stageClip(msg.command || "command", 72)}`, {
+      packets: [["core", "sat-mcp", STAGE_COLORS.tool, 520]],
+      firing: "sat-mcp",
+    });
+  } else if (msg.phase === "exited") {
+    const ok = msg.exit_code === 0;
+    if (!ok) turn.toolsFailed += 1;
+    const dur = Number.isFinite(msg.duration_ms) ? ` · ${stageFormatDuration(msg.duration_ms)}` : "";
+    stageRecord("tool", `${ok ? "Command finished" : `Command failed (exit ${msg.exit_code ?? "?"})`}${dur}`, {
+      packets: [["sat-mcp", "core", ok ? STAGE_COLORS.verify : STAGE_COLORS.fail, 520]],
+    });
+  }
+}
+
+function stageOnTasks(tasks) {
+  const turn = stageLive.turn;
+  if (!turn || !Array.isArray(tasks) || tasks.length === 0) return;
+  const done = tasks.filter((t) => t.status === "completed").length;
+  const prev = turn.checklist?.done ?? -1;
+  turn.checklist = { done, total: tasks.length };
+  if (done > prev && prev >= 0) {
+    stageRecord("task", `Checklist ${done}/${tasks.length} done`, { ripple: ["core", STAGE_COLORS.verify] });
+  } else {
+    stageScheduleRender();
+  }
+}
+
+function stageOnArbiter(report) {
+  if (!report) return;
+  const turn = (stageLive.turn && !stageLive.turn.endedAt ? stageLive.turn : null) || stageRecentlyEndedTurn();
+  if (!turn) return;
+  const score = Number(report.total_score);
+  turn.score = Number.isFinite(score) ? score : null;
+  turn.passed = Boolean(report.passed);
+  const gate = Number(report.min_required) || 95;
+  stageRecord(
+    "verify",
+    `Arbiter ${turn.score === null ? "?" : turn.score.toFixed(0)}/100 · ${turn.passed ? "passed" : `below the ${gate} gate`}`,
+    {
+      packets: [["sat-verify", "core", turn.passed ? STAGE_COLORS.verify : STAGE_COLORS.warn, 600]],
+      firing: "sat-verify",
+    }
   );
 }
+
+function stageOnSessionState(st) {
+  const turn = stageLive.turn;
+  if (!turn || turn.endedAt) return;
+  if (st === "PLANNING" && turn.phase === "routing") {
+    turn.phase = "planning";
+    stageRecord("route", "Planning the task and choosing a model", { coreBusy: true });
+  } else if (st === "WAITING_APPROVAL") {
+    turn.phase = "approval";
+    stageRecord("approval", "Waiting for your approval", { ripple: ["core", STAGE_COLORS.warn] });
+  } else if (st === "COMPLETED") {
+    stageFinishTurn("completed", "Turn completed");
+  } else if (st === "FAILED" || st === "ROLLED_BACK") {
+    stageFinishTurn("failed", st === "FAILED" ? "Turn failed" : "Changes rolled back");
+  }
+}
+
+function stageFinishTurn(outcome, text) {
+  const turn = stageLive.turn;
+  if (!turn || turn.endedAt) return;
+  turn.phase = outcome;
+  turn.progress = 100;
+  const ok = outcome === "completed";
+  const elapsed = stageFormatDuration(Date.now() - turn.startedAt);
+  stageRecord(ok ? "done" : "fail", `${text || (ok ? "Done" : "Failed")} · ${elapsed}`, {
+    verified: ok ? turn.node : null,
+    failed: ok ? null : turn.node,
+    ripple: ["core", ok ? STAGE_COLORS.verify : STAGE_COLORS.fail],
+    coreBusy: false,
+  });
+  turn.endedAt = Date.now();
+  turn.outcome = outcome;
+  stageLive.lastTurn = turn;
+  syncStageStationStatuses();
+  updateStageReplayButton();
+}
+
+/** Re-plays the last turn's recorded events, compressed to at most ~9 seconds. */
+function stageReplayLastTurn() {
+  const turn = stageLive.lastTurn;
+  if (!turn || turn.events.length === 0 || stageLive.replaying) return;
+  if (stageLive.turn && !stageLive.turn.endedAt) {
+    showToast("A turn is running right now; the stage is already live.");
+    return;
+  }
+  clearStageSeq();
+  stageLive.replaying = true;
+  const total = Math.max(1, turn.events[turn.events.length - 1].at);
+  const scale = Math.min(1, 9000 / total);
+  let last = -Infinity;
+  turn.events.forEach((ev, i) => {
+    // Keep the real order and rhythm, but never closer than 280 ms so each step is readable.
+    const at = Math.max(ev.at * scale, last + 280);
+    last = at;
+    stageEngine.seqTimers.push(
+      setTimeout(() => {
+        stageApplyFx(ev.fx);
+        setHudStatus(`REPLAY ${i + 1}/${turn.events.length}`, ev.text);
+        stageHighlightTimelineRow(i);
+      }, at)
+    );
+  });
+  stageEngine.seqTimers.push(
+    setTimeout(() => {
+      stageLive.replaying = false;
+      stageHighlightTimelineRow(-1);
+      updateStageReplayButton();
+      setHudStatus("REPLAYED", `${turn.events.length} recorded events · ${stageFormatDuration(total)} in real time`);
+    }, last + 900)
+  );
+  updateStageReplayButton();
+}
+
+function updateStageReplayButton() {
+  const btn = document.getElementById("stage-sim-workflow-btn");
+  if (!btn) return;
+  const has = Boolean(stageLive.lastTurn?.events?.length);
+  btn.disabled = !has || stageLive.replaying;
+  btn.title = has
+    ? "Replay the last turn from its recorded events"
+    : "Nothing to replay yet: send a message first";
+}
+
+function describeStageStation(nodeId) {
+  const n = stageEngine.nodes[nodeId];
+  if (!n) return;
+  const rep = state.providers.find((p) => p.provider_id === n.providerId);
+  const name = rep?.company_name || n.label;
+  let text;
+  if (rep?.ready) {
+    const count = (rep.models || []).length;
+    text = `${name}: connected · ${count} model${count === 1 ? "" : "s"} available to Auto`;
+  } else if (rep?.installed) {
+    text = `${name}: installed, sign-in required (open Provider connections)`;
+  } else {
+    text = `${name}: not connected (open Provider connections to set it up)`;
+  }
+  spawnRipple(nodeId, rep?.ready ? STAGE_COLORS.verify : STAGE_COLORS.warn);
+  setHudStatus(rep?.ready ? "READY" : "OFFLINE", text);
+}
+
+function stageEnsureTicker() {
+  if (stageLive.ticker || !state.stageTakeover) return;
+  stageLive.ticker = setInterval(() => {
+    if (!state.stageTakeover) {
+      clearInterval(stageLive.ticker);
+      stageLive.ticker = null;
+      return;
+    }
+    if (stageLive.turn && !stageLive.turn.endedAt) renderStageLivePanel();
+  }, 1000);
+}
+
+function stageScheduleRender() {
+  if (!state.stageTakeover || stageLive.renderQueued) return;
+  stageLive.renderQueued = true;
+  requestAnimationFrame(() => {
+    stageLive.renderQueued = false;
+    renderStageLivePanel();
+  });
+}
+
+function stageHighlightTimelineRow(index) {
+  document.querySelectorAll("#stage-live-timeline .slp-ev").forEach((row) => {
+    row.classList.toggle("is-replaying", Number(row.dataset.idx) === index);
+  });
+}
+
+function renderStageLivePanel() {
+  const host = document.getElementById("stage-live-panel");
+  if (!host) return;
+  const turn = stageLive.turn || stageLive.lastTurn;
+  const connected = state.providers.filter((p) => p.ready);
+
+  if (!turn) {
+    const chips = connected
+      .map((p) => `<span class="slp-chip">${providerBrand(STAGE_BRAND_BY_PROVIDER[p.provider_id] || p.provider_id).svg}<span>${escapeHtml(p.company_name || p.provider_id)}</span></span>`)
+      .join("");
+    host.innerHTML = `
+      <div class="slp-empty">
+        <div class="slp-empty-title">No task running</div>
+        <p>Send a message in the chat. The provider that picks it up, every handoff, terminal command and the Arbiter review show up here as they happen.</p>
+        <div class="slp-label">${connected.length} connected provider${connected.length === 1 ? "" : "s"}</div>
+        <div class="slp-chips">${chips || '<span class="slp-muted">None yet: open Provider connections</span>'}</div>
+      </div>`;
+    return;
+  }
+
+  const live = !turn.endedAt;
+  const elapsed = (turn.endedAt || Date.now()) - turn.startedAt;
+  const tone = live ? "live" : turn.outcome === "completed" ? "ok" : "err";
+  const brand = providerBrand(STAGE_BRAND_BY_PROVIDER[turn.providerId] || turn.providerId || "");
+  const checklist = turn.checklist ? `${turn.checklist.done}/${turn.checklist.total}` : "—";
+  const score = turn.score === null ? "—" : `${turn.score.toFixed(0)}`;
+  const draft = turn.draftChars ? `${turn.draftChars.toLocaleString()}` : "—";
+  const tools = turn.tools ? `${turn.tools}${turn.toolsFailed ? ` · ${turn.toolsFailed} failed` : ""}` : "0";
+  const events = turn.events.slice(-60);
+  const offset = turn.events.length - events.length;
+  const rows = events
+    .map((ev, i) => `
+      <li class="slp-ev is-${ev.kind}" data-idx="${offset + i}">
+        <span class="slp-ev-dot" aria-hidden="true"></span>
+        <span class="slp-ev-text">${escapeHtml(ev.text)}</span>
+        <span class="slp-ev-time">+${(ev.at / 1000).toFixed(1)}s</span>
+      </li>`)
+    .join("");
+
+  host.innerHTML = `
+    <div class="slp-head">
+      <span class="slp-phase is-${tone}"><span class="slp-phase-dot"></span>${escapeHtml(live ? stagePhaseLabel(turn.phase) : turn.outcome === "completed" ? "Last turn · done" : "Last turn · failed")}</span>
+      <span class="slp-elapsed">${stageFormatDuration(elapsed)}</span>
+    </div>
+    <div class="slp-agent">
+      <span class="slp-agent-logo">${turn.providerId ? brand.svg : ""}</span>
+      <span class="slp-agent-text">
+        <strong>${escapeHtml(turn.model || "Choosing a model…")}</strong>
+        <span>${escapeHtml(turn.providerId ? stageProviderName(turn.providerId) : "Mirk router")}</span>
+      </span>
+    </div>
+    ${turn.prompt ? `<div class="slp-prompt" title="${escapeHtml(turn.prompt)}">${escapeHtml(stageClip(turn.prompt, 140))}</div>` : ""}
+    <div class="slp-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${turn.progress}"><span style="width:${turn.progress}%"></span></div>
+    <div class="slp-metrics">
+      <div><span>Draft</span><strong>${draft}</strong><em>chars</em></div>
+      <div><span>Tools</span><strong>${tools}</strong><em>runs</em></div>
+      <div><span>Checklist</span><strong>${checklist}</strong><em>steps</em></div>
+      <div><span>Arbiter</span><strong class="${turn.passed === false ? "is-warn" : ""}">${score}</strong><em>/100</em></div>
+    </div>
+    <div class="slp-label">Timeline · ${turn.events.length} event${turn.events.length === 1 ? "" : "s"}</div>
+    <ol id="stage-live-timeline" class="slp-timeline">${rows}</ol>`;
+  const list = host.querySelector(".slp-timeline");
+  if (list && live) list.scrollTop = list.scrollHeight;
+}
+
+const STAGE_BRAND_BY_PROVIDER = {
+  antigravity: "antigravity",
+  claude_code: "claude",
+  openai_codex: "openai",
+  google_gemini: "gemini",
+  morse_api: "morse",
+  ollama_local: "ollama",
+};
 
 function bezierPoint(p0, p1, p2, p3, t) {
   const u = 1 - t;
@@ -676,11 +1152,32 @@ function toggleImmersiveStage(forceState = null) {
   if (folderTag) folderTag.textContent = state.activeFolder || "Workspace";
 
   if (next) {
+    clearStageSeq();
     syncStageStationStatuses();
     if (!stageEngine.rafId) {
       stageEngine.rafId = requestAnimationFrame(renderSpatialCanvasFrame);
     }
-    playStageWorkflowSequence();
+    // Show the real current state: the working station, or the last turn's outcome.
+    const turn = stageLive.turn && !stageLive.turn.endedAt ? stageLive.turn : null;
+    if (turn) {
+      stageApplyFx({ active: turn.node, coreBusy: !turn.node });
+      if (turn.phase === "verifying") stageApplyFx({ firing: "sat-verify" });
+      const last = turn.events[turn.events.length - 1];
+      setHudStatus(stagePhaseLabel(turn.phase).toUpperCase(), last?.text || "Working…");
+      stageEnsureTicker();
+    } else if (stageLive.lastTurn) {
+      const lt = stageLive.lastTurn;
+      stageApplyFx(lt.outcome === "completed" ? { verified: lt.node } : { failed: lt.node });
+      setHudStatus(
+        lt.outcome === "completed" ? "IDLE" : "LAST FAILED",
+        `Last turn: ${lt.model || "agent"} · ${stageFormatDuration(lt.endedAt - lt.startedAt)} · ${lt.events.length} events. Replay it or send a new message.`
+      );
+    } else {
+      const n = state.providers.filter((p) => p.ready).length;
+      setHudStatus("IDLE", n ? `${n} provider${n === 1 ? "" : "s"} connected · waiting for a task` : "No provider connected yet");
+    }
+    renderStageLivePanel();
+    updateStageReplayButton();
   } else {
     clearStageSeq();
     if (stageEngine.rafId) {
@@ -720,7 +1217,7 @@ function setBootProgress(pct, label) {
 
 async function finishBootCurtain(bootStartedAt = Date.now()) {
   setBootProgress(100, "Ready");
-  const minFloorMs = prefersReducedMotion.matches ? 120 : 720;
+  const minFloorMs = prefersReducedMotion.matches ? 80 : 420;
   const elapsed = Date.now() - bootStartedAt;
   if (elapsed < minFloorMs) {
     await new Promise((r) => setTimeout(r, minFloorMs - elapsed));
@@ -2198,7 +2695,7 @@ async function loadFoldersAndThreads(selectFirst = false) {
   }
   if (tRes.ok) {
     const tData = await tRes.json();
-    state.threads = tData.threads || [];
+    state.threads = (tData.threads || []).map(tidyThreadRecord);
     state.threadsTotal = Number(tData.total) || state.threads.length;
     state.threadsNextCursor = tData.has_more ? tData.next_cursor : null;
   }
@@ -2263,9 +2760,40 @@ async function loadMoreThreads() {
   }
 }
 
+/**
+ * Titles stored by older imports can start with plumbing (`<session_context>`, a paste wrapper,
+ * or Mirk's own replayed context). The importer now titles chats from the real request; this
+ * tidies what is already in the database until the next sync rewrites it.
+ */
+function tidyThreadTitle(raw) {
+  const title = String(raw || "").trim();
+  if (/^Below are the previous conversation turns/i.test(title)) {
+    const ask = title.split("[New request]:").pop();
+    return ask !== title && ask.trim() ? ask.trim() : "Follow-up chat";
+  }
+  const stripped = title
+    .replace(/^(?:<\/?[a-z][\w-]*(?:\s[^>]*)?>\s*)+/i, "")
+    .replace(/^Background \(from the session that started this one\):\s*/i, "")
+    .trim();
+  if (stripped) return stripped;
+  // Only a wrapper tag survived (`<pasted_content id="…">`): name what it was.
+  const tag = /^<([a-z][\w-]*)/i.exec(title);
+  if (tag) {
+    const words = tag[1].replace(/[_-]+/g, " ").toLowerCase();
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+  return title || "Untitled chat";
+}
+
+function tidyThreadRecord(t) {
+  if (t && typeof t.title === "string") t.title = tidyThreadTitle(t.title);
+  return t;
+}
+
 function mergeThreads(extra) {
   const known = new Set(state.threads.map((t) => t.thread_id));
   extra.forEach((t) => {
+    tidyThreadRecord(t);
     if (!known.has(t.thread_id)) {
       state.threads.push(t);
       if (!state.folders.some((f) => f.folder_name === t.folder)) {
@@ -2389,7 +2917,9 @@ function renderFolderTree() {
         .join("");
 
       return `
-        <div class="folder-group ${isCollapsed ? "is-collapsed" : ""}" data-folder-group="${escapeHtml(
+        <div class="folder-group ${isCollapsed ? "is-collapsed" : ""} ${
+        allInFolder.some((t) => t.thread_id === state.activeThreadId) ? "has-active" : ""
+      }" data-folder-group="${escapeHtml(
         folder
       )}">
           <div class="folder-header" data-toggle-folder="${escapeHtml(folder)}" title="${escapeHtml(
@@ -3634,6 +4164,7 @@ async function sendPrompt(opts = {}) {
   if (!prompt) return;
 
   const alreadyBusy = isSessionWorking();
+  stageOnPromptSent(prompt, alreadyBusy);
   state.inFlightRequests += 1;
   state.isSending = true;
   if (!alreadyBusy) {
@@ -3649,6 +4180,7 @@ async function sendPrompt(opts = {}) {
     previewTimer = null;
   }
 
+  let requestOk = false;
   try {
     if (!state.activeThreadId) {
       await createNewThread(state.activeFolder || "workspace");
@@ -3689,6 +4221,7 @@ async function sendPrompt(opts = {}) {
     );
 
     if (res.ok) {
+      requestOk = true;
       const data = await res.json();
       if (state.activeThreadId === targetThreadId) {
         if (data.status !== "queued") {
@@ -3719,6 +4252,10 @@ async function sendPrompt(opts = {}) {
     state.inFlightRequests = Math.max(0, state.inFlightRequests - 1);
     state.isSending = state.inFlightRequests > 0;
     if (!isSessionWorking()) {
+      // The reply is in. If the closing WebSocket event was missed, settle the stage here.
+      if (stageLive.turn && !stageLive.turn.endedAt) {
+        stageFinishTurn(requestOk ? "completed" : "failed", requestOk ? "Reply received" : "Request failed");
+      }
       state.liveStagePhase = null;
       state.liveStageDetail = null;
       state.liveStageModel = null;
@@ -4104,22 +4641,21 @@ function connectWebSocket() {
         state.liveStageDetail = msg.detail || null;
         state.liveStageModel = msg.model_name || null;
         if (isSessionWorking()) updateLivePendingDom();
-        if (state.stageTakeover) {
-          const step = msg.phase === "verifying" ? "JUDGE" : String(msg.phase || "LIVE").toUpperCase();
-          setHudStatus(step, msg.detail || `${msg.model_name || "Agent"} active`);
-          if (msg.phase === "verifying") {
-            document.getElementById("snode-sat-verify")?.classList.add("is-firing");
-          }
-        }
+        stageOnActivity(msg);
       }
       if (msg.session_id === state.activeSessionId && msg.event === "agent_stream_chunk") {
         if (msg.stream === "assistant_draft" && typeof msg.line === "string") {
           state.liveStreamDraft = msg.line;
           if (isSessionWorking()) updateLivePendingDom();
+          stageOnDraft(msg.line);
         }
+      }
+      if (msg.session_id === state.activeSessionId && msg.event === "arbiter_evaluated") {
+        stageOnArbiter(msg.report);
       }
       if (msg.event === "terminal_event" && msg.thread_id === state.activeThreadId) {
         handleTerminalWsEvent(msg);
+        stageOnTerminal(msg);
       }
       if (
         msg.event === "tasks_updated" &&
@@ -4128,6 +4664,10 @@ function connectWebSocket() {
       ) {
         state.tasks = msg.tasks;
         renderTasksDrawer();
+        stageOnTasks(msg.tasks);
+      }
+      if (msg.session_id === state.activeSessionId && msg.event === "state_transitioned") {
+        stageOnSessionState(msg.state);
       }
       if (msg.session_id === state.activeSessionId &&
           (msg.event === "state_transitioned" || msg.event === "session_snapshot")) {
@@ -4618,7 +5158,7 @@ function bindEvents() {
     toggleImmersiveStage(false);
   });
   document.getElementById("stage-sim-workflow-btn")?.addEventListener("click", () => {
-    playStageWorkflowSequence();
+    stageReplayLastTurn();
   });
   document.getElementById("stage-open-sdk-btn")?.addEventListener("click", () => {
     openBrainModal("companies");
@@ -4710,6 +5250,14 @@ function bindEvents() {
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "n") {
       ev.preventDefault();
       createNewThread(state.activeFolder);
+    }
+    if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      if (state.stageTakeover) toggleImmersiveStage(false);
+      if (state.leftCollapsed) applyLeftRailState(false);
+      const search = document.getElementById("thread-search-input");
+      search?.focus();
+      search?.select();
     }
     if ((ev.metaKey || ev.ctrlKey) && (ev.key === "`" || ev.code === "Backquote")) {
       ev.preventDefault();
@@ -4852,10 +5400,35 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("thread-search-input")?.addEventListener("input", (ev) => {
+  const threadSearch = document.getElementById("thread-search-input");
+  const syncSearchClear = () => {
+    document.getElementById("sidebar-search-field")?.classList.toggle("has-text", Boolean(threadSearch?.value));
+  };
+  threadSearch?.addEventListener("input", (ev) => {
     state.searchQuery = ev.target.value;
+    syncSearchClear();
     searchThreadsOnServer();
     renderFolderTree();
+  });
+  threadSearch?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && threadSearch.value) {
+      ev.stopPropagation();
+      threadSearch.value = "";
+      threadSearch.dispatchEvent(new Event("input"));
+    } else if (ev.key === "ArrowDown") {
+      // Straight from the search box into the results.
+      const first = document.querySelector("#folder-tree-container .thread-select-btn");
+      if (first) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  });
+  document.getElementById("sidebar-search-clear")?.addEventListener("click", () => {
+    if (!threadSearch) return;
+    threadSearch.value = "";
+    threadSearch.dispatchEvent(new Event("input"));
+    threadSearch.focus();
   });
 
   const composer = document.getElementById("composer-input");
@@ -5646,9 +6219,13 @@ function bindTerminalDockEvents() {
 
 async function bootstrapStudioBeforeReveal() {
   const bootStartedAt = Date.now();
+  // The curtain only waits for what is local and fast (the chat list). Provider probes, the
+  // model catalogue, history scans and usage can take many seconds on a cold machine; they fill
+  // in after the window is usable instead of holding it shut.
   const safetyTimer = setTimeout(() => {
     if (state.isBooting) finishBootCurtain(bootStartedAt);
-  }, 9200);
+  }, 3500);
+  let providersReady = Promise.resolve(null);
 
   try {
     applyTheme(state.theme);
@@ -5662,28 +6239,14 @@ async function bootstrapStudioBeforeReveal() {
     syncWorkingChrome();
     connectWebSocket();
 
-    setBootProgress(26, "Loading AI providers & models…");
-    await withBootTimeout(loadProviders(), 4500);
-    if (state.benchlmCatalog.length < 100) {
-      await withBootTimeout(
-        fetch("/api/v1/models/sync", { method: "POST" }).then((r) => (r.ok ? loadProviders() : null)),
-        3500
-      );
-    }
-
-    setBootProgress(56, "Syncing chat history & usage…");
+    setBootProgress(40, "Opening conversations…");
+    providersReady = loadProviders().catch(() => null);
     await Promise.allSettled([
-      withBootTimeout(performExternalHistorySync({ quiet: true, duringBoot: true }), 5000),
-      withBootTimeout(loadUsage(true), 3500),
+      withBootTimeout(loadFoldersAndThreads(true), 2500),
+      // A short head start: with a warm daemon the model picker is right on first paint.
+      withBootTimeout(providersReady, 1200),
     ]);
-
-    setBootProgress(84, "Opening conversations & workspace…");
-    await Promise.allSettled([
-      withBootTimeout(loadFoldersAndThreads(true), 4500),
-      withBootTimeout(loadWorkflowDrawer(), 2500),
-      withBootTimeout(updateLivePreview(), 2500),
-    ]);
-
+    setBootProgress(90, "Ready");
     syncWorkingChrome();
   } finally {
     clearTimeout(safetyTimer);
@@ -5691,6 +6254,59 @@ async function bootstrapStudioBeforeReveal() {
       await finishBootCurtain(bootStartedAt);
     }
   }
+  continueBootInBackground(providersReady);
+}
+
+/** Work that used to hold the boot curtain; it now runs after the window is usable. */
+async function continueBootInBackground(providersReady) {
+  loadWorkflowDrawer().catch(() => {});
+  Promise.resolve(updateLivePreview()).catch(() => {});
+  Promise.resolve(loadUsage(true)).catch(() => {});
+  await providersReady;
+  catchUpWithDiscovery();
+  if (state.benchlmCatalog.length < 100) {
+    try {
+      const r = await fetch("/api/v1/models/sync", { method: "POST" });
+      if (r.ok) await loadProviders();
+    } catch (_) {
+      /* the scores load on the next provider refresh */
+    }
+  }
+  // Quiet: the chat list only re-renders when the scan found something new.
+  performExternalHistorySync({ quiet: true, duringBoot: false });
+}
+
+/**
+ * The first /providers answer on a cold daemon comes from the cache while model discovery still
+ * runs in the background (for example 47 models, then 166). Ask again a few times so the picker
+ * catches up on its own; identical answers are ignored.
+ */
+function catchUpWithDiscovery(delaysMs = [4000, 10000, 25000]) {
+  let seen = providersSignature();
+  delaysMs.forEach((delay) => {
+    setTimeout(async () => {
+      try {
+        const res = await fetch("/api/v1/providers");
+        if (!res.ok) return;
+        const data = await res.json();
+        const sig = providersSignature(data);
+        if (sig === seen) return;
+        seen = sig;
+        applyProvidersPayload(data);
+      } catch (_) {
+        /* offline or restarting: a later attempt or a user action refreshes */
+      }
+    }, delay);
+  });
+}
+
+/** Short fingerprint of what the pickers show (defaults to the current state). */
+function providersSignature(data = null) {
+  const models = data ? data.active_models || [] : state.activeModels;
+  const providers = data ? data.providers || [] : state.providers;
+  const slugs = models.map((m) => m.slug).sort().join(",");
+  const ready = providers.map((p) => `${p.provider_id}:${p.ready ? 1 : 0}`).join(",");
+  return `${slugs}|${ready}`;
 }
 
 await bootstrapStudioBeforeReveal();

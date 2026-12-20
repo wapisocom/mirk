@@ -4924,3 +4924,650 @@ html.theme-anim *::after {
   border-color: rgba(245, 158, 11, 0.44);
   color: var(--text-primary);
 }
+
+
+/* ==========================================================================
+   Live Stage: real telemetry panel (driven by session events, see app.js)
+   ========================================================================== */
+.immersive-stage-overlay {
+  --slp-w: 340px;
+}
+
+.immersive-stage-overlay .spatial-stage-canvas,
+.immersive-stage-overlay .spatial-nodes-container {
+  right: calc(var(--slp-w) + 20px);
+  width: auto;
+}
+
+.immersive-stage-overlay .immersive-hud-dock {
+  left: calc((100% - var(--slp-w) - 20px) / 2);
+  width: min(760px, calc(100% - var(--slp-w) - 60px));
+}
+
+.stage-live-panel {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  bottom: 16px;
+  width: var(--slp-w);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 18px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-composer);
+  overflow: hidden;
+  z-index: 2;
+}
+
+.slp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slp-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.slp-phase-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+}
+
+.slp-phase.is-live .slp-phase-dot {
+  background-color: var(--status-warn);
+  box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.55);
+  animation: slpPulse 1.6s var(--ease-apple) infinite;
+}
+
+.slp-phase.is-ok .slp-phase-dot { background-color: var(--status-ok); }
+.slp-phase.is-err .slp-phase-dot { background-color: var(--status-err); }
+
+@keyframes slpPulse {
+  0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.5); }
+  70% { box-shadow: 0 0 0 7px rgba(251, 191, 36, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
+}
+
+.slp-elapsed {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.slp-agent {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.slp-agent-logo {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 11px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.slp-agent-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.slp-agent-text strong {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slp-agent-text span {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.slp-prompt {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  padding: 8px 10px;
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.slp-progress {
+  height: 4px;
+  border-radius: 999px;
+  background-color: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.slp-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background-color: var(--text-primary);
+  transition: width 420ms var(--ease-apple);
+}
+
+.slp-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.slp-metrics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 8px 8px 7px;
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  min-width: 0;
+}
+
+.slp-metrics span {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.slp-metrics strong {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slp-metrics strong.is-warn { color: var(--status-warn); }
+
+.slp-metrics em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.slp-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.slp-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 2px 0 0;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+}
+
+.slp-ev {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  transition: background-color 200ms var(--ease-apple);
+}
+
+.slp-ev:last-child { color: var(--text-primary); }
+.slp-ev.is-replaying { background-color: var(--bg-elevated); color: var(--text-primary); }
+
+.slp-ev-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+}
+
+.slp-ev.is-prompt .slp-ev-dot,
+.slp-ev.is-route .slp-ev-dot,
+.slp-ev.is-think .slp-ev-dot { background-color: #60A5FA; }
+.slp-ev.is-work .slp-ev-dot,
+.slp-ev.is-handoff .slp-ev-dot,
+.slp-ev.is-refine .slp-ev-dot { background-color: #D97757; }
+.slp-ev.is-tool .slp-ev-dot { background-color: #A78BFA; }
+.slp-ev.is-verify .slp-ev-dot,
+.slp-ev.is-task .slp-ev-dot,
+.slp-ev.is-done .slp-ev-dot { background-color: var(--status-ok); }
+.slp-ev.is-approval .slp-ev-dot { background-color: var(--status-warn); }
+.slp-ev.is-fail .slp-ev-dot { background-color: var(--status-err); }
+
+.slp-ev-text {
+  overflow-wrap: anywhere;
+}
+
+.slp-ev-time {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  padding-top: 1px;
+}
+
+.slp-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 2px;
+}
+
+.slp-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.slp-empty p {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.slp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.slp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.slp-chip svg { width: 16px; height: 16px; }
+.slp-muted { font-size: 12px; color: var(--text-muted); }
+
+.spatial-station.is-failed-node {
+  border-color: var(--status-err);
+}
+
+.spatial-station.is-failed-node .station-spin-ring {
+  border-color: var(--status-err);
+}
+
+.hud-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (max-width: 1180px) {
+  .immersive-stage-overlay { --slp-w: 286px; }
+  .slp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slp-phase.is-live .slp-phase-dot { animation: none; }
+  .slp-progress > span { transition: none; }
+}
+
+/* ---------- Left sidebar: refined (search field, quiet sync line, selection, sticky folders) ---------- */
+.sidebar-search-row {
+  padding: 12px 10px 8px 12px;
+  gap: 6px;
+}
+
+.sidebar-search-field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.sidebar-search-glass {
+  position: absolute;
+  left: 10px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.sidebar-search-field .sidebar-search {
+  height: 30px;
+  padding: 0 52px 0 29px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background-color: var(--bg-hover);
+  font-size: 12.5px;
+  transition: background-color 160ms var(--ease-apple), border-color 160ms var(--ease-apple), box-shadow 160ms var(--ease-apple);
+}
+
+.sidebar-search-field .sidebar-search::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.sidebar-search-field .sidebar-search:hover {
+  background-color: var(--bg-active);
+}
+
+.sidebar-search-field .sidebar-search:focus {
+  outline: none;
+  background-color: var(--bg-elevated);
+  border-color: color-mix(in srgb, var(--focus-ring) 70%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-ring) 22%, transparent);
+}
+
+.sidebar-search-kbd {
+  position: absolute;
+  right: 8px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+  color: var(--text-muted);
+  pointer-events: none;
+  transition: opacity 140ms var(--ease-apple);
+}
+
+.sidebar-search-field:focus-within .sidebar-search-kbd,
+.sidebar-search-field.has-text .sidebar-search-kbd {
+  opacity: 0;
+}
+
+.sidebar-search-clear {
+  position: absolute;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  display: none;
+  place-items: center;
+  appearance: none;
+  border: none;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+  color: var(--bg-sidebar);
+  cursor: pointer;
+}
+
+.sidebar-search-field.has-text .sidebar-search-clear {
+  display: inline-grid;
+}
+
+.sidebar-search-clear:hover {
+  background-color: var(--text-secondary);
+}
+
+/* The list scrolls under a hairline-thin scrollbar that only shows while the pointer is over it. */
+.folder-tree {
+  padding: 0 8px 16px;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  transition: scrollbar-color 200ms var(--ease-apple);
+}
+
+.folder-tree:hover,
+.folder-tree:focus-within {
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.history-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 8px 2px 4px 8px;
+  background-color: var(--bg-sidebar);
+}
+
+.history-label {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+/* Sync state reads as a quiet caption under the heading, not a second control. */
+.sync-status-line {
+  margin: 0 0 8px;
+  padding: 4px 8px;
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.sync-status-line:hover,
+.sync-status-line.is-open {
+  border-color: transparent;
+  background-color: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.sync-status-line .sync-status-chevron {
+  opacity: 0;
+  transition: opacity 140ms var(--ease-apple), transform 180ms var(--ease-apple);
+}
+
+.sync-status-line:hover .sync-status-chevron,
+.sync-status-line:focus-visible .sync-status-chevron,
+.sync-status-line.is-open .sync-status-chevron {
+  opacity: 1;
+}
+
+.sync-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.history-sources-panel {
+  margin: -4px 0 10px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background-color: var(--bg-hover);
+}
+
+.sync-status-line.is-open {
+  border-radius: 9px 9px 0 0;
+}
+
+/* Project groups: the header sticks while its chats scroll past. */
+.folder-group {
+  margin-bottom: 4px;
+}
+
+.folder-header {
+  position: sticky;
+  top: 40px; /* height of the sticky .history-head above it */
+  z-index: 2;
+  padding: 3px 4px 3px 6px;
+  font-size: 12px;
+  background-color: var(--bg-sidebar);
+  color: var(--text-secondary);
+}
+
+.folder-header:hover {
+  /* Stays opaque: the header is sticky and chats scroll beneath it. */
+  background-color: var(--bg-sidebar);
+  color: var(--text-primary);
+}
+
+.folder-header:hover .folder-left {
+  color: var(--text-primary);
+}
+
+.folder-icon {
+  color: var(--text-muted);
+}
+
+.folder-group.has-active > .folder-header .folder-icon,
+.folder-group.has-active > .folder-header .folder-name {
+  color: var(--text-primary);
+}
+
+.folder-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  line-height: 15px;
+  background-color: var(--bg-hover);
+}
+
+/* Chats sit indented under their project; no guide line, selection carries the hierarchy. */
+.folder-threads {
+  margin: 1px 0 6px 0;
+  padding-left: 14px;
+  border-left: none;
+  gap: 1px;
+}
+
+.thread-row {
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.thread-select-btn {
+  min-height: 30px;
+  padding: 5px 8px;
+  border-radius: 8px;
+}
+
+.thread-row.is-active {
+  background-color: color-mix(in srgb, var(--focus-ring) 17%, transparent);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.thread-row.is-active:hover {
+  background-color: color-mix(in srgb, var(--focus-ring) 22%, transparent);
+}
+
+.thread-row.is-active::before {
+  display: none;
+}
+
+.thread-row.is-active .thread-time {
+  color: var(--text-secondary);
+}
+
+.thread-select-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.thread-del-btn {
+  background-color: transparent;
+}
+
+.thread-del-btn:hover {
+  background-color: var(--bg-active);
+}
+
+/* Providers card: a status dot says at a glance whether anything is connected. */
+.sidebar-footer {
+  padding: 8px 10px 10px;
+}
+
+.connected-dock-btn {
+  border-color: transparent;
+  background-color: var(--bg-hover);
+  border-radius: 10px;
+  transition: background-color 160ms var(--ease-apple), border-color 160ms var(--ease-apple);
+}
+
+.connected-dock-btn:hover {
+  border-color: transparent;
+  background-color: var(--bg-active);
+}
+
+.connected-dock-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.dock-text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dock-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dock-sub {
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.connected-dock-btn .provider-avatar-stack {
+  flex-shrink: 0;
+  gap: 3px;
+}
+
+.connected-dock-btn .provider-mini-badge {
+  width: 20px;
+  height: 20px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-search-field .sidebar-search,
+  .sync-status-line .sync-status-chevron,
+  .connected-dock-btn {
+    transition: none;
+  }
+}
