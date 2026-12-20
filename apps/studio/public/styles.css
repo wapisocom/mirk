@@ -5571,3 +5571,238 @@ html.theme-anim *::after {
     transition: none;
   }
 }
+/* ---------- Judge card: score ring, rubric bars, findings and actions ---------- */
+.arbiter-verdict-card {
+  gap: 8px;
+  padding: 11px 14px 12px;
+}
+
+.judge-ring {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  --judge-tone: var(--status-ok);
+}
+
+.judge-ring.is-warn { --judge-tone: var(--status-warn); }
+.judge-ring.is-fail { --judge-tone: var(--status-err); }
+
+.judge-ring svg {
+  position: absolute;
+  inset: 0;
+}
+
+.judge-ring-track {
+  fill: none;
+  stroke: var(--border-subtle);
+  stroke-width: 3;
+}
+
+.judge-ring-arc {
+  fill: none;
+  stroke: var(--judge-tone);
+  stroke-width: 3;
+  stroke-linecap: round;
+  animation: judgeArc 700ms var(--ease-apple) both;
+}
+
+.judge-ring-gate {
+  fill: var(--text-muted);
+}
+
+@keyframes judgeArc {
+  from { stroke-dasharray: 0 100; }
+}
+
+.judge-ring-num {
+  position: relative;
+  font-size: 11.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.arbiter-score-pill.is-refined {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  background-color: color-mix(in srgb, var(--focus-ring) 14%, var(--bg-elevated));
+}
+
+.judge-criteria {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 18px;
+}
+
+.judge-crit {
+  display: grid;
+  grid-template-columns: 92px 1fr 26px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  --judge-tone: var(--status-ok);
+}
+
+.judge-crit.is-warn { --judge-tone: var(--status-warn); }
+.judge-crit.is-fail { --judge-tone: var(--status-err); }
+
+.judge-crit-label {
+  color: var(--text-secondary);
+}
+
+.judge-crit-bar {
+  position: relative;
+  height: 5px;
+  border-radius: 999px;
+  background-color: var(--bg-elevated);
+  overflow: visible;
+}
+
+.judge-crit-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background-color: var(--judge-tone);
+  animation: judgeBar 600ms var(--ease-apple) both;
+  transform-origin: left center;
+}
+
+.judge-crit-bar > i {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 1.5px;
+  border-radius: 1px;
+  background-color: var(--text-muted);
+  opacity: 0.7;
+}
+
+@keyframes judgeBar {
+  from { transform: scaleX(0); }
+}
+
+.judge-crit-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.judge-findings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.judge-finding {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background-color: var(--bg-hover);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  --judge-tone: var(--text-muted);
+}
+
+.judge-finding.sev-high { --judge-tone: var(--status-err); }
+.judge-finding.sev-medium { --judge-tone: var(--status-warn); }
+
+.judge-sev {
+  flex-shrink: 0;
+  margin-top: 1px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 17px;
+  letter-spacing: 0.02em;
+  color: var(--judge-tone);
+  background-color: color-mix(in srgb, var(--judge-tone) 14%, transparent);
+}
+
+.judge-finding-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.judge-fix {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.judge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.judge-act {
+  appearance: none;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background-color: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-apple), border-color 140ms var(--ease-apple);
+}
+
+.judge-act:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.judge-act.is-primary {
+  border-color: transparent;
+  background-color: var(--btn-solid-bg, var(--text-primary));
+  color: var(--btn-solid-fg, var(--bg-canvas));
+}
+
+.judge-act.is-primary:hover {
+  opacity: 0.9;
+}
+
+.judge-act:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.arbiter-subscores {
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.arbiter-subscores-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+@media (max-width: 720px) {
+  .judge-criteria {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .judge-ring-arc,
+  .judge-crit-bar > span {
+    animation: none;
+  }
+}

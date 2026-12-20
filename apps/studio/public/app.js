@@ -3210,7 +3210,62 @@ function renderPipelineRelayBar(steps) {
   return `<div class="pipeline-relay-bar" role="note" aria-label="Multi-agent specialist relay">${items}</div>`;
 }
 
-function renderArbiterVerdictCard(arb) {
+const JUDGE_CRITERION_LABELS = {
+  correctness: "Correctness",
+  completeness: "Completeness",
+  safety: "Safety",
+  clarity: "Clarity",
+};
+
+/** Score tone shared by the ring, bars and pills: meets the gate, close, or below. */
+function judgeTone(score, gate) {
+  if (score >= gate) return "is-pass";
+  if (score >= 80) return "is-warn";
+  return "is-fail";
+}
+
+/** Small circular gauge: the arc is the score, the tick marks the gate. */
+function judgeScoreRing(score, gate) {
+  const r = 15;
+  const c = 2 * Math.PI * r;
+  const dash = (Math.max(0, Math.min(100, score)) / 100) * c;
+  const gateAngle = (gate / 100) * 2 * Math.PI - Math.PI / 2;
+  const gx = 18 + Math.cos(gateAngle) * r;
+  const gy = 18 + Math.sin(gateAngle) * r;
+  return `<span class="judge-ring ${judgeTone(score, gate)}" role="img" aria-label="Score ${score} of 100, gate ${gate}">
+    <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+      <circle cx="18" cy="18" r="${r}" class="judge-ring-track"/>
+      <circle cx="18" cy="18" r="${r}" class="judge-ring-arc" stroke-dasharray="${dash.toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 18 18)"/>
+      <circle cx="${gx.toFixed(2)}" cy="${gy.toFixed(2)}" r="1.6" class="judge-ring-gate"/>
+    </svg>
+    <span class="judge-ring-num">${score}</span>
+  </span>`;
+}
+
+/** The findings of a Judge card as a follow-up request the worker can act on. */
+function judgeFixPrompt(arb) {
+  const rank = { high: 0, medium: 1, low: 2 };
+  const findings = judgeFindingsOf(arb).sort((a, b) => rank[a.severity] - rank[b.severity]);
+  const lines = findings.map((f, i) => `${i + 1}. [${f.severity}] ${f.text}${f.fix ? ` (suggested fix: ${f.fix})` : ""}`);
+  return `Please address the Judge's findings on your last reply${
+    arb.judge_model_name ? ` (${arb.judge_model_name}, ${Math.round(Number(arb.score) || 0)}/100)` : ""
+  }:\n${lines.join("\n")}`;
+}
+
+/** Structured findings, falling back to plain `issues` from older records. */
+function judgeFindingsOf(arb) {
+  if (Array.isArray(arb.findings) && arb.findings.length) {
+    return arb.findings
+      .filter((f) => f && f.text)
+      .map((f) => ({ severity: ["high", "medium", "low"].includes(f.severity) ? f.severity : "medium", text: String(f.text), fix: f.fix ? String(f.fix) : "" }));
+  }
+  const fallback = String(arb.verdict || "").toLowerCase() === "needs_changes" ? "medium" : "low";
+  return (Array.isArray(arb.issues) ? arb.issues : [])
+    .filter(Boolean)
+    .map((t) => ({ severity: fallback, text: String(t), fix: "" }));
+}
+
+function renderArbiterVerdictCard(arb, msgIdx = -1) {
   if (!arb || typeof arb !== "object") return "";
   const isInternalOnly = arb.judge_model_slug === "mirk-internal-arbiter";
   const rawVerdict = String(arb.verdict || "advisory").toLowerCase();
@@ -3240,10 +3295,11 @@ function renderArbiterVerdictCard(arb) {
     ? Math.max(0, Math.min(100, Math.round(Number(arb.score))))
     : null;
 
+  // Run checks Mirk applies itself (no model involved): a compact secondary row.
   const subDims = [
     ["Execution", arb.execution_score],
-    ["Model Routing", arb.routing_score],
-    ["Data Flow", arb.data_flow_score],
+    ["Routing", arb.routing_score],
+    ["Data flow", arb.data_flow_score],
   ]
     .filter(([, val]) => Number.isFinite(Number(val)))
     .map(([label, val]) => {
@@ -3252,15 +3308,59 @@ function renderArbiterVerdictCard(arb) {
     })
     .join("");
 
-  const issues = Array.isArray(arb.issues) ? arb.issues.filter(Boolean) : [];
-  const issuesHtml = issues.length
-    ? `<ul class="arbiter-issues-list">${issues
-        .map((item) => `<li>${formatInlineMd(escapeHtml(String(item)))}</li>`)
+  // The Judge model's own rubric.
+  const criteria = (Array.isArray(arb.criteria) ? arb.criteria : []).filter(
+    (c) => c && Number.isFinite(Number(c.score))
+  );
+  const criteriaHtml = criteria.length
+    ? `<div class="judge-criteria">${criteria
+        .map((c) => {
+          const v = Math.max(0, Math.min(100, Math.round(Number(c.score))));
+          const label = JUDGE_CRITERION_LABELS[c.name] || String(c.name);
+          return `<div class="judge-crit ${judgeTone(v, minGate)}">
+            <span class="judge-crit-label">${escapeHtml(label)}</span>
+            <span class="judge-crit-bar" aria-hidden="true"><span style="width:${v}%"></span><i style="left:${minGate}%"></i></span>
+            <span class="judge-crit-num">${v}</span>
+          </div>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  const findings = judgeFindingsOf(arb);
+  const order = { high: 0, medium: 1, low: 2 };
+  const sorted = [...findings].sort((a, b) => order[a.severity] - order[b.severity]);
+  const findingsHtml = sorted.length
+    ? `<ul class="judge-findings">${sorted
+        .map(
+          (f) => `<li class="judge-finding sev-${f.severity}">
+            <span class="judge-sev">${f.severity === "high" ? "High" : f.severity === "medium" ? "Medium" : "Low"}</span>
+            <span class="judge-finding-body">
+              <span>${formatInlineMd(escapeHtml(f.text))}</span>
+              ${f.fix ? `<span class="judge-fix">Fix: ${formatInlineMd(escapeHtml(f.fix))}</span>` : ""}
+            </span>
+          </li>`
+        )
         .join("")}</ul>`
     : "";
+
+  const initial = Number(arb.initial_score);
+  const refinedHtml =
+    arb.refinement_applied && Number.isFinite(initial) && scoreNum !== null
+      ? `<span class="arbiter-score-pill is-refined" title="Mirk sent the Judge's findings back to the worker once and re-reviewed the result">${Math.round(initial)} → ${scoreNum} · refined</span>`
+      : arb.refinement_applied
+      ? '<span class="arbiter-score-pill is-refined" title="Self-healed after Judge feedback">Refined</span>'
+      : "";
+
   const titleLabel = isInternalOnly
     ? "Mirk Arbiter · Run checks"
     : `Judge · ${arb.judge_model_name || "Arbiter"}`;
+  const canAct = !isInternalOnly && findings.length > 0 && msgIdx >= 0;
+  const actionsHtml = canAct
+    ? `<div class="judge-actions">
+        <button type="button" class="judge-act is-primary" data-judge-fix="${msgIdx}" title="Put a follow-up request with these findings in the message box">Ask to fix ${findings.length === 1 ? "this" : `these ${findings.length}`}</button>
+        <button type="button" class="judge-act" data-judge-copy="${msgIdx}" title="Copy the findings">Copy findings</button>
+      </div>`
+    : "";
 
   return `
     <div class="arbiter-verdict-card ${statusCls}" role="note" aria-label="Judge review by ${escapeHtml(
@@ -3272,14 +3372,22 @@ function renderArbiterVerdictCard(arb) {
           <strong>${escapeHtml(titleLabel)}</strong>
         </span>
         <span class="arbiter-verdict-badges">
-          ${arb.refinement_applied ? '<span class="arbiter-score-pill" title="Self-healed after Judge feedback">95+ Refined</span>' : ""}
+          ${refinedHtml}
           <span class="arbiter-status-pill ${statusCls}">${statusLabel}</span>
-          ${scoreNum !== null && !notReviewed ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>` : ""}
+          ${
+            scoreNum !== null && !notReviewed
+              ? isInternalOnly
+                ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>`
+                : judgeScoreRing(scoreNum, minGate)
+              : ""
+          }
         </span>
       </div>
-      ${subDims ? `<div class="arbiter-subscores">${subDims}</div>` : ""}
       ${arb.summary ? `<div class="arbiter-summary">${formatInlineMd(escapeHtml(String(arb.summary)))}</div>` : ""}
-      ${issuesHtml}
+      ${criteriaHtml}
+      ${findingsHtml}
+      ${actionsHtml}
+      ${subDims ? `<div class="arbiter-subscores" title="Run checks Mirk applies to every turn"><span class="arbiter-subscores-label">Run checks</span>${subDims}</div>` : ""}
     </div>`;
 }
 
@@ -3399,7 +3507,7 @@ function renderMessages() {
         : "";
 
       const pipelineBarHtml = renderPipelineRelayBar(m.arbiter?.pipeline_steps);
-      const arbiterHtml = renderArbiterVerdictCard(m.arbiter);
+      const arbiterHtml = renderArbiterVerdictCard(m.arbiter, idx);
 
       const approvalHtml =
         m.needs_approval && state.sessionState === "WAITING_APPROVAL"
@@ -5025,6 +5133,26 @@ function bindChatCopyControls() {
     if (diffBtn) {
       const lines = [...(diffBtn.closest(".diff-card")?.querySelectorAll(".diff-line") || [])].map((el) => el.textContent);
       flashCopied(diffBtn, lines.length ? await copyTextToClipboard(lines.join("\n")) : false);
+      return;
+    }
+    const judgeFixBtn = ev.target.closest("[data-judge-fix]");
+    if (judgeFixBtn) {
+      const arb = state.messages[Number(judgeFixBtn.getAttribute("data-judge-fix"))]?.arbiter;
+      const composerEl = document.getElementById("composer-input");
+      if (arb && composerEl) {
+        // The request goes into the message box for the user to review and send.
+        composerEl.value = judgeFixPrompt(arb);
+        composerEl.dispatchEvent(new Event("input", { bubbles: true }));
+        composerEl.focus();
+        composerEl.setSelectionRange(composerEl.value.length, composerEl.value.length);
+        showToast("Judge findings added to the message box. Review and send.");
+      }
+      return;
+    }
+    const judgeCopyBtn = ev.target.closest("[data-judge-copy]");
+    if (judgeCopyBtn) {
+      const arb = state.messages[Number(judgeCopyBtn.getAttribute("data-judge-copy"))]?.arbiter;
+      flashCopied(judgeCopyBtn, arb ? await copyTextToClipboard(judgeFixPrompt(arb)) : false);
       return;
     }
     const msgBtn = ev.target.closest("[data-msg-copy]");

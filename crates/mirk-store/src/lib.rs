@@ -218,6 +218,15 @@ pub struct ArbiterVerdictData {
     pub refinement_applied: bool,
     #[serde(default)]
     pub pipeline_steps: Vec<PipelineStepSummary>,
+    /// Rubric scores from the Judge model (empty for older records and run-checks-only turns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<mirk_core::JudgeCriterion>,
+    /// `issues` with severity and a suggested fix, when the Judge gave them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<mirk_core::JudgeFinding>,
+    /// The Judge's score before Mirk's automatic refinement pass, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

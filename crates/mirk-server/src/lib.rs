@@ -5246,6 +5246,7 @@ Apply and verify all required workspace edits/commands, call `update_task(step, 
 
             let mut external_judge_score: Option<f64> = None;
             let mut refinement_applied = false;
+            let mut judge_initial_score: Option<f64> = None;
             let mut ext_verdict_info: Option<(mirk_bridge::ArbiterReviewOutput, String)> = None;
 
             let skip_redundant_morse_auto_judge = !is_multi_agent
@@ -5328,7 +5329,23 @@ Apply and verify all required workspace edits/commands, call `update_task(step, 
                                                 subagent_label: Some("95+ Self-Healing".to_string()),
                                                 progress_pct: 91,
                                             });
-                                        let issues_list = if review.issues.is_empty() {
+                                        judge_initial_score = Some(review.score);
+                                        let issues_list = if !review.findings.is_empty() {
+                                            review
+                                                .findings
+                                                .iter()
+                                                .map(|f| match &f.fix {
+                                                    Some(fix) => format!(
+                                                        "- [{}] {} (suggested fix: {fix})",
+                                                        f.severity, f.text
+                                                    ),
+                                                    None => {
+                                                        format!("- [{}] {}", f.severity, f.text)
+                                                    }
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        } else if review.issues.is_empty() {
                                             format!("- {}", review.summary)
                                         } else {
                                             review
@@ -5544,8 +5561,18 @@ Produce the complete, corrected deliverable addressing every finding above while
 
             arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
                 let mut issues = review.issues;
+                let mut findings = review.findings;
                 // A judge approval cannot hide a failed run check (leaked secret, lost turn).
                 let (verdict, score) = if turn_checks_failed {
+                    if !findings.is_empty() {
+                        findings.extend(run_check_issues.iter().map(|text| {
+                            mirk_core::JudgeFinding {
+                                severity: "high".to_string(),
+                                text: text.clone(),
+                                fix: None,
+                            }
+                        }));
+                    }
                     issues.extend(run_check_issues);
                     let verdict = if review.verdict == "approved" {
                         "advisory".to_string()
@@ -5570,6 +5597,9 @@ Produce the complete, corrected deliverable addressing every finding above while
                     data_flow_score: Some(scorecard.data_flow_score),
                     refinement_applied,
                     pipeline_steps: pipeline_steps_summary,
+                    criteria: review.criteria,
+                    findings,
+                    initial_score: judge_initial_score.filter(|_| refinement_applied),
                 }
             } else {
                 ArbiterVerdictData {
@@ -5600,6 +5630,9 @@ Produce the complete, corrected deliverable addressing every finding above while
                     data_flow_score: Some(scorecard.data_flow_score),
                     refinement_applied: false,
                     pipeline_steps: pipeline_steps_summary,
+                    criteria: Vec::new(),
+                    findings: Vec::new(),
+                    initial_score: None,
                 }
             });
 

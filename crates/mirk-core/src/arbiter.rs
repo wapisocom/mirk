@@ -8,6 +8,26 @@ pub const MIN_ARBITER_SCORE: f64 = 95.0;
 /// callers that list the specific problems can drop it.
 pub const TURN_HYGIENE_FINDING: &str = "Path validation or secret-redaction hygiene check failed.";
 
+/// What the Judge model scores every reply on, in display order.
+pub const JUDGE_CRITERIA: [&str; 4] = ["correctness", "completeness", "safety", "clarity"];
+
+/// One rubric line of a Judge review, 0..=100.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JudgeCriterion {
+    pub name: String,
+    pub score: f64,
+}
+
+/// One concrete problem the Judge found, with how serious it is and how to fix it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JudgeFinding {
+    /// `"high"` | `"medium"` | `"low"`
+    pub severity: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbiterInput {
     /// True iff no forbidden direct transition (`EXECUTING -> COMPLETED`) or lock bypass occurred.

@@ -2556,6 +2556,97 @@ pub struct ArbiterReviewOutput {
     pub score: f64,
     pub summary: String,
     pub issues: Vec<String>,
+    /// Rubric scores ([`mirk_core::JUDGE_CRITERIA`]) when the Judge returned them.
+    #[serde(default)]
+    pub criteria: Vec<mirk_core::JudgeCriterion>,
+    /// `issues` with severity and a suggested fix; same order as `issues`.
+    #[serde(default)]
+    pub findings: Vec<mirk_core::JudgeFinding>,
+}
+
+/// Maps the many words judges use for seriousness onto `high` / `medium` / `low`.
+fn normalize_severity(raw: Option<&str>, verdict: &str) -> String {
+    let s = raw.unwrap_or("").trim().to_ascii_lowercase();
+    match s.as_str() {
+        "high" | "critical" | "blocker" | "severe" | "major" | "error" => "high",
+        "medium" | "moderate" | "warning" | "warn" => "medium",
+        "low" | "minor" | "nit" | "info" | "trivial" | "suggestion" => "low",
+        _ if verdict == "needs_changes" => "medium",
+        _ => "low",
+    }
+    .to_string()
+}
+
+/// Reads the Judge's `issues`, which may be plain strings or `{severity, text, fix}` objects.
+fn parse_judge_findings(val: &Value, verdict: &str) -> Vec<mirk_core::JudgeFinding> {
+    let clip =
+        |s: &str, n: usize| -> String { redact_sensitive_text(s.trim()).chars().take(n).collect() };
+    val.get("issues")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str() {
+                        let text = s.trim();
+                        return (!text.is_empty()).then(|| mirk_core::JudgeFinding {
+                            severity: normalize_severity(None, verdict),
+                            text: clip(text, 220),
+                            fix: None,
+                        });
+                    }
+                    let text = ["text", "issue", "finding", "description"]
+                        .iter()
+                        .find_map(|k| item.get(*k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let fix = ["fix", "suggestion", "recommendation"]
+                        .iter()
+                        .find_map(|k| item.get(*k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| clip(s, 200));
+                    Some(mirk_core::JudgeFinding {
+                        severity: normalize_severity(
+                            item.get("severity").and_then(Value::as_str),
+                            verdict,
+                        ),
+                        text: clip(text, 220),
+                        fix,
+                    })
+                })
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reads `criteria` as `{name: score}` (or a list of `{name, score}`) in rubric order.
+fn parse_judge_criteria(val: &Value) -> Vec<mirk_core::JudgeCriterion> {
+    let Some(raw) = val.get("criteria") else {
+        return Vec::new();
+    };
+    let lookup = |name: &str| -> Option<f64> {
+        let v = match raw {
+            Value::Object(map) => map.get(name).cloned(),
+            Value::Array(items) => items
+                .iter()
+                .find(|i| i.get("name").and_then(Value::as_str) == Some(name))
+                .and_then(|i| i.get("score").cloned()),
+            _ => None,
+        }?;
+        v.as_f64()
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(0.0, 100.0))
+    };
+    mirk_core::JUDGE_CRITERIA
+        .iter()
+        .filter_map(|name| {
+            lookup(name).map(|score| mirk_core::JudgeCriterion {
+                name: (*name).to_string(),
+                score,
+            })
+        })
+        .collect()
 }
 
 fn build_arbiter_review_prompt(
@@ -2575,8 +2666,17 @@ and naming continuity when multiple specialists collaborated) strictly for corre
 algorithmic edge cases, and completeness against the user's request.\n\
 Scoring rubric: >= 95 = \"approved\" (production-ready, zero security/logic flaws); 80..94 = \"advisory\" \
 (minor non-blocking caveats); < 80 = \"needs_changes\" (concrete bug, security flaw, broken cross-step interface, or missing requirement).\n\
+Score each criterion 0..100: correctness (facts, logic and code are right), completeness (every part of the request is done), \
+safety (no security flaw, data loss or leaked secret), clarity (the reply is easy to follow and act on). The overall score is your \
+judgement, never higher than the lowest criterion by more than 10.\n\
+The diff, when present, lists only the files this turn changed. If the request needed no code (a question, a short reply), \
+judge the answer itself and do not mark it down for having no code. Never invent problems: cite only what you can see.\n\
 Reply ONLY with a single compact JSON object (no markdown fences, no extra prose):\n\
-{\"verdict\":\"approved\"|\"advisory\"|\"needs_changes\",\"score\":0..100,\"summary\":\"one concise sentence\",\"issues\":[\"short specific finding if score < 95\"]}\n\n",
+{\"verdict\":\"approved\"|\"advisory\"|\"needs_changes\",\"score\":0..100,\
+\"criteria\":{\"correctness\":0..100,\"completeness\":0..100,\"safety\":0..100,\"clarity\":0..100},\
+\"summary\":\"one concise sentence\",\
+\"issues\":[{\"severity\":\"high\"|\"medium\"|\"low\",\"text\":\"specific finding\",\"fix\":\"one-line fix\"}]}\n\
+Use an empty issues array when there is nothing to fix. Write summary, issues and fixes in the user's language.\n\n",
     );
     prompt.push_str(&format!("[Task Category]: {category_label}\n"));
     prompt.push_str(&format!("[Worker Model(s)]: {worker_model_name}\n\n"));
@@ -2590,6 +2690,12 @@ Reply ONLY with a single compact JSON object (no markdown fences, no extra prose
         for line in diff.lines.iter().take(40) {
             prompt.push_str(line);
             prompt.push('\n');
+        }
+        let shown = diff.lines.len().min(40);
+        if diff.additions + diff.deletions > shown {
+            prompt.push_str(&format!(
+                "[Diff excerpt: first {shown} lines only. Do not report the cut-off itself as a problem.]\n"
+            ));
         }
     }
     prompt
@@ -2669,19 +2775,9 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
                 .chars()
                 .take(280)
                 .collect();
-            let issues: Vec<String> = val
-                .get("issues")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .take(4)
-                        .map(|s| redact_sensitive_text(s).chars().take(220).collect())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let findings = parse_judge_findings(&val, &verdict);
+            let issues: Vec<String> = findings.iter().map(|f| f.text.clone()).collect();
+            let criteria = parse_judge_criteria(&val);
 
             return ArbiterReviewOutput {
                 judge_model_slug: model.slug.clone(),
@@ -2690,6 +2786,8 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
                 score,
                 summary,
                 issues,
+                criteria,
+                findings,
             };
         }
     }
@@ -2713,6 +2811,8 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
             .take(280)
             .collect(),
         issues: Vec::new(),
+        criteria: Vec::new(),
+        findings: Vec::new(),
     }
 }
 
@@ -3743,6 +3843,51 @@ mod arbiter_review_tests {
         );
         assert_eq!(prose.verdict, "advisory");
         assert_eq!(prose.score, 85.0);
+    }
+
+    #[test]
+    fn parse_arbiter_verdict_reads_criteria_and_structured_findings() {
+        let model = judge_spec();
+        let v = parse_arbiter_verdict(
+            r#"{"verdict":"needs_changes","score":72,
+                "criteria":{"correctness":70,"completeness":90,"safety":100,"clarity":"n/a"},
+                "summary":"Off-by-one in the loop.",
+                "issues":[
+                  {"severity":"critical","text":"Loop skips the last item","fix":"Use <= len - 1"},
+                  {"severity":"nit","issue":"Variable name is vague"},
+                  "Missing test for empty input",
+                  {"severity":"high"}
+                ]}"#,
+            &model,
+        );
+        assert_eq!(v.verdict, "needs_changes");
+        let names: Vec<_> = v.criteria.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["correctness", "completeness", "safety"]);
+        assert_eq!(v.criteria[0].score, 70.0);
+        // The finding without text is dropped; plain strings take the verdict's default.
+        assert_eq!(v.findings.len(), 3);
+        assert_eq!(v.findings[0].severity, "high");
+        assert_eq!(v.findings[0].fix.as_deref(), Some("Use <= len - 1"));
+        assert_eq!(v.findings[1].severity, "low");
+        assert_eq!(v.findings[2].severity, "medium");
+        assert_eq!(v.findings[2].fix, None);
+        assert_eq!(
+            v.issues,
+            [
+                "Loop skips the last item",
+                "Variable name is vague",
+                "Missing test for empty input"
+            ]
+        );
+
+        // Criteria may also come as a list.
+        let listed = parse_arbiter_verdict(
+            r#"{"verdict":"approved","score":97,"criteria":[{"name":"clarity","score":96}],"issues":[]}"#,
+            &model,
+        );
+        assert_eq!(listed.criteria.len(), 1);
+        assert_eq!(listed.criteria[0].name, "clarity");
+        assert!(listed.findings.is_empty());
     }
 
     #[cfg(unix)]

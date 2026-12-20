@@ -10,8 +10,8 @@ pub mod token_engine;
 pub mod workflow;
 
 pub use arbiter::{
-    ArbiterInput, ArbiterReport, MirkArbiter, TurnExecutionMetrics, TurnQualityScorecard,
-    MIN_ARBITER_SCORE,
+    ArbiterInput, ArbiterReport, JudgeCriterion, JudgeFinding, MirkArbiter, TurnExecutionMetrics,
+    TurnQualityScorecard, JUDGE_CRITERIA, MIN_ARBITER_SCORE,
 };
 pub use benchlm::{
     build_routing_profile, build_routing_profiles, compute_benchlm_capability_score,
