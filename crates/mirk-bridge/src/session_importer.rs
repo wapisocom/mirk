@@ -1922,7 +1922,11 @@ impl ScanReport {
         found: bool,
         sessions: usize,
     ) {
-        let path = path.to_string_lossy().to_string();
+        let mut path = path.to_string_lossy().to_string();
+        if cfg!(windows) {
+            // Roots are built with `join("a/b")`; show one separator style (`C:\x/y` looks broken).
+            path = path.replace('/', "\\");
+        }
         if let Some(e) = self
             .sources
             .iter_mut()

@@ -334,6 +334,15 @@ const PREFIX_MATCH_STEMS: &[&str] = &[
     "sema",
     "diyagram",
     "animasyon",
+    "matemati",
+    "integral",
+    "ispat",
+    "teorem",
+    "denklem",
+    "olasili",
+    "geometri",
+    "cebir",
+    "istatisti",
 ];
 
 /// Inflections accepted after an English keyword (`fix` -> `fixed`, `log` -> `logging`).
@@ -569,7 +578,30 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
             "optimiz",
             "karmaşıklık",
             "formül",
-            "matematik",
+            // Stems stop before the k/ğ softening: matemati(k|ği), olasılı(k|ğı), istatisti(k|ği).
+            "matemati",
+            // Maths & proofs are deep-reasoning work, not "simple coding".
+            "math",
+            "mathematics",
+            "calculus",
+            "integral",
+            "derivative",
+            "equation",
+            "theorem",
+            "prove",
+            "probability",
+            "statistics",
+            "geometry",
+            "algebra",
+            "ispat",
+            "teorem",
+            "denklem",
+            "türev",
+            "olasılı",
+            "olasili",
+            "geometri",
+            "cebir",
+            "istatisti",
         ],
     ),
     (
@@ -2469,6 +2501,33 @@ mod tests {
         // "credit" must not count as "edit"; "github" must not count as "git".
         assert!(!classify_task("explain credit scoring on github", 0).requires_local_access);
         assert!(classify_task("edit the config", 0).requires_local_access);
+    }
+
+    #[test]
+    fn maths_prompts_are_deep_reasoning_not_simple_coding() {
+        for p in [
+            "Bir üçgenin iç açıları toplamını ispatla ve x^2 sin(x) integralini çöz",
+            "Bu denklemi çöz: x^2 - 5x + 6 = 0",
+            "matematiği açıklar mısın",
+            "türevi nasıl alınır",
+            "olasılığı hesapla ve istatistiği yorumla",
+            "Prove that the square root of 2 is irrational",
+            "Solve this differential equation and compute the integral",
+            "what is the probability of two sixes in a row",
+        ] {
+            assert_eq!(
+                classify_task(p, 0).category,
+                TaskCategory::Algorithms,
+                "{p}"
+            );
+        }
+        // Everyday chat and small code edits keep the cheap path.
+        assert_eq!(classify_task("hello", 0).category, TaskCategory::FastEdit);
+        // `prove` must not fire inside unrelated words.
+        assert_ne!(
+            classify_task("improve the app", 0).category,
+            TaskCategory::Algorithms
+        );
     }
 
     #[test]
