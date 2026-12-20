@@ -24,6 +24,9 @@ struct Signature {
     names: &'static [&'static str],
     /// Lowercase fragments that identify the tool anywhere in its command line.
     markers: &'static [&'static str],
+    /// Lowercase command-line fragments of a different product that shares the name, such as
+    /// Google's Gemini desktop app (`Gemini.exe`), which neither uses nor locks the CLI.
+    not_this_tool: &'static [&'static str],
 }
 
 fn signature(pid: ProviderId) -> Option<Signature> {
@@ -31,18 +34,26 @@ fn signature(pid: ProviderId) -> Option<Signature> {
         ProviderId::ClaudeCode => Some(Signature {
             names: &["claude"],
             markers: &["@anthropic-ai/claude-code"],
+            not_this_tool: &[],
         }),
         ProviderId::GoogleGemini => Some(Signature {
             names: &["gemini"],
             markers: &["@google/gemini-cli"],
+            not_this_tool: &[
+                "\\google\\gemini\\app-",
+                "/google/gemini/app-",
+                "\\appdata\\roaming\\gemini",
+            ],
         }),
         ProviderId::OpenAiCodex => Some(Signature {
             names: &["codex"],
             markers: &["@openai/codex"],
+            not_this_tool: &[],
         }),
         ProviderId::Antigravity => Some(Signature {
             names: &["antigravity"],
             markers: &["antigravity"],
+            not_this_tool: &[],
         }),
         // A local model server or built-in API runtime is not a session a reinstall could reset.
         ProviderId::OllamaLocal | ProviderId::MorseApi => None,
@@ -143,6 +154,9 @@ pub fn match_running_agents(provider: ProviderId, rows: &str, own_pid: u32) -> V
             continue;
         }
         let lower = cmdline.to_lowercase();
+        if sig.not_this_tool.iter().any(|m| lower.contains(m)) {
+            continue;
+        }
         let by_name = sig.names.contains(&exe.as_str())
             || leading_tokens(cmdline)
                 .iter()
@@ -264,6 +278,21 @@ mod tests {
 999|1|mirk.exe|mirk.exe daemon
 1001|999|cmd.exe|cmd.exe /c gemini.cmd --version
 1002|1001|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\" --version
+2000|1|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\"";
+        assert_eq!(
+            match_running_agents(ProviderId::GoogleGemini, rows, 999)
+                .into_iter()
+                .map(|a| a.pid)
+                .collect::<Vec<_>>(),
+            vec![2000]
+        );
+    }
+
+    #[test]
+    fn the_gemini_desktop_app_is_not_the_gemini_cli() {
+        let rows = "\
+3452|1|Gemini.exe|\"C:\\Users\\u\\AppData\\Local\\Google\\Gemini\\app-1.28.1\\Gemini.exe\" \"C:\\Users\\u\\AppData\\Local\\Google\\Gemini\\Gemini.exe\"
+5316|3452|Gemini.exe|\"C:\\Users\\u\\AppData\\Local\\Google\\Gemini\\app-1.28.1\\Gemini.exe\" --type=gpu-process --user-data-dir=\"C:\\Users\\u\\AppData\\Roaming\\Gemini\"
 2000|1|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\"";
         assert_eq!(
             match_running_agents(ProviderId::GoogleGemini, rows, 999)

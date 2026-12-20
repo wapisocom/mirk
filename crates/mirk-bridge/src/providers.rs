@@ -1861,6 +1861,35 @@ fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> S
 /// drivers, `textconv`) are disabled, the call is time-limited, and every returned line is run
 /// through the secret redactor.
 pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
+    let raw = raw_git_diff(working_dir).await?;
+    parse_git_diff_output(&raw)
+}
+
+/// Keeps only the per-file sections of `after` that are new or different from `before`, so
+/// changes that were already uncommitted before a turn are not shown as the agent's work.
+fn diff_changed_since(before: &str, after: &str) -> String {
+    fn sections(raw: &str) -> Vec<(&str, &str)> {
+        let mut out = Vec::new();
+        let mut starts: Vec<usize> = raw.match_indices("diff --git ").map(|(i, _)| i).collect();
+        starts.retain(|&i| i == 0 || raw.as_bytes()[i - 1] == b'\n');
+        for (k, &s) in starts.iter().enumerate() {
+            let e = starts.get(k + 1).copied().unwrap_or(raw.len());
+            let section = &raw[s..e];
+            let header = section.lines().next().unwrap_or("");
+            out.push((header, section));
+        }
+        out
+    }
+    let old: HashMap<&str, &str> = sections(before).into_iter().collect();
+    sections(after)
+        .into_iter()
+        .filter(|(header, body)| old.get(header) != Some(body))
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// Hardened `git diff` of `working_dir` as raw text (`Some("")` when there are no changes).
+async fn raw_git_diff(working_dir: &Path) -> Option<String> {
     if !working_dir.is_dir() {
         return None;
     }
@@ -1886,10 +1915,10 @@ pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
         .await
         .ok()?
         .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+    if !out.status.success() {
         return None;
     }
-    parse_git_diff_output(&String::from_utf8_lossy(&out.stdout))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Turns unified `git diff` text into a [`RealGitDiff`]. Hunk bodies are told apart from file
@@ -2240,6 +2269,9 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     let mut provider_session_id: Option<String> = None;
     let mut verified_turn_diff: Option<RealGitDiff> = None;
     let mut hit_round_limit = false;
+    // What was already uncommitted before the turn is not the agent's work: remember it so the
+    // reply only shows the files the turn itself changed.
+    let diff_baseline = raw_git_diff(&safe_dir).await;
 
     let reply_text = match report.provider_id {
         ProviderId::OllamaLocal => {
@@ -2492,7 +2524,12 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     }
     let git_diff = match verified_turn_diff {
         Some(d) => Some(d),
-        None => extract_real_git_diff(&safe_dir).await,
+        None => match diff_baseline {
+            Some(before) => raw_git_diff(&safe_dir)
+                .await
+                .and_then(|after| parse_git_diff_output(&diff_changed_since(&before, &after))),
+            None => extract_real_git_diff(&safe_dir).await,
+        },
     };
 
     Ok(ProviderTurnOutput {
@@ -3376,6 +3413,30 @@ model = "gpt-mini"
         let noprefix = "diff --git x/y.rs x/y.rs\n--- x/y.rs\n+++ x/y.rs\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(parse_git_diff_output(noprefix).unwrap().file_path, "x/y.rs");
         assert!(parse_git_diff_output("").is_none());
+    }
+
+    #[test]
+    fn turn_diff_leaves_out_changes_that_were_there_before_the_turn() {
+        let a = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
+        let b_old = "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-1\n+2\n";
+        let b_new = "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-1\n+3\n";
+        let c = "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -1 +1 @@\n-p\n+q\n";
+
+        // Nothing changed during the turn: no diff to show.
+        let before = format!("{a}{b_old}");
+        assert_eq!(diff_changed_since(&before, &before), "");
+        assert!(parse_git_diff_output(&diff_changed_since(&before, &before)).is_none());
+
+        // a.rs untouched, b.rs edited again, c.rs new: only b.rs and c.rs belong to the turn.
+        let after = format!("{a}{b_new}{c}");
+        let turn = diff_changed_since(&before, &after);
+        assert_eq!(turn, format!("{b_new}{c}"));
+        let d = parse_git_diff_output(&turn).unwrap();
+        assert_eq!(d.file_path, "b.rs");
+        assert_eq!((d.additions, d.deletions), (2, 2));
+
+        // A clean tree before the turn keeps the whole diff.
+        assert_eq!(diff_changed_since("", &after), after);
     }
 
     #[test]

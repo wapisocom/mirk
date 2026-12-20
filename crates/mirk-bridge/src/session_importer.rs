@@ -636,10 +636,53 @@ fn is_claude_plumbing(text: &str) -> bool {
     CLAUDE_PLUMBING_PREFIXES.iter().any(|p| t.starts_with(p))
 }
 
+/// Opening lines that frame a prompt rather than say what it is about.
+const TITLE_BOILERPLATE_LINES: &[&str] = &[
+    "Background (from the session that started this one):",
+    "Background:",
+    "Context:",
+];
+
+/// Prefix of the multi-turn context Mirk itself sends to CLI agents (`build_contextual_prompt`);
+/// those sessions come back through the importer and the real request follows the marker.
+const MIRK_CONTEXT_PREFIX: &str = "Below are the previous conversation turns in this project.";
+const MIRK_NEW_REQUEST_MARKER: &str = "[New request]:";
+
+/// A short, human title for a chat from its first user message: wrapper blocks such as
+/// `<session_context>…</session_context>` and Mirk's own replayed context are skipped so the
+/// sidebar shows what the person actually asked.
 fn title_from_text(text: &str) -> String {
-    text.lines()
+    let mut body = text.trim_start();
+    if body.starts_with(MIRK_CONTEXT_PREFIX) {
+        if let Some(i) = body.rfind(MIRK_NEW_REQUEST_MARKER) {
+            body = &body[i + MIRK_NEW_REQUEST_MARKER.len()..];
+        }
+    }
+    for _ in 0..8 {
+        let t = body.trim_start();
+        let Some(after_lt) = t.strip_prefix('<') else {
+            break;
+        };
+        let name: String = after_lt
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let Some(open_end) = t.find('>') else { break };
+        let close = format!("</{name}>");
+        let Some(close_at) = (!name.is_empty()).then(|| t.find(&close)).flatten() else {
+            break;
+        };
+        let rest = &t[close_at + close.len()..];
+        body = if rest.trim().is_empty() {
+            // The message is only this block (a paste, say): title it from its contents.
+            t.get(open_end + 1..close_at).unwrap_or("")
+        } else {
+            rest
+        };
+    }
+    body.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !TITLE_BOILERPLATE_LINES.contains(l))
         .unwrap_or("")
         .chars()
         .take(60)
@@ -5049,6 +5092,41 @@ mod tests {
             .unwrap();
         assert_eq!(s.title, "Add rate limiting");
         assert_eq!(s.turns.len(), 1);
+    }
+
+    #[test]
+    fn titles_skip_wrappers_and_mirk_replayed_context() {
+        assert_eq!(
+            title_from_text("  Fix the login bug\nmore"),
+            "Fix the login bug"
+        );
+        assert_eq!(
+            title_from_text("<session_context>\ncwd: C:/x\n</session_context>\n\nAdd dark mode"),
+            "Add dark mode"
+        );
+        assert_eq!(
+            title_from_text(
+                "<pasted_content id=\"10f2\">\nRelease notes v2\nline\n</pasted_content>"
+            ),
+            "Release notes v2"
+        );
+        assert_eq!(
+            title_from_text(
+                "Below are the previous conversation turns in this project. Without repeating earlier steps, directly fulfil the latest user request:\n\n[User]: hi\n\n[Agent]: hello\n\n[New request]: Write the README"
+            ),
+            "Write the README"
+        );
+        assert_eq!(
+            title_from_text(
+                "Background (from the session that started this one):\n\nPort the router fix"
+            ),
+            "Port the router fix"
+        );
+        // Ordinary text that happens to start with a tag is kept.
+        assert_eq!(
+            title_from_text("<div> is not centred"),
+            "<div> is not centred"
+        );
     }
 
     #[test]

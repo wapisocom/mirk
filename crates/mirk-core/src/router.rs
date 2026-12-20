@@ -755,6 +755,14 @@ pub(crate) fn count_prompt_keywords(prompt: &str, kws: &[&str]) -> usize {
     count_keywords(&words, kws)
 }
 
+/// True when a prompt asks for workspace access through one keyword only and names no code path.
+fn weak_local_signal(lower: &str, words: &[&str]) -> bool {
+    count_keywords(words, &LOCAL_ACCESS_KEYWORDS) <= 1
+        && !lower.contains("src/")
+        && !lower.contains("crates/")
+        && !has_keyword(words, "fix bug in")
+}
+
 /// Zero-LLM-token deterministic lexical & structural task analyzer.
 ///
 /// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
@@ -783,7 +791,10 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     let word_count = prompt.split_whitespace().count();
     let category = if let Some((cat, _)) = best {
         cat
-    } else if word_count <= 14 && !requires_local_access {
+    } else if word_count <= 14 && (!requires_local_access || weak_local_signal(&lower, &words)) {
+        // A short request whose only workspace hint is a single word is quick work ("only
+        // reply 'ok', use no tools or files"): it keeps local access, but does not get a slow
+        // deep-reasoning model. Several hints or a code path still mean real coding.
         TaskCategory::FastEdit
     } else {
         TaskCategory::ComplexCode
@@ -2501,6 +2512,18 @@ mod tests {
         // "credit" must not count as "edit"; "github" must not count as "git".
         assert!(!classify_task("explain credit scoring on github", 0).requires_local_access);
         assert!(classify_task("edit the config", 0).requires_local_access);
+    }
+
+    #[test]
+    fn short_requests_that_mention_files_are_not_complex_software() {
+        let t = classify_task("Sadece \"tamam\" yaz. Hiçbir araç veya dosya kullanma.", 0);
+        assert_eq!(t.category, TaskCategory::FastEdit);
+        // Still allowed to touch the workspace if it turns out to need it.
+        assert!(t.requires_local_access);
+        // A long, unspecific request remains complex work.
+        let long = "Bu projedeki bütün modülleri baştan sona gözden geçirip eksik kalan parçaları tamamla, \
+                    yapıyı yeniden düzenle ve dosya yapısını da buna göre güncelle lütfen";
+        assert_eq!(classify_task(long, 0).category, TaskCategory::ComplexCode);
     }
 
     #[test]
