@@ -294,7 +294,8 @@ async fn main() -> Result<()> {
             let token = load_or_create_token(&default_token_path())?;
             let db_path = db.unwrap_or_else(default_user_db_path);
             let store = MirkStore::open(&db_path)?;
-            let state = AppState::with_token(DaemonMode::Local, store.clone(), token)?;
+            let state = AppState::with_token(DaemonMode::Local, store.clone(), token)?
+                .with_user_integrations();
             let (addr, handle) = spawn_server_with_shutdown(bind, state, shutdown_signal()).await?;
             let live_url = format!("http://{addr}");
             println!("Mirk workspace ready: {live_url}");
@@ -327,7 +328,7 @@ async fn main() -> Result<()> {
             };
             let db_path = db.unwrap_or_else(default_user_db_path);
             let store = MirkStore::open(&db_path)?;
-            let state = AppState::with_token(dm, store.clone(), token)?;
+            let state = AppState::with_token(dm, store.clone(), token)?.with_user_integrations();
             let (addr, handle) = spawn_server_with_shutdown(bind, state, shutdown_signal()).await?;
             println!("Mirk daemon ({dm:?}) active on http://{addr}");
             println!("  Client WS : ws://{addr}/ws/client");

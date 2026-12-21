@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
     };
     let db_path = args.db.unwrap_or_else(default_user_db_path);
     let store = MirkStore::open(&db_path)?;
-    let state = AppState::with_token(mode, store.clone(), token)?;
+    let state = AppState::with_token(mode, store.clone(), token)?.with_user_integrations();
     let (addr, handle) = spawn_server_with_shutdown(args.bind, state, shutdown_signal()).await?;
 
     info!(

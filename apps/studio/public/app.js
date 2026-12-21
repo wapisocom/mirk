@@ -490,6 +490,7 @@ const STAGE_NODE_BY_PROVIDER = {
 const STAGE_PHASE_LABELS = {
   routing: "Routing",
   planning: "Planning",
+  checking: "Live lookup",
   thinking: "Thinking",
   compacting: "Compacting",
   writing: "Writing",
@@ -655,6 +656,15 @@ function stageOnActivity(msg) {
     return;
   }
   const turn = stageEnsureTurn();
+  if (msg.phase === "checking") {
+    // A live DevSly lookup Mirk runs itself before the model starts: a tool call, not a provider.
+    stageRecord("tool", String(msg.detail || "Live lookup"), {
+      packets: [["core", "sat-mcp", STAGE_COLORS.tool, 520]],
+      firing: "sat-mcp",
+    });
+    syncStageStationStatuses();
+    return;
+  }
   const node = STAGE_NODE_BY_PROVIDER[msg.agent_source] || null;
   const prevNode = turn.node;
   const phase = String(msg.phase || "writing");
@@ -1222,7 +1232,13 @@ async function finishBootCurtain(bootStartedAt = Date.now()) {
   if (elapsed < minFloorMs) {
     await new Promise((r) => setTimeout(r, minFloorMs - elapsed));
   }
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  // Two frames let the first paint land; a hidden or minimised window never paints, so do not
+  // let that hold up the rest of start-up.
+  await Promise.race([
+    new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+    new Promise((r) => setTimeout(r, 150)),
+  ]);
+  if (!state.isBooting) return;
   state.isBooting = false;
   state.lastAutoSyncAt = Date.now();
   const curtain = document.getElementById("boot-curtain");
@@ -3661,6 +3677,7 @@ function scheduleLivePreview() {
   previewTimer = setTimeout(updateLivePreview, 160);
 }
 
+let livePreviewSeq = 0;
 async function updateLivePreview() {
   const input = document.getElementById("composer-input");
   const rawVal = input?.value.trim() || "";
@@ -3674,6 +3691,7 @@ async function updateLivePreview() {
     permission_mode: state.permissionMode || "auto_edit",
   };
 
+  const seq = ++livePreviewSeq;
   try {
     const res = await fetch("/api/v1/route/preview", {
       method: "POST",
@@ -3682,6 +3700,8 @@ async function updateLivePreview() {
     });
     if (!res.ok) return;
     const data = await res.json();
+    // A slower answer for older text must not overwrite the answer for what is typed now.
+    if (seq !== livePreviewSeq) return;
     state.livePreviewRouting = data.routing;
     state.livePreviewDecomposition = rawVal ? data.decomposition || null : null;
     state.livePreviewTaskProfile = data.task_profile || null;
@@ -3690,7 +3710,8 @@ async function updateLivePreview() {
       state.activeModels = data.active_models;
     }
 
-    state.recommendedSkills = rawVal ? data.skills?.recommended || [] : [];
+    state.recommendedSkills = rawVal ? (data.devsly_skills || []).slice(0, 4) : [];
+    state.plannedLookups = rawVal ? data.devsly_lookups || [] : [];
 
     renderComposerPills();
     renderBackgroundSkillSuggestions();
@@ -3840,23 +3861,40 @@ function renderBackgroundSkillSuggestions() {
   const chips = document.getElementById("skill-suggest-chips");
   if (!bar || !chips) return;
 
-  if (!state.recommendedSkills || state.recommendedSkills.length === 0) {
+  const skills = (state.recommendedSkills || []).filter((s) => s && s.name);
+  const lookups = state.plannedLookups || [];
+  if (skills.length === 0 && lookups.length === 0) {
     bar.classList.remove("is-visible");
     return;
   }
 
   bar.classList.add("is-visible");
-  chips.innerHTML = state.recommendedSkills
+  const lookupChips = lookups
+    .map(
+      (l) => `<span class="devsly-lookup-chip" title="Mirk fetches this live from DevSly before the model answers">
+        <span class="devsly-live-dot" aria-hidden="true"></span>${escapeHtml(DEVSLY_LOOKUP_LABELS[l.kind] || l.kind)} · ${escapeHtml(l.target)}
+      </span>`,
+    )
+    .join("");
+  const skillChips = skills
     .map((s) => {
-      const attached = state.attachedSkills.has(s.mcp_tool_name);
-      return `
-        <button type="button" class="skill-attach-btn ${
-          attached ? "is-attached" : ""
-        }" data-skill-name="${escapeHtml(s.mcp_tool_name)}">
-          ${attached ? "✓ " : "+ "}devsly::${escapeHtml(s.mcp_tool_name)}
-        </button>`;
+      const attached = state.attachedSkills.has(s.name);
+      const desc = s.description ? `${s.description}\n\n` : "";
+      const why = s.matched?.length ? `Matches: ${s.matched.join(", ")}\n` : "";
+      const title = `${desc}${why}${attached ? "Click to detach" : "Click to attach to this message"}`;
+      return `<span class="skill-chip ${attached ? "is-attached" : ""}">
+          <button type="button" class="skill-attach-btn ${attached ? "is-attached" : ""}"
+            data-skill-name="${escapeHtml(s.name)}" title="${escapeHtml(title)}" aria-pressed="${attached}">
+            ${attached ? "✓" : "+"} ${escapeHtml(s.name)}${
+        s.stars ? ` <span class="skill-stars">★ ${escapeHtml(formatCompactCount(s.stars))}</span>` : ""
+      }
+          </button>
+          <a class="skill-open" href="${escapeHtml(s.devsly_url)}" target="_blank" rel="noopener noreferrer"
+            title="Open on DevSly" aria-label="Open ${escapeHtml(s.name)} on DevSly">↗</a>
+        </span>`;
     })
     .join("");
+  chips.innerHTML = lookupChips + skillChips;
 
   chips.querySelectorAll("[data-skill-name]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3866,6 +3904,65 @@ function renderBackgroundSkillSuggestions() {
       renderBackgroundSkillSuggestions();
     });
   });
+}
+
+const DEVSLY_LOOKUP_LABELS = {
+  dns: "DNS",
+  whois: "WHOIS",
+  ip_info: "IP info",
+  http_headers: "Headers",
+};
+
+function formatCompactCount(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(v >= 1e4 ? 0 : 1)}k`;
+  return String(v);
+}
+
+async function loadDevslyStatus() {
+  try {
+    const res = await fetch("/api/v1/devsly/status");
+    if (!res.ok) return;
+    renderDevslyCard(await res.json());
+  } catch (_) {}
+}
+
+function renderDevslyCard(s) {
+  state.devsly = s || null;
+  const badge = document.getElementById("devsly-badge");
+  const status = document.getElementById("devsly-status");
+  const remove = document.getElementById("devsly-key-remove");
+  const input = document.getElementById("devsly-key-input");
+  const save = document.getElementById("devsly-key-save");
+  const catalog = document.getElementById("devsly-catalog");
+  if (!badge || !s) return;
+  const fromEnv = s.key_source === "environment";
+  badge.textContent = s.key_configured ? (fromEnv ? "From environment" : "Connected") : "Not set";
+  badge.classList.toggle("is-on", Boolean(s.key_configured));
+  if (status) {
+    status.textContent = s.key_configured
+      ? `Key ${s.key_prefix || ""} · domain, DNS, IP and header questions in chat use live DevSly data.`
+      : "Add your API key to answer WHOIS, DNS, IP and header questions from live data.";
+  }
+  if (remove) remove.hidden = !s.key_configured || fromEnv;
+  if (input) {
+    input.disabled = fromEnv || !s.enabled;
+    input.placeholder = fromEnv
+      ? "Set by MIRK_DEVSLY_API_KEY / DEVSLY_API_KEY"
+      : s.key_configured
+      ? "Paste a new key to replace it"
+      : "Paste your DevSly API key (sk_…)";
+  }
+  if (save) save.disabled = fromEnv || !s.enabled;
+  if (catalog) {
+    const c = s.skills_catalog;
+    catalog.textContent = c
+      ? `Skill suggestions: ${Number(c.repositories).toLocaleString()} repositories from the DevSly catalog, refreshed daily. No key needed.`
+      : s.enabled
+      ? "Skill suggestions: loading the DevSly catalog…"
+      : "Skill suggestions are off in this Mirk.";
+  }
 }
 
 function isSessionWorking() {
@@ -4317,6 +4414,7 @@ async function sendPrompt(opts = {}) {
     };
     state.attachedSkills.clear();
     state.recommendedSkills = [];
+    state.plannedLookups = [];
     renderBackgroundSkillSuggestions();
 
     const res = await fetch(
@@ -4586,6 +4684,7 @@ function openBrainModal(tab = "companies") {
   const modal = document.getElementById("brain-modal-backdrop");
   if (!modal) return;
   openModal(modal);
+  loadDevslyStatus();
   document.querySelectorAll("[data-mtab]").forEach((b) => {
     b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
   });
@@ -5823,23 +5922,52 @@ function bindEvents() {
     }, 1800);
   });
 
-  document.getElementById("devsly-oauth-btn")?.addEventListener("click", async () => {
-    const res = await fetch("/api/v1/devsly/oauth-pkce");
-    if (!res.ok) return;
-    const pkce = await res.json();
-    // Only ever open an https:// URL on the Devsly host in the system browser.
-    let target = null;
-    try {
-      const u = new URL(String(pkce.authorization_url || ""));
-      if (u.protocol === "https:" && (u.hostname === "devsly.io" || u.hostname.endsWith(".devsly.io"))) {
-        target = u.toString();
-      }
-    } catch (_) {}
-    if (!target) {
-      showToast("Refused to open an unexpected sign-in URL.", true);
+  document.getElementById("devsly-key-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const input = document.getElementById("devsly-key-input");
+    const btn = document.getElementById("devsly-key-save");
+    const key = input?.value.trim() || "";
+    if (!key) {
+      input?.focus();
       return;
     }
-    window.open(target, "_blank", "noopener,noreferrer");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Checking…";
+    }
+    try {
+      const res = await fetch("/api/v1/devsly/key", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: key }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "DevSly did not accept the key.", true);
+        return;
+      }
+      if (input) input.value = "";
+      renderDevslyCard(data);
+      showToast("DevSly key saved. Domain questions now use live data.");
+    } catch (_) {
+      showToast("Could not reach Mirk to save the key.", true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Save key";
+      }
+    }
+  });
+
+  document.getElementById("devsly-key-remove")?.addEventListener("click", async () => {
+    const res = await fetch("/api/v1/devsly/key", { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "Could not remove the key.", true);
+      return;
+    }
+    renderDevslyCard(data);
+    showToast("DevSly key removed.");
   });
 
   document.getElementById("voice-mic-btn")?.addEventListener("click", () => {
@@ -6388,6 +6516,8 @@ async function bootstrapStudioBeforeReveal() {
 /** Work that used to hold the boot curtain; it now runs after the window is usable. */
 async function continueBootInBackground(providersReady) {
   loadWorkflowDrawer().catch(() => {});
+  // Also starts the DevSly skills catalog download so suggestions are ready when typing.
+  loadDevslyStatus();
   Promise.resolve(updateLivePreview()).catch(() => {});
   Promise.resolve(loadUsage(true)).catch(() => {});
   await providersReady;

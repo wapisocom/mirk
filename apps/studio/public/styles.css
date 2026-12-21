@@ -2976,6 +2976,113 @@ body.is-desktop-app .app-titlebar {
   border-color: transparent;
 }
 
+/* DevSly skill chips: attach toggle + open link joined into one pill. */
+.skill-chip {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+}
+.skill-chip .skill-attach-btn {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: inherit;
+  font-weight: 500;
+  padding: 3px 8px 3px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.skill-chip .skill-attach-btn:hover { background-color: var(--bg-hover, rgba(127, 127, 127, 0.1)); }
+.skill-chip.is-attached { border-color: transparent; background-color: var(--btn-solid-bg); }
+.skill-chip.is-attached .skill-attach-btn,
+.skill-chip.is-attached .skill-open { color: var(--btn-solid-fg); }
+.skill-stars {
+  color: var(--text-tertiary, var(--text-secondary));
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.skill-chip.is-attached .skill-stars { color: inherit; opacity: 0.75; }
+.skill-open {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: 11px;
+}
+.skill-open:hover { color: var(--text-primary); background-color: var(--bg-hover, rgba(127, 127, 127, 0.1)); }
+.devsly-lookup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background-color: color-mix(in srgb, #34d399 14%, transparent);
+  border: 1px solid color-mix(in srgb, #34d399 35%, transparent);
+}
+.devsly-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #34d399 22%, transparent);
+}
+
+/* DevSly settings card in the Providers dialog. */
+.devsly-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+}
+.devsly-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.devsly-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+.devsly-sub { font-size: 12px; color: var(--text-secondary); margin-top: 2px; line-height: 1.45; }
+.devsly-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+.devsly-badge.is-on {
+  color: #059669;
+  background-color: color-mix(in srgb, #34d399 14%, transparent);
+  border-color: color-mix(in srgb, #34d399 35%, transparent);
+}
+[data-theme="dark"] .devsly-badge.is-on { color: #6ee7b7; }
+.devsly-key-row { display: flex; gap: 8px; align-items: center; }
+.devsly-key-row [hidden] { display: none; }
+.devsly-key-row input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.devsly-key-row input:focus { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-ring) 22%, transparent); }
+.devsly-key-row input:disabled { opacity: 0.55; }
+.devsly-foot { font-size: 11.5px; color: var(--text-secondary); }
+
 .wf-step-card {
   position: relative;
   padding: 11px 12px;

@@ -103,6 +103,9 @@ pub struct StoredApiCredentials {
     pub openai_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_api_key: Option<String>,
+    /// DevSly network-lookup key (see [`crate::devsly`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devsly_api_key: Option<String>,
 }
 
 impl std::fmt::Debug for StoredApiCredentials {
@@ -113,6 +116,7 @@ impl std::fmt::Debug for StoredApiCredentials {
             .field("anthropic_api_key", &self.anthropic_api_key.is_some())
             .field("openai_api_key", &self.openai_api_key.is_some())
             .field("gemini_api_key", &self.gemini_api_key.is_some())
+            .field("devsly_api_key", &self.devsly_api_key.is_some())
             .finish()
     }
 }
@@ -137,7 +141,14 @@ pub fn load_stored_credentials(home: &Path) -> StoredApiCredentials {
     parsed.openai_api_key = clean_opt(parsed.openai_api_key);
     parsed.openai_base_url = clean_opt(parsed.openai_base_url);
     parsed.gemini_api_key = clean_opt(parsed.gemini_api_key);
+    parsed.devsly_api_key = clean_opt(parsed.devsly_api_key);
     parsed
+}
+
+/// Writes `~/.mirk/credentials.json` (private to the user).
+pub(crate) fn write_stored_credentials(home: &Path, creds: &StoredApiCredentials) -> Result<()> {
+    let json = serde_json::to_string_pretty(creds)?;
+    write_private_credentials_file(&credentials_vault_path(home), &json)
 }
 
 fn write_private_credentials_file(path: &Path, contents: &str) -> Result<()> {

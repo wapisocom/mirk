@@ -14,7 +14,7 @@ use axum::{
     },
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use chrono::Utc;
@@ -216,6 +216,8 @@ pub struct AppState {
     login_poll: mirk_bridge::LoginPollOptions,
     /// Shared AI-synced workspace terminal sessions per chat thread.
     pub terminals: terminal::WorkspaceTerminalHub,
+    /// DevSly network lookups and skills catalog (off until [`AppState::with_user_integrations`]).
+    pub devsly: Arc<mirk_bridge::DevslyHub>,
 }
 
 /// Boxed launcher for `install` / `login` (see [`AppState::with_provider_action_runner`]).
@@ -303,7 +305,24 @@ impl AppState {
             provider_jobs: Arc::new(Mutex::new(HashMap::new())),
             login_poll: mirk_bridge::LoginPollOptions::default(),
             terminals: terminal::WorkspaceTerminalHub::new(),
+            devsly: Arc::new(mirk_bridge::DevslyHub::disabled()),
         }
+    }
+
+    /// Turns on integrations that reach the internet with the user's own settings (DevSly
+    /// lookups with their key, the cached DevSly skills catalog). Tests leave them off.
+    #[must_use]
+    pub fn with_user_integrations(mut self) -> Self {
+        let hub = Arc::new(mirk_bridge::DevslyHub::for_user(&self.discovery.home()));
+        self.devsly = hub;
+        self
+    }
+
+    /// Uses the given DevSly hub (tests: a fake catalog or a local API).
+    #[must_use]
+    pub fn with_devsly(mut self, hub: Arc<mirk_bridge::DevslyHub>) -> Self {
+        self.devsly = hub;
+        self
     }
 
     /// Changes how long / how often the Connect flow checks for a finished sign-in (tests).
@@ -1497,6 +1516,13 @@ pub fn build_router(state: AppState) -> Router {
             get(get_connections_handler).put(put_connection_handler),
         )
         .route("/api/v1/route/preview", post(route_preview_handler))
+        .route("/api/v1/devsly/status", get(devsly_status_handler))
+        .route(
+            "/api/v1/devsly/key",
+            put(devsly_set_key_handler).delete(devsly_clear_key_handler),
+        )
+        .route("/api/v1/devsly/lookup", post(devsly_lookup_handler))
+        .route("/api/v1/devsly/skills", get(devsly_skills_handler))
         .route("/api/v1/compress/preview", get(compress_preview_handler))
         .route("/api/v1/workflows/default", get(default_workflow_handler))
         .route("/api/v1/workflows/compile", post(compile_workflow_handler))
@@ -2915,9 +2941,25 @@ async fn route_preview_handler(
         }
     }
 
+    let devsly_skills = state
+        .devsly
+        .skill_index()
+        .map(|ix| ix.search(&body.prompt, 4))
+        .unwrap_or_default();
+    let devsly_lookups: Vec<serde_json::Value> = if state.devsly.api_key().is_some() {
+        mirk_bridge::devsly::detect_network_lookups(&body.prompt)
+            .into_iter()
+            .map(|(kind, target)| serde_json::json!({ "kind": kind, "target": target }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     (
         StatusCode::OK,
         Json(serde_json::json!({
+            "devsly_skills": devsly_skills,
+            "devsly_lookups": devsly_lookups,
             "task_profile": profile,
             "routing": routing,
             "decomposition": decomposition,
@@ -2928,6 +2970,147 @@ async fn route_preview_handler(
             "active_models": active_models,
             "skills": skills,
             "dynamic_mcp_schemas": dynamic_schemas,
+        })),
+    )
+}
+
+/// Where the DevSly key comes from, without revealing it.
+fn devsly_key_source(home: &std::path::Path) -> &'static str {
+    let from_env = ["MIRK_DEVSLY_API_KEY", "DEVSLY_API_KEY"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    if from_env {
+        "environment"
+    } else if mirk_bridge::load_stored_credentials(home)
+        .devsly_api_key
+        .is_some()
+    {
+        "settings"
+    } else {
+        "none"
+    }
+}
+
+fn devsly_status_json(state: &AppState) -> serde_json::Value {
+    let hub = &state.devsly;
+    let key = hub.api_key();
+    let index = hub.skill_index();
+    serde_json::json!({
+        "enabled": hub.is_enabled(),
+        "key_configured": key.is_some(),
+        "key_source": if hub.is_enabled() { devsly_key_source(hub.home()) } else { "none" },
+        "key_prefix": key.as_deref().map(masked_key_prefix),
+        "skills_catalog": index.as_ref().map(|ix| serde_json::json!({
+            "repositories": ix.len(),
+            "version": ix.version,
+            "fetched_at": ix.fetched_at,
+        })),
+    })
+}
+
+async fn devsly_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(devsly_status_json(&state)))
+}
+
+#[derive(Deserialize)]
+struct DevslyKeyBody {
+    api_key: String,
+}
+
+async fn devsly_set_key_handler(
+    State(state): State<AppState>,
+    Json(body): Json<DevslyKeyBody>,
+) -> axum::response::Response {
+    if !state.devsly.is_enabled() {
+        return json_error(StatusCode::CONFLICT, "DevSly is turned off in this Mirk.");
+    }
+    let key = match validate_api_key_input(&body.api_key) {
+        Ok(k) => k,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    // One cheap lookup proves the key works before it is stored.
+    if let Err(err) = state.devsly.verify_key(&key).await {
+        return json_error(StatusCode::UNAUTHORIZED, &err.to_string());
+    }
+    if let Err(err) = mirk_bridge::devsly::save_devsly_api_key(state.devsly.home(), &key) {
+        return internal_error("Saving the DevSly API key", &err);
+    }
+    info!(
+        target: "mirk::audit",
+        "devsly api key configured: prefix={}",
+        masked_key_prefix(&key)
+    );
+    (StatusCode::OK, Json(devsly_status_json(&state))).into_response()
+}
+
+async fn devsly_clear_key_handler(State(state): State<AppState>) -> axum::response::Response {
+    if !state.devsly.is_enabled() {
+        return json_error(StatusCode::CONFLICT, "DevSly is turned off in this Mirk.");
+    }
+    if let Err(err) = mirk_bridge::devsly::clear_devsly_api_key(state.devsly.home()) {
+        return internal_error("Removing the DevSly API key", &err);
+    }
+    (StatusCode::OK, Json(devsly_status_json(&state))).into_response()
+}
+
+#[derive(Deserialize)]
+struct DevslyLookupBody {
+    kind: String,
+    target: String,
+}
+
+async fn devsly_lookup_handler(
+    State(state): State<AppState>,
+    Json(body): Json<DevslyLookupBody>,
+) -> axum::response::Response {
+    let Some(kind) = mirk_bridge::DevslyLookup::parse(&body.kind) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "kind must be one of dns, whois, ip_info, http_headers",
+        );
+    };
+    if state.devsly.api_key().is_none() {
+        return json_error(
+            StatusCode::PRECONDITION_REQUIRED,
+            "Add your DevSly API key in Settings → DevSly to run live lookups.",
+        );
+    }
+    match state.devsly.lookup(kind, &body.target).await {
+        Ok(v) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "kind": kind,
+                "target": body.target.trim(),
+                "data": mirk_bridge::devsly::compact_lookup(kind, &v),
+            })),
+        )
+            .into_response(),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, &err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DevslySkillsQuery {
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn devsly_skills_handler(
+    State(state): State<AppState>,
+    Query(q): Query<DevslySkillsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(6).clamp(1, 20);
+    let index = state.devsly.skill_index();
+    let hits = index
+        .as_ref()
+        .map(|ix| ix.search(&q.q, limit))
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "query": q.q,
+            "catalog_ready": index.is_some(),
+            "skills": hits,
         })),
     )
 }
@@ -4183,14 +4366,25 @@ async fn run_chat_message(
         reason = format!("{note} · {reason}");
     }
 
-    let skill_rep = state
-        .skills
-        .lock()
-        .ok()
-        .map(|s| s.recommend(&body.prompt, profile.category));
+    let user_picked_skills: Vec<String> = body.attached_skills.clone().unwrap_or_default();
     let rec_skills: Vec<String> = body.attached_skills.unwrap_or_else(|| {
-        skill_rep
-            .as_ref()
+        // Real DevSly catalog matches; the built-in list only when the catalog is not loaded.
+        let live: Vec<String> = state
+            .devsly
+            .skill_index()
+            .map(|ix| ix.search(&body.prompt, 3))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.name)
+            .collect();
+        if !live.is_empty() {
+            return live;
+        }
+        state
+            .skills
+            .lock()
+            .ok()
+            .map(|s| s.recommend(&body.prompt, profile.category))
             .map(|sr| {
                 sr.recommended
                     .iter()
@@ -4362,9 +4556,70 @@ async fn run_chat_message(
     let mut final_worker_spec = chosen_spec.clone();
     let mut final_worker_provider = chosen_provider.clone();
     let mut final_worker_effort = chosen_effort.clone();
-    let terminal_context_capsule = state
+    let mut terminal_context_capsule = state
         .terminals
         .build_ai_context_capsule(&thread_id, &working_dir);
+
+    // Live DevSly data (WHOIS / DNS / IP / headers) when the message asks about a domain.
+    let devsly_lookups = if body.handoff {
+        Vec::new()
+    } else {
+        let wanted = mirk_bridge::devsly::detect_network_lookups(&body.prompt);
+        if !wanted.is_empty() && state.devsly.api_key().is_some() {
+            let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                session_id: thread.session_id.clone(),
+                agent_source: "devsly".to_string(),
+                model_name: chosen_spec.name.clone(),
+                phase: "checking".to_string(),
+                detail: format!(
+                    "DevSly · {}",
+                    wanted
+                        .iter()
+                        .map(|(k, t)| format!("{} {t}", k.label()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                subagent_label: Some("DevSly".to_string()),
+                progress_pct: 20,
+            });
+        }
+        state.devsly.lookups_for_prompt(&body.prompt).await
+    };
+    let picked_skills: Vec<String> = user_picked_skills
+        .iter()
+        .filter(|s| s.contains('/') && !s.contains(char::is_whitespace))
+        .take(4)
+        .cloned()
+        .collect();
+    let mut extra_context = String::new();
+    // The Judge sees the same live data, so it can check the answer against it.
+    let judge_request = if devsly_lookups.is_empty() {
+        body.prompt.clone()
+    } else {
+        format!(
+            "{}\n[User request]\n{}",
+            mirk_bridge::devsly::lookup_context_block(&devsly_lookups),
+            body.prompt
+        )
+    };
+    if !devsly_lookups.is_empty() {
+        extra_context.push_str(&mirk_bridge::devsly::lookup_context_block(&devsly_lookups));
+    }
+    if !picked_skills.is_empty() {
+        extra_context.push_str(
+            "[Agent skills the user picked from the DevSly catalog for this request. Read them \
+on GitHub if your tools allow and follow what applies; never install anything without asking.]\n",
+        );
+        for s in &picked_skills {
+            extra_context.push_str(&format!("- {s}: https://github.com/{s}\n"));
+        }
+    }
+    if !extra_context.is_empty() {
+        terminal_context_capsule = Some(match terminal_context_capsule {
+            Some(t) => format!("{extra_context}\n{t}"),
+            None => extra_context,
+        });
+    }
 
     let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
     let used_checklist_in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4732,7 +4987,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             model_name: chosen_spec.name.clone(),
             phase: "writing".to_string(),
             detail: format!("Working with {}…", chosen_spec.name),
-            subagent_label: rec_skills.first().map(|s| format!("devsly::{s}")),
+            subagent_label: user_picked_skills.first().map(|s| format!("Skill · {s}")),
             progress_pct: 55,
         });
 
@@ -5299,7 +5554,7 @@ Apply and verify all required workspace edits/commands, call `update_task(step, 
                                 judge_provider,
                                 judge_spec,
                                 profile.category.label(),
-                                &body.prompt,
+                                &judge_request,
                                 &worker_attribution,
                                 &current_content,
                                 current_diff.as_ref(),
@@ -5395,7 +5650,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                                                     judge_provider,
                                                     judge_spec,
                                                     profile.category.label(),
-                                                    &body.prompt,
+                                                    &judge_request,
                                                     &worker_attribution,
                                                     &current_content,
                                                     current_diff.as_ref(),
@@ -5864,6 +6119,7 @@ Produce the complete, corrected deliverable addressing every finding above while
             "tasks": tasks,
             "session": session,
             "routing": routing,
+            "devsly_lookups": devsly_lookups,
             "stage_agent": {
                 "company": chosen_provider.company_name,
                 "model_name": chosen_spec.name,

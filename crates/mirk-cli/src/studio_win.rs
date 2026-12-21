@@ -121,6 +121,7 @@ fn start_daemon_thread(bind: SocketAddr) -> Result<SocketAddr> {
             // is served by; other tools read it from ~/.mirk/token
             let state = match load_or_create_token(&default_token_path())
                 .and_then(|token| AppState::with_token(DaemonMode::Local, store, token))
+                .map(AppState::with_user_integrations)
             {
                 Ok(s) => s,
                 Err(e) => {

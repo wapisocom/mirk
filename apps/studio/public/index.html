@@ -203,7 +203,7 @@
               <div id="skill-suggest-bar" class="skill-suggest-bar" role="status" aria-live="polite">
                 <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                  Suggested Devsly skills:
+                  Skills for this from DevSly:
                 </span>
                 <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
               </div>
@@ -443,10 +443,21 @@
         <div id="sdk-action-banner" class="sdk-action-banner" style="display:none;" role="status" aria-live="polite"></div>
         <div id="companies-toggle-list" style="display:flex;flex-direction:column;gap:10px;"></div>
 
-        <div style="display:flex;justify-content:space-between;align-items:center;padding-top:10px;border-top:1px solid var(--border-subtle);">
-          <span style="font-size:12px;color:var(--text-secondary);">Devsly MCP skill library (experimental: sign-in is not completed yet, no skills are loaded)</span>
-          <button id="devsly-oauth-btn" type="button" class="selector-pill" style="white-space:nowrap;flex-shrink:0;">Open Devsly.io sign-in page</button>
-        </div>
+        <section id="devsly-card" class="devsly-card" aria-labelledby="devsly-card-title">
+          <div class="devsly-head">
+            <div>
+              <div id="devsly-card-title" class="devsly-title">DevSly</div>
+              <div id="devsly-status" class="devsly-sub">Live WHOIS, DNS, IP and header lookups in chat, plus agent-skill suggestions.</div>
+            </div>
+            <span id="devsly-badge" class="devsly-badge">Not set</span>
+          </div>
+          <form id="devsly-key-form" class="devsly-key-row" autocomplete="off">
+            <input id="devsly-key-input" type="password" spellcheck="false" placeholder="Paste your DevSly API key (sk_…)" aria-label="DevSly API key" />
+            <button id="devsly-key-save" type="submit" class="selector-pill">Save key</button>
+            <button id="devsly-key-remove" type="button" class="selector-pill" hidden>Remove</button>
+          </form>
+          <div id="devsly-catalog" class="devsly-foot"></div>
+        </section>
 
       </div>
 

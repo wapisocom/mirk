@@ -1,5 +1,6 @@
 pub mod auth_detect;
 pub mod claude_export;
+pub mod devsly;
 pub mod executor;
 pub mod model_discovery;
 pub mod morse_agent;
@@ -14,6 +15,7 @@ pub mod usage;
 
 pub use auth_detect::{AuthReport, AuthSource, AuthState, GeminiAuthKind};
 pub use claude_export::{parse_claude_export_bytes, parse_claude_export_json, CLAUDE_APP_FOLDER};
+pub use devsly::{DevslyHub, DevslyLookup, LookupOutcome, SkillHit};
 pub use executor::{
     discover_installed_clis, execute_bridge_job, execute_bridge_job_with_policy,
     resolve_engine_invocation, resolve_engine_launch, validate_working_dir, verify_cmd_permitted,
