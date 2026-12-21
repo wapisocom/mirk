@@ -432,6 +432,24 @@ function syncStageStationStatuses() {
   });
 }
 
+/** HUD line while nothing has run yet; the provider list may still be loading on a cold start. */
+function stageIdleCaption() {
+  if (state.providers.length === 0) return "Checking providers…";
+  const n = state.providers.filter((p) => p.ready).length;
+  return n
+    ? `${n} provider${n === 1 ? "" : "s"} connected · waiting for a task`
+    : "No provider connected yet";
+}
+
+/** Provider list changed while the stage is open: redraw what is derived from it. */
+function refreshStageIdleChrome() {
+  if (!state.stageTakeover) return;
+  const busy = stageLive.turn && !stageLive.turn.endedAt;
+  if (busy) return;
+  if (!stageLive.lastTurn) setHudStatus("IDLE", stageIdleCaption());
+  renderStageLivePanel();
+}
+
 function setHudStatus(stepBadge, caption) {
   const b = document.getElementById("hud-step-badge");
   const c = document.getElementById("hud-live-caption");
@@ -938,8 +956,17 @@ function renderStageLivePanel() {
       <div class="slp-empty">
         <div class="slp-empty-title">No task running</div>
         <p>Send a message in the chat. The provider that picks it up, every handoff, terminal command and the Arbiter review show up here as they happen.</p>
-        <div class="slp-label">${connected.length} connected provider${connected.length === 1 ? "" : "s"}</div>
-        <div class="slp-chips">${chips || '<span class="slp-muted">None yet: open Provider connections</span>'}</div>
+        <div class="slp-label">${
+          state.providers.length === 0
+            ? "Providers"
+            : `${connected.length} connected provider${connected.length === 1 ? "" : "s"}`
+        }</div>
+        <div class="slp-chips">${
+          chips ||
+          (state.providers.length === 0
+            ? '<span class="slp-muted">Checking providers…</span>'
+            : '<span class="slp-muted">None yet: open Provider connections</span>')
+        }</div>
       </div>`;
     return;
   }
@@ -1183,8 +1210,7 @@ function toggleImmersiveStage(forceState = null) {
         `Last turn: ${lt.model || "agent"} · ${stageFormatDuration(lt.endedAt - lt.startedAt)} · ${lt.events.length} events. Replay it or send a new message.`
       );
     } else {
-      const n = state.providers.filter((p) => p.ready).length;
-      setHudStatus("IDLE", n ? `${n} provider${n === 1 ? "" : "s"} connected · waiting for a task` : "No provider connected yet");
+      setHudStatus("IDLE", stageIdleCaption());
     }
     renderStageLivePanel();
     updateStageReplayButton();
@@ -1293,6 +1319,10 @@ function applyProvidersPayload(data) {
   renderConnectionsModal();
   renderComposerPills();
   syncStageStationStatuses();
+  refreshStageIdleChrome();
+  // The routing preview was computed against the previous model list (on a cold start that is
+  // the cached subset): ask again so the composer names the model that would really run.
+  scheduleLivePreview();
 }
 
 function showSdkBanner(text, isError = false) {
@@ -1342,6 +1372,36 @@ function showToast(text, isError = false) {
   el.classList.add("is-visible");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove("is-visible"), 5200);
+}
+
+/* Destructive sidebar buttons take two clicks: the first turns the button into a red
+   "Delete" pill, the second (within a few seconds) does it. Returns true on the second click. */
+function armDestructive(btn, verb) {
+  if (btn.classList.contains("is-armed")) {
+    clearTimeout(btn._disarmTimer);
+    return true;
+  }
+  document.querySelectorAll(".is-armed").forEach((b) => disarmDestructive(b));
+  btn.classList.add("is-armed");
+  btn.dataset.restoreTitle = btn.title;
+  btn.dataset.restoreLabel = btn.getAttribute("aria-label") || "";
+  btn.title = `Click again to ${verb.toLowerCase()}`;
+  btn.setAttribute("aria-label", `${btn.dataset.restoreLabel} – click again to confirm`);
+  const label = document.createElement("span");
+  label.className = "armed-label";
+  label.textContent = verb;
+  btn.prepend(label);
+  btn._disarmTimer = setTimeout(() => disarmDestructive(btn), 5000);
+  return false;
+}
+
+function disarmDestructive(btn) {
+  if (!btn || !btn.classList.contains("is-armed")) return;
+  clearTimeout(btn._disarmTimer);
+  btn.classList.remove("is-armed");
+  btn.querySelector(".armed-label")?.remove();
+  if (btn.dataset.restoreTitle !== undefined) btn.title = btn.dataset.restoreTitle;
+  if (btn.dataset.restoreLabel) btn.setAttribute("aria-label", btn.dataset.restoreLabel);
 }
 
 function claudeSessionOf(thread) {
@@ -2175,18 +2235,18 @@ function renderConnectionsModal() {
         if (models.length > 0) {
           if (moreChips.length > 0 && primaryChips.length > 0) {
             modelsPreview = `<details class="company-sdk-models-more">
-              <summary><div class="company-sdk-models">${primaryChips.map(chip).join("")}<span class="sdk-model-chip is-more">More models · +${
+              <summary><div class="company-sdk-models">${primaryChips.map(chip).join("")}<span class="sdk-model-chip is-more">${
                 moreChips.length
-              }</span></div></summary>
+              } more</span></div></summary>
               <div class="company-sdk-models">${moreChips.map(chip).join("")}</div>
             </details>`;
           } else if (models.length <= 6) {
             modelsPreview = `<div class="company-sdk-models">${models.map(chip).join("")}</div>`;
           } else {
             modelsPreview = `<details class="company-sdk-models-more">
-              <summary><div class="company-sdk-models">${models.slice(0, 6).map(chip).join("")}<span class="sdk-model-chip is-more">+${
+              <summary><div class="company-sdk-models">${models.slice(0, 6).map(chip).join("")}<span class="sdk-model-chip is-more">${
                 models.length - 6
-              }</span></div></summary>
+              } more</span></div></summary>
               <div class="company-sdk-models">${models.slice(6).map(chip).join("")}</div>
             </details>`;
           }
@@ -2410,9 +2470,15 @@ function renderBenchTable() {
     countEl.textContent = q ? `${filtered.length} / ${total} models` : `${total} models`;
   }
   if (!tbody) return;
+  // Which rows Auto can actually route to: the catalogue lists every model, connected or not.
+  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const mine = new Set(
+    state.activeModels.flatMap((am) => [am.slug, am.api_model_id, am.name].filter(Boolean).map(norm))
+  );
   tbody.innerHTML = filtered
     .map(({ m, rank }) => {
       const b = providerBrand(`${m.creator} ${m.name}`);
+      const connected = [m.slug, m.api_model_id, m.name].some((s) => s && mine.has(norm(s)));
       const ctxStr =
         m.context_window_tokens >= 1000000
           ? `${(m.context_window_tokens / 1000000).toFixed(m.context_window_tokens % 1000000 === 0 ? 0 : 2).replace(/\.?0+$/, "")}M`
@@ -2425,6 +2491,11 @@ function renderBenchTable() {
               <span class="model-row-icon">${b.svg}</span>
               <span class="bench-model-title">${escapeHtml(m.name)}</span>
               <span class="bench-creator-sub">${escapeHtml(m.creator || "")}</span>
+              ${
+                connected
+                  ? '<span class="bench-mine" title="Auto can use this model through your connected providers">Connected</span>'
+                  : ""
+              }
             </div>
           </td>
           <td class="bench-num-cell">${formatScore(m.overall_score)}</td>
@@ -2952,6 +3023,15 @@ function renderFolderTree() {
             )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
+            ${
+              allInFolder.length === 0
+                ? `<button type="button" class="folder-add-btn folder-remove-btn" data-remove-folder="${escapeHtml(
+                    folder
+                  )}" title="Remove project from the list (files stay on disk)" aria-label="Remove project ${escapeHtml(folder)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+            </button>`
+                : ""
+            }
           </div>
           <div class="folder-threads">
             ${threadsMarkup || '<div class="folder-empty">No chats yet</div>'}
@@ -3001,12 +3081,22 @@ function renderSyncStatus(mode) {
     text.textContent = "Syncing chat history…";
     return;
   }
+  if (mode === "offline") {
+    dot.classList.add("is-err");
+    text.textContent = "Could not reach the Mirk service";
+    return;
+  }
+  // Older builds stored a passing connection failure as the sync result; it is not one.
+  if (snap?.error === "Could not reach the Mirk service.") {
+    delete snap.error;
+    saveSyncSnapshot(snap);
+  }
   if (mode === "error" || snap?.error) {
     dot.classList.add("is-err");
     text.textContent = snap?.error || "Sync failed";
     return;
   }
-  if (!snap) {
+  if (!snap || !Array.isArray(snap.sources)) {
     dot.classList.add("is-idle");
     text.textContent = "Chat history not synced yet";
     return;
@@ -3407,6 +3497,13 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
     </div>`;
 }
 
+/** "mcp__Claude_Browser__browser_batch" → "browser batch"; plain names ("Read") stay as they are. */
+function prettyToolName(name) {
+  const n = String(name || "");
+  const mcp = n.match(/^mcp__.+?__(.+)$/);
+  return (mcp ? mcp[1] : n).replace(/_/g, " ");
+}
+
 function renderMessages() {
   const col = document.getElementById("chat-messages-column");
   if (!col) return;
@@ -3486,6 +3583,29 @@ function renderMessages() {
           </div>`;
       }
 
+      // An imported step that only ran tools (no words yet) reads as a quiet one-line note.
+      const toolsOnly = /^Tools run: [^\n]+$/.test(m.content || "") && !m.code_diff && !m.arbiter;
+      if (toolsOnly) {
+        const names = m.content
+          .slice("Tools run: ".length)
+          .split(",")
+          .map((s) => prettyToolName(s.trim()))
+          .filter(Boolean);
+        return `
+          <div class="msg-tools-line${fresh(idx)}" title="${escapeHtml(m.content)}">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            <span>Ran ${escapeHtml([...new Set(names)].join(", "))}</span>
+          </div>`;
+      }
+
+      // Consecutive replies from the same model read as one turn: name the model once.
+      const prevMsg = state.messages[idx - 1];
+      const continued =
+        prevMsg &&
+        prevMsg.role !== "user" &&
+        (prevMsg.model_name || "") === (m.model_name || "") &&
+        !m.effort;
+
       const brand = providerBrand(m.model_slug || m.model_name || "");
       const formattedText = formatMarkdownLite(m.content);
       const needSdkBtn =
@@ -3541,8 +3661,11 @@ function renderMessages() {
           : "";
 
       return `
-        <div class="msg-ai-wrap${fresh(idx)}">
-          <div class="ai-meta-row">
+        <div class="msg-ai-wrap${fresh(idx)}${continued ? " is-continued" : ""}">
+          ${
+            continued
+              ? ""
+              : `<div class="ai-meta-row">
             <span class="ai-provider-chip" title="${escapeHtml(m.selection_reason || "")}">
               ${brand.svg}
               <span>${escapeHtml(m.model_name || brand.company)}</span>
@@ -3552,7 +3675,8 @@ function renderMessages() {
                 ? `<span class="subtle-meta-pill">Effort: ${escapeHtml(m.effort)}</span>`
                 : ""
             }
-          </div>
+          </div>`
+          }
           ${pipelineBarHtml}
           <div class="ai-prose">${formattedText}</div>
           ${needSdkBtn}
@@ -3703,6 +3827,7 @@ async function updateLivePreview() {
     // A slower answer for older text must not overwrite the answer for what is typed now.
     if (seq !== livePreviewSeq) return;
     state.livePreviewRouting = data.routing;
+    state.livePreviewIsPlaceholder = !rawVal;
     state.livePreviewDecomposition = rawVal ? data.decomposition || null : null;
     state.livePreviewTaskProfile = data.task_profile || null;
     state.livePreviewArbiterWillRun = Boolean(data.arbiter_will_run);
@@ -3750,7 +3875,14 @@ function renderComposerPills() {
     if (modelPillBtn) {
       modelPillBtn.title = `Multi-Agent Relay (${chainShort}) — ${decomp.rationale || ""}`;
     }
-  } else if (r) {
+  } else if (!r || state.livePreviewIsPlaceholder) {
+    // Nothing typed yet: the model is chosen per message, so do not name one in advance.
+    if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
+    if (modelLabelEl) modelLabelEl.textContent = "Auto";
+    if (modelPillBtn) {
+      modelPillBtn.title = `Mirk picks the best of ${state.activeModels.length} connected models for each message. Start typing to see which one.`;
+    }
+  } else {
     const matched = state.activeModels.find((m) => m.slug === r.selected_model_slug);
     const b = providerBrand(matched?.provider_id || r.selected_model_name);
     if (modelIconEl) modelIconEl.innerHTML = b.svg;
@@ -3760,12 +3892,6 @@ function renderComposerPills() {
         .filter(Boolean)
         .join(" — ");
     }
-  } else {
-    const first = state.activeModels[0];
-    const b = providerBrand(first.provider_id);
-    if (modelIconEl) modelIconEl.innerHTML = b.svg;
-    if (modelLabelEl) modelLabelEl.textContent = `Auto · ${first.name}`;
-    if (modelPillBtn) modelPillBtn.title = `Auto-routed to ${first.name}`;
   }
 
   if (effortLabelEl) {
@@ -3778,7 +3904,8 @@ function renderComposerPills() {
       ? state.activeModels.length > 0 && state.activeModels.every((m) => m.supports_effort === false)
       : providerDefault;
     if (state.effortOverride === "auto") {
-      const level = providerDefault ? null : r?.selected_effort;
+      const level =
+        providerDefault || state.livePreviewIsPlaceholder ? null : r?.selected_effort;
       effortLabelEl.textContent = level
         ? `Effort: ${level.charAt(0).toUpperCase() + level.slice(1)}`
         : "Effort: Auto";
@@ -5348,8 +5475,9 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
       showToast("Chat history is up to date.");
     }
   } catch (_) {
-    saveSyncSnapshot({ ...(loadSyncSnapshot() || {}), at: new Date().toISOString(), error: "Could not reach the Mirk service." });
-    renderSyncStatus("error");
+    // The service being briefly unreachable (restarting, laptop waking up) says nothing about
+    // the history itself: show it now, but keep the last real result for the next launch.
+    renderSyncStatus("offline");
     if (!quiet) showToast("Could not reach the Mirk service.", true);
   }
   done();
@@ -5580,11 +5708,38 @@ function bindEvents() {
   });
 
   document.getElementById("folder-tree-container")?.addEventListener("click", async (ev) => {
+    const removeFolderBtn = ev.target.closest("[data-remove-folder]");
+    if (removeFolderBtn) {
+      ev.stopPropagation();
+      if (!armDestructive(removeFolderBtn, "Remove")) return;
+      const name = removeFolderBtn.getAttribute("data-remove-folder");
+      const res = await fetch(`/api/v1/folders/${encodeURIComponent(name)}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Could not remove the project", true);
+        disarmDestructive(removeFolderBtn);
+        return;
+      }
+      state.folders = state.folders.filter((f) => f.folder_name !== name);
+      if (state.activeFolder === name) state.activeFolder = state.folders[0]?.folder_name || null;
+      showToast(`Removed “${name}” from projects`);
+      await loadFoldersAndThreads(true);
+      return;
+    }
+
     const delBtn = ev.target.closest("[data-del-thread]");
     if (delBtn) {
       ev.stopPropagation();
+      if (!armDestructive(delBtn, "Delete")) return;
       const id = delBtn.getAttribute("data-del-thread");
-      await fetch(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
+        () => null
+      );
+      if (!res || (!res.ok && res.status !== 404)) {
+        showToast("Could not delete the chat", true);
+        disarmDestructive(delBtn);
+        return;
+      }
       if (state.activeThreadId === id) {
         state.activeThreadId = null;
         state.activeThread = null;
@@ -5812,6 +5967,8 @@ function bindEvents() {
         target === "tasks" ? "flex" : "none";
       document.getElementById("drawer-pane-workflow").style.display =
         target === "workflow" ? "flex" : "none";
+      // The plan routes each step over the connected models, which may have changed since boot.
+      if (target === "workflow") loadWorkflowDrawer().catch(() => {});
     });
   });
 

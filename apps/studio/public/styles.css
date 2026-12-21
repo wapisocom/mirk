@@ -5046,6 +5046,12 @@ html.theme-anim *::after {
   width: auto;
 }
 
+/* A canvas is a replaced element: with `width: auto` it keeps its own pixel width instead of
+   stretching between left and right, so the links were drawn for a wider stage than the cards. */
+.immersive-stage-overlay .spatial-stage-canvas {
+  width: calc(100% - var(--slp-w) - 20px);
+}
+
 .immersive-stage-overlay .immersive-hud-dock {
   left: calc((100% - var(--slp-w) - 20px) / 2);
   width: min(760px, calc(100% - var(--slp-w) - 60px));
@@ -5912,4 +5918,103 @@ html.theme-anim *::after {
   .judge-crit-bar > span {
     animation: none;
   }
+}
+/* Two-step delete: the armed button grows into a red pill that reads "Delete". */
+.thread-del-btn.is-armed,
+.folder-add-btn.is-armed {
+  width: auto;
+  padding: 0 8px 0 7px;
+  gap: 4px;
+  display: inline-flex;
+  align-items: center;
+  opacity: 1;
+  pointer-events: auto;
+  background-color: var(--status-err);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.thread-del-btn.is-armed:hover,
+.folder-add-btn.is-armed:hover {
+  background-color: var(--status-err);
+  color: #fff;
+  filter: brightness(1.08);
+}
+
+.thread-del-btn.is-armed svg,
+.folder-add-btn.is-armed svg {
+  display: none;
+}
+
+.folder-header:has(.is-armed) .folder-add-btn:not(.is-armed) {
+  display: none;
+}
+
+.thread-row:has(.is-armed) .thread-time {
+  visibility: hidden;
+}
+
+/* One turn, one model label: follow-on replies and tool steps sit closer to what they continue. */
+.msg-ai-wrap.is-continued {
+  margin-top: -10px;
+}
+
+.msg-tools-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  margin-top: -14px;
+  padding: 2px 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+}
+
+.msg-tools-line span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-tools-line svg {
+  flex-shrink: 0;
+  opacity: 0.75;
+}
+
+.msg-tools-line.is-new {
+  animation: msgInAi 420ms var(--ease-out-soft) both;
+}
+
+/* Model scores: rows Auto can actually route to. */
+.bench-mine {
+  margin-left: 2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--status-ok, #1f9d55);
+  background-color: color-mix(in srgb, var(--status-ok, #1f9d55) 12%, transparent);
+  white-space: nowrap;
+}
+
+/* Providers sheet keeps one height for both tabs, so switching tabs does not make it jump. */
+#brain-modal-backdrop .modal-sheet {
+  height: min(86vh, 780px);
+}
+
+#modal-pane-companies,
+#modal-pane-bench {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+#modal-pane-bench .bench-table-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
 }

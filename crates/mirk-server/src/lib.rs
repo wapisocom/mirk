@@ -1508,6 +1508,10 @@ pub fn build_router(state: AppState) -> Router {
             get(list_folders_handler).post(create_folder_handler),
         )
         .route(
+            "/api/v1/folders/:folder_name",
+            axum::routing::delete(remove_folder_handler),
+        )
+        .route(
             "/api/v1/fs/discover-projects",
             get(discover_local_projects_handler),
         )
@@ -2597,6 +2601,32 @@ async fn list_folders_handler(State(state): State<AppState>) -> impl IntoRespons
         StatusCode::OK,
         Json(serde_json::json!({ "folders": folders })),
     )
+}
+
+/// Takes a project off the sidebar. Files on disk are never touched, and a project that still
+/// holds chats is refused, so this can never lose a conversation.
+async fn remove_folder_handler(
+    AxumPath(folder_name): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    match state.store.remove_empty_project_folder(&folder_name) {
+        Ok(mirk_store::FolderRemoval::Removed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "removed": folder_name })),
+        )
+            .into_response(),
+        Ok(mirk_store::FolderRemoval::NotFound) => {
+            json_error(StatusCode::NOT_FOUND, "No such project")
+        }
+        Ok(mirk_store::FolderRemoval::HasChats(n)) => json_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "This project still has {n} chat{}. Delete them first.",
+                if n == 1 { "" } else { "s" }
+            ),
+        ),
+        Err(err) => internal_error("Removing the project", &err),
+    }
 }
 
 #[derive(Deserialize)]

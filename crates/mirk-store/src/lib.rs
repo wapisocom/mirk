@@ -78,6 +78,15 @@ pub struct ProjectFolderRecord {
     pub created_at: String,
 }
 
+/// What [`MirkStore::remove_empty_project_folder`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderRemoval {
+    Removed,
+    NotFound,
+    /// Left alone: this many chats still belong to the project.
+    HasChats(usize),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatThreadSummary {
     pub thread_id: String,
@@ -677,6 +686,31 @@ impl MirkStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Drops a project from the list, but only while no chat still lives in it: removing a
+    /// project must never take chats with it. The check and the delete share one transaction.
+    pub fn remove_empty_project_folder(&self, folder_name: &str) -> Result<FolderRemoval> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let chats: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chat_threads WHERE folder = ?1",
+            params![folder_name],
+            |r| r.get(0),
+        )?;
+        if chats > 0 {
+            return Ok(FolderRemoval::HasChats(chats as usize));
+        }
+        let removed = tx.execute(
+            "DELETE FROM project_folders WHERE folder_name = ?1",
+            params![folder_name],
+        )?;
+        tx.commit()?;
+        Ok(if removed > 0 {
+            FolderRemoval::Removed
+        } else {
+            FolderRemoval::NotFound
+        })
     }
 
     pub fn get_folder_working_dir(&self, folder_name: &str) -> Result<Option<String>> {
@@ -1443,6 +1477,41 @@ impl MirkStore {
             known.insert(m.key.clone(), (m.message_id.clone(), m.content.clone()));
             next_seq += 1;
             outcome.appended += 1;
+        }
+
+        // A session scanned mid-turn leaves a "Tools run" placeholder for tools whose answer had
+        // not been written yet. Once the answer arrives the importer folds those tools into it and
+        // the placeholder's key is gone from the source, so drop it here. Only placeholders inside
+        // the span this scan covers qualify: a source trimmed at the front never loses old turns.
+        if !created {
+            if let Some(oldest) = oldest_ts.as_deref() {
+                let keys: HashSet<&str> = input.messages.iter().map(|m| m.key.as_str()).collect();
+                let stale: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT message_id, external_message_key FROM chat_messages
+                          WHERE thread_id = ?1 AND external_message_key LIKE '%:tools'
+                            AND created_at >= ?2",
+                    )?;
+                    let rows = stmt.query_map(params![tid, oldest], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        let (mid, key) = row?;
+                        if !keys.contains(key.as_str()) {
+                            out.push(mid);
+                        }
+                    }
+                    out
+                };
+                for mid in &stale {
+                    tx.execute(
+                        "DELETE FROM chat_messages WHERE message_id = ?1",
+                        params![mid],
+                    )?;
+                }
+                outcome.updated += stale.len();
+            }
         }
 
         if !created {
@@ -2573,6 +2642,91 @@ mod tests {
                 .collect(),
             force: false,
         }
+    }
+
+    #[test]
+    fn a_tools_placeholder_from_a_mid_turn_scan_goes_once_the_answer_lands() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let t = |s: &str| format!("2024-01-01T10:00:{s}+00:00");
+        let (t0, t1, t2, t3) = (t("00"), t("01"), t("02"), t("03"));
+        // An older placeholder that the source has since trimmed away must survive.
+        let old = imp_input(
+            "th",
+            "sess",
+            &[(
+                "old:tools",
+                "assistant",
+                "Tools run: Bash",
+                Some("2023-12-31T09:00:00+00:00"),
+            )],
+        );
+        store.upsert_imported_session(&old).unwrap();
+
+        let mid_turn = imp_input(
+            "th",
+            "sess",
+            &[
+                ("u1", "user", "fix it", Some(&t0)),
+                ("a1:tools", "assistant", "Tools run: Read", Some(&t1)),
+            ],
+        );
+        store.upsert_imported_session(&mid_turn).unwrap();
+        let later = imp_input(
+            "th",
+            "sess",
+            &[
+                ("u1", "user", "fix it", Some(&t0)),
+                ("a2", "assistant", "Fixed.", Some(&t2)),
+                ("u2", "user", "thanks", Some(&t3)),
+            ],
+        );
+        store.upsert_imported_session(&later).unwrap();
+
+        let contents: Vec<String> = store
+            .list_messages("th")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(contents, ["Tools run: Bash", "fix it", "Fixed.", "thanks"]);
+    }
+
+    #[test]
+    fn a_project_is_removed_only_once_it_has_no_chats() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .upsert_project_folder("empty", Some("/w/empty"))
+            .unwrap();
+        store
+            .upsert_imported_session(&imp_input("t1", "s1", &[("u", "user", "Hi", None)]))
+            .unwrap();
+        assert!(store
+            .list_project_folders()
+            .unwrap()
+            .iter()
+            .any(|f| f.folder_name == "proj"));
+
+        assert_eq!(
+            store.remove_empty_project_folder("proj").unwrap(),
+            FolderRemoval::HasChats(1)
+        );
+        assert!(store.get_thread("t1").unwrap().is_some());
+
+        assert_eq!(
+            store.remove_empty_project_folder("empty").unwrap(),
+            FolderRemoval::Removed
+        );
+        assert_eq!(
+            store.remove_empty_project_folder("empty").unwrap(),
+            FolderRemoval::NotFound
+        );
+        let left: Vec<_> = store
+            .list_project_folders()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.folder_name)
+            .collect();
+        assert_eq!(left, ["proj"]);
     }
 
     #[test]
