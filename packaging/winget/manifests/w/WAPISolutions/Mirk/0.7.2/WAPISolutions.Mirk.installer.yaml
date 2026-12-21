@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: WAPISolutions.Mirk
+PackageVersion: 0.7.2
+InstallerType: portable
+Commands:
+- mirk
+ReleaseDate: 2026-12-21
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/wapisocom/mirk/releases/download/v0.7.2/mirk-cli-windows-x64.exe
+  InstallerSha256: E1640363BC579D93D87AD787349579E2DECB0D2274707FC73FC14E1172F338B2
+ManifestType: installer
+ManifestVersion: 1.9.0
