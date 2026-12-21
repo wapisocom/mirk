@@ -386,7 +386,7 @@ function mountSpatialStageNodes() {
     } else {
       const b = providerBrand(n.brandKey);
       html += `
-        <div id="snode-${id}" class="spatial-station" data-stage-station="${id}" role="button" tabindex="0" data-kbd-click aria-label="${escapeHtml(n.label)}: play the multi-agent flow" style="left:${left};top:${top};">
+        <div id="snode-${id}" class="spatial-station" data-stage-station="${id}" role="button" tabindex="0" data-kbd-click aria-label="${escapeHtml(n.label)}: show its status and role in this turn" style="left:${left};top:${top};">
           <div class="station-orb">
             <span class="station-spin-ring"></span>
             ${b.svg}
@@ -6726,6 +6726,10 @@ function renderTerminalEntries() {
     return;
   }
   scroller.innerHTML = termState.entries.map(renderTerminalEntryCardHtml).join("");
+  // Long outputs scroll inside their card; open them at the end, where errors and results are.
+  scroller.querySelectorAll(".term-entry-output").forEach((pre) => {
+    pre.scrollTop = pre.scrollHeight;
+  });
   scroller.scrollTop = scroller.scrollHeight;
 }
 
@@ -6839,7 +6843,9 @@ function handleTerminalWsEvent(msg) {
       entry.output = (entry.output || "") + msg.chunk;
       const pre = scroller?.querySelector(`[data-term-out="${CSS.escape(entry.cmd_id)}"]`);
       if (pre) {
+        const preAtEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
         pre.innerHTML = renderAnsiHtml(entry.output);
+        if (preAtEnd) pre.scrollTop = pre.scrollHeight;
         if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
       } else {
         renderTerminalEntries();

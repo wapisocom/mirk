@@ -4802,6 +4802,9 @@ html.theme-anim *::after {
   gap: 7px;
   min-width: 0;
 }
+.terminal-head-right {
+  flex-shrink: 0;
+}
 
 .terminal-title-chip {
   display: inline-flex;
@@ -4884,6 +4887,8 @@ html.theme-anim *::after {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .terminal-fix-ai-btn:hover {
   background: rgba(245, 158, 11, 0.24);
@@ -4926,6 +4931,9 @@ html.theme-anim *::after {
 }
 
 .term-entry-card {
+  /* The scroller is a flex column: without this, cards (overflow: hidden makes their
+     automatic minimum height zero) are squeezed into slivers instead of scrolling. */
+  flex-shrink: 0;
   border-radius: 7px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
@@ -4992,6 +5000,7 @@ html.theme-anim *::after {
   padding: 1px 6px;
   border-radius: 4px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .term-exit-pill.is-ok {
   color: var(--status-ok, #34d399);
@@ -5016,6 +5025,7 @@ html.theme-anim *::after {
   background: rgba(245, 158, 11, 0.14);
   color: var(--text-primary);
   cursor: pointer;
+  white-space: nowrap;
 }
 .term-inline-fix-btn:hover {
   background: rgba(245, 158, 11, 0.25);
