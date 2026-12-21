@@ -46,7 +46,7 @@ const state = {
   ws: null,
   searchQuery: "",
   threadsTotal: 0,
-  /** Chats that live in a cloud service (Jules, OpenAI); the rest are on this computer. */
+  /** Chats that live in a cloud service (a connected Jules account); the rest are on this computer. */
   cloudTotal: 0,
   /** "local" or "cloud": the sidebar tab. */
   historyTab: (() => {
@@ -3027,6 +3027,17 @@ async function loadCloudStatus() {
 /* Cloud services with no official way to list their chats yet: open them on the web. */
 const CLOUD_WEB_ONLY = [
   {
+    // Remote Agents run in Google's cloud. Google documents no way to list them from another
+    // app, only the web app and the `agy` CLI, so Mirk links to both.
+    id: "antigravity",
+    name: "Antigravity",
+    brand: "antigravity",
+    url: "https://antigravity.google.com",
+    note: "Remote Agents · web or terminal",
+    cmd: "agy --remote-agent -c",
+    cmdLabel: "Copy the command that continues your last remote conversation",
+  },
+  {
     id: "claude",
     name: "Claude Code",
     brand: "claude",
@@ -3089,7 +3100,10 @@ function renderCloudPanel() {
       </form>`
       : "";
 
-  const julesCard = `
+  // Jules is shown only to people who already connected it; Antigravity is Google's main card.
+  const julesCard = !j?.key_configured
+    ? ""
+    : `
     <div class="cloud-card" data-cloud-card="jules">
       <div class="cloud-card-head">
         <span class="cloud-card-logo" aria-hidden="true">${providerBrand("gemini").svg}</span>
@@ -3112,13 +3126,20 @@ function renderCloudPanel() {
           <div class="cloud-card-sub">${escapeHtml(c.note)}</div>
         </div>
         <div class="cloud-card-actions">
+          ${
+            c.cmd
+              ? `<button type="button" class="cloud-card-icon-btn" data-copy-cmd="${escapeHtml(c.cmd)}" title="${escapeHtml(`${c.cmdLabel}: ${c.cmd}`)}" aria-label="${escapeHtml(c.cmdLabel)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          </button>`
+              : ""
+          }
           <a class="cloud-card-btn" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${escapeHtml(c.name)} on the web">Open ↗</a>
         </div>
       </div>
     </div>`
   ).join("");
 
-  return `<div class="cloud-panel" aria-label="Cloud services">${julesCard}${webCards}</div>`;
+  return `<div class="cloud-panel" aria-label="Cloud services">${webCards}${julesCard}</div>`;
 }
 
 async function saveJulesKey(form) {
@@ -3185,6 +3206,13 @@ async function syncJulesNow() {
 }
 
 function bindCloudPanel(container) {
+  container.querySelectorAll("[data-copy-cmd]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const cmd = btn.getAttribute("data-copy-cmd") || "";
+      const ok = await copyTextToClipboard(cmd);
+      showToast(ok ? `Copied: ${cmd}. Paste it in a terminal.` : "Could not copy the command.", !ok);
+    })
+  );
   container.querySelector("[data-jules-connect]")?.addEventListener("click", () => {
     julesFormOpen = !julesFormOpen;
     renderFolderTree();
@@ -3328,7 +3356,7 @@ function renderFolderTree() {
     listHtml = q
       ? `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`
       : isCloud
-        ? `<div class="cloud-empty">No cloud chats yet. Connect Jules above, or open Claude Code and Codex on the web.</div>`
+        ? `<div class="cloud-empty">No cloud chats are listed here yet. Open Antigravity, Claude Code or Codex on the web above.</div>`
         : "";
   }
   container.innerHTML = (isCloud ? renderCloudPanel() : "") + listHtml + moreHtml;
