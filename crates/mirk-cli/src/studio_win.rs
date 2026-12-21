@@ -390,7 +390,7 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
     let app_origin = url.trim_end_matches('/').to_string();
     let nav_origin = app_origin.clone();
     let popup_origin = app_origin.clone();
-    let webview_res = WebViewBuilder::with_web_context(&mut web_context)
+    let webview_res = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(url)
         .with_initialization_script(DESKTOP_CHROME_SCRIPT)
         // The window only ever shows the local studio. Any other link opens in the
@@ -402,11 +402,11 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
             open_in_system_browser(&target);
             false
         })
-        .with_new_window_req_handler(move |target| {
+        .with_new_window_req_handler(move |target, _features| {
             if !is_app_url(&popup_origin, &target) {
                 open_in_system_browser(&target);
             }
-            false
+            wry::NewWindowResponse::Deny
         })
         .with_download_started_handler(|_, _| false)
         .with_devtools(cfg!(debug_assertions))
