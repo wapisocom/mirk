@@ -5920,8 +5920,8 @@ html.theme-anim *::after {
   }
 }
 /* Two-step delete: the armed button grows into a red pill that reads "Delete". */
-.thread-del-btn.is-armed,
-.folder-add-btn.is-armed {
+.thread-del-btn.is-confirming,
+.folder-add-btn.is-confirming {
   width: auto;
   padding: 0 8px 0 7px;
   gap: 4px;
@@ -5936,24 +5936,32 @@ html.theme-anim *::after {
   letter-spacing: 0.01em;
 }
 
-.thread-del-btn.is-armed:hover,
-.folder-add-btn.is-armed:hover {
+.thread-del-btn.is-confirming:hover,
+.folder-add-btn.is-confirming:hover {
   background-color: var(--status-err);
   color: #fff;
   filter: brightness(1.08);
 }
 
-.thread-del-btn.is-armed svg,
-.folder-add-btn.is-armed svg {
+.thread-del-btn.is-confirming svg,
+.folder-add-btn.is-confirming svg {
   display: none;
 }
 
-.folder-header:has(.is-armed) .folder-add-btn:not(.is-armed) {
+.folder-header:has(.is-confirming) .folder-add-btn:not(.is-confirming) {
   display: none;
 }
 
-.thread-row:has(.is-armed) .thread-time {
+.thread-row:has(.is-confirming) .thread-time {
   visibility: hidden;
+}
+
+/* Text buttons that remove a saved key turn red and ask once more. */
+.selector-pill.is-confirming,
+.mini-sync-pill.is-confirming {
+  border-color: var(--status-err);
+  background-color: var(--status-err);
+  color: #fff;
 }
 
 /* One turn, one model label: follow-on replies and tool steps sit closer to what they continue. */

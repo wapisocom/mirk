@@ -1377,29 +1377,39 @@ function showToast(text, isError = false) {
 /* Destructive sidebar buttons take two clicks: the first turns the button into a red
    "Delete" pill, the second (within a few seconds) does it. Returns true on the second click. */
 function armDestructive(btn, verb) {
-  if (btn.classList.contains("is-armed")) {
+  if (btn.classList.contains("is-confirming")) {
     clearTimeout(btn._disarmTimer);
     return true;
   }
-  document.querySelectorAll(".is-armed").forEach((b) => disarmDestructive(b));
-  btn.classList.add("is-armed");
+  document.querySelectorAll(".is-confirming").forEach((b) => disarmDestructive(b));
+  btn.classList.add("is-confirming");
   btn.dataset.restoreTitle = btn.title;
   btn.dataset.restoreLabel = btn.getAttribute("aria-label") || "";
   btn.title = `Click again to ${verb.toLowerCase()}`;
   btn.setAttribute("aria-label", `${btn.dataset.restoreLabel} – click again to confirm`);
-  const label = document.createElement("span");
-  label.className = "armed-label";
-  label.textContent = verb;
-  btn.prepend(label);
+  if (btn.querySelector("svg")) {
+    const label = document.createElement("span");
+    label.className = "armed-label";
+    label.textContent = verb;
+    btn.prepend(label);
+  } else {
+    // A text button: say the confirming verb in place of its own label.
+    btn.dataset.restoreText = btn.textContent;
+    btn.textContent = `Confirm ${verb.toLowerCase()}`;
+  }
   btn._disarmTimer = setTimeout(() => disarmDestructive(btn), 5000);
   return false;
 }
 
 function disarmDestructive(btn) {
-  if (!btn || !btn.classList.contains("is-armed")) return;
+  if (!btn || !btn.classList.contains("is-confirming")) return;
   clearTimeout(btn._disarmTimer);
-  btn.classList.remove("is-armed");
+  btn.classList.remove("is-confirming");
   btn.querySelector(".armed-label")?.remove();
+  if (btn.dataset.restoreText !== undefined) {
+    btn.textContent = btn.dataset.restoreText;
+    delete btn.dataset.restoreText;
+  }
   if (btn.dataset.restoreTitle !== undefined) btn.title = btn.dataset.restoreTitle;
   if (btn.dataset.restoreLabel) btn.setAttribute("aria-label", btn.dataset.restoreLabel);
 }
@@ -2336,6 +2346,8 @@ function renderConnectionsModal() {
 
     list.querySelectorAll("[data-clear-apikey]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (!armDestructive(btn, "Remove key")) return;
+        disarmDestructive(btn);
         const pid = btn.getAttribute("data-clear-apikey");
         removeProviderApiKey(pid);
       });
@@ -4069,8 +4081,8 @@ function renderDevslyCard(s) {
   badge.classList.toggle("is-on", Boolean(s.key_configured));
   if (status) {
     status.textContent = s.key_configured
-      ? `Key ${s.key_prefix || ""} · domain, DNS, IP and header questions in chat use live DevSly data.`
-      : "Add your API key to answer WHOIS, DNS, IP and header questions from live data.";
+      ? `Key ${s.key_prefix || ""} · saved on this computer. WHOIS, DNS and IP questions in chat use live DevSly data.`
+      : "Add your API key to answer WHOIS, DNS and IP questions from live data.";
   }
   if (remove) remove.hidden = !s.key_configured || fromEnv;
   if (input) {
@@ -5454,7 +5466,8 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
     const parts = [];
     if (added) parts.push(`${added} new chat${added === 1 ? "" : "s"}`);
     if (updated) parts.push(`${updated} updated`);
-    if (data.messages_added) parts.push(`${data.messages_added} messages added`);
+    const msgs = Number(data.messages_added) || 0;
+    if (msgs) parts.push(`${msgs} message${msgs === 1 ? "" : "s"} added`);
     if (skipped) parts.push(`${skipped} skipped (deleted or disconnected)`);
     if (scan.truncated_by_limit) parts.push(`${scan.truncated_by_limit} oldest left out (scan limit)`);
     if (scan.bad_lines) parts.push(`${scan.bad_lines} unreadable lines ignored`);
@@ -5469,7 +5482,11 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
         toggleSourcesPanel(true);
         showToast("No chat history folders were found on this computer. See History sources.", true);
       }
-    } else if ((added || updated) && !duringBoot) {
+    } else if (quiet && added && !duringBoot) {
+      // Background polls: a chat that grew is already updated in place, so only new chats
+      // are worth a toast.
+      showToast(`Synced: ${added} new chat${added === 1 ? "" : "s"}.`);
+    } else if (!quiet && (added || updated)) {
       showToast(summary.replace("Last sync: ", "Synced: "));
     } else if (!quiet) {
       showToast("Chat history is up to date.");
@@ -6116,7 +6133,10 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("devsly-key-remove")?.addEventListener("click", async () => {
+  document.getElementById("devsly-key-remove")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    if (!armDestructive(btn, "Remove key")) return;
+    disarmDestructive(btn);
     const res = await fetch("/api/v1/devsly/key", { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
