@@ -521,7 +521,7 @@ mod tests {
                 OrchestratorJobRequest {
                     session_id: "sess-trip".to_string(),
                     task_id: "t-trip".to_string(),
-                    prompt: "Edit src/auth.rs token validation".to_string(),
+                    prompt: "Fix the token validation vulnerability in src/auth.rs".to_string(),
                     origin: ClientOrigin::DesktopStudio,
                     mode: RoutingMode::CriticalCode,
                     step_token_budget: 1800,

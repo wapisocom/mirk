@@ -527,6 +527,8 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
             "cve",
             "pentest",
             "exploit",
+            "audit",
+            "bypass",
             "hardening",
             "csp",
             "cors",
@@ -744,9 +746,24 @@ pub fn score_task_categories(prompt: &str) -> Vec<(TaskCategory, usize)> {
     let words = tokenize_words(&lower);
     CATEGORY_KEYWORDS
         .iter()
-        .map(|(cat, kws)| (*cat, count_keywords(&words, kws)))
+        .map(|(cat, kws)| (*cat, category_hits(*cat, &words, kws)))
         .filter(|(_, n)| *n > 0)
         .collect()
+}
+
+/// Security keywords that name a topic, not a security task: "refactor the auth module" is
+/// ordinary code work. They count towards `SecurityAudit` only next to a security-intent keyword.
+const SECURITY_TOPIC_ONLY_KEYWORDS: [&str; 3] = ["auth", "authentication", "authorization"];
+
+fn category_hits(category: TaskCategory, words: &[&str], kws: &[&str]) -> usize {
+    let hits = count_keywords(words, kws);
+    if category == TaskCategory::SecurityAudit
+        && hits > 0
+        && hits == count_keywords(words, &SECURITY_TOPIC_ONLY_KEYWORDS)
+    {
+        return 0;
+    }
+    hits
 }
 
 pub(crate) fn count_prompt_keywords(prompt: &str, kws: &[&str]) -> usize {
@@ -781,7 +798,7 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     // Score every category by number of distinct keyword hits; ties resolve by priority order.
     let best = CATEGORY_KEYWORDS
         .iter()
-        .map(|(cat, kws)| (*cat, count_keywords(&words, kws)))
+        .map(|(cat, kws)| (*cat, category_hits(*cat, &words, kws)))
         .filter(|(_, n)| *n > 0)
         // `max_by_key` keeps the LAST maximum; iterate reversed so the earliest (highest
         // priority) category wins ties.
@@ -2496,6 +2513,16 @@ mod tests {
         assert_ne!(t.category, TaskCategory::LogAnalysis);
         let t = classify_task("review the author of this commit", 0);
         assert_ne!(t.category, TaskCategory::SecurityAudit);
+        // Auth as a topic is not a security task; auth plus a security intent is.
+        let t = classify_task("Refactor the auth module in Rust", 0);
+        assert_ne!(t.category, TaskCategory::SecurityAudit);
+        let t = classify_task("Fix a vulnerability in the authentication flow", 0);
+        assert_eq!(t.category, TaskCategory::SecurityAudit);
+        let t = classify_task("Audit the auth module for a login bypass", 0);
+        assert_eq!(t.category, TaskCategory::SecurityAudit);
+        assert!(!score_task_categories("Refactor the auth module")
+            .iter()
+            .any(|(c, _)| *c == TaskCategory::SecurityAudit));
         // Genuine keywords still match (incl. simple inflections and Turkish suffixes).
         assert_eq!(
             classify_task("make the UI responsive", 0).category,
