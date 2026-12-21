@@ -6071,6 +6071,10 @@ function escapeHtml(str) {
 }
 
 let historySyncInFlight = false;
+// Each scan re-reads every agent transcript (gigabytes for a heavy user), so idle scans back
+// off while nothing changes: every 85 s, then 170 s, then 340 s. Coming back to the window or a
+// scan that finds something restores the quick pace.
+let idleSyncRuns = 0;
 async function performExternalHistorySync({ quiet = false, duringBoot = false } = {}) {
   if (historySyncInFlight) return;
   historySyncInFlight = true;
@@ -6108,6 +6112,8 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
     }
     const added = Number(data.imported_count) || 0;
     const updated = Number(data.updated_count) || 0;
+    // Quiet scans that find nothing slow the idle loop down; anything new restores its pace.
+    if (quiet) idleSyncRuns = added || updated ? 0 : Math.min(idleSyncRuns + 1, 2);
     const skipped =
       (Number(data.skipped_deleted_count) || 0) + (Number(data.skipped_disconnected_count) || 0);
 
@@ -6342,11 +6348,15 @@ function bindEvents() {
     if (Date.now() - state.lastAutoSyncAt < minIntervalMs) return;
     performExternalHistorySync({ quiet: true, duringBoot: false });
   };
-  window.addEventListener("focus", () => triggerQuietAutoSync(60000));
+  const wakeAutoSync = () => {
+    idleSyncRuns = 0;
+    triggerQuietAutoSync(60000);
+  };
+  window.addEventListener("focus", wakeAutoSync);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) triggerQuietAutoSync(60000);
+    if (!document.hidden) wakeAutoSync();
   });
-  setInterval(() => triggerQuietAutoSync(85000), 90000);
+  setInterval(() => triggerQuietAutoSync(85000 * 2 ** idleSyncRuns), 90000);
 
   document.querySelectorAll("[data-history-tab]").forEach((btn) =>
     btn.addEventListener("click", () => setHistoryTab(btn.dataset.historyTab))
