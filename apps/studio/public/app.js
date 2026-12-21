@@ -46,6 +46,18 @@ const state = {
   ws: null,
   searchQuery: "",
   threadsTotal: 0,
+  /** Chats that live in a cloud service (Jules, OpenAI); the rest are on this computer. */
+  cloudTotal: 0,
+  /** "local" or "cloud": the sidebar tab. */
+  historyTab: (() => {
+    try {
+      return localStorage.getItem("mirk.historyTab") === "cloud" ? "cloud" : "local";
+    } catch (_) {
+      return "local";
+    }
+  })(),
+  /** `GET /api/v1/cloud/status` (Jules key state, last sync). */
+  cloudStatus: null,
   threadsNextCursor: null,
   threadsLoadingMore: false,
   isBooting: true,
@@ -142,6 +154,8 @@ function sourceAgentMeta(source = "mirk") {
       return { label: "Ollama", badge: "Ollama", brand: providerBrand("ollama") };
     case "morse_api":
       return { label: "Morse", badge: "Morse", brand: providerBrand("morse") };
+    case "jules_cloud":
+      return { label: "Jules", badge: "Jules", brand: providerBrand("gemini") };
     default:
       return { label: "Mirk", badge: "Mirk", brand: providerBrand("mirk") };
   }
@@ -2784,10 +2798,13 @@ async function probeAllSdksAndHistory() {
 
 /* ---------- Real Project Folders & Real Chat Histories ---------- */
 async function loadFoldersAndThreads(selectFirst = false) {
-  const [fRes, tRes] = await Promise.all([
+  const [fRes, tRes, cRes] = await Promise.all([
     fetch("/api/v1/folders"),
     fetch("/api/v1/threads?limit=200"),
+    // Cloud chats can be older than the first page of everything: load them on their own.
+    fetch("/api/v1/threads?limit=200&origin=cloud").catch(() => null),
   ]);
+  loadCloudStatus();
 
   if (fRes.ok) {
     const fData = await fRes.json();
@@ -2797,7 +2814,15 @@ async function loadFoldersAndThreads(selectFirst = false) {
     const tData = await tRes.json();
     state.threads = (tData.threads || []).map(tidyThreadRecord);
     state.threadsTotal = Number(tData.total) || state.threads.length;
+    state.cloudTotal = Number(tData.cloud_total) || 0;
     state.threadsNextCursor = tData.has_more ? tData.next_cursor : null;
+  }
+  if (cRes?.ok) {
+    const cData = await cRes.json().catch(() => ({}));
+    const known = new Set(state.threads.map((t) => t.thread_id));
+    (cData.threads || []).forEach((t) => {
+      if (!known.has(t.thread_id)) state.threads.push(tidyThreadRecord(t));
+    });
   }
 
   state.threads.forEach((t) => {
@@ -2949,10 +2974,238 @@ function relTime(iso) {
   return d.toLocaleDateString("en-US", sameYear ? { month: "short", day: "numeric" } : { month: "short", year: "numeric" });
 }
 
+/* ---------- Local / Cloud history tabs ---------- */
+function threadOrigin(t) {
+  return t?.origin === "cloud" ? "cloud" : "local";
+}
+
+function historyTabCounts() {
+  const cloud = Math.max(
+    Number(state.cloudTotal) || 0,
+    state.threads.filter((t) => threadOrigin(t) === "cloud").length
+  );
+  const all = Math.max(Number(state.threadsTotal) || 0, state.threads.length);
+  return { local: Math.max(0, all - cloud), cloud };
+}
+
+function renderHistoryTabs() {
+  const counts = historyTabCounts();
+  document.querySelectorAll("[data-history-tab]").forEach((btn) => {
+    const tab = btn.dataset.historyTab;
+    const active = tab === state.historyTab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.tabIndex = active ? 0 : -1;
+    const n = counts[tab] || 0;
+    const countEl = btn.querySelector(".history-tab-count");
+    if (countEl) countEl.textContent = n ? String(n) : "";
+    btn.setAttribute("aria-label", `${tab === "cloud" ? "Cloud" : "Local"} chats, ${n}`);
+  });
+}
+
+function setHistoryTab(tab) {
+  const next = tab === "cloud" ? "cloud" : "local";
+  if (next === state.historyTab) return;
+  state.historyTab = next;
+  try {
+    localStorage.setItem("mirk.historyTab", next);
+  } catch (_) {}
+  renderFolderTree();
+  if (next === "cloud") loadCloudStatus();
+}
+
+async function loadCloudStatus() {
+  try {
+    const res = await fetch("/api/v1/cloud/status");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.cloudStatus = data;
+    if (state.historyTab === "cloud") renderFolderTree();
+  } catch (_) {}
+}
+
+/* Cloud services with no official way to list their chats yet: open them on the web. */
+const CLOUD_WEB_ONLY = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    brand: "claude",
+    url: "https://claude.ai/code",
+    note: "No official way to list them yet",
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    brand: "openai",
+    url: "https://chatgpt.com/codex",
+    note: "No official way to list them yet",
+  },
+];
+
+let julesFormOpen = false;
+let julesBusy = false;
+
+function julesStatusLine(j) {
+  if (!j || !j.available) return { text: "Turned off in this Mirk", tone: "muted" };
+  if (!j.key_configured) return { text: "Add an API key to list sessions", tone: "muted" };
+  const sync = j.last_sync || {};
+  if (sync.error) return { text: sync.error, tone: "err" };
+  const n = state.threads.filter((t) => t.source_agent === "jules_cloud").length;
+  const when = sync.at ? relTime(sync.at) : "";
+  const parts = [`${n} chat${n === 1 ? "" : "s"}`];
+  if (when) parts.push(when === "now" ? "synced just now" : `synced ${when} ago`);
+  return { text: `Connected · ${parts.join(" · ")}`, tone: "ok" };
+}
+
+function renderCloudPanel() {
+  const j = state.cloudStatus?.jules;
+  const line = julesStatusLine(j);
+  let julesAction = "";
+  if (j?.available && !j.key_configured) {
+    julesAction = `<button type="button" class="cloud-card-btn" data-jules-connect aria-expanded="${julesFormOpen}">${julesFormOpen ? "Cancel" : "Connect"}</button>`;
+  } else if (j?.key_configured) {
+    julesAction = `
+      <button type="button" class="cloud-card-icon-btn" data-jules-sync title="Sync Jules now" aria-label="Sync Jules now" ${julesBusy ? "disabled" : ""}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
+      </button>
+      ${
+        j.key_source === "settings"
+          ? `<button type="button" class="cloud-card-icon-btn" data-jules-remove title="Disconnect Jules (chats stay)" aria-label="Disconnect Jules">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+      </button>`
+          : ""
+      }`;
+  }
+  const form =
+    j?.available && !j.key_configured && julesFormOpen
+      ? `
+      <form class="cloud-key-form" data-jules-form>
+        <label class="cloud-key-label" for="jules-key-input">Jules API key</label>
+        <div class="cloud-key-row">
+          <input id="jules-key-input" class="cloud-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" required ${julesBusy ? "disabled" : ""} />
+          <button type="submit" class="cloud-card-btn is-primary" ${julesBusy ? "disabled" : ""}>${julesBusy ? "Checking…" : "Save"}</button>
+        </div>
+        <div class="cloud-key-hint">Create one in <a href="${escapeHtml(j.key_page || "https://jules.google.com/settings#api")}" target="_blank" rel="noopener noreferrer">Jules settings ↗</a>. It is stored only on this computer.</div>
+      </form>`
+      : "";
+
+  const julesCard = `
+    <div class="cloud-card" data-cloud-card="jules">
+      <div class="cloud-card-head">
+        <span class="cloud-card-logo" aria-hidden="true">${providerBrand("gemini").svg}</span>
+        <div class="cloud-card-text">
+          <div class="cloud-card-title">Jules <span class="cloud-card-by">Google</span></div>
+          <div class="cloud-card-sub is-${line.tone}">${escapeHtml(line.text)}</div>
+        </div>
+        <div class="cloud-card-actions">${julesAction}</div>
+      </div>
+      ${form}
+    </div>`;
+
+  const webCards = CLOUD_WEB_ONLY.map(
+    (c) => `
+    <div class="cloud-card is-web" data-cloud-card="${c.id}">
+      <div class="cloud-card-head">
+        <span class="cloud-card-logo" aria-hidden="true">${providerBrand(c.brand).svg}</span>
+        <div class="cloud-card-text">
+          <div class="cloud-card-title">${escapeHtml(c.name)}</div>
+          <div class="cloud-card-sub">${escapeHtml(c.note)}</div>
+        </div>
+        <div class="cloud-card-actions">
+          <a class="cloud-card-btn" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${escapeHtml(c.name)} on the web">Open ↗</a>
+        </div>
+      </div>
+    </div>`
+  ).join("");
+
+  return `<div class="cloud-panel" aria-label="Cloud services">${julesCard}${webCards}</div>`;
+}
+
+async function saveJulesKey(form) {
+  const input = form.querySelector("#jules-key-input");
+  const key = input?.value.trim();
+  if (!key || julesBusy) return;
+  julesBusy = true;
+  renderFolderTree();
+  try {
+    const res = await fetch("/api/v1/cloud/jules/key", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: key }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || `Jules did not accept the key (HTTP ${res.status}).`, true);
+      return;
+    }
+    julesFormOpen = false;
+    state.cloudStatus = { ...(state.cloudStatus || {}), jules: data.jules };
+    const added = Number(data.imported_count) || 0;
+    showToast(added ? `Jules connected: ${added} chat${added === 1 ? "" : "s"} added.` : "Jules connected.");
+    await loadFoldersAndThreads(false);
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  } finally {
+    julesBusy = false;
+    renderFolderTree();
+    // The key never stays in the page.
+    const again = document.getElementById("jules-key-input");
+    if (again) again.value = "";
+  }
+}
+
+async function removeJulesKey() {
+  if (!confirm("Disconnect Jules? Chats already imported stay in Mirk.")) return;
+  try {
+    const res = await fetch("/api/v1/cloud/jules/key", { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "Could not disconnect Jules.", true);
+      return;
+    }
+    state.cloudStatus = { ...(state.cloudStatus || {}), jules: data.jules };
+    showToast("Jules disconnected.");
+    renderFolderTree();
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  }
+}
+
+async function syncJulesNow() {
+  if (julesBusy) return;
+  julesBusy = true;
+  renderFolderTree();
+  try {
+    await performExternalHistorySync({ quiet: false });
+    await loadCloudStatus();
+  } finally {
+    julesBusy = false;
+    renderFolderTree();
+  }
+}
+
+function bindCloudPanel(container) {
+  container.querySelector("[data-jules-connect]")?.addEventListener("click", () => {
+    julesFormOpen = !julesFormOpen;
+    renderFolderTree();
+    if (julesFormOpen) document.getElementById("jules-key-input")?.focus();
+  });
+  container.querySelector("[data-jules-form]")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    saveJulesKey(ev.currentTarget);
+  });
+  container.querySelector("[data-jules-sync]")?.addEventListener("click", () => syncJulesNow());
+  container.querySelector("[data-jules-remove]")?.addEventListener("click", () => removeJulesKey());
+}
+
 function renderFolderTree() {
   const container = document.getElementById("folder-tree-container");
   if (!container) return;
+  // Re-rendering must not drop a key the user is typing.
+  const typedKey = document.getElementById("jules-key-input")?.value || "";
   const q = state.searchQuery.toLowerCase();
+  const isCloud = state.historyTab === "cloud";
+  renderHistoryTabs();
   const countEl = document.getElementById("history-count");
   if (countEl) {
     const total = state.threadsTotal || state.threads.length;
@@ -2960,7 +3213,7 @@ function renderFolderTree() {
     countEl.hidden = !total;
   }
 
-  if (state.folders.length === 0 && state.threads.length === 0) {
+  if (!isCloud && state.folders.length === 0 && state.threads.length === 0) {
     container.innerHTML = `
       <div class="history-empty">
         <div class="history-empty-title">No chats yet</div>
@@ -2973,10 +3226,16 @@ function renderFolderTree() {
     return;
   }
 
+  const tab = isCloud ? "cloud" : "local";
+  const tabThreads = state.threads.filter((t) => threadOrigin(t) === tab);
   const html = state.folders
     .map((fObj) => {
       const folder = fObj.folder_name;
-      const allInFolder = state.threads.filter((t) => t.folder === folder);
+      const allInFolder = tabThreads.filter((t) => t.folder === folder);
+      if (allInFolder.length === 0) {
+        // A project shows in the tab that holds its chats; an empty one is a local project.
+        if (isCloud || state.threads.some((t) => t.folder === folder)) return "";
+      }
       const folderThreads = allInFolder.filter((t) => {
         if (!q) return true;
         const srcName = sourceAgentMeta(t.source_agent).label.toLowerCase();
@@ -3031,11 +3290,15 @@ function renderFolderTree() {
               <span class="folder-name">${escapeHtml(folder)}</span>
               ${allInFolder.length ? `<span class="folder-count">${allInFolder.length}</span>` : ""}
             </div>
-            <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
-              folder
-            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
+            ${
+              isCloud
+                ? ""
+                : `<button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
+                    folder
+                  )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </button>
+            </button>`
+            }
             ${
               allInFolder.length === 0
                 ? `<button type="button" class="folder-add-btn folder-remove-btn" data-remove-folder="${escapeHtml(
@@ -3053,17 +3316,30 @@ function renderFolderTree() {
     })
     .join("");
 
-  const moreHtml = state.threadsNextCursor
-    ? `<button type="button" class="history-more-btn" data-load-more-threads ${
-        state.threadsLoadingMore ? "disabled" : ""
-      }>${state.threadsLoadingMore ? "Loading…" : `Show older chats · ${state.threads.length} of ${state.threadsTotal}`}</button>`
-    : "";
-  container.innerHTML =
-    (html || `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`) +
-    moreHtml;
+  const localLoaded = state.threads.filter((t) => threadOrigin(t) === "local").length;
+  const moreHtml =
+    !isCloud && state.threadsNextCursor
+      ? `<button type="button" class="history-more-btn" data-load-more-threads ${
+          state.threadsLoadingMore ? "disabled" : ""
+        }>${state.threadsLoadingMore ? "Loading…" : `Show older chats · ${localLoaded} of ${historyTabCounts().local}`}</button>`
+      : "";
+  let listHtml = html;
+  if (!listHtml) {
+    listHtml = q
+      ? `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`
+      : isCloud
+        ? `<div class="cloud-empty">No cloud chats yet. Connect Jules above, or open Claude Code and Codex on the web.</div>`
+        : "";
+  }
+  container.innerHTML = (isCloud ? renderCloudPanel() : "") + listHtml + moreHtml;
   container
     .querySelector("[data-load-more-threads]")
     ?.addEventListener("click", () => loadMoreThreads());
+  if (isCloud) {
+    bindCloudPanel(container);
+    const keyInput = document.getElementById("jules-key-input");
+    if (keyInput && typedKey) keyInput.value = typedKey;
+  }
 }
 
 /* ---------- History sync status + sources panel ---------- */
@@ -5818,7 +6094,8 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
     const res = await fetch("/api/v1/external-sessions/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      // A sync the user asks for also reads cloud services now; background ones use their pace.
+      body: JSON.stringify({ cloud: !quiet }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -6070,6 +6347,11 @@ function bindEvents() {
     if (!document.hidden) triggerQuietAutoSync(60000);
   });
   setInterval(() => triggerQuietAutoSync(85000), 90000);
+
+  document.querySelectorAll("[data-history-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => setHistoryTab(btn.dataset.historyTab))
+  );
+  renderHistoryTabs();
 
   document.getElementById("sync-external-btn")?.addEventListener("click", async () => {
     const btn = document.getElementById("sync-external-btn");

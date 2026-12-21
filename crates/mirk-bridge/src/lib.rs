@@ -2,6 +2,7 @@ pub mod auth_detect;
 pub mod claude_export;
 pub mod devsly;
 pub mod executor;
+pub mod jules;
 pub mod model_discovery;
 pub mod morse_agent;
 pub mod path_norm;

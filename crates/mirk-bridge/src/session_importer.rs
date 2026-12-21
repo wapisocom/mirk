@@ -20,6 +20,8 @@ pub enum ExternalAgentSource {
     CursorIde,
     OllamaApp,
     MorseApi,
+    /// Google Jules cloud sessions, read through the official Jules API (see [`crate::jules`]).
+    JulesCloud,
 }
 
 impl ExternalAgentSource {
@@ -34,6 +36,7 @@ impl ExternalAgentSource {
             Self::CursorIde => "cursor_ide",
             Self::OllamaApp => "ollama_app",
             Self::MorseApi => "morse_api",
+            Self::JulesCloud => "jules_cloud",
         }
     }
 
@@ -48,6 +51,7 @@ impl ExternalAgentSource {
             Self::CursorIde => "Cursor",
             Self::OllamaApp => "Ollama",
             Self::MorseApi => "Morse",
+            Self::JulesCloud => "Jules",
         }
     }
 }
@@ -127,7 +131,7 @@ fn read_transcript_lossy(path: &Path) -> Result<String> {
 
 /// Session ids end up in copy-paste shell commands (`claude --resume <id>`): accept only a
 /// conservative alphabet.
-fn is_safe_resume_id(id: &str) -> bool {
+pub(crate) fn is_safe_resume_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -595,7 +599,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn last_path_segment(raw_path: &str) -> Option<String> {
+pub(crate) fn last_path_segment(raw_path: &str) -> Option<String> {
     raw_path
         .trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
@@ -651,7 +655,7 @@ const MIRK_NEW_REQUEST_MARKER: &str = "[New request]:";
 /// A short, human title for a chat from its first user message: wrapper blocks such as
 /// `<session_context>…</session_context>` and Mirk's own replayed context are skipped so the
 /// sidebar shows what the person actually asked.
-fn title_from_text(text: &str) -> String {
+pub(crate) fn title_from_text(text: &str) -> String {
     let mut body = text.trim_start();
     if body.starts_with(MIRK_CONTEXT_PREFIX) {
         if let Some(i) = body.rfind(MIRK_NEW_REQUEST_MARKER) {
@@ -689,7 +693,7 @@ fn title_from_text(text: &str) -> String {
         .collect()
 }
 
-fn dedup_keep_order(items: Vec<String>) -> Vec<String> {
+pub(crate) fn dedup_keep_order(items: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     items
         .into_iter()
@@ -1966,8 +1970,9 @@ impl ScanReport {
         sessions: usize,
     ) {
         let mut path = path.to_string_lossy().to_string();
-        if cfg!(windows) {
+        if cfg!(windows) && !path.contains("://") {
             // Roots are built with `join("a/b")`; show one separator style (`C:\x/y` looks broken).
+            // Cloud sources (`jules://sessions`) are addresses, not folders.
             path = path.replace('/', "\\");
         }
         if let Some(e) = self

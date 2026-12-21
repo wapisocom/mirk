@@ -148,6 +148,18 @@
                 </button>
               </div>
             </div>
+            <div class="segmented-switch history-tabs" role="tablist" aria-label="Where the chats live">
+              <button id="history-tab-local" type="button" role="tab" aria-selected="true" aria-controls="folder-tree-container" class="seg-btn history-tab is-active" data-history-tab="local" title="Chats saved on this computer">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>
+                <span>Local</span>
+                <span id="history-tab-local-count" class="history-tab-count"></span>
+              </button>
+              <button id="history-tab-cloud" type="button" role="tab" aria-selected="false" aria-controls="folder-tree-container" tabindex="-1" class="seg-btn history-tab" data-history-tab="cloud" title="Chats that run in a cloud service">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H7a5 5 0 1 1 .9-9.92A6 6 0 0 1 19 11.5a3.75 3.75 0 0 1-1.5 7.5Z"/></svg>
+                <span>Cloud</span>
+                <span id="history-tab-cloud-count" class="history-tab-count"></span>
+              </button>
+            </div>
             <button id="sync-status-line" type="button" class="sync-status-line" aria-expanded="false" aria-controls="history-sources-panel">
               <span id="sync-status-dot" class="sync-dot is-idle" aria-hidden="true"></span>
               <span id="sync-status-text" class="sync-status-text">Chat history not synced yet</span>

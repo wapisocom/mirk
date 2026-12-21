@@ -101,6 +101,35 @@ pub struct ChatThreadSummary {
     pub handoff_from: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// `"cloud"` for chats read from a cloud service (Jules, OpenAI, Codex Cloud), else `"local"`.
+    #[serde(default = "local_origin")]
+    pub origin: String,
+}
+
+fn local_origin() -> String {
+    "local".to_string()
+}
+
+/// SQL condition matching cloud chats; keep in step with [`thread_origin`].
+const CLOUD_THREAD_SQL: &str = r"(source_agent = 'jules_cloud'
+    OR COALESCE(external_session_id, '') LIKE 'codex-cloud-%'
+    OR COALESCE(external_session_id, '') LIKE 'conv\_%' ESCAPE '\')";
+
+/// `"cloud"` for chats that live in a cloud service, else `"local"`.
+pub fn thread_origin(source_agent: &str, external_session_id: Option<&str>) -> &'static str {
+    let ext = external_session_id.unwrap_or("");
+    if source_agent == "jules_cloud" || ext.starts_with("codex-cloud-") || ext.starts_with("conv_")
+    {
+        "cloud"
+    } else {
+        "local"
+    }
+}
+
+/// Fills [`ChatThreadSummary::origin`] from the stored source.
+fn with_origin(mut t: ChatThreadSummary) -> ChatThreadSummary {
+    t.origin = thread_origin(&t.source_agent, t.external_session_id.as_deref()).to_string();
+    t
 }
 
 /// One page of the thread list (newest `updated_at` first).
@@ -111,6 +140,9 @@ pub struct ThreadPage {
     pub total: usize,
     /// Pass back as the cursor to fetch the next page; `None` on the last page.
     pub next_cursor: Option<ThreadCursor>,
+    /// Cloud chats matching the search, whatever the origin filter (for the sidebar tabs).
+    #[serde(default)]
+    pub cloud_total: usize,
 }
 
 /// Keyset cursor for [`MirkStore::list_threads_page`].
@@ -942,7 +974,23 @@ impl MirkStore {
         after: Option<&ThreadCursor>,
         query: Option<&str>,
     ) -> Result<ThreadPage> {
+        self.list_threads_page_by_origin(limit, after, query, None)
+    }
+
+    /// [`Self::list_threads_page`] limited to `"cloud"` or `"local"` chats (`None` = all).
+    pub fn list_threads_page_by_origin(
+        &self,
+        limit: usize,
+        after: Option<&ThreadCursor>,
+        query: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<ThreadPage> {
         let limit = limit.clamp(1, 1000);
+        let origin_sql = match origin {
+            Some("cloud") => format!("AND {CLOUD_THREAD_SQL}"),
+            Some("local") => format!("AND NOT {CLOUD_THREAD_SQL}"),
+            _ => String::new(),
+        };
         let pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| {
             let esc = q
                 .replace('\\', "\\\\")
@@ -951,9 +999,15 @@ impl MirkStore {
             format!("%{esc}%")
         });
         let guard = self.lock();
+        const SEARCH_SQL: &str =
+            "(?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\')";
         let total: i64 = guard.query_row(
-            "SELECT COUNT(*) FROM chat_threads
-             WHERE (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\')",
+            &format!("SELECT COUNT(*) FROM chat_threads WHERE {SEARCH_SQL} {origin_sql}"),
+            params![pattern],
+            |r| r.get(0),
+        )?;
+        let cloud_total: i64 = guard.query_row(
+            &format!("SELECT COUNT(*) FROM chat_threads WHERE {SEARCH_SQL} AND {CLOUD_THREAD_SQL}"),
             params![pattern],
             |r| r.get(0),
         )?;
@@ -961,19 +1015,20 @@ impl MirkStore {
             Some(c) => (Some(c.updated_at.clone()), Some(c.thread_id.clone())),
             None => (None, None),
         };
-        let mut stmt = guard.prepare(
+        let mut stmt = guard.prepare(&format!(
             "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
                     resume_cmd, subagent_count, handoff_from, created_at, updated_at
              FROM chat_threads
-             WHERE (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\')
+             WHERE {SEARCH_SQL}
                AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND thread_id < ?3))
+               {origin_sql}
              ORDER BY updated_at DESC, thread_id DESC
-             LIMIT ?4",
-        )?;
+             LIMIT ?4"
+        ))?;
         let rows = stmt.query_map(
             params![pattern, cur_updated, cur_id, (limit + 1) as i64],
             |row| {
-                Ok(ChatThreadSummary {
+                Ok(with_origin(ChatThreadSummary {
                     thread_id: row.get(0)?,
                     folder: row.get(1)?,
                     working_dir: row.get(2)?,
@@ -986,7 +1041,8 @@ impl MirkStore {
                     handoff_from: row.get(9)?,
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
-                })
+                    origin: String::new(),
+                }))
             },
         )?;
         let mut threads = Vec::new();
@@ -1006,6 +1062,7 @@ impl MirkStore {
             threads,
             total: total.max(0) as usize,
             next_cursor,
+            cloud_total: cloud_total.max(0) as usize,
         })
     }
 
@@ -1120,7 +1177,7 @@ impl MirkStore {
              FROM chat_threads WHERE thread_id = ?1",
             params![thread_id],
             |row| {
-                Ok(ChatThreadSummary {
+                Ok(with_origin(ChatThreadSummary {
                     thread_id: row.get(0)?,
                     folder: row.get(1)?,
                     working_dir: row.get(2)?,
@@ -1133,7 +1190,8 @@ impl MirkStore {
                     handoff_from: row.get(9)?,
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
-                })
+                    origin: String::new(),
+                }))
             },
         )
         .optional()

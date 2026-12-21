@@ -218,6 +218,8 @@ pub struct AppState {
     pub terminals: terminal::WorkspaceTerminalHub,
     /// DevSly network lookups and skills catalog (off until [`AppState::with_user_integrations`]).
     pub devsly: Arc<mirk_bridge::DevslyHub>,
+    /// Jules API base URL (tests point it at a local fake).
+    pub jules_base: String,
 }
 
 /// Boxed launcher for `install` / `login` (see [`AppState::with_provider_action_runner`]).
@@ -307,7 +309,15 @@ impl AppState {
             login_poll: mirk_bridge::LoginPollOptions::default(),
             terminals: terminal::WorkspaceTerminalHub::new(),
             devsly: Arc::new(mirk_bridge::DevslyHub::disabled()),
+            jules_base: mirk_bridge::jules::JULES_API_BASE.to_string(),
         }
+    }
+
+    /// Uses another Jules API address (tests: a local fake).
+    #[must_use]
+    pub fn with_jules_base(mut self, base: &str) -> Self {
+        self.jules_base = base.to_string();
+        self
     }
 
     /// Turns on integrations that reach the internet with the user's own settings (DevSly
@@ -1412,6 +1422,72 @@ async fn import_local_and_cloud_sessions_report(
     tally
 }
 
+/// Home whose Jules key may be used: only when this Mirk runs with the user's integrations
+/// (tests and embedded servers never read the user's key or call Jules).
+fn jules_home(state: &AppState) -> Option<std::path::PathBuf> {
+    state
+        .devsly
+        .is_enabled()
+        .then(|| state.devsly.home().to_path_buf())
+}
+
+/// Background syncs read Jules at most this often; a sync the user asks for always runs.
+const JULES_BACKGROUND_GAP: Duration = Duration::from_secs(5 * 60);
+
+/// Reads the user's Jules cloud sessions (official Jules API) when a key is set.
+async fn import_jules_sessions(
+    state: &AppState,
+    store: &MirkStore,
+    tally: &mut ImportTally,
+    force: bool,
+) {
+    let Some(home) = jules_home(state) else {
+        return;
+    };
+    let Some(key) = mirk_bridge::jules::jules_api_key(&home) else {
+        return;
+    };
+    if !force && !mirk_bridge::jules::jules_sync_due(JULES_BACKGROUND_GAP) {
+        return;
+    }
+    let http = mirk_bridge::discovery_http_client();
+    let base = state.jules_base.clone();
+    let sessions = match mirk_bridge::jules::fetch_jules_sessions(&http, &base, &key).await {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(error = %err, "jules sync failed");
+            mirk_bridge::jules::record_jules_sync(Err(err.to_string()));
+            tally.scan.note_source(
+                ExternalAgentSource::JulesCloud,
+                std::path::Path::new("jules://sessions"),
+                false,
+                0,
+            );
+            return;
+        }
+    };
+    mirk_bridge::jules::record_jules_sync(Ok(sessions.len()));
+    tally.scan.note_source(
+        ExternalAgentSource::JulesCloud,
+        std::path::Path::new("jules://sessions"),
+        true,
+        sessions.len(),
+    );
+    let store = store.clone();
+    if let Ok(persisted) = tokio::task::spawn_blocking(move || {
+        sessions
+            .into_iter()
+            .map(|sess| persist_imported_session(&store, sess, false))
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        for outcome in persisted {
+            tally.record(outcome);
+        }
+    }
+}
+
 async fn import_allowed_local_and_cloud_sessions(
     store: MirkStore,
     only: Option<ProviderId>,
@@ -1525,6 +1601,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/devsly/key",
             put(devsly_set_key_handler).delete(devsly_clear_key_handler),
+        )
+        .route("/api/v1/cloud/status", get(cloud_status_handler))
+        .route(
+            "/api/v1/cloud/jules/key",
+            put(jules_set_key_handler).delete(jules_clear_key_handler),
         )
         .route("/api/v1/devsly/lookup", post(devsly_lookup_handler))
         .route("/api/v1/devsly/skills", get(devsly_skills_handler))
@@ -3087,6 +3168,96 @@ async fn devsly_clear_key_handler(State(state): State<AppState>) -> axum::respon
     (StatusCode::OK, Json(devsly_status_json(&state))).into_response()
 }
 
+/// What the Cloud tab shows about Jules, without revealing the key.
+fn jules_status_json(state: &AppState) -> serde_json::Value {
+    let home = jules_home(state);
+    let key = home.as_deref().and_then(mirk_bridge::jules::jules_api_key);
+    let sync = mirk_bridge::jules::last_jules_sync();
+    serde_json::json!({
+        "available": home.is_some(),
+        "key_configured": key.is_some(),
+        "key_source": home
+            .as_deref()
+            .map(mirk_bridge::jules::jules_key_source)
+            .unwrap_or("none"),
+        "key_prefix": key.as_deref().map(masked_key_prefix),
+        "key_page": mirk_bridge::jules::JULES_KEY_PAGE,
+        "last_sync": sync,
+    })
+}
+
+async fn cloud_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "jules": jules_status_json(&state) })),
+    )
+}
+
+#[derive(Deserialize)]
+struct JulesKeyBody {
+    api_key: String,
+}
+
+async fn jules_set_key_handler(
+    State(state): State<AppState>,
+    Json(body): Json<JulesKeyBody>,
+) -> axum::response::Response {
+    let Some(home) = jules_home(&state) else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "Cloud chats are turned off in this Mirk.",
+        );
+    };
+    let key = match validate_api_key_input(&body.api_key) {
+        Ok(k) => k,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    // One cheap call proves the key works before it is stored.
+    let http = mirk_bridge::discovery_http_client();
+    if let Err(err) = mirk_bridge::jules::verify_jules_key(&http, &state.jules_base, &key).await {
+        return json_error(StatusCode::UNAUTHORIZED, &err.to_string());
+    }
+    if let Err(err) = mirk_bridge::jules::save_jules_api_key(&home, &key) {
+        return internal_error("Saving the Jules API key", &err);
+    }
+    info!(
+        target: "mirk::audit",
+        "jules api key configured: prefix={}",
+        masked_key_prefix(&key)
+    );
+    let mut tally = ImportTally::default();
+    let store = state.store.clone();
+    import_jules_sessions(&state, &store, &mut tally, true).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "jules": jules_status_json(&state),
+            "imported_count": tally.created,
+            "updated_count": tally.updated,
+        })),
+    )
+        .into_response()
+}
+
+async fn jules_clear_key_handler(State(state): State<AppState>) -> axum::response::Response {
+    let Some(home) = jules_home(&state) else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "Cloud chats are turned off in this Mirk.",
+        );
+    };
+    if let Err(err) = mirk_bridge::jules::clear_jules_api_key(&home) {
+        return internal_error("Removing the Jules API key", &err);
+    }
+    mirk_bridge::jules::forget_jules_sync();
+    // Chats already imported stay; deleting history is a separate, explicit action.
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "jules": jules_status_json(&state) })),
+    )
+        .into_response()
+}
+
 #[derive(Deserialize)]
 struct DevslyLookupBody {
     kind: String,
@@ -3319,6 +3490,8 @@ struct ListThreadsQuery {
     before_id: Option<String>,
     /// Case-insensitive title / folder search.
     q: Option<String>,
+    /// `cloud` or `local` chats only.
+    origin: Option<String>,
 }
 
 async fn list_threads_handler(
@@ -3331,15 +3504,18 @@ async fn list_threads_handler(
         thread_id: q.before_id.unwrap_or_else(|| "\u{10FFFF}".to_string()),
     });
     let limit = q.limit.unwrap_or(THREAD_PAGE_DEFAULT).clamp(1, 1000);
-    match state
-        .store
-        .list_threads_page(limit, cursor.as_ref(), q.q.as_deref())
-    {
+    match state.store.list_threads_page_by_origin(
+        limit,
+        cursor.as_ref(),
+        q.q.as_deref(),
+        q.origin.as_deref(),
+    ) {
         Ok(page) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "threads": page.threads,
                 "total": page.total,
+                "cloud_total": page.cloud_total,
                 "has_more": page.next_cursor.is_some(),
                 "next_cursor": page.next_cursor,
             })),
@@ -6462,6 +6638,9 @@ fn persist_imported_session(
 struct ScanExternalBody {
     path: Option<String>,
     source: Option<ExternalAgentSource>,
+    /// The user asked for this sync: read cloud services now instead of on their own schedule.
+    #[serde(default)]
+    cloud: bool,
 }
 
 async fn scan_external_sessions_handler(
@@ -6499,7 +6678,9 @@ async fn scan_external_sessions_handler(
         .await
     } else {
         // Respects the per-company connection switches across both local SDK/Desktop stores and Cloud endpoints.
-        Ok(import_local_and_cloud_sessions_report(store, None).await)
+        let mut tally = import_local_and_cloud_sessions_report(store.clone(), None).await;
+        import_jules_sessions(&state, &store, &mut tally, body.cloud).await;
+        Ok(tally)
     };
     let Ok(tally) = tally else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Scan task failed");
@@ -6509,9 +6690,9 @@ async fn scan_external_sessions_handler(
         .store
         .list_threads_page(THREAD_PAGE_DEFAULT, None, None)
         .ok();
-    let (threads, total, next_cursor) = match page {
-        Some(p) => (p.threads, p.total, p.next_cursor),
-        None => (Vec::new(), 0, None),
+    let (threads, total, next_cursor, cloud_total) = match page {
+        Some(p) => (p.threads, p.total, p.next_cursor, p.cloud_total),
+        None => (Vec::new(), 0, None, 0),
     };
     (
         StatusCode::OK,
@@ -6527,6 +6708,7 @@ async fn scan_external_sessions_handler(
             "scan": tally.scan,
             "threads": threads,
             "total_threads": total,
+            "cloud_total": cloud_total,
             "next_cursor": next_cursor,
         })),
     )
@@ -6757,6 +6939,7 @@ fn handoff_source(
             "gemini_cli" => "Gemini CLI",
             "cursor_ide" => "Cursor",
             "morse_api" => "Morse",
+            "jules_cloud" => "Jules",
             _ => "Previous agent",
         });
     (label.to_string(), source_provider)

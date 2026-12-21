@@ -106,6 +106,9 @@ pub struct StoredApiCredentials {
     /// DevSly network-lookup key (see [`crate::devsly`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devsly_api_key: Option<String>,
+    /// Google Jules API key for the cloud chat list (see [`crate::jules`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jules_api_key: Option<String>,
 }
 
 impl std::fmt::Debug for StoredApiCredentials {
@@ -117,6 +120,7 @@ impl std::fmt::Debug for StoredApiCredentials {
             .field("openai_api_key", &self.openai_api_key.is_some())
             .field("gemini_api_key", &self.gemini_api_key.is_some())
             .field("devsly_api_key", &self.devsly_api_key.is_some())
+            .field("jules_api_key", &self.jules_api_key.is_some())
             .finish()
     }
 }
@@ -142,6 +146,7 @@ pub fn load_stored_credentials(home: &Path) -> StoredApiCredentials {
     parsed.openai_base_url = clean_opt(parsed.openai_base_url);
     parsed.gemini_api_key = clean_opt(parsed.gemini_api_key);
     parsed.devsly_api_key = clean_opt(parsed.devsly_api_key);
+    parsed.jules_api_key = clean_opt(parsed.jules_api_key);
     parsed
 }
 
