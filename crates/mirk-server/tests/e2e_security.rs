@@ -1167,3 +1167,81 @@ async fn disconnecting_a_provider_keeps_chat_history() {
     assert_eq!(r.status(), 200);
     handle.abort();
 }
+
+#[tokio::test]
+async fn deleting_a_project_folder_is_guarded_and_never_drops_chats() {
+    let (state, addr, handle) = start(DaemonMode::Local).await;
+    let token = state.auth_token().to_string();
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    state.store.upsert_project_folder("empty", None).unwrap();
+    state
+        .store
+        .create_thread("th-busy", "busy", "Chat")
+        .unwrap();
+
+    // no token -> 401, cross-origin browser request -> 403 even WITH the token
+    let r = http
+        .delete(format!("{base}/api/v1/folders/empty"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = http
+        .delete(format!("{base}/api/v1/folders/empty"))
+        .header("authorization", bearer(&token))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let has = |name: &str| {
+        state
+            .store
+            .list_project_folders()
+            .unwrap()
+            .iter()
+            .any(|f| f.folder_name == name)
+    };
+    assert!(has("empty"));
+
+    // a folder with chats is refused and keeps its chats
+    let r = http
+        .delete(format!("{base}/api/v1/folders/busy"))
+        .header("authorization", bearer(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert!(state.store.get_thread("th-busy").unwrap().is_some());
+
+    // an empty folder is removed, a second attempt is a 404
+    let r = http
+        .delete(format!("{base}/api/v1/folders/empty"))
+        .header("authorization", bearer(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = http
+        .delete(format!("{base}/api/v1/folders/empty"))
+        .header("authorization", bearer(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = http
+        .get(format!("{base}/api/v1/folders"))
+        .header("authorization", bearer(&token))
+        .send()
+        .await
+        .unwrap();
+    let names: Vec<String> = r.json::<Value>().await.unwrap()["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folder_name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"busy".to_string()) && !names.contains(&"empty".to_string()));
+    handle.abort();
+}
