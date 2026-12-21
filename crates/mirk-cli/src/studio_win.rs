@@ -141,8 +141,11 @@ fn start_daemon_thread(bind: SocketAddr) -> Result<SocketAddr> {
         });
     });
 
+    // The service usually answers in about 8 s, but a busy computer or the first start of a
+    // Store install (Windows prepares the package) takes up to half a minute. Giving up
+    // earlier closed Mirk Studio without ever showing a window.
     addr_rx
-        .recv_timeout(Duration::from_secs(8))
+        .recv_timeout(Duration::from_secs(90))
         .map_err(|e| anyhow::anyhow!("Could not start the Mirk background service: {e}"))?
 }
 
@@ -335,6 +338,58 @@ fn open_in_system_browser(url: &str) {
         .spawn();
 }
 
+/// Appends `message` to `~/.mirk/logs/studio.log` and returns the log's path.
+///
+/// Mirk Studio has no console, so without this a failed start leaves no trace at all.
+#[cfg(target_os = "windows")]
+fn write_studio_log(message: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    let dir = default_token_path().parent()?.join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("studio.log");
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    writeln!(f, "[unix {secs}] Mirk Studio {APP_VERSION}: {message}").ok()?;
+    Some(path)
+}
+
+/// Shows a plain Windows message box and waits until the user closes it.
+#[cfg(target_os = "windows")]
+fn show_message_box(text: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // PowerShell's MessageBox needs no extra crate and no unsafe code; quotes are doubled
+    // because the text is inside a single-quoted PowerShell string.
+    let quoted = text.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName PresentationFramework; \
+         [void][System.Windows.MessageBox]::Show('{quoted}', 'Mirk Studio')"
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Logs why Mirk Studio could not start and tells the user where to look.
+#[cfg(target_os = "windows")]
+fn report_startup_failure(what: &str, err: &dyn std::fmt::Display) {
+    let detail = format!("{what}: {err:#}");
+    let log = write_studio_log(&detail)
+        .map(|p| format!("\n\nDetails were saved to {}", p.display()))
+        .unwrap_or_default();
+    show_message_box(&format!(
+        "Mirk Studio could not start ({what}).\n\n{err}{log}"
+    ));
+}
+
 /// True when `target` belongs to the local studio served by this process.
 #[cfg(target_os = "windows")]
 fn is_app_url(app_origin: &str, target: &str) -> bool {
@@ -420,9 +475,18 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
 
     let _webview = match webview_res {
         Ok(wv) => wv,
-        Err(_) => {
-            // Graceful fallback if WebView2 runtime is missing on stripped Windows LTSC
+        Err(err) => {
+            // No WebView2 (e.g. a stripped Windows LTSC): show Mirk in the browser instead. The
+            // daemon lives in this process, so keep it running until the user closes the box.
+            let log = write_studio_log(&format!("the window could not be created: {err}"))
+                .map(|p| format!("\n\nDetails: {}", p.display()))
+                .unwrap_or_default();
             open_in_system_browser(url);
+            show_message_box(&format!(
+                "Mirk opened in your web browser because its own window could not start \
+                 (Microsoft Edge WebView2 is missing or failed: {err}).\n\n\
+                 Mirk keeps running while this box is open. Close it to quit Mirk.{log}"
+            ));
             return Ok(());
         }
     };
@@ -463,12 +527,22 @@ fn run_native_frameless_window(url: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     let bind: SocketAddr = "127.0.0.1:7420".parse().expect("valid loopback addr");
-    let active_addr = ensure_background_daemon(bind)?;
+    let active_addr = match ensure_background_daemon(bind) {
+        Ok(addr) => addr,
+        Err(err) => {
+            #[cfg(target_os = "windows")]
+            report_startup_failure("the local Mirk service did not start", &err);
+            return Err(err);
+        }
+    };
     let url = format!("http://{active_addr}");
 
     #[cfg(target_os = "windows")]
     {
-        run_native_frameless_window(&url)?;
+        if let Err(err) = run_native_frameless_window(&url) {
+            report_startup_failure("the window could not be created", &err);
+            return Err(err);
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
