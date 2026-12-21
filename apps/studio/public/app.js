@@ -41,6 +41,7 @@ const state = {
   liveStreamDraft: null,
   recommendedSkills: [],
   attachedSkills: new Set(),
+  attachedSkillMeta: new Map(),
   workflowData: null,
   ws: null,
   searchQuery: "",
@@ -3828,6 +3829,21 @@ async function updateLivePreview() {
   };
 
   const seq = ++livePreviewSeq;
+  // Skill suggestions come from the local catalog in milliseconds; they must not wait for the
+  // routing preview, which waits for provider discovery on a cold start.
+  if (rawVal) {
+    fetch(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(rawVal)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d || seq !== livePreviewSeq) return;
+        state.recommendedSkills = (d.skills || []).slice(0, 4);
+        renderBackgroundSkillSuggestions();
+      })
+      .catch(() => {});
+  } else {
+    state.recommendedSkills = [];
+    renderBackgroundSkillSuggestions();
+  }
   try {
     const res = await fetch("/api/v1/route/preview", {
       method: "POST",
@@ -3847,7 +3863,6 @@ async function updateLivePreview() {
       state.activeModels = data.active_models;
     }
 
-    state.recommendedSkills = rawVal ? (data.devsly_skills || []).slice(0, 4) : [];
     state.plannedLookups = rawVal ? data.devsly_lookups || [] : [];
 
     renderComposerPills();
@@ -4000,7 +4015,13 @@ function renderBackgroundSkillSuggestions() {
   const chips = document.getElementById("skill-suggest-chips");
   if (!bar || !chips) return;
 
-  const skills = (state.recommendedSkills || []).filter((s) => s && s.name);
+  const suggested = (state.recommendedSkills || []).filter((s) => s && s.name);
+  // A skill the user attached stays on screen (and goes with the message) even when the
+  // suggestions change as they keep typing.
+  const pinned = Array.from(state.attachedSkills)
+    .filter((name) => !suggested.some((s) => s.name === name))
+    .map((name) => state.attachedSkillMeta.get(name) || { name });
+  const skills = [...pinned, ...suggested];
   const lookups = state.plannedLookups || [];
   if (skills.length === 0 && lookups.length === 0) {
     bar.classList.remove("is-visible");
@@ -4008,6 +4029,13 @@ function renderBackgroundSkillSuggestions() {
   }
 
   bar.classList.add("is-visible");
+  const title = document.getElementById("skill-suggest-title");
+  if (title) {
+    const n = state.attachedSkills.size;
+    title.textContent = n
+      ? `${n} skill${n === 1 ? "" : "s"} will go with this message · DevSly:`
+      : "Skills for this from DevSly:";
+  }
   const lookupChips = lookups
     .map(
       (l) => `<span class="devsly-lookup-chip" title="Mirk fetches this live from DevSly before the model answers">
@@ -4020,15 +4048,33 @@ function renderBackgroundSkillSuggestions() {
       const attached = state.attachedSkills.has(s.name);
       const desc = s.description ? `${s.description}\n\n` : "";
       const why = s.matched?.length ? `Matches: ${s.matched.join(", ")}\n` : "";
-      const title = `${desc}${why}${attached ? "Click to detach" : "Click to attach to this message"}`;
+      const title = `${s.name}\n${desc}${why}${attached ? "Click to detach" : "Click to attach to this message"}`;
+      // The repository name says what it is; the owner is secondary.
+      const slash = s.name.indexOf("/");
+      const owner = slash > 0 ? s.name.slice(0, slash) : "";
+      const repo = slash > 0 ? s.name.slice(slash + 1) : s.name;
+      const href = s.devsly_url || `https://devsly.io/git/${s.name}`;
       return `<span class="skill-chip ${attached ? "is-attached" : ""}">
           <button type="button" class="skill-attach-btn ${attached ? "is-attached" : ""}"
-            data-skill-name="${escapeHtml(s.name)}" title="${escapeHtml(title)}" aria-pressed="${attached}">
-            ${attached ? "✓" : "+"} ${escapeHtml(s.name)}${
-        s.stars ? ` <span class="skill-stars">★ ${escapeHtml(formatCompactCount(s.stars))}</span>` : ""
-      }
+            data-skill-name="${escapeHtml(s.name)}" title="${escapeHtml(title)}" aria-pressed="${attached}"
+            aria-label="${escapeHtml(`${attached ? "Detach" : "Attach"} ${s.name}`)}">
+            <span class="skill-mark" aria-hidden="true">${attached ? "✓" : "+"}</span>
+            <span class="skill-repo">${escapeHtml(repo)}</span>${
+        owner ? `<span class="skill-owner">${escapeHtml(owner)}</span>` : ""
+      }${s.stars ? `<span class="skill-stars">★ ${escapeHtml(formatCompactCount(s.stars))}</span>` : ""}
           </button>
-          <a class="skill-open" href="${escapeHtml(s.devsly_url)}" target="_blank" rel="noopener noreferrer"
+          ${
+            installedRepoSet().has(s.name.toLowerCase())
+              ? `<button type="button" class="skill-install-btn is-installed" data-install-skill="${escapeHtml(s.name)}"
+                  title="Installed. Click to see or update it" aria-label="${escapeHtml(`${s.name} is installed: details`)}">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                </button>`
+              : `<button type="button" class="skill-install-btn" data-install-skill="${escapeHtml(s.name)}"
+                  title="Install for Claude Code" aria-label="${escapeHtml(`Install ${s.name}`)}">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m6 11 6 6 6-6"/><path d="M5 20h14"/></svg>
+                </button>`
+          }
+          <a class="skill-open" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"
             title="Open on DevSly" aria-label="Open ${escapeHtml(s.name)} on DevSly">↗</a>
         </span>`;
     })
@@ -4038,11 +4084,326 @@ function renderBackgroundSkillSuggestions() {
   chips.querySelectorAll("[data-skill-name]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const name = btn.getAttribute("data-skill-name");
-      if (state.attachedSkills.has(name)) state.attachedSkills.delete(name);
-      else state.attachedSkills.add(name);
+      if (state.attachedSkills.has(name)) {
+        state.attachedSkills.delete(name);
+        state.attachedSkillMeta.delete(name);
+      } else {
+        state.attachedSkills.add(name);
+        const hit = skills.find((s) => s.name === name);
+        if (hit) state.attachedSkillMeta.set(name, hit);
+      }
       renderBackgroundSkillSuggestions();
     });
   });
+  chips.querySelectorAll("[data-install-skill]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const name = btn.getAttribute("data-install-skill");
+      openSkillInstall(name, skills.find((s) => s.name === name) || { name });
+    });
+  });
+  refreshInstalledSkills();
+}
+
+/* ---------- Skill install: preview, choose where, copy the SKILL.md folders ---------- */
+const skillInstall = { repo: null, hit: null, data: null, picked: null, scope: "project", busy: false, seq: 0 };
+const installedSkills = { key: null, project: [], user: [], loading: false };
+
+function installedRepoSet() {
+  return new Set(
+    [...installedSkills.project, ...installedSkills.user]
+      .map((i) => (i.repo || "").toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+/** Which skills are installed for this chat's project and for all projects (once per chat). */
+async function refreshInstalledSkills(force = false) {
+  const key = state.activeThreadId || "";
+  if (!force && (installedSkills.key === key || installedSkills.loading)) return;
+  installedSkills.loading = true;
+  try {
+    const q = key ? `?thread_id=${encodeURIComponent(key)}` : "";
+    const res = await fetch(`/api/v1/skills/installed${q}`);
+    if (res.ok) {
+      const data = await res.json();
+      installedSkills.project = data.project || [];
+      installedSkills.user = data.user || [];
+      const changed = installedSkills.key !== key || force;
+      installedSkills.key = key;
+      if (changed) renderBackgroundSkillSuggestions();
+    }
+  } catch (_) {
+  } finally {
+    installedSkills.loading = false;
+  }
+}
+
+function skillInstallEls() {
+  return {
+    backdrop: document.getElementById("skill-install-backdrop"),
+    title: document.getElementById("skill-install-title"),
+    sub: document.getElementById("skill-install-sub"),
+    body: document.getElementById("skill-install-body"),
+    dest: document.getElementById("skill-install-dest"),
+    go: document.getElementById("skill-install-go"),
+  };
+}
+
+async function openSkillInstall(repo, hit) {
+  const el = skillInstallEls();
+  if (!el.backdrop) return;
+  const seq = ++skillInstall.seq;
+  skillInstall.repo = repo;
+  skillInstall.hit = hit;
+  skillInstall.data = null;
+  skillInstall.busy = false;
+  const slash = repo.indexOf("/");
+  el.title.textContent = slash > 0 ? repo.slice(slash + 1) : repo;
+  el.sub.textContent = [slash > 0 ? `by ${repo.slice(0, slash)}` : "", hit?.stars ? `★ ${formatCompactCount(hit.stars)}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  el.body.innerHTML = `<div class="skill-install-loading"><span class="skill-spin" aria-hidden="true"></span>Reading ${escapeHtml(repo)} from GitHub…</div>`;
+  el.dest.textContent = "";
+  el.go.disabled = true;
+  el.go.textContent = "Install";
+  openModal(el.backdrop);
+  let res;
+  let data;
+  try {
+    res = await fetch("/api/v1/skills/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repo, thread_id: state.activeThreadId || null }),
+    });
+    data = await res.json().catch(() => ({}));
+  } catch (_) {
+    if (seq === skillInstall.seq) {
+      el.body.innerHTML = `<div class="skill-install-error">Could not reach Mirk.</div>`;
+    }
+    return;
+  }
+  if (seq !== skillInstall.seq) return;
+  if (!res.ok) {
+    el.body.innerHTML = `<div class="skill-install-error">${escapeHtml(data.error || "Could not read the repository.")}</div>`;
+    return;
+  }
+  skillInstall.data = data;
+  skillInstall.scope = data.project?.available ? "project" : "user";
+  skillInstall.picked = preselectSkills(data.skills || [], hit);
+  renderSkillInstall();
+}
+
+/**
+ * In a repository of many skills, start with the ones that fit what the user asked for (the
+ * words the suggestion matched on); all of them when none or every one fits.
+ */
+function preselectSkills(skills, hit) {
+  const all = new Set(skills.map((s) => s.folder));
+  const words = (hit?.matched || [])
+    .map((w) => String(w).toLowerCase().replace(/s$/, ""))
+    .filter((w) => w.length >= 3);
+  if (skills.length <= 1 || words.length === 0) return all;
+  const fitting = (textOf) =>
+    new Set(skills.filter((s) => words.some((w) => textOf(s).includes(w))).map((s) => s.folder));
+  const useful = (set) => set.size > 0 && set.size < all.size;
+  // A word in the skill's own name ("e2e-playwright") says more than one in a long description,
+  // where "test" or "page" turn up in almost every skill.
+  const byName = fitting((s) => `${s.name} ${s.folder}`.toLowerCase());
+  if (useful(byName)) return byName;
+  const byText = fitting((s) => `${s.name} ${s.folder} ${s.description}`.toLowerCase());
+  return useful(byText) ? byText : all;
+}
+
+function skillInstallChosen() {
+  return Array.from(document.querySelectorAll("#skill-install-body [data-skill-folder]:checked")).map(
+    (c) => c.getAttribute("data-skill-folder")
+  );
+}
+
+function renderSkillInstall() {
+  const el = skillInstallEls();
+  const d = skillInstall.data;
+  if (!d) return;
+  const skills = d.skills || [];
+  if (skills.length === 0) {
+    el.body.innerHTML = `<div class="skill-install-error">This repository has no SKILL.md, so there is nothing to install. <a href="${escapeHtml(
+      d.github_url
+    )}" target="_blank" rel="noopener noreferrer">Open it on GitHub</a> to see how it is meant to be used.</div>`;
+    el.go.disabled = true;
+    return;
+  }
+  const where = skillInstall.scope === "project" ? d.project : d.user;
+  const already = new Set(where?.installed || []);
+  const picked = skillInstall.picked || new Set(skills.map((s) => s.folder));
+  const facts = [
+    d.license
+      ? `<span class="skill-fact">${escapeHtml(d.license)}</span>`
+      : `<span class="skill-fact is-warn" title="No LICENSE file: check the README before you use it">No license</span>`,
+    `<span class="skill-fact">${skills.length} skill${skills.length === 1 ? "" : "s"}</span>`,
+    `<a class="skill-fact is-link" href="${escapeHtml(d.github_url)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>`,
+    skills.length > 1
+      ? `<button type="button" class="skill-fact is-link skill-pick-all" data-skill-pick-all>${
+          picked.size === skills.length ? "Select none" : "Select all"
+        }</button>`
+      : "",
+  ].join("");
+  const multi = skills.length > 1;
+  // What fits the request first, the rest after it.
+  const ordered = [...skills].sort((a, b) => Number(picked.has(b.folder)) - Number(picked.has(a.folder)));
+  const rows = ordered
+    .map(
+      (s) => `
+      <label class="skill-row ${multi ? "" : "is-single"}">
+        ${
+          multi
+            ? `<input type="checkbox" data-skill-folder="${escapeHtml(s.folder)}" ${picked.has(s.folder) ? "checked" : ""} />`
+            : `<input type="checkbox" data-skill-folder="${escapeHtml(s.folder)}" checked hidden />`
+        }
+        <span class="skill-row-text">
+          <span class="skill-row-name">${escapeHtml(s.name)}${
+        already.has(s.folder) ? '<span class="skill-row-tag">Installed</span>' : ""
+      }${s.has_scripts ? '<span class="skill-row-tag is-warn">Scripts</span>' : ""}</span>
+          ${s.description ? `<span class="skill-row-desc">${escapeHtml(s.description)}</span>` : ""}
+          <span class="skill-row-path">.claude/skills/${escapeHtml(s.folder)} · ${s.files} file${s.files === 1 ? "" : "s"}</span>
+        </span>
+      </label>`
+    )
+    .join("");
+  el.body.innerHTML = `
+    <div class="skill-facts">${facts}</div>
+    ${
+      d.has_scripts
+        ? `<div class="skill-install-note">Some of these skills include scripts. Mirk only copies the files; nothing runs now. Claude may run them later when it uses the skill, so open the SKILL.md on GitHub if you are unsure.</div>`
+        : ""
+    }
+    <div class="skill-rows">${rows}</div>`;
+  el.body.querySelectorAll("[data-skill-folder]").forEach((c) =>
+    c.addEventListener("change", () => {
+      skillInstall.picked = new Set(skillInstallChosen());
+      const all = el.body.querySelector("[data-skill-pick-all]");
+      if (all) all.textContent = skillInstall.picked.size === skills.length ? "Select none" : "Select all";
+      syncSkillInstallFoot();
+    })
+  );
+  el.body.querySelector("[data-skill-pick-all]")?.addEventListener("click", () => {
+    const every = (skillInstall.picked?.size || 0) === skills.length;
+    skillInstall.picked = new Set(every ? [] : skills.map((s) => s.folder));
+    renderSkillInstall();
+  });
+
+  document.querySelectorAll("[data-skill-scope]").forEach((b) => {
+    const scope = b.getAttribute("data-skill-scope");
+    const on = scope === skillInstall.scope;
+    b.setAttribute("aria-checked", String(on));
+    b.classList.toggle("is-on", on);
+    if (scope === "project") {
+      b.disabled = !d.project?.available;
+      b.textContent = d.project?.available ? `This project · ${d.project.name}` : "This project";
+      b.title = d.project?.available ? "" : "This chat has no project folder";
+    }
+  });
+  syncSkillInstallFoot();
+}
+
+function syncSkillInstallFoot() {
+  const el = skillInstallEls();
+  const d = skillInstall.data;
+  if (!d) return;
+  const where = skillInstall.scope === "project" ? d.project : d.user;
+  // The left-to-right mark keeps the path in reading order while long paths trim from the left.
+  el.dest.textContent = where?.dir ? `\u200E${where.dir}` : "";
+  el.dest.title = where?.dir || "";
+  const chosen = skillInstallChosen();
+  const already = new Set(where?.installed || []);
+  const fresh = chosen.filter((f) => !already.has(f)).length;
+  const allThere = chosen.length > 0 && fresh === 0;
+  el.go.disabled = skillInstall.busy || chosen.length === 0;
+  el.go.textContent = skillInstall.busy
+    ? "Installing…"
+    : allThere
+    ? chosen.length > 1
+      ? `Update ${chosen.length} skills`
+      : "Update"
+    : fresh > 1
+    ? `Install ${fresh} skills`
+    : "Install";
+}
+
+async function runSkillInstall() {
+  const el = skillInstallEls();
+  const d = skillInstall.data;
+  if (!d || skillInstall.busy) return;
+  const chosen = skillInstallChosen();
+  if (chosen.length === 0) return;
+  const where = skillInstall.scope === "project" ? d.project : d.user;
+  const already = new Set(where?.installed || []);
+  skillInstall.busy = true;
+  syncSkillInstallFoot();
+  try {
+    const res = await fetch("/api/v1/skills/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo: d.repo,
+        thread_id: state.activeThreadId || null,
+        scope: skillInstall.scope,
+        skills: chosen.length === (d.skills || []).length ? null : chosen,
+        replace: chosen.every((f) => already.has(f)),
+      }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || "Could not install the skill.", true);
+      return;
+    }
+    const results = out.results || [];
+    const done = results.filter((r) => r.status === "installed" || r.status === "updated");
+    const taken = results.filter((r) => r.status === "name_taken");
+    const names = done.map((r) => r.name);
+    const what = names.length === 1 ? names[0] : `${names.length} skills`;
+    if (done.length) {
+      const verb = done.every((r) => r.status === "updated") ? "Updated" : "Installed";
+      showToast(
+        `${verb} ${what} for ${out.scope_label}. It is attached to your next message.${
+          taken.length ? ` Skipped ${taken.length}: a skill with that name already exists.` : ""
+        }`
+      );
+    } else if (taken.length) {
+      showToast(`Not installed: ${taken.map((r) => r.folder).join(", ")} already exists and was not added by Mirk.`, true);
+    } else {
+      showToast("Already installed. Nothing changed.");
+    }
+    // Using it is why it was installed: attach it to the message being written.
+    if (done.length && !state.attachedSkills.has(d.repo)) {
+      state.attachedSkills.add(d.repo);
+      state.attachedSkillMeta.set(d.repo, skillInstall.hit || { name: d.repo });
+    }
+    closeModal(el.backdrop);
+    await refreshInstalledSkills(true);
+    renderBackgroundSkillSuggestions();
+  } catch (_) {
+    showToast("Could not reach Mirk to install the skill.", true);
+  } finally {
+    skillInstall.busy = false;
+    syncSkillInstallFoot();
+  }
+}
+
+function initSkillInstall() {
+  const el = skillInstallEls();
+  if (!el.backdrop) return;
+  document.getElementById("skill-install-close")?.addEventListener("click", () => closeModal(el.backdrop));
+  el.backdrop.addEventListener("click", (ev) => {
+    if (ev.target === el.backdrop) closeModal(el.backdrop);
+  });
+  el.go.addEventListener("click", runSkillInstall);
+  document.querySelectorAll("[data-skill-scope]").forEach((b) =>
+    b.addEventListener("click", () => {
+      if (b.disabled) return;
+      skillInstall.scope = b.getAttribute("data-skill-scope");
+      renderSkillInstall();
+    })
+  );
 }
 
 const DEVSLY_LOOKUP_LABELS = {
@@ -4552,6 +4913,7 @@ async function sendPrompt(opts = {}) {
       attached_skills: pickedSkills,
     };
     state.attachedSkills.clear();
+    state.attachedSkillMeta.clear();
     state.recommendedSkills = [];
     state.plannedLookups = [];
     renderBackgroundSkillSuggestions();
@@ -5587,6 +5949,11 @@ function bindEvents() {
       }
       if (folderModal?.classList.contains("is-open")) {
         closeModal(folderModal);
+        return;
+      }
+      const skillModal = document.getElementById("skill-install-backdrop");
+      if (skillModal?.classList.contains("is-open")) {
+        closeModal(skillModal);
         return;
       }
       const openPop = document.querySelector(".popover-menu.is-open");
@@ -6664,6 +7031,7 @@ async function bootstrapStudioBeforeReveal() {
     applyTheme(state.theme);
     initDesktopWindowChrome();
     initAriaSync();
+    initSkillInstall();
     applyLeftRailState(state.leftCollapsed);
     mountSpatialStageNodes();
     bindEvents();

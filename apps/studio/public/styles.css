@@ -3006,6 +3006,235 @@ body.is-desktop-app .app-titlebar {
   font-variant-numeric: tabular-nums;
 }
 .skill-chip.is-attached .skill-stars { color: inherit; opacity: 0.75; }
+.skill-chip .skill-mark {
+  width: 10px;
+  text-align: center;
+  opacity: 0.7;
+}
+.skill-chip .skill-repo {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skill-chip .skill-owner {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  font-size: 10.5px;
+  color: var(--text-tertiary, var(--text-secondary));
+}
+.skill-chip .skill-owner::before { content: "by "; }
+.skill-install-btn {
+  appearance: none;
+  border: 0;
+  border-left: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.skill-install-btn:hover { color: var(--text-primary); background-color: var(--bg-hover, rgba(127, 127, 127, 0.1)); }
+.skill-install-btn.is-installed { color: var(--status-ok); }
+.skill-chip.is-attached .skill-install-btn { color: var(--btn-solid-fg); border-left-color: rgba(127, 127, 127, 0.35); }
+.skill-chip.is-attached .skill-install-btn.is-installed { color: var(--btn-solid-fg); }
+
+/* Skill install sheet */
+.skill-install-sheet {
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  max-height: min(82vh, 720px);
+}
+.skill-install-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.skill-install-head strong {
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skill-install-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.skill-install-body {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  gap: 12px;
+}
+.skill-install-loading,
+.skill-install-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  padding: 18px 2px;
+}
+.skill-install-error { color: var(--status-err); align-items: flex-start; }
+.skill-install-error a { color: inherit; }
+.skill-spin {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--text-primary);
+  animation: skillSpin 0.8s linear infinite;
+  flex: none;
+}
+@keyframes skillSpin { to { transform: rotate(360deg); } }
+.skill-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.skill-fact {
+  font-size: 11.5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+.skill-fact.is-link:hover { color: var(--text-primary); border-color: var(--border-strong); }
+.skill-pick-all { appearance: none; background: transparent; font: inherit; font-size: 11.5px; cursor: pointer; margin-left: auto; }
+.skill-fact.is-warn { color: var(--status-warn, #b7791f); border-color: color-mix(in srgb, var(--status-warn, #b7791f) 45%, transparent); }
+.skill-install-note {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  padding: 9px 11px;
+  border-radius: 9px;
+  background-color: color-mix(in srgb, var(--status-warn, #b7791f) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-warn, #b7791f) 28%, transparent);
+}
+.skill-rows {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  overflow: hidden;
+}
+.skill-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.skill-row + .skill-row { border-top: 1px solid var(--border-subtle); }
+.skill-row:hover { background-color: var(--bg-hover, rgba(127, 127, 127, 0.06)); }
+.skill-row.is-single { cursor: default; }
+.skill-row.is-single:hover { background: none; }
+.skill-row input { margin-top: 2px; accent-color: var(--text-primary); }
+.skill-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.skill-row-name {
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.skill-row-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--status-ok);
+  background-color: color-mix(in srgb, var(--status-ok) 12%, transparent);
+}
+.skill-row-tag.is-warn {
+  color: var(--status-warn, #b7791f);
+  background-color: color-mix(in srgb, var(--status-warn, #b7791f) 12%, transparent);
+}
+.skill-row-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.skill-row-path {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary, var(--text-secondary));
+}
+.skill-install-foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+.skill-install-where {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.skill-scope {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  align-self: flex-start;
+  max-width: 100%;
+}
+.skill-scope button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+.skill-scope button.is-on {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.skill-scope button:disabled { opacity: 0.45; cursor: not-allowed; }
+.skill-install-dest {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary, var(--text-secondary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+  direction: rtl;
+  text-align: left;
+}
+.skill-install-go { width: auto; padding: 8px 18px; flex: none; }
+.skill-install-go:disabled { opacity: 0.5; cursor: default; }
+.skill-chip.is-attached .skill-owner { color: inherit; opacity: 0.7; }
 .skill-open {
   display: inline-flex;
   align-items: center;

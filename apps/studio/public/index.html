@@ -203,7 +203,7 @@
               <div id="skill-suggest-bar" class="skill-suggest-bar" role="status" aria-live="polite">
                 <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                  Skills for this from DevSly:
+                  <span id="skill-suggest-title">Skills for this from DevSly:</span>
                 </span>
                 <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
               </div>
@@ -512,6 +512,29 @@
           Projects found on this computer
         </div>
         <div id="discovered-projects-list" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="skill-install-backdrop" class="modal-backdrop">
+    <div class="modal-sheet skill-install-sheet" role="dialog" aria-modal="true" aria-labelledby="skill-install-title" tabindex="-1">
+      <div class="modal-header">
+        <div class="skill-install-head">
+          <strong id="skill-install-title">Install skill</strong>
+          <span id="skill-install-sub" class="skill-install-sub"></span>
+        </div>
+        <button id="skill-install-close" type="button" class="tb-icon-btn" aria-label="Close dialog"><span aria-hidden="true">✕</span></button>
+      </div>
+      <div id="skill-install-body" class="modal-body skill-install-body"></div>
+      <div class="skill-install-foot">
+        <div class="skill-install-where">
+          <div class="skill-scope" role="radiogroup" aria-label="Install for">
+            <button type="button" role="radio" data-skill-scope="project" aria-checked="true">This project</button>
+            <button type="button" role="radio" data-skill-scope="user" aria-checked="false">All projects</button>
+          </div>
+          <span id="skill-install-dest" class="skill-install-dest"></span>
+        </div>
+        <button id="skill-install-go" type="button" class="solid-action-btn skill-install-go" disabled>Install</button>
       </div>
     </div>
   </div>

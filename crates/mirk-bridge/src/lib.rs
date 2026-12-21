@@ -10,6 +10,7 @@ pub mod providers;
 pub mod running_agents;
 pub mod sdk_bin;
 pub mod session_importer;
+pub mod skill_install;
 pub mod tunnel;
 pub mod usage;
 

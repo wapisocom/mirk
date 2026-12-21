@@ -1527,6 +1527,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/devsly/lookup", post(devsly_lookup_handler))
         .route("/api/v1/devsly/skills", get(devsly_skills_handler))
+        .route("/api/v1/skills/inspect", post(skill_inspect_handler))
+        .route("/api/v1/skills/install", post(skill_install_handler))
+        .route("/api/v1/skills/installed", get(skills_installed_handler))
         .route("/api/v1/compress/preview", get(compress_preview_handler))
         .route("/api/v1/workflows/default", get(default_workflow_handler))
         .route("/api/v1/workflows/compile", post(compile_workflow_handler))
@@ -3145,6 +3148,165 @@ async fn devsly_skills_handler(
     )
 }
 
+#[derive(Deserialize)]
+struct SkillRepoBody {
+    repo: String,
+    thread_id: Option<String>,
+    /// `project` (the chat's folder) or `user` (all projects).
+    scope: Option<String>,
+    /// Folder names to install; all skills of the repository when absent.
+    skills: Option<Vec<String>>,
+    replace: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SkillsInstalledQuery {
+    thread_id: Option<String>,
+}
+
+/// The chat's project folder, when it has one Mirk may write into.
+fn skill_project_dir(state: &AppState, thread_id: Option<&str>) -> Option<PathBuf> {
+    let id = thread_id.filter(|t| valid_ident(t))?;
+    let thread = state.store.get_thread(id).ok().flatten()?;
+    state.thread_working_dir(&thread).ok()
+}
+
+fn folder_label(dir: &Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string())
+}
+
+/// Folders in `dir` that Mirk installed from `repo`.
+fn installed_from(dir: &Path, repo: &str) -> Vec<String> {
+    mirk_bridge::skill_install::installed_in(dir)
+        .into_iter()
+        .filter(|i| {
+            i.repo
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        })
+        .map(|i| i.folder)
+        .collect()
+}
+
+/// Downloads a skills repository and says what installing it would put where. Writes nothing.
+async fn skill_inspect_handler(
+    State(state): State<AppState>,
+    Json(body): Json<SkillRepoBody>,
+) -> axum::response::Response {
+    let repo = body.repo.trim();
+    if !mirk_bridge::skill_install::valid_repo(repo) {
+        return json_error(StatusCode::BAD_REQUEST, "repo must be owner/name");
+    }
+    let archive = match mirk_bridge::skill_install::fetch_repo(state.devsly.http(), repo).await {
+        Ok(a) => a,
+        Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
+    };
+    let skills = archive.skills();
+    let project = skill_project_dir(&state, body.thread_id.as_deref());
+    let user_dir = mirk_bridge::skill_install::skills_dir(state.devsly.home());
+    let project_json = match &project {
+        Some(dir) => {
+            let target = mirk_bridge::skill_install::skills_dir(dir);
+            serde_json::json!({
+                "available": true,
+                "name": folder_label(dir),
+                "dir": target.display().to_string(),
+                "installed": installed_from(&target, repo),
+            })
+        }
+        None => serde_json::json!({ "available": false }),
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "repo": archive.repo,
+            "license": archive.license(),
+            "has_scripts": skills.iter().any(|s| s.has_scripts),
+            "skills": skills,
+            "project": project_json,
+            "user": {
+                "dir": user_dir.display().to_string(),
+                "installed": installed_from(&user_dir, repo),
+            },
+            "github_url": format!("https://github.com/{}", archive.repo),
+        })),
+    )
+        .into_response()
+}
+
+/// Copies a repository's skill folders into `.claude/skills` of the project or of the user.
+async fn skill_install_handler(
+    State(state): State<AppState>,
+    Json(body): Json<SkillRepoBody>,
+) -> axum::response::Response {
+    let repo = body.repo.trim().to_string();
+    if !mirk_bridge::skill_install::valid_repo(&repo) {
+        return json_error(StatusCode::BAD_REQUEST, "repo must be owner/name");
+    }
+    let (root, label) = match body.scope.as_deref().unwrap_or("project") {
+        "project" => match skill_project_dir(&state, body.thread_id.as_deref()) {
+            Some(dir) => {
+                let label = folder_label(&dir);
+                (dir, label)
+            }
+            None => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "This chat has no project folder. Install for all projects instead.",
+                )
+            }
+        },
+        "user" => (
+            state.devsly.home().to_path_buf(),
+            "all projects".to_string(),
+        ),
+        _ => return json_error(StatusCode::BAD_REQUEST, "scope must be project or user"),
+    };
+    let archive = match mirk_bridge::skill_install::fetch_repo(state.devsly.http(), &repo).await {
+        Ok(a) => a,
+        Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
+    };
+    let target = mirk_bridge::skill_install::skills_dir(&root);
+    let folders = body.skills.unwrap_or_default();
+    let replace = body.replace.unwrap_or(false);
+    let dest = target.clone();
+    let result = tokio::task::spawn_blocking(move || archive.install(&folders, &dest, replace))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+    match result {
+        Ok(results) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "repo": repo,
+                "scope_label": label,
+                "dir": target.display().to_string(),
+                "results": results,
+            })),
+        )
+            .into_response(),
+        Err(err) => json_error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+/// Skills in `.claude/skills` of the chat's project and of the user, with where they came from.
+async fn skills_installed_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SkillsInstalledQuery>,
+) -> impl IntoResponse {
+    let project = skill_project_dir(&state, q.thread_id.as_deref())
+        .map(|d| {
+            mirk_bridge::skill_install::installed_in(&mirk_bridge::skill_install::skills_dir(&d))
+        })
+        .unwrap_or_default();
+    let user = mirk_bridge::skill_install::installed_in(&mirk_bridge::skill_install::skills_dir(
+        state.devsly.home(),
+    ));
+    Json(serde_json::json!({ "project": project, "user": user }))
+}
+
 /// Threads per page unless the client asks for another size.
 const THREAD_PAGE_DEFAULT: usize = 200;
 
@@ -4640,8 +4802,32 @@ async fn run_chat_message(
             "[Agent skills the user picked from the DevSly catalog for this request. Read them \
 on GitHub if your tools allow and follow what applies; never install anything without asking.]\n",
         );
+        // What each skill does, from the catalog, so the model can use it even without a browser,
+        // and where its SKILL.md is on disk when the user installed it.
+        let index = state.devsly.skill_index();
+        let installed: Vec<mirk_bridge::skill_install::InstalledSkill> = [
+            mirk_bridge::skill_install::skills_dir(&working_dir),
+            mirk_bridge::skill_install::skills_dir(state.devsly.home()),
+        ]
+        .iter()
+        .flat_map(|d| mirk_bridge::skill_install::installed_in(d))
+        .collect();
         for s in &picked_skills {
-            extra_context.push_str(&format!("- {s}: https://github.com/{s}\n"));
+            let desc = index
+                .as_ref()
+                .and_then(|ix| ix.describe(s))
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default();
+            extra_context.push_str(&format!("- {s}{desc} (https://github.com/{s})\n"));
+            for i in installed
+                .iter()
+                .filter(|i| i.repo.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(s)))
+            {
+                extra_context.push_str(&format!(
+                    "  Installed on this computer: read {} before you start.\n",
+                    i.skill_md
+                ));
+            }
         }
     }
     if !extra_context.is_empty() {

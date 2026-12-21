@@ -580,6 +580,7 @@ const STOP_WORDS: &[&str] = &[
     "simple",
     "quick",
     "example",
+    "end",
     "içindeki",
     "icindeki",
     "alan",
@@ -659,6 +660,8 @@ const TR_TERMS: &[(&str, &str)] = &[
     ("görsel", "image"),
     ("gorsel", "image"),
     ("resim", "image"),
+    // "belgele…" (document it) before "belge" (a document): the first prefix that fits wins.
+    ("belgele", "documentation"),
     ("belge", "document"),
     ("sunum", "presentation"),
     ("slayt", "slides"),
@@ -687,6 +690,34 @@ const TR_TERMS: &[(&str, &str)] = &[
     ("sozlesme", "contract"),
     ("çeviri", "translation"),
     ("ceviri", "translation"),
+    ("çevir", "convert"),
+    ("cevir", "convert"),
+    ("dönüştür", "convert"),
+    ("donustur", "convert"),
+    ("tasarla", "design"),
+    ("ödeme", "payment"),
+    ("odeme", "payment"),
+    ("abonelik", "subscription"),
+    ("denetim", "audit"),
+    ("geçiş", "migration"),
+    ("gecis", "migration"),
+    ("aktar", "export"),
+    ("ticaret", "ecommerce"),
+    ("kimlik", "auth"),
+    ("bildirim", "notification"),
+    ("yedek", "backup"),
+    ("izleme", "monitoring"),
+    ("veri", "data"),
+    ("sohbet", "chat"),
+    ("kazı", "scraping"),
+    ("kazi", "scraping"),
+    ("dokümantasyon", "documentation"),
+    ("performans", "performance"),
+    ("erişilebilir", "accessibility"),
+    ("erisilebilir", "accessibility"),
+    ("eklenti", "plugin"),
+    ("animasyon", "animation"),
+    ("telefon", "mobile"),
     ("eposta", "email"),
     ("posta", "email"),
     ("test", "testing"),
@@ -709,6 +740,21 @@ const TR_TERMS: &[(&str, &str)] = &[
     ("tarayici", "browser"),
 ];
 
+/// Turkish phrases whose meaning is not the sum of their words.
+const TR_PHRASES: &[(&str, &[&str])] = &[
+    ("yatırımcı sunum", &["pitch", "deck"]),
+    ("yatirimci sunum", &["pitch", "deck"]),
+    ("kimlik doğrula", &["authentication"]),
+    ("kimlik dogrula", &["authentication"]),
+    ("birim test", &["unit", "test"]),
+    ("uçtan uca", &["e2e"]),
+    ("uctan uca", &["e2e"]),
+    ("web kazı", &["scraping"]),
+    ("web kazi", &["scraping"]),
+    ("end-to-end", &["e2e"]),
+    ("end to end", &["e2e"]),
+];
+
 fn words_of(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -717,8 +763,40 @@ fn words_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// English plural to singular, so "tests" finds "test" and "libraries" finds "library".
+/// Applied to the catalog and to the message alike, so both sides meet on the same form.
+fn stem(w: &str) -> String {
+    if !w.is_ascii() {
+        return w.to_string();
+    }
+    if w.len() >= 5 && w.ends_with("ies") {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    if w.len() >= 4
+        && w.ends_with('s')
+        && !w.ends_with("ss")
+        && !w.ends_with("us")
+        && !w.ends_with("is")
+    {
+        return w[..w.len() - 1].to_string();
+    }
+    w.to_string()
+}
+
+fn stems_of(text: &str) -> impl Iterator<Item = String> {
+    words_of(text).into_iter().map(|w| stem(&w))
+}
+
 /// The meaningful terms of a chat message, with Turkish words also given in English.
 pub fn query_terms(text: &str) -> Vec<String> {
+    query_terms_shown(text)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// Each term as matched (singular) with the word to show for it (as the user wrote it).
+fn query_terms_shown(text: &str) -> Vec<(String, String)> {
     // Domains, URLs and addresses say what to look up, not which skill fits ("com", "www").
     let prose: String = text
         .split_whitespace()
@@ -730,23 +808,42 @@ pub fn query_terms(text: &str) -> Vec<String> {
                     .parse::<IpAddr>()
                     .is_err()
         })
+        // A Turkish suffix after an apostrophe is grammar, not a word: "PDF'den" is "PDF".
+        .map(|tok| tok.split(['\'', '’']).next().unwrap_or(tok))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push = |stemmed: String, shown: String, out: &mut Vec<(String, String)>| {
+        if !out.iter().any(|(t, _)| *t == stemmed) {
+            out.push((stemmed, shown));
+        }
+    };
+    let lower = prose.to_lowercase();
+    for (phrase, terms) in TR_PHRASES {
+        if lower.contains(phrase) {
+            for t in *terms {
+                push(stem(t), (*t).to_string(), &mut out);
+            }
+        }
+    }
     for w in words_of(&prose) {
         if w.chars().count() < 3 && w != "ui" && w != "ux" && w != "db" {
             continue;
         }
-        if STOP_WORDS.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()) {
+        let s = stem(&w);
+        if STOP_WORDS.contains(&w.as_str())
+            || STOP_WORDS.contains(&s.as_str())
+            || w.chars().all(|c| c.is_ascii_digit())
+        {
             continue;
         }
-        let mapped = TR_TERMS
-            .iter()
-            .find(|(tr, _)| w.starts_with(tr))
-            .map(|(_, en)| (*en).to_string());
-        for t in [Some(w), mapped].into_iter().flatten() {
-            if !out.contains(&t) {
-                out.push(t);
+        push(s.clone(), w.clone(), &mut out);
+        // The English term for a Turkish word, unless it is the same word in another form
+        // ("tests" is not also "testing": counting it twice would favour listings that say both).
+        if let Some((_, en)) = TR_TERMS.iter().find(|(tr, _)| w.starts_with(tr)) {
+            let en_stem = stem(en);
+            if !en_stem.starts_with(&s) {
+                push(en_stem, (*en).to_string(), &mut out);
             }
         }
         if out.len() >= 24 {
@@ -781,9 +878,9 @@ impl SkillIndex {
             .map(|skill| {
                 // The repository part only: owner names ("alan-…", "john…") are not topics.
                 let repo = skill.name.split_once('/').map_or(&*skill.name, |(_, r)| r);
-                let name_words = words_of(repo).into_iter().collect();
-                let topic_words = skill.topics.iter().flat_map(|t| words_of(t)).collect();
-                let desc_words = words_of(&skill.desc).into_iter().collect();
+                let name_words = stems_of(repo).collect();
+                let topic_words = skill.topics.iter().flat_map(|t| stems_of(t)).collect();
+                let desc_words = stems_of(&skill.desc).collect();
                 IndexedSkill {
                     skill,
                     name_words,
@@ -830,12 +927,12 @@ impl SkillIndex {
     /// Skills that fit `text`, best first. A match in the repository name or topics counts most;
     /// popularity only breaks near-ties so a famous but unrelated repository never wins.
     pub fn search(&self, text: &str, limit: usize) -> Vec<SkillHit> {
-        let terms: Vec<(String, f64)> = query_terms(text)
+        let terms: Vec<(String, String, f64)> = query_terms_shown(text)
             .into_iter()
-            .filter(|t| self.doc_freq.contains_key(t))
-            .map(|t| {
+            .filter(|(t, _)| self.doc_freq.contains_key(t))
+            .map(|(t, shown)| {
                 let w = self.term_weight(&t);
-                (t, w)
+                (t, shown, w)
             })
             .collect();
         if terms.is_empty() || limit == 0 {
@@ -848,14 +945,16 @@ impl SkillIndex {
         } else {
             0.0
         };
-        let mut scored: Vec<(f64, Vec<String>, &IndexedSkill)> = self
+        type Scored<'a> = (f64, Vec<String>, Vec<String>, &'a IndexedSkill);
+        let mut scored: Vec<Scored> = self
             .items
             .iter()
             .filter_map(|it| {
                 let mut score = 0.0;
                 let mut strong = 0;
                 let mut matched = Vec::new();
-                for (t, idf) in &terms {
+                let mut shown_words = Vec::new();
+                for (t, shown, idf) in &terms {
                     let w = if it.name_words.contains(t) {
                         strong += 1;
                         3.0
@@ -869,6 +968,7 @@ impl SkillIndex {
                     };
                     score += w * idf;
                     matched.push(t.clone());
+                    shown_words.push(shown.clone());
                 }
                 if strong == 0 && matched.len() < 2 {
                     return None;
@@ -883,23 +983,67 @@ impl SkillIndex {
                 } else {
                     0.0
                 };
-                // Covering more of what was asked beats one rare word matched loudly.
-                let coverage = 1.0 + 0.6 * (matched.len() as f64 - 1.0);
+                // Covering more of what was asked beats one rare word matched loudly, but only
+                // the telling words count in full: "page" or "design" next to "playwright" says
+                // little about which Playwright skill fits.
+                let telling: Vec<String> = matched
+                    .iter()
+                    .filter(|t| self.term_weight(t) >= specific_weight)
+                    .cloned()
+                    .collect();
+                let specific = telling.len().max(1);
+                let broad_extra = matched.len().saturating_sub(specific);
+                let coverage = 1.0 + 0.6 * (specific - 1) as f64 + 0.15 * broad_extra as f64;
                 Some((
-                    score * coverage * (1.0 + 0.12 * popularity) + momentum,
-                    matched,
+                    score * coverage * (1.0 + 0.2 * popularity) + momentum,
+                    telling,
+                    shown_words,
                     it,
                 ))
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // Only suggestions about as relevant as the best one; a weak tail is noise.
-        let floor = scored.first().map_or(0.0, |s| s.0 * 0.5);
-        scored
+        scored.truncate(200);
+        let top = scored.first().map_or(0.0, |s| s.0);
+        // Pick one at a time. A suggestion that covers a part of the request the earlier picks
+        // do not ("kubernetes" after three Docker skills) moves up and may sit lower than the
+        // usual floor; one that only repeats what is already covered moves down.
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut picked: Vec<Scored> = Vec::new();
+        while picked.len() < limit && !scored.is_empty() {
+            let adjusted = |s: &Scored| {
+                let adds = s.1.iter().any(|t| !covered.contains(t));
+                // Only a listing that fits on two telling words earns the lift: one word
+                // ("express", "ecommerce") is too thin to be worth a slot on its own.
+                let (factor, floor) = if picked.is_empty() {
+                    (1.0, 0.0)
+                } else if adds && s.1.len() >= 2 {
+                    (1.3, 0.35)
+                } else if adds {
+                    (1.0, 0.5)
+                } else {
+                    (0.85, 0.5)
+                };
+                (s.0 >= top * floor).then_some(s.0 * factor)
+            };
+            let Some(best) = scored
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| adjusted(s).map(|a| (i, a)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let chosen = scored.remove(best);
+            covered.extend(chosen.1.iter().cloned());
+            picked.push(chosen);
+        }
+        // Shown strongest first: the lift decides what gets a slot, not the order.
+        picked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        picked
             .into_iter()
-            .take_while(|s| s.0 >= floor)
-            .take(limit)
-            .map(|(score, matched, it)| {
+            .map(|(score, _, matched, it)| {
                 let s = &it.skill;
                 SkillHit {
                     name: s.name.clone(),
@@ -915,6 +1059,22 @@ impl SkillIndex {
                 }
             })
             .collect()
+    }
+
+    /// The catalog description of `owner/repo`, for telling a model what a picked skill does.
+    pub fn describe(&self, name: &str) -> Option<String> {
+        self.items
+            .iter()
+            .find(|it| it.skill.name.eq_ignore_ascii_case(name))
+            .map(|it| {
+                it.skill
+                    .desc
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|d| !d.is_empty())
+            .map(|d| d.chars().take(220).collect())
     }
 }
 
@@ -968,6 +1128,11 @@ impl DevslyHub {
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// The shared HTTP client (also used to download skills from GitHub).
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1289,6 +1454,108 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn plurals_suffixes_and_phrases_meet_the_catalog_words() {
+        // Plurals on either side, and a Turkish suffix after an apostrophe, are the same word.
+        let t = query_terms("PDF'den tabloları çıkar, Kubernetes'e taşı, write tests");
+        assert!(t.contains(&"pdf".to_string()), "{t:?}");
+        assert!(!t.contains(&"den".to_string()), "{t:?}");
+        assert!(t.contains(&"kubernete".to_string()), "{t:?}");
+        assert!(t.contains(&"table".to_string()), "{t:?}");
+        assert!(t.contains(&"test".to_string()), "{t:?}");
+        // "tests" is not counted a second time as "testing".
+        assert!(!t.contains(&"testing".to_string()), "{t:?}");
+        // A Turkish word with a suffix still gets its English term.
+        assert!(query_terms("YouTube videosunun özeti").contains(&"video".to_string()));
+        // Phrases whose meaning is not in their words.
+        let pitch = query_terms("Yatırımcı sunumu hazırla");
+        assert!(pitch.contains(&"pitch".to_string()) && pitch.contains(&"deck".to_string()));
+        assert!(query_terms("Write end-to-end tests").contains(&"e2e".to_string()));
+
+        let hub = DevslyHub::disabled();
+        hub.install_catalog_for_tests(vec![
+            skill(
+                "a/table-extractor",
+                "Extract tables from PDF files",
+                &["pdfs"],
+                300,
+            ),
+            skill("b/libraries", "Curated libraries", &["libraries"], 300),
+        ]);
+        let ix = hub.index.read().unwrap().clone().unwrap();
+        let hits = ix.search("pdf tablosunu çıkar", 2);
+        assert_eq!(
+            hits.first().map(|h| h.name.as_str()),
+            Some("a/table-extractor")
+        );
+        // The matched words are shown as the user wrote them, not as stems.
+        assert!(
+            hits[0].matched.contains(&"pdf".to_string()),
+            "{:?}",
+            hits[0].matched
+        );
+        assert_eq!(
+            ix.describe("A/Table-Extractor").as_deref(),
+            Some("Extract tables from PDF files")
+        );
+        assert!(ix.describe("nobody/nothing").is_none());
+    }
+
+    #[test]
+    fn a_suggestion_for_another_part_of_the_request_gets_a_slot() {
+        let hub = DevslyHub::disabled();
+        let mut items = vec![
+            skill(
+                "x/docker-a",
+                "Docker compose helpers",
+                &["docker", "compose"],
+                900,
+            ),
+            skill(
+                "x/docker-b",
+                "Docker compose stacks",
+                &["docker", "compose"],
+                800,
+            ),
+            skill(
+                "x/docker-c",
+                "Docker compose recipes",
+                &["docker", "compose"],
+                700,
+            ),
+            skill(
+                "x/docker-d",
+                "Docker compose files",
+                &["docker", "compose"],
+                600,
+            ),
+            skill(
+                "y/kube-move",
+                "Move from Docker to Kubernetes",
+                &["kubernetes", "docker"],
+                40,
+            ),
+        ];
+        // Enough unrelated listings that "docker" and "kubernetes" count as telling words.
+        for i in 0..700 {
+            items.push(skill(
+                &format!("z/filler-{i}"),
+                "Unrelated helper",
+                &["misc"],
+                5,
+            ));
+        }
+        hub.install_catalog_for_tests(items);
+        let ix = hub.index.read().unwrap().clone().unwrap();
+        let names: Vec<String> = ix
+            .search("Docker compose ile Kubernetes'e geçiş", 4)
+            .into_iter()
+            .map(|h| h.name)
+            .collect();
+        assert!(names.contains(&"y/kube-move".to_string()), "{names:?}");
+        assert_eq!(names.len(), 4);
+    }
+
     /// Prints suggestions from a downloaded catalog:
     /// `DEVSLY_CATALOG_FILE=<skills/list?tab=index JSON> cargo test -p mirk-bridge -- --ignored --nocapture print_real_catalog`
     #[test]
@@ -1307,6 +1574,7 @@ mod tests {
             .split('|')
         {
             println!("\n== {q}");
+            println!("  terms {:?}", query_terms(q));
             for h in ix.search(q, 4) {
                 println!(
                     "  {:7.2}  {}  ★{}  {:?}",
