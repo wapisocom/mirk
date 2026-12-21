@@ -5290,6 +5290,17 @@ async function refreshActiveChat(sessionId) {
 
 let sessionWatchdogTimer = null;
 let lastWsEventAt = 0;
+let resyncTimer = null;
+
+/** After the daemon reports lost events: reload the chat and terminal once things calm down. */
+function resyncAfterLostEvents() {
+  if (resyncTimer) return;
+  resyncTimer = setTimeout(() => {
+    resyncTimer = null;
+    if (state.activeSessionId) refreshActiveChat(state.activeSessionId);
+    if (termState.open) syncTerminalForActiveThread();
+  }, 400);
+}
 function ensureSessionWatchdog() {
   const needsWatch =
     ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
@@ -5335,9 +5346,19 @@ function connectWebSocket() {
   });
 
   ws.addEventListener("message", (ev) => {
-    lastWsEventAt = Date.now();
     try {
       const msg = JSON.parse(ev.data);
+      // Only the chat's own events prove the turn is still being reported. Terminal output can
+      // stream for minutes; counting it kept the watchdog from ever fetching a finished reply.
+      if (msg.session_id && msg.event !== "terminal_event" && msg.event !== "tasks_updated") {
+        lastWsEventAt = Date.now();
+      }
+      if (msg.event === "error" && msg.code === "EVENTS_LAGGED") {
+        // The daemon dropped events this page read too slowly, possibly the finished reply:
+        // fetch the chat and terminal again instead of waiting for events that will not come.
+        resyncAfterLostEvents();
+        return;
+      }
       if (msg.event === "usage_updated") {
         state.usageFetchedAt = Date.now();
         applyUsageSnapshot(msg.usage, msg.model_status);
@@ -6716,6 +6737,49 @@ function renderTerminalEntryCardHtml(entry) {
     </div>`;
 }
 
+/* The daemon keeps 12 KB of each command's output; the page keeps about as much. Without a cap a
+   program that never stops printing grew the page's copy without end, and every new piece
+   re-coloured all of it. */
+const TERM_MAX_OUTPUT_CHARS = 16000;
+
+function capTerminalOutput(text) {
+  if (text.length <= TERM_MAX_OUTPUT_CHARS) return text;
+  return `…[earlier output trimmed]…\n${text.slice(text.length - (TERM_MAX_OUTPUT_CHARS - 64))}`;
+}
+
+/* Live output is painted at most once a frame, for all the commands that changed. */
+const termPaint = { ids: new Set(), frame: 0 };
+
+function scheduleTerminalPaint(cmdId) {
+  termPaint.ids.add(cmdId);
+  if (!termPaint.frame) termPaint.frame = requestAnimationFrame(paintTerminalOutputs);
+}
+
+function paintTerminalOutputs() {
+  termPaint.frame = 0;
+  const ids = [...termPaint.ids];
+  termPaint.ids.clear();
+  // a closed panel is painted in full from the daemon's copy when it opens
+  if (!termState.open) return;
+  const scroller = document.getElementById("terminal-output-scroller");
+  if (!scroller) return;
+  const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
+  for (const id of ids) {
+    const entry = termState.entries.find((e) => e.cmd_id === id);
+    if (!entry) continue;
+    const pre = scroller.querySelector(`[data-term-out="${CSS.escape(id)}"]`);
+    if (!pre) {
+      renderTerminalEntries();
+      return;
+    }
+    const preAtEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+    pre.innerHTML = renderAnsiHtml(entry.output);
+    if (preAtEnd) pre.scrollTop = pre.scrollHeight;
+  }
+  if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
+  syncTerminalChrome();
+}
+
 function renderTerminalEntries() {
   syncTerminalChrome();
   const scroller = document.getElementById("terminal-output-scroller");
@@ -6833,6 +6897,7 @@ function handleTerminalWsEvent(msg) {
       duration_ms: null,
     };
     termState.entries.push(entry);
+    if (termState.entries.length > 24) termState.entries.shift();
     renderTerminalEntries();
   }
 
@@ -6840,23 +6905,15 @@ function handleTerminalWsEvent(msg) {
 
   if (msg.phase === "stdout" || msg.phase === "stderr") {
     if (msg.chunk) {
-      entry.output = (entry.output || "") + msg.chunk;
-      const pre = scroller?.querySelector(`[data-term-out="${CSS.escape(entry.cmd_id)}"]`);
-      if (pre) {
-        const preAtEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
-        pre.innerHTML = renderAnsiHtml(entry.output);
-        if (preAtEnd) pre.scrollTop = pre.scrollHeight;
-        if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
-      } else {
-        renderTerminalEntries();
-      }
+      entry.output = capTerminalOutput((entry.output || "") + msg.chunk);
+      scheduleTerminalPaint(entry.cmd_id);
     }
-    syncTerminalChrome();
     return;
   }
 
   if (msg.phase === "exited") {
-    if (msg.chunk) entry.output = (entry.output || "") + msg.chunk;
+    termPaint.ids.delete(entry.cmd_id);
+    if (msg.chunk) entry.output = capTerminalOutput((entry.output || "") + msg.chunk);
     entry.running = false;
     entry.exit_code = typeof msg.exit_code === "number" ? msg.exit_code : -1;
     entry.duration_ms = typeof msg.duration_ms === "number" ? msg.duration_ms : null;

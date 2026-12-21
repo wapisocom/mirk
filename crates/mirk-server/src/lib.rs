@@ -266,7 +266,8 @@ impl AppState {
 
     fn build(mode: DaemonMode, store: MirkStore, token: String) -> Self {
         let _ = import_real_local_sessions_on_boot(&store);
-        let (events_tx, _) = broadcast::channel(1024);
+        // headroom for bursts; terminal output is batched so it cannot crowd out chat events
+        let (events_tx, _) = broadcast::channel(4096);
         let (shutdown_tx, _) = watch::channel(false);
         let mut initial_benchlm = embedded_benchlm_catalog();
         if let Ok(raw) = std::fs::read_to_string(default_benchlm_cache_path()) {

@@ -25,6 +25,83 @@ const MAX_TERMINAL_ENTRIES: usize = 24;
 const MAX_ENTRY_OUTPUT_CHARS: usize = 12_288;
 const USER_CMD_MAX_WALL_TIME: Duration = Duration::from_secs(600);
 const MAX_TERMINAL_CMD_LEN: usize = 8_192;
+/// Live output goes to Studio at most this often per command; the pieces in between are joined.
+/// A program that prints thousands of lines a second otherwise floods the event channel: the
+/// page falls behind and events such as the finished chat reply are dropped.
+const STREAM_FLUSH_EVERY: Duration = Duration::from_millis(120);
+
+/// Keeps the last `max` bytes of `text` (on a char boundary), marking that earlier output was cut.
+fn keep_tail(text: &mut String, max: usize, marker: &str) {
+    if text.len() <= max {
+        return;
+    }
+    let keep_bytes = max.saturating_sub(64);
+    let mut cut = text.len().saturating_sub(keep_bytes);
+    while cut < text.len() && !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    *text = format!("{marker}{}", &text[cut..]);
+}
+
+/// Output of one running command that has not been sent to Studio yet.
+#[derive(Default)]
+struct PendingStream {
+    text: String,
+    last_sent: Option<Instant>,
+    flush_scheduled: bool,
+}
+
+enum Queued {
+    Send(String),
+    Wait { schedule_flush: bool },
+}
+
+/// Who a live output stream belongs to, for building its events.
+#[derive(Clone)]
+struct StreamMeta {
+    session_id: String,
+    thread_id: String,
+    cmd_id: String,
+    source: &'static str,
+    shell: String,
+    cwd: String,
+    command: String,
+}
+
+impl StreamMeta {
+    fn event(
+        &self,
+        phase: &str,
+        chunk: Option<String>,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
+    ) -> ServerWsEvent {
+        ServerWsEvent::TerminalEvent {
+            session_id: self.session_id.clone(),
+            thread_id: self.thread_id.clone(),
+            cmd_id: self.cmd_id.clone(),
+            phase: phase.to_string(),
+            source: self.source.to_string(),
+            shell: self.shell.clone(),
+            cwd: self.cwd.clone(),
+            command: Some(self.command.clone()),
+            chunk,
+            exit_code,
+            duration_ms,
+        }
+    }
+}
+
+/// Joins what was still waiting to be sent with the last piece of a command's output.
+fn join_tail(pending: Option<String>, last: Option<String>) -> Option<String> {
+    match (pending, last) {
+        (Some(mut p), Some(l)) => {
+            p.push_str(&l);
+            Some(p)
+        }
+        (p, l) => p.or(l),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +207,8 @@ struct ThreadTerminalState {
     shell: TerminalShell,
     entries: VecDeque<TerminalHistoryEntry>,
     active: Option<ActiveRunningProc>,
+    /// Live output per command id that is waiting for its next send.
+    outbox: HashMap<String, PendingStream>,
 }
 
 impl ThreadTerminalState {
@@ -140,7 +219,55 @@ impl ThreadTerminalState {
             shell: TerminalShell::default_for_host(),
             entries: VecDeque::with_capacity(MAX_TERMINAL_ENTRIES),
             active: None,
+            outbox: HashMap::new(),
         }
+    }
+
+    /// Adds live output for `cmd_id`: returns it to send now when the last send was long enough
+    /// ago, otherwise keeps it for the next one.
+    fn queue_stream(&mut self, cmd_id: &str, piece: &str) -> Queued {
+        let p = self.outbox.entry(cmd_id.to_string()).or_default();
+        p.text.push_str(piece);
+        keep_tail(
+            &mut p.text,
+            MAX_ENTRY_OUTPUT_CHARS,
+            "\n…[output skipped while it streamed too fast]…\n",
+        );
+        let due = p
+            .last_sent
+            .is_none_or(|t| t.elapsed() >= STREAM_FLUSH_EVERY);
+        if due {
+            p.last_sent = Some(Instant::now());
+            Queued::Send(std::mem::take(&mut p.text))
+        } else if p.flush_scheduled {
+            Queued::Wait {
+                schedule_flush: false,
+            }
+        } else {
+            p.flush_scheduled = true;
+            Queued::Wait {
+                schedule_flush: true,
+            }
+        }
+    }
+
+    /// Output still waiting for `cmd_id`, for a scheduled send.
+    fn take_stream(&mut self, cmd_id: &str) -> Option<String> {
+        let p = self.outbox.get_mut(cmd_id)?;
+        p.flush_scheduled = false;
+        if p.text.is_empty() {
+            return None;
+        }
+        p.last_sent = Some(Instant::now());
+        Some(std::mem::take(&mut p.text))
+    }
+
+    /// Ends the live stream of `cmd_id`, returning what was not sent yet.
+    fn end_stream(&mut self, cmd_id: &str) -> Option<String> {
+        self.outbox
+            .remove(cmd_id)
+            .map(|p| p.text)
+            .filter(|t| !t.is_empty())
     }
 
     fn sync_workspace_root(&mut self, root: &Path) {
@@ -162,14 +289,11 @@ impl ThreadTerminalState {
     fn append_output_chunk(&mut self, cmd_id: &str, chunk: &str) {
         if let Some(entry) = self.entries.iter_mut().rev().find(|e| e.cmd_id == cmd_id) {
             entry.output.push_str(chunk);
-            if entry.output.len() > MAX_ENTRY_OUTPUT_CHARS {
-                let keep_bytes = MAX_ENTRY_OUTPUT_CHARS - 64;
-                let mut cut = entry.output.len().saturating_sub(keep_bytes);
-                while cut < entry.output.len() && !entry.output.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                entry.output = format!("…[truncated earlier output]…\n{}", &entry.output[cut..]);
-            }
+            keep_tail(
+                &mut entry.output,
+                MAX_ENTRY_OUTPUT_CHARS,
+                "…[truncated earlier output]…\n",
+            );
         }
     }
 
@@ -363,6 +487,57 @@ impl WorkspaceTerminalHub {
         self.lock_map().remove(thread_id);
     }
 
+    /// Records a piece of a running command's output and streams it to Studio, joining pieces
+    /// that arrive within [`STREAM_FLUSH_EVERY`] so a chatty program cannot flood the channel.
+    fn stream_output(
+        &self,
+        meta: &StreamMeta,
+        piece: &str,
+        events_tx: &broadcast::Sender<ServerWsEvent>,
+    ) {
+        let queued = {
+            let mut map = self.lock_map();
+            let Some(st) = map.get_mut(&meta.thread_id) else {
+                return;
+            };
+            st.append_output_chunk(&meta.cmd_id, piece);
+            st.queue_stream(&meta.cmd_id, piece)
+        };
+        match queued {
+            Queued::Send(text) => {
+                let _ = events_tx.send(meta.event("stdout", Some(text), None, None));
+            }
+            Queued::Wait {
+                schedule_flush: true,
+            } => {
+                // a program that goes quiet must still show its last lines
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let hub = self.clone();
+                    let meta = meta.clone();
+                    let tx = events_tx.clone();
+                    rt.spawn(async move {
+                        tokio::time::sleep(STREAM_FLUSH_EVERY).await;
+                        let text = hub
+                            .lock_map()
+                            .get_mut(&meta.thread_id)
+                            .and_then(|st| st.take_stream(&meta.cmd_id));
+                        if let Some(text) = text {
+                            let _ = tx.send(meta.event("stdout", Some(text), None, None));
+                        }
+                    });
+                }
+            }
+            Queued::Wait { .. } => {}
+        }
+    }
+
+    /// Ends a command's live stream, returning output that was not sent yet.
+    fn end_stream(&self, thread_id: &str, cmd_id: &str) -> Option<String> {
+        self.lock_map()
+            .get_mut(thread_id)
+            .and_then(|st| st.end_stream(cmd_id))
+    }
+
     /// Records live AI `run_command` events into the thread's shared terminal history and streams
     /// them to Mirk Studio so the user watches AI shell commands in real time.
     pub fn record_ai_progress(
@@ -386,13 +561,14 @@ impl WorkspaceTerminalHub {
             return;
         };
 
-        let shell_name = {
+        let (shell_name, unsent) = {
             let mut map = self.lock_map();
             let st = map
                 .entry(thread_id.to_string())
                 .or_insert_with(|| ThreadTerminalState::new(workspace_root.to_path_buf()));
             st.sync_workspace_root(workspace_root);
             let sh = st.shell.as_str().to_string();
+            let mut unsent = None;
             match phase.as_str() {
                 "started" => {
                     st.push_entry(TerminalHistoryEntry {
@@ -408,35 +584,41 @@ impl WorkspaceTerminalHub {
                         duration_ms: None,
                     });
                 }
-                "stdout" | "stderr" => {
-                    if let Some(c) = chunk.as_deref() {
-                        st.append_output_chunk(cmd_id, c);
-                    }
-                }
                 "exited" => {
                     if let Some(c) = chunk.as_deref() {
                         st.append_output_chunk(cmd_id, c);
                     }
                     st.finish_entry(cmd_id, exit_code.unwrap_or(-1), duration_ms.unwrap_or(0));
+                    unsent = st.end_stream(cmd_id);
                 }
                 _ => {}
             }
-            sh
+            (sh, unsent)
         };
 
-        let _ = events_tx.send(ServerWsEvent::TerminalEvent {
+        let meta = StreamMeta {
             session_id: session_id.to_string(),
             thread_id: thread_id.to_string(),
             cmd_id: cmd_id.clone(),
-            phase: phase.clone(),
-            source: "ai".to_string(),
+            source: "ai",
             shell: shell_name,
             cwd: cwd.clone(),
-            command: Some(command.clone()),
-            chunk: chunk.clone(),
-            exit_code: *exit_code,
-            duration_ms: *duration_ms,
-        });
+            command: command.clone(),
+        };
+        match phase.as_str() {
+            "stdout" | "stderr" => {
+                if let Some(c) = chunk.as_deref() {
+                    self.stream_output(&meta, c, events_tx);
+                }
+            }
+            "exited" => {
+                let tail = join_tail(unsent, chunk.clone());
+                let _ = events_tx.send(meta.event("exited", tail, *exit_code, *duration_ms));
+            }
+            other => {
+                let _ = events_tx.send(meta.event(other, chunk.clone(), *exit_code, *duration_ms));
+            }
+        }
     }
 
     /// Synthesizes a compact, secret-redacted context capsule of recent terminal activity
@@ -756,29 +938,27 @@ impl WorkspaceTerminalHub {
         });
 
         let hub_clone = self.clone();
-        let tid_bg = thread_id.clone();
-        let sid_bg = session_id;
-        let cid_bg = cmd_id.clone();
-        let sh_bg = shell_str.clone();
-        let cwd_bg = cwd_str.clone();
-        let cmd_bg = safe_cmd_display;
+        let meta = StreamMeta {
+            session_id,
+            thread_id: thread_id.clone(),
+            cmd_id: cmd_id.clone(),
+            source: "user",
+            shell: shell_str.clone(),
+            cwd: cwd_str.clone(),
+            command: safe_cmd_display,
+        };
 
         tokio::spawn(async move {
             let started_at = Instant::now();
-            let mut stdout_pipe = child.stdout.take();
-            let mut stderr_pipe = child.stderr.take();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
-            let hub_out = hub_clone.clone();
-            let tx_out = events_tx.clone();
-            let tid_out = tid_bg.clone();
-            let sid_out = sid_bg.clone();
-            let cid_out = cid_bg.clone();
-            let sh_out = sh_bg.clone();
-            let cwd_out = cwd_bg.clone();
-            let cmd_out = cmd_bg.clone();
-
-            let out_task = tokio::spawn(async move {
-                if let Some(ref mut s) = stdout_pipe {
+            let pump = |pipe: Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>| {
+                let hub = hub_clone.clone();
+                let meta = meta.clone();
+                let tx = events_tx.clone();
+                tokio::spawn(async move {
+                    let Some(mut s) = pipe else { return };
                     let mut buf = [0u8; 2048];
                     loop {
                         match s.read(&mut buf).await {
@@ -786,73 +966,14 @@ impl WorkspaceTerminalHub {
                             Ok(n) => {
                                 let piece =
                                     redact_sensitive_text(&String::from_utf8_lossy(&buf[..n]));
-                                {
-                                    let mut map = hub_out.lock_map();
-                                    if let Some(st) = map.get_mut(&tid_out) {
-                                        st.append_output_chunk(&cid_out, &piece);
-                                    }
-                                }
-                                let _ = tx_out.send(ServerWsEvent::TerminalEvent {
-                                    session_id: sid_out.clone(),
-                                    thread_id: tid_out.clone(),
-                                    cmd_id: cid_out.clone(),
-                                    phase: "stdout".to_string(),
-                                    source: "user".to_string(),
-                                    shell: sh_out.clone(),
-                                    cwd: cwd_out.clone(),
-                                    command: Some(cmd_out.clone()),
-                                    chunk: Some(piece),
-                                    exit_code: None,
-                                    duration_ms: None,
-                                });
+                                hub.stream_output(&meta, &piece, &tx);
                             }
                         }
                     }
-                }
-            });
-
-            let hub_err = hub_clone.clone();
-            let tx_err = events_tx.clone();
-            let tid_err = tid_bg.clone();
-            let sid_err = sid_bg.clone();
-            let cid_err = cid_bg.clone();
-            let sh_err = sh_bg.clone();
-            let cwd_err = cwd_bg.clone();
-            let cmd_err = cmd_bg.clone();
-
-            let err_task = tokio::spawn(async move {
-                if let Some(ref mut s) = stderr_pipe {
-                    let mut buf = [0u8; 2048];
-                    loop {
-                        match s.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                let piece =
-                                    redact_sensitive_text(&String::from_utf8_lossy(&buf[..n]));
-                                {
-                                    let mut map = hub_err.lock_map();
-                                    if let Some(st) = map.get_mut(&tid_err) {
-                                        st.append_output_chunk(&cid_err, &piece);
-                                    }
-                                }
-                                let _ = tx_err.send(ServerWsEvent::TerminalEvent {
-                                    session_id: sid_err.clone(),
-                                    thread_id: tid_err.clone(),
-                                    cmd_id: cid_err.clone(),
-                                    phase: "stderr".to_string(),
-                                    source: "user".to_string(),
-                                    shell: sh_err.clone(),
-                                    cwd: cwd_err.clone(),
-                                    command: Some(cmd_err.clone()),
-                                    chunk: Some(piece),
-                                    exit_code: None,
-                                    duration_ms: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            });
+                })
+            };
+            let out_task = pump(stdout_pipe.map(|p| Box::new(p) as Box<_>));
+            let err_task = pump(stderr_pipe.map(|p| Box::new(p) as Box<_>));
 
             let mut trailing_note: Option<String> = None;
             let exit_code = tokio::select! {
@@ -885,27 +1006,16 @@ impl WorkspaceTerminalHub {
 
             {
                 let mut map = hub_clone.lock_map();
-                if let Some(st) = map.get_mut(&tid_bg) {
+                if let Some(st) = map.get_mut(&meta.thread_id) {
                     if let Some(ref note) = trailing_note {
-                        st.append_output_chunk(&cid_bg, note);
+                        st.append_output_chunk(&meta.cmd_id, note);
                     }
-                    st.finish_entry(&cid_bg, exit_code, dur_ms);
+                    st.finish_entry(&meta.cmd_id, exit_code, dur_ms);
                 }
             }
-
-            let _ = events_tx.send(ServerWsEvent::TerminalEvent {
-                session_id: sid_bg,
-                thread_id: tid_bg,
-                cmd_id: cid_bg,
-                phase: "exited".to_string(),
-                source: "user".to_string(),
-                shell: sh_bg,
-                cwd: cwd_bg,
-                command: Some(cmd_bg),
-                chunk: trailing_note,
-                exit_code: Some(exit_code),
-                duration_ms: Some(dur_ms),
-            });
+            let unsent = hub_clone.end_stream(&meta.thread_id, &meta.cmd_id);
+            let tail = join_tail(unsent, trailing_note);
+            let _ = events_tx.send(meta.event("exited", tail, Some(exit_code), Some(dur_ms)));
         });
 
         Ok(TerminalExecStarted {
@@ -914,5 +1024,85 @@ impl WorkspaceTerminalHub {
             cwd: cwd_str,
             shell: shell_str,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ai_line(cmd_id: &str, phase: &str, chunk: Option<&str>) -> MorseLiveProgress {
+        MorseLiveProgress::TerminalCommand {
+            cmd_id: cmd_id.to_string(),
+            phase: phase.to_string(),
+            cwd: ".".to_string(),
+            command: "scan".to_string(),
+            chunk: chunk.map(str::to_string),
+            exit_code: (phase == "exited").then_some(0),
+            duration_ms: (phase == "exited").then_some(5),
+        }
+    }
+
+    fn sent_output(rx: &mut broadcast::Receiver<ServerWsEvent>) -> (usize, String, bool) {
+        let (mut events, mut text, mut exited) = (0, String::new(), false);
+        while let Ok(ev) = rx.try_recv() {
+            if let ServerWsEvent::TerminalEvent { phase, chunk, .. } = ev {
+                if phase == "started" {
+                    continue;
+                }
+                events += 1;
+                exited |= phase == "exited";
+                text.push_str(chunk.as_deref().unwrap_or(""));
+            }
+        }
+        (events, text, exited)
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_output_is_batched_and_keeps_its_end() {
+        let hub = WorkspaceTerminalHub::new();
+        let (tx, mut rx) = broadcast::channel(64);
+        let root = std::env::temp_dir();
+        hub.record_ai_progress("t", "s", &root, &ai_line("c", "started", None), &tx);
+        for i in 0..2_000 {
+            let line = format!("tried wallet {i}\n");
+            hub.record_ai_progress("t", "s", &root, &ai_line("c", "stdout", Some(&line)), &tx);
+        }
+        hub.record_ai_progress(
+            "t",
+            "s",
+            &root,
+            &ai_line("c", "exited", Some("done\n")),
+            &tx,
+        );
+
+        // the channel holds 64 events: had every line been its own event, the exit (and any chat
+        // event behind it) would have been dropped
+        let (events, text, exited) = sent_output(&mut rx);
+        assert!(exited, "the exit event must arrive");
+        assert!(
+            events < 20,
+            "2000 lines in a burst must not become {events} events"
+        );
+        // a burst larger than the cap keeps its end, like the history does
+        assert!(text.ends_with("tried wallet 1999\ndone\n"));
+        let history = hub.snapshot("t", &root).entries;
+        assert!(history[0].output.ends_with("tried wallet 1999\ndone\n"));
+    }
+
+    #[tokio::test]
+    async fn the_last_lines_arrive_when_a_program_goes_quiet() {
+        let hub = WorkspaceTerminalHub::new();
+        let (tx, mut rx) = broadcast::channel(64);
+        let root = std::env::temp_dir();
+        hub.record_ai_progress("t", "s", &root, &ai_line("c", "started", None), &tx);
+        hub.record_ai_progress("t", "s", &root, &ai_line("c", "stdout", Some("one\n")), &tx);
+        hub.record_ai_progress("t", "s", &root, &ai_line("c", "stdout", Some("two\n")), &tx);
+        let (_, first, _) = sent_output(&mut rx);
+        assert_eq!(first, "one\n", "the first piece is sent at once");
+
+        tokio::time::sleep(STREAM_FLUSH_EVERY * 3).await;
+        let (events, later, exited) = sent_output(&mut rx);
+        assert_eq!((events, later.as_str(), exited), (1, "two\n", false));
     }
 }
