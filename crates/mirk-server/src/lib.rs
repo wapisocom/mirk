@@ -3,6 +3,7 @@ mod discovery;
 pub mod measure;
 pub mod paths;
 mod provider_jobs;
+pub mod pty;
 pub mod terminal;
 mod turn_checks;
 
@@ -1534,6 +1535,10 @@ const STUDIO_INDEX_HTML: &str = include_str!("../../../apps/studio/public/index.
 const STUDIO_STYLES_CSS: &str = include_str!("../../../apps/studio/public/styles.css");
 const STUDIO_APP_JS: &str = include_str!("../../../apps/studio/public/app.js");
 const STUDIO_LOGO_SVG: &str = include_str!("../../../apps/studio/public/assets/logo-mark.svg");
+// xterm.js (MIT, see vendor/LICENSE-xterm.txt): draws the cloud-session terminals.
+const VENDOR_XTERM_JS: &str = include_str!("../../../apps/studio/public/vendor/xterm.js");
+const VENDOR_XTERM_FIT_JS: &str = include_str!("../../../apps/studio/public/vendor/addon-fit.js");
+const VENDOR_XTERM_CSS: &str = include_str!("../../../apps/studio/public/vendor/xterm.css");
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -1541,6 +1546,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/styles.css", get(studio_css_handler))
         .route("/app.js", get(studio_js_handler))
         .route("/assets/logo-mark.svg", get(studio_logo_handler))
+        .route(
+            "/vendor/xterm.js",
+            get(|| vendor_asset(VENDOR_XTERM_JS, JS_TYPE)),
+        )
+        .route(
+            "/vendor/addon-fit.js",
+            get(|| vendor_asset(VENDOR_XTERM_FIT_JS, JS_TYPE)),
+        )
+        .route(
+            "/vendor/xterm.css",
+            get(|| vendor_asset(VENDOR_XTERM_CSS, "text/css; charset=utf-8")),
+        )
         .route(
             "/download/Mirk-Studio.exe",
             get(download_windows_exe_handler),
@@ -1603,6 +1620,7 @@ pub fn build_router(state: AppState) -> Router {
             put(devsly_set_key_handler).delete(devsly_clear_key_handler),
         )
         .route("/api/v1/cloud/status", get(cloud_status_handler))
+        .route("/api/v1/cloud/clis", get(cloud_clis_handler))
         .route(
             "/api/v1/cloud/jules/key",
             put(jules_set_key_handler).delete(jules_clear_key_handler),
@@ -1705,6 +1723,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ws/client", get(ws_client_upgrade))
         .route("/ws/agent", get(ws_agent_upgrade))
+        .route("/ws/pty", get(ws_pty_upgrade))
         .layer(axum::extract::DefaultBodyLimit::max(
             DEFAULT_BODY_LIMIT_BYTES,
         ))
@@ -2147,6 +2166,62 @@ async fn studio_js_handler(State(state): State<AppState>) -> impl IntoResponse {
         ],
         format!("{shim}\n{STUDIO_APP_JS}"),
     )
+}
+
+const JS_TYPE: &str = "application/javascript; charset=utf-8";
+
+async fn vendor_asset(body: &'static str, content_type: &'static str) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            // Fixed third-party files that change only with a Mirk release.
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+}
+
+/// Which official cloud CLIs (agy, claude, codex) are installed on this computer.
+async fn cloud_clis_handler() -> impl IntoResponse {
+    let clis = tokio::task::spawn_blocking(pty::cli_status)
+        .await
+        .unwrap_or_else(|_| serde_json::json!({}));
+    Json(serde_json::json!({ "clis": clis }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyQuery {
+    profile: String,
+    cwd: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+/// Opens an official cloud-agent CLI in a pseudo-terminal (see `pty`).
+async fn ws_pty_upgrade(
+    ws: WebSocketUpgrade,
+    Query(q): Query<PtyQuery>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(profile) = pty::find_profile(&q.profile) else {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown cloud session type");
+    };
+    let Some(exe) = pty::resolve_cli(profile.program) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            &format!("`{}` is not installed on this computer", profile.program),
+        );
+    };
+    let Some(slot) = pty::try_slot() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many cloud sessions are open; close one first",
+        );
+    };
+    let cwd = pty::working_dir(q.cwd.as_deref());
+    let (cols, rows) = (q.cols.unwrap_or(100), q.rows.unwrap_or(30));
+    with_token_protocol(ws, &headers)
+        .on_upgrade(move |socket| pty::run_session(socket, exe, profile, cwd, cols, rows, slot))
 }
 
 async fn studio_logo_handler() -> impl IntoResponse {

@@ -6526,3 +6526,290 @@ html.theme-anim *::after {
   line-height: 1.5;
   color: var(--text-muted);
 }
+/* ---------- Cloud agents: cards and the in-app session terminal ---------- */
+.cloud-card-actions.is-row {
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.cloud-card.is-missing .cloud-card-logo {
+  opacity: 0.55;
+}
+
+.cloud-card-sub code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.cloud-card-sub a {
+  color: var(--text-primary);
+}
+
+.cloud-term-panel {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  background-color: #0E0E11;
+  color: #E6E6EA;
+}
+
+.cloud-term-panel[hidden] {
+  display: none;
+}
+
+.cloud-term-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background-color: #141417;
+}
+
+.cloud-term-head .cloud-card-btn {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #F5F5F7;
+}
+
+.cloud-term-logo {
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+}
+
+.cloud-term-logo svg {
+  width: 18px;
+  height: 18px;
+}
+
+.cloud-term-titles {
+  min-width: 0;
+  flex: 1;
+}
+
+.cloud-term-title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cloud-term-sub {
+  font-size: 11px;
+  color: #8E8E96;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cloud-term-status {
+  font-size: 11px;
+  color: #8E8E96;
+  white-space: nowrap;
+}
+
+.cloud-term-status[data-state="running"] {
+  color: #4ADE80;
+}
+
+.cloud-term-status[data-state="ended"] {
+  color: #A1A1AA;
+}
+
+.cloud-term-close {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #A1A1AA;
+  cursor: pointer;
+}
+
+.cloud-term-close:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #F5F5F7;
+}
+
+.cloud-term-body {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 4px 6px 12px;
+}
+
+.cloud-term-body .xterm {
+  height: 100%;
+}
+
+/* ---------- Collapsed sidebar rail: project monograms ---------- */
+.rail-top-group {
+  gap: 4px;
+}
+
+.rail-divider {
+  flex-shrink: 0;
+  width: 22px;
+  height: 1px;
+  margin: 8px 0 2px;
+  background-color: var(--border-subtle);
+}
+
+.sidebar-mini-rail .rail-folders-stack {
+  padding: 8px 0;
+  gap: 6px;
+  scrollbar-width: none;
+}
+
+.sidebar-mini-rail .rail-folders-stack::-webkit-scrollbar {
+  display: none;
+}
+
+.rail-project-btn {
+  position: relative;
+  flex-shrink: 0;
+  appearance: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid hsl(var(--h) 60% 60% / 0.22);
+  border-radius: 10px;
+  background-color: hsl(var(--h) 60% 50% / 0.14);
+  color: hsl(var(--h) 70% 74%);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 140ms var(--ease-apple), background-color 140ms var(--ease-apple), border-color 140ms var(--ease-apple);
+}
+
+[data-theme="light"] .rail-project-btn {
+  background-color: hsl(var(--h) 65% 50% / 0.12);
+  border-color: hsl(var(--h) 55% 45% / 0.22);
+  color: hsl(var(--h) 60% 34%);
+}
+
+.rail-project-btn:hover {
+  transform: translateY(-1px);
+  background-color: hsl(var(--h) 60% 50% / 0.24);
+  border-color: hsl(var(--h) 60% 60% / 0.4);
+}
+
+.rail-project-btn:focus-visible,
+.rail-more-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* the open project: a solid tile plus an accent bar on the rail's edge */
+.rail-project-btn.is-active {
+  background-color: hsl(var(--h) 62% 52% / 0.32);
+  border-color: hsl(var(--h) 65% 62% / 0.65);
+  color: hsl(var(--h) 80% 88%);
+}
+
+[data-theme="light"] .rail-project-btn.is-active {
+  color: hsl(var(--h) 65% 26%);
+}
+
+.rail-project-btn.is-active::before {
+  content: "";
+  position: absolute;
+  left: -11px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background-color: hsl(var(--h) 70% 62%);
+}
+
+.rail-more-btn {
+  flex-shrink: 0;
+  appearance: none;
+  width: 34px;
+  height: 26px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rail-more-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+.rail-provider-btn {
+  cursor: pointer;
+  transition: transform 140ms var(--ease-apple);
+}
+
+.rail-provider-btn:hover {
+  transform: scale(1.08);
+}
+
+.rail-tip {
+  position: fixed;
+  z-index: 1000;
+  max-width: 260px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  animation: railTipIn 120ms var(--ease-apple);
+}
+
+.rail-tip[hidden] {
+  display: none;
+}
+
+.rail-tip-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rail-tip-sub {
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+@keyframes railTipIn {
+  from {
+    opacity: 0;
+    transform: translateX(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-project-btn,
+  .rail-tip {
+    transition: none;
+    animation: none;
+  }
+}

@@ -1459,20 +1459,108 @@ function renderConnectedDock() {
     .join("");
 }
 
+/* ---------- Collapsed sidebar: project monograms ---------- */
+
+/** One floating label for the collapsed rail; it sits outside the rail so nothing clips it. */
+function bindRailTooltips() {
+  const rail = document.querySelector(".sidebar-mini-rail");
+  if (!rail || rail.dataset.tipsBound) return;
+  rail.dataset.tipsBound = "1";
+  const tip = document.createElement("div");
+  tip.className = "rail-tip";
+  tip.setAttribute("role", "tooltip");
+  tip.hidden = true;
+  document.body.appendChild(tip);
+  let current = null;
+  const show = (el) => {
+    current = el;
+    const title = el.getAttribute("data-rail-tip") || "";
+    const sub = el.getAttribute("data-rail-tip-sub") || "";
+    tip.innerHTML = `<div class="rail-tip-title">${escapeHtml(title)}</div>${sub ? `<div class="rail-tip-sub">${escapeHtml(sub)}</div>` : ""}`;
+    tip.hidden = false;
+    const r = el.getBoundingClientRect();
+    const top = Math.max(8, Math.min(window.innerHeight - tip.offsetHeight - 8, r.top + r.height / 2 - tip.offsetHeight / 2));
+    tip.style.left = `${Math.round(r.right + 10)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  };
+  const hide = () => {
+    current = null;
+    tip.hidden = true;
+  };
+  rail.addEventListener("mouseover", (ev) => {
+    const el = ev.target.closest("[data-rail-tip]");
+    if (el && el !== current) show(el);
+    else if (!el) hide();
+  });
+  rail.addEventListener("mouseleave", hide);
+  rail.addEventListener("focusin", (ev) => {
+    const el = ev.target.closest("[data-rail-tip]");
+    if (el) show(el);
+  });
+  rail.addEventListener("focusout", hide);
+  rail.addEventListener("click", hide);
+}
+const RAIL_MAX_PROJECTS = 8;
+
+/** "windows-compatibility-f2b10a" -> "WC", "mirk" -> "Mi". */
+function projectMonogram(name) {
+  const words = String(name || "?")
+    .split(/[\s\-_.]+/)
+    .filter((w) => /[\p{L}\p{N}]/u.test(w));
+  if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+  const w = words[0] || "?";
+  return w.length > 1 ? w[0].toUpperCase() + w[1].toLowerCase() : w.toUpperCase();
+}
+
+/** A stable hue per project, so each one keeps its colour. */
+function projectHue(name) {
+  let h = 0;
+  for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h % 360;
+}
+
+/** Projects with their chat count and last activity, most recently used first. */
+function railProjects() {
+  const stats = new Map();
+  for (const t of state.threads) {
+    const s = stats.get(t.folder) || { count: 0, last: "" };
+    s.count += 1;
+    const when = t.updated_at || t.created_at || "";
+    if (when > s.last) s.last = when;
+    stats.set(t.folder, s);
+  }
+  return state.folders
+    .map((f, i) => ({ name: f.folder_name, index: i, ...(stats.get(f.folder_name) || { count: 0, last: "" }) }))
+    .sort((a, b) => (b.last > a.last ? 1 : b.last < a.last ? -1 : a.index - b.index));
+}
+
+function railWhen(iso) {
+  const w = relTime(iso);
+  return w === "now" ? "active now" : `${w} ago`;
+}
+
 function renderMiniRail() {
   const folderStack = document.getElementById("rail-folders-stack");
   if (folderStack) {
-    folderStack.innerHTML = state.folders
-      .map((f) => {
-        const isActive = f.folder_name === state.activeFolder;
-        return `
-          <button type="button" class="rail-folder-btn ${
-            isActive ? "is-active" : ""
-          }" data-rail-folder="${escapeHtml(f.folder_name)}" title="${escapeHtml(f.folder_name)}">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-          </button>`;
-      })
-      .join("");
+    const all = railProjects();
+    let shown = all.slice(0, RAIL_MAX_PROJECTS);
+    const active = all.find((f) => f.name === state.activeFolder);
+    if (active && !shown.includes(active)) shown = [...shown.slice(0, RAIL_MAX_PROJECTS - 1), active];
+    const hidden = all.length - shown.length;
+    folderStack.innerHTML =
+      shown
+        .map((f) => {
+          const isActive = f.name === state.activeFolder;
+          const sub = f.count ? `${f.count} chat${f.count === 1 ? "" : "s"}${f.last ? ` · ${railWhen(f.last)}` : ""}` : "No chats yet";
+          return `
+          <button type="button" class="rail-project-btn${isActive ? " is-active" : ""}" style="--h:${projectHue(f.name)}"
+            data-rail-folder="${escapeHtml(f.name)}" data-rail-tip="${escapeHtml(f.name)}" data-rail-tip-sub="${escapeHtml(sub)}"
+            aria-label="${escapeHtml(`${f.name}, ${sub}`)}"${isActive ? ' aria-current="true"' : ""}>${escapeHtml(projectMonogram(f.name))}</button>`;
+        })
+        .join("") +
+      (hidden > 0
+        ? `<button type="button" class="rail-more-btn" data-rail-more data-rail-tip="Show all projects" data-rail-tip-sub="${hidden} more" aria-label="Show all ${all.length} projects">+${hidden}</button>`
+        : "");
   }
 
   const provStack = document.getElementById("rail-providers-stack");
@@ -1481,9 +1569,9 @@ function renderMiniRail() {
     provStack.innerHTML = readyCompanies
       .map((p) => {
         const b = providerBrand(p.provider_id);
-        return `<button type="button" class="provider-mini-badge" data-rail-open-companies="1" title="${escapeHtml(
+        return `<button type="button" class="provider-mini-badge rail-provider-btn" data-rail-open-companies="1" data-rail-tip="${escapeHtml(
           p.company_name
-        )} connected" style="cursor:pointer;">${b.svg}</button>`;
+        )}" data-rail-tip-sub="Connected" aria-label="${escapeHtml(p.company_name)} connected">${b.svg}</button>`;
       })
       .join("");
   }
@@ -3015,6 +3103,7 @@ function setHistoryTab(tab) {
 }
 
 async function loadCloudStatus() {
+  loadCloudClis();
   try {
     const res = await fetch("/api/v1/cloud/status");
     if (!res.ok) return;
@@ -3024,34 +3113,279 @@ async function loadCloudStatus() {
   } catch (_) {}
 }
 
-/* Cloud services with no official way to list their chats yet: open them on the web. */
-const CLOUD_WEB_ONLY = [
+/* Cloud agents. No vendor documents an API that lets another app list or drive its cloud
+   sessions, but each ships an official interactive CLI for them. Mirk runs that CLI in its own
+   terminal panel, so the cloud session works inside Mirk with the vendor's own sign-in. */
+const CLOUD_AGENTS = [
   {
-    // Remote Agents run in Google's cloud. Google documents no way to list them from another
-    // app, only the web app and the `agy` CLI, so Mirk links to both.
     id: "antigravity",
     name: "Antigravity",
     brand: "antigravity",
-    url: "https://antigravity.google.com",
-    note: "Remote Agents · web or terminal",
-    cmd: "agy --remote-agent -c",
-    cmdLabel: "Copy the command that continues your last remote conversation",
+    cli: "agy",
+    note: "Remote Agents",
+    actions: [
+      { profile: "agy-new", label: "New", title: "Start a new remote conversation" },
+      { profile: "agy-continue", label: "Continue", title: "Continue your last remote conversation", primary: true },
+    ],
   },
   {
     id: "claude",
     name: "Claude Code",
     brand: "claude",
-    url: "https://claude.ai/code",
-    note: "No official way to list them yet",
+    cli: "claude",
+    note: "Cloud sessions",
+    actions: [
+      { profile: "claude-cloud", label: "New", title: "Start a new cloud session" },
+      { profile: "claude-teleport", label: "Resume", title: "Pick a cloud session and continue it", primary: true },
+    ],
   },
   {
     id: "codex",
     name: "Codex",
     brand: "openai",
-    url: "https://chatgpt.com/codex",
-    note: "No official way to list them yet",
+    cli: "codex",
+    note: "Cloud tasks",
+    actions: [{ profile: "codex-cloud", label: "Tasks", title: "Browse and start Codex cloud tasks", primary: true }],
   },
 ];
+
+async function loadCloudClis() {
+  try {
+    const res = await fetch("/api/v1/cloud/clis");
+    if (!res.ok) return;
+    state.cloudClis = (await res.json()).clis || {};
+    if (state.historyTab === "cloud") renderFolderTree();
+  } catch (_) {}
+}
+
+function renderCloudAgentCard(a) {
+  const cli = state.cloudClis?.[a.cli];
+  const missing = cli && !cli.installed;
+  const running = cloudTerm.agent?.id === a.id && cloudTerm.status === "running";
+  const sub = missing
+    ? `<code>${escapeHtml(a.cli)}</code> is not installed · <a href="${escapeHtml(cli.install_url)}" target="_blank" rel="noopener noreferrer">Set up ↗</a>`
+    : running
+      ? "Running in Mirk"
+      : escapeHtml(a.note);
+  const buttons = a.actions
+    .map(
+      (act) =>
+        `<button type="button" class="cloud-card-btn${act.primary ? " is-primary" : ""}" data-cloud-run="${escapeHtml(
+          a.id
+        )}" data-cloud-profile="${escapeHtml(act.profile)}" title="${escapeHtml(act.title)}" ${missing ? "disabled" : ""}>${escapeHtml(
+          act.label
+        )}</button>`
+    )
+    .join("");
+  return `
+    <div class="cloud-card${missing ? " is-missing" : ""}" data-cloud-card="${escapeHtml(a.id)}">
+      <div class="cloud-card-head">
+        <span class="cloud-card-logo" aria-hidden="true">${providerBrand(a.brand).svg}</span>
+        <div class="cloud-card-text">
+          <div class="cloud-card-title">${escapeHtml(a.name)}</div>
+          <div class="cloud-card-sub${running ? " is-ok" : ""}">${sub}</div>
+        </div>
+      </div>
+      <div class="cloud-card-actions is-row">${buttons}</div>
+    </div>`;
+}
+
+/* ---------- In-app terminal for cloud sessions (xterm.js over /ws/pty) ---------- */
+const cloudTerm = { ws: null, term: null, fit: null, ro: null, agent: null, action: null, status: "idle" };
+let xtermLoading = null;
+
+function loadXterm() {
+  if (window.Terminal && window.FitAddon) return Promise.resolve();
+  if (xtermLoading) return xtermLoading;
+  const add = (src) =>
+    new Promise((resolve, reject) => {
+      const el = document.createElement("script");
+      el.src = src;
+      el.onload = resolve;
+      el.onerror = () => reject(new Error(`Could not load ${src}`));
+      document.head.appendChild(el);
+    });
+  const css = document.createElement("link");
+  css.rel = "stylesheet";
+  css.href = "/vendor/xterm.css";
+  document.head.appendChild(css);
+  xtermLoading = add("/vendor/xterm.js")
+    .then(() => add("/vendor/addon-fit.js"))
+    .catch((err) => {
+      xtermLoading = null;
+      throw err;
+    });
+  return xtermLoading;
+}
+
+function ensureCloudTermPanel() {
+  let panel = document.getElementById("cloud-term-panel");
+  if (panel) return panel;
+  panel = document.createElement("section");
+  panel.id = "cloud-term-panel";
+  panel.className = "cloud-term-panel";
+  panel.hidden = true;
+  panel.setAttribute("aria-label", "Cloud session");
+  panel.innerHTML = `
+    <header class="cloud-term-head">
+      <span class="cloud-term-logo" aria-hidden="true"></span>
+      <div class="cloud-term-titles">
+        <div class="cloud-term-title"></div>
+        <div class="cloud-term-sub"></div>
+      </div>
+      <span class="cloud-term-status" role="status"></span>
+      <button type="button" class="cloud-card-btn" data-cloud-term-restart title="Start this session again">Restart</button>
+      <button type="button" class="cloud-term-close" data-cloud-term-close title="End the session and close" aria-label="End the session and close">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+      </button>
+    </header>
+    <div class="cloud-term-body"></div>`;
+  (document.getElementById("main-content") || document.body).appendChild(panel);
+  panel.querySelector("[data-cloud-term-close]").addEventListener("click", () => closeCloudSession(true));
+  panel.querySelector("[data-cloud-term-restart]").addEventListener("click", () => {
+    if (cloudTerm.agent && cloudTerm.action) openCloudSession(cloudTerm.agent, cloudTerm.action, true);
+  });
+  return panel;
+}
+
+function setCloudTermStatus(status, text) {
+  cloudTerm.status = status;
+  const el = document.querySelector("#cloud-term-panel .cloud-term-status");
+  if (el) {
+    el.textContent = text;
+    el.dataset.state = status;
+  }
+  if (state.historyTab === "cloud") renderFolderTree();
+}
+
+function disposeCloudTerm() {
+  const { ws, term, ro } = cloudTerm;
+  cloudTerm.ws = null;
+  cloudTerm.term = null;
+  cloudTerm.fit = null;
+  cloudTerm.ro = null;
+  if (ro) ro.disconnect();
+  if (ws) {
+    ws.onclose = null;
+    ws.onmessage = null;
+    try {
+      ws.close();
+    } catch (_) {}
+  }
+  if (term) term.dispose();
+}
+
+function closeCloudSession(confirmFirst) {
+  if (confirmFirst && cloudTerm.status === "running" && !confirm(`End the ${cloudTerm.agent?.name || "cloud"} session?`)) return;
+  disposeCloudTerm();
+  const panel = document.getElementById("cloud-term-panel");
+  if (panel) panel.hidden = true;
+  setCloudTermStatus("idle", "");
+}
+
+async function openCloudSession(agent, action, skipConfirm = false) {
+  if (!skipConfirm && cloudTerm.status === "running") {
+    if (!confirm(`End the running ${cloudTerm.agent?.name || "cloud"} session and start ${agent.name}?`)) return;
+  }
+  disposeCloudTerm();
+  try {
+    await loadXterm();
+  } catch (_) {
+    showToast("Could not load the terminal view.", true);
+    return;
+  }
+  const panel = ensureCloudTermPanel();
+  panel.hidden = false;
+  panel.querySelector(".cloud-term-logo").innerHTML = providerBrand(agent.brand).svg;
+  panel.querySelector(".cloud-term-title").textContent = `${agent.name} · ${action.title}`;
+  const cwd = state.activeThread?.working_dir || state.activeFolder || "";
+  panel.querySelector(".cloud-term-sub").textContent = cwd ? `Started in ${cwd}` : "Started in your home folder";
+  const body = panel.querySelector(".cloud-term-body");
+  body.innerHTML = "";
+
+  const term = new window.Terminal({
+    fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", Menlo, monospace',
+    fontSize: 13,
+    lineHeight: 1.15,
+    cursorBlink: true,
+    scrollback: 5000,
+    theme: {
+      background: "#0E0E11",
+      foreground: "#E6E6EA",
+      cursor: "#F5F5F7",
+      selectionBackground: "#3A3A45",
+    },
+  });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(body);
+  try {
+    fit.fit();
+  } catch (_) {}
+  // Ctrl+C copies when text is selected; otherwise it goes to the program as usual.
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type === "keydown" && ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === "c" && term.hasSelection()) {
+      copyTextToClipboard(term.getSelection());
+      term.clearSelection();
+      return false;
+    }
+    return true;
+  });
+  Object.assign(cloudTerm, { term, fit, agent, action });
+  setCloudTermStatus("connecting", "Starting…");
+
+  const qs = new URLSearchParams({ profile: action.profile, cols: String(term.cols), rows: String(term.rows) });
+  if (cwd) qs.set("cwd", cwd);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws/pty?${qs}`);
+  ws.binaryType = "arraybuffer";
+  cloudTerm.ws = ws;
+  const enc = new TextEncoder();
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== "string") {
+      term.write(new Uint8Array(ev.data));
+      return;
+    }
+    let msg = null;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    if (msg.type === "started") setCloudTermStatus("running", "Running");
+    else if (msg.type === "exit") {
+      setCloudTermStatus("ended", msg.code === 0 ? "Ended" : `Ended (code ${msg.code})`);
+      term.write(`\r\n\x1b[2m[${agent.name} ended. Press Restart to start again.]\x1b[0m\r\n`);
+    } else if (msg.type === "error") {
+      setCloudTermStatus("ended", "Could not start");
+      term.write(`\r\n\x1b[31m${msg.message}\x1b[0m\r\n`);
+    }
+  };
+  ws.onclose = () => {
+    if (cloudTerm.ws !== ws) return;
+    if (cloudTerm.status === "connecting") {
+      setCloudTermStatus("ended", "Could not start");
+      term.write(`\r\n\x1b[31mMirk could not start ${agent.cli}. Check that it is installed and signed in.\x1b[0m\r\n`);
+    } else if (cloudTerm.status === "running") {
+      setCloudTermStatus("ended", "Disconnected");
+    }
+  };
+  term.onData((data) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(enc.encode(data));
+  });
+  term.onResize(({ cols, rows }) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols, rows }));
+  });
+  if (window.ResizeObserver) {
+    cloudTerm.ro = new ResizeObserver(() => {
+      try {
+        fit.fit();
+      } catch (_) {}
+    });
+    cloudTerm.ro.observe(body);
+  }
+  term.focus();
+}
 
 let julesFormOpen = false;
 let julesBusy = false;
@@ -3116,30 +3450,9 @@ function renderCloudPanel() {
       ${form}
     </div>`;
 
-  const webCards = CLOUD_WEB_ONLY.map(
-    (c) => `
-    <div class="cloud-card is-web" data-cloud-card="${c.id}">
-      <div class="cloud-card-head">
-        <span class="cloud-card-logo" aria-hidden="true">${providerBrand(c.brand).svg}</span>
-        <div class="cloud-card-text">
-          <div class="cloud-card-title">${escapeHtml(c.name)}</div>
-          <div class="cloud-card-sub">${escapeHtml(c.note)}</div>
-        </div>
-        <div class="cloud-card-actions">
-          ${
-            c.cmd
-              ? `<button type="button" class="cloud-card-icon-btn" data-copy-cmd="${escapeHtml(c.cmd)}" title="${escapeHtml(`${c.cmdLabel}: ${c.cmd}`)}" aria-label="${escapeHtml(c.cmdLabel)}">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          </button>`
-              : ""
-          }
-          <a class="cloud-card-btn" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${escapeHtml(c.name)} on the web">Open ↗</a>
-        </div>
-      </div>
-    </div>`
-  ).join("");
+  const agentCards = CLOUD_AGENTS.map(renderCloudAgentCard).join("");
 
-  return `<div class="cloud-panel" aria-label="Cloud services">${webCards}${julesCard}</div>`;
+  return `<div class="cloud-panel" aria-label="Cloud services">${agentCards}${julesCard}</div>`;
 }
 
 async function saveJulesKey(form) {
@@ -3206,11 +3519,11 @@ async function syncJulesNow() {
 }
 
 function bindCloudPanel(container) {
-  container.querySelectorAll("[data-copy-cmd]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      const cmd = btn.getAttribute("data-copy-cmd") || "";
-      const ok = await copyTextToClipboard(cmd);
-      showToast(ok ? `Copied: ${cmd}. Paste it in a terminal.` : "Could not copy the command.", !ok);
+  container.querySelectorAll("[data-cloud-run]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const agent = CLOUD_AGENTS.find((a) => a.id === btn.getAttribute("data-cloud-run"));
+      const action = agent?.actions.find((x) => x.profile === btn.getAttribute("data-cloud-profile"));
+      if (agent && action) openCloudSession(agent, action);
     })
   );
   container.querySelector("[data-jules-connect]")?.addEventListener("click", () => {
@@ -3356,7 +3669,7 @@ function renderFolderTree() {
     listHtml = q
       ? `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`
       : isCloud
-        ? `<div class="cloud-empty">No cloud chats are listed here yet. Open Antigravity, Claude Code or Codex on the web above.</div>`
+        ? `<div class="cloud-empty">Cloud sessions run in Mirk through each tool's own command line. Pick one above to start or continue.</div>`
         : "";
   }
   container.innerHTML = (isCloud ? renderCloudPanel() : "") + listHtml + moreHtml;
@@ -6248,7 +6561,17 @@ function bindEvents() {
     createNewThread(state.activeFolder);
   });
 
+  document.getElementById("rail-search-btn")?.addEventListener("click", () => {
+    applyLeftRailState(false);
+    requestAnimationFrame(() => document.getElementById("thread-search-input")?.focus());
+  });
+  bindRailTooltips();
+
   document.getElementById("rail-folders-stack")?.addEventListener("click", async (ev) => {
+    if (ev.target.closest("[data-rail-more]")) {
+      applyLeftRailState(false);
+      return;
+    }
     const btn = ev.target.closest("[data-rail-folder]");
     if (!btn) return;
     const folder = btn.getAttribute("data-rail-folder");
