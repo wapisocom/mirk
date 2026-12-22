@@ -15,10 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::sdk_bin::cli_command;
+use crate::sdk_bin::{cli_command, ProcessTreeGuard};
 use crate::session_importer::redact_sensitive_text;
 
 /// Official AI Company / Agent SDK & Inference API providers supported by Mirk.
@@ -658,6 +658,8 @@ fn probe_output_with_timeout(
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
+                // An npm launcher is `cmd.exe`; ending only that leaves its Node process running.
+                crate::sdk_bin::kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -688,7 +690,13 @@ const VERSION_CACHE_TTL: Duration = Duration::from_secs(600);
 #[derive(Default)]
 struct VersionCache {
     entries: HashMap<(PathBuf, String), (FileStamp, Instant, String)>,
+    /// When a tool last failed to answer, and how long it was given.
+    failures: HashMap<(PathBuf, String), (Instant, Duration)>,
 }
+
+/// How long a tool that did not answer is left alone. Every message to a model asks for the
+/// provider list; without this each of them waits for the same slow tool again.
+const VERSION_FAILURE_TTL: Duration = Duration::from_secs(120);
 
 impl VersionCache {
     fn get(&self, bin: &Path, arg: &str, stamp: FileStamp, now: Instant) -> Option<String> {
@@ -697,24 +705,69 @@ impl VersionCache {
             .then(|| value.clone())
     }
 
+    /// The last answer of this very file, however old.
+    fn get_stale(&self, bin: &Path, arg: &str, stamp: FileStamp) -> Option<String> {
+        let (seen, _, value) = self.entries.get(&(bin.to_path_buf(), arg.to_string()))?;
+        (*seen == stamp).then(|| value.clone())
+    }
+
     fn put(&mut self, bin: &Path, arg: &str, stamp: FileStamp, now: Instant, value: String) {
-        self.entries
-            .insert((bin.to_path_buf(), arg.to_string()), (stamp, now, value));
+        let key = (bin.to_path_buf(), arg.to_string());
+        self.failures.remove(&key);
+        self.entries.insert(key, (stamp, now, value));
+    }
+
+    fn put_failure(&mut self, bin: &Path, arg: &str, now: Instant, limit: Duration) {
+        self.failures
+            .insert((bin.to_path_buf(), arg.to_string()), (now, limit));
+    }
+
+    /// Whether the tool failed a moment ago although it had at least `limit` to answer.
+    fn failed_recently(&self, bin: &Path, arg: &str, now: Instant, limit: Duration) -> bool {
+        self.failures
+            .get(&(bin.to_path_buf(), arg.to_string()))
+            .is_some_and(|(at, had)| {
+                *had >= limit && now.saturating_duration_since(*at) < VERSION_FAILURE_TTL
+            })
     }
 }
 
+fn version_cache() -> &'static std::sync::Mutex<VersionCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<VersionCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(std::sync::Mutex::default)
+}
+
+/// The version for the Providers list, which must not hold anything up: a known answer is used at
+/// once, and an old one is renewed in the background.
 fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
-    read_cli_version(bin, arg, Duration::from_secs(4))
+    const LIMIT: Duration = Duration::from_secs(4);
+    let known = file_stamp(bin).and_then(|stamp| {
+        let cache = version_cache().lock().ok()?;
+        let fresh = cache.get(bin, arg, stamp, Instant::now()).is_some();
+        Some((cache.get_stale(bin, arg, stamp)?, fresh))
+    });
+    let Some((version, fresh)) = known else {
+        return read_cli_version(bin, arg, LIMIT);
+    };
+    if !fresh {
+        let (bin, arg) = (bin.to_path_buf(), arg.to_string());
+        std::thread::spawn(move || read_cli_version(&bin, &arg, LIMIT));
+    }
+    Some(version)
 }
 
 /// `read_quick_version` with an explicit time limit; answers are shared through one cache.
 fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<VersionCache>> = std::sync::OnceLock::new();
     // One lock per tool: the startup refresh and the first page load both ask at once, and
     // the second must wait for the first answer instead of starting the same slow CLI again.
     type Gates = HashMap<(PathBuf, String), std::sync::Arc<std::sync::Mutex<()>>>;
     static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<Gates>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(std::sync::Mutex::default);
+    let cache = version_cache();
+    let failed = || {
+        cache
+            .lock()
+            .is_ok_and(|c| c.failed_recently(bin, arg, Instant::now(), limit))
+    };
     let lookup = |stamp: Option<FileStamp>| {
         stamp.and_then(|s| {
             cache
@@ -736,26 +789,50 @@ fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
                 .or_default()
                 .clone()
         });
-    let _turn = gate
-        .as_ref()
-        .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+    if failed() {
+        return None;
+    }
+    // Waiting for somebody else's check may not take longer than an own one.
+    let waiting_since = Instant::now();
+    let _turn = match gate.as_ref() {
+        None => None,
+        Some(g) => loop {
+            match g.try_lock() {
+                Ok(turn) => break Some(turn),
+                Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if waiting_since.elapsed() >= limit {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        },
+    };
     if let Some(hit) = lookup(stamp) {
         return Some(hit);
+    }
+    if failed() {
+        return None;
     }
     let mut cmd = std::process::Command::new(bin);
     cmd.arg(arg);
     apply_no_window_std(&mut cmd);
-    let out = probe_output_with_timeout(cmd, limit)?;
-    if !out.status.success() {
+    let version = probe_output_with_timeout(cmd, limit)
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(|s| s.trim().chars().take(48).collect::<String>())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(version) = version else {
+        if let Ok(mut c) = cache.lock() {
+            c.put_failure(bin, arg, Instant::now(), limit);
+        }
         return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let version = text
-        .lines()
-        .next()
-        .map(|s| s.trim().chars().take(48).collect::<String>())
-        .filter(|s| !s.is_empty())?;
-    // Failures are never remembered: a tool that was busy or missing a moment ago is retried.
+    };
     if let (Some(stamp), Ok(mut c)) = (stamp, cache.lock()) {
         c.put(bin, arg, stamp, Instant::now(), version.clone());
     }
@@ -1467,6 +1544,8 @@ pub async fn probe_all_providers_detailed_with(
             gemini.installed.then(|| gemini.auth.clone()),
             claude.installed.then(|| claude.auth.clone()),
         );
+        let usable = |r: &Option<AuthReport>| r.as_ref().is_some_and(|r| r.state.usable());
+        let (runs_gemini, runs_claude) = (usable(&g_auth), usable(&c_auth));
         let (installed, bin, app, signed_in, _detail) =
             blocking(move || check_antigravity_install_and_auth(&h))
                 .await
@@ -1481,7 +1560,17 @@ pub async fn probe_all_providers_detailed_with(
         } else {
             not_signed_in("Antigravity desktop app or AGY CLI not found")
         };
-        let (models, info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
+        let (mut models, info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
+        if runs_gemini || runs_claude {
+            // Each model family runs through its own CLI; one that is missing cannot answer.
+            models.retain(|m| {
+                if m.api_model_id.contains("claude") {
+                    runs_claude
+                } else {
+                    runs_gemini
+                }
+            });
+        }
         ProbeParts {
             provider: ProviderId::Antigravity,
             installed,
@@ -1594,8 +1683,10 @@ fn is_safe_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Wall-clock limit for one non-interactive CLI chat turn.
-const CLI_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+/// Wall-clock limit for one non-interactive CLI chat turn. These CLIs report nothing until they
+/// finish, so this only ends runs that hang; real coding turns can take well over ten minutes, and
+/// the user can press Stop at any time.
+const CLI_TURN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Model ids come from catalogs / user config and end up as CLI arguments: refuse anything that
 /// could be parsed as a flag or split into several arguments.
@@ -1617,7 +1708,7 @@ fn ensure_safe_model_id(model_id: &str) -> Result<()> {
 }
 
 /// Runs `cmd` to completion with a hard time limit and an optional stdin payload.
-/// The child is `kill_on_drop`, so a timeout (which drops the wait future) kills it.
+/// A timeout, or dropping this future (Stop), ends the CLI and everything it started.
 async fn run_cli_with_timeout(
     mut cmd: Command,
     stdin_payload: Option<&str>,
@@ -1646,11 +1737,43 @@ async fn run_cli_with_timeout(
             });
         }
     }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(res) => res.with_context(|| format!("{what} did not finish")),
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut tree = ProcessTreeGuard::new(child.id());
+    let run = async {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let read_out = async {
+            match stdout_pipe.as_mut() {
+                Some(pipe) => pipe.read_to_end(&mut stdout).await,
+                None => Ok(0),
+            }
+        };
+        let read_err = async {
+            match stderr_pipe.as_mut() {
+                Some(pipe) => pipe.read_to_end(&mut stderr).await,
+                None => Ok(0),
+            }
+        };
+        let (status, out, err) = tokio::join!(child.wait(), read_out, read_err);
+        out?;
+        err?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        })
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Ok(res) => {
+            tree.disarm();
+            res.with_context(|| format!("{what} did not finish"))
+        }
         Err(_) => anyhow::bail!(
-            "{what} timed out after {}s and was stopped",
-            timeout.as_secs()
+            "{what} timed out after {} and was stopped",
+            match timeout.as_secs() {
+                s if s >= 120 => format!("{} minutes", s / 60),
+                s => format!("{s} seconds"),
+            }
         ),
     }
 }
@@ -1823,16 +1946,51 @@ async fn run_gemini_print(
         stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     }
 
-    if !out.status.success() && stdout.is_empty() {
-        if out.status.code() == Some(41) {
-            anyhow::bail!("Gemini rejected the sign-in. Press Reconnect to sign in again.");
-        }
-        anyhow::bail!(
-            "Gemini SDK error: {}",
-            stderr.chars().take(400).collect::<String>()
-        );
+    if out.status.code() == Some(41) {
+        anyhow::bail!("Gemini rejected the sign-in. Press Reconnect to sign in again.");
     }
-    Ok(stdout)
+    checked_cli_reply("Gemini", out.status.success(), stdout, &stderr)
+}
+
+/// Line a CLI ends its reply with for each checklist step it finished.
+const FINISHED_STEP_MARK: &str = "[finished-step]";
+
+/// Removes the `[finished-step] <number>` lines from a reply and returns the numbers (1-based).
+pub fn take_finished_steps(reply: &mut String) -> Vec<usize> {
+    if !reply.contains(FINISHED_STEP_MARK) {
+        return Vec::new();
+    }
+    let mut numbers = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    for line in reply.lines() {
+        let bare = line
+            .trim()
+            .trim_matches(|c| matches!(c, '`' | '*' | '-' | ' '));
+        match bare.strip_prefix(FINISHED_STEP_MARK) {
+            Some(rest) => numbers.extend(
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse::<usize>().ok()),
+            ),
+            None => kept.push(line),
+        }
+    }
+    *reply = kept.join("\n").trim_end().to_string();
+    numbers
+}
+
+/// Most history sent along when a model does not have the conversation itself.
+const HISTORY_BUDGET_CHARS: usize = 60_000;
+const HISTORY_MESSAGE_CHARS: usize = 8_000;
+
+/// Shortens `text` to about `max` characters, keeping its beginning and its end.
+fn clip_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max * 2 / 3).collect();
+    let tail: String = text.chars().skip(count - max / 3).collect();
+    format!("{head}\n[… {} characters left out …]\n{tail}", count - max)
 }
 
 /// Compiles multi-turn thread history so multiple connected company SDKs can work together seamlessly
@@ -1842,14 +2000,25 @@ fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> S
         return user_prompt.to_string();
     }
 
-    let recent: Vec<&(String, String)> = history.iter().rev().take(8).collect();
+    // Newest first until the budget is used. The first entry is always kept: it is the original
+    // request, or the summary written by "Compact context".
+    let mut budget = HISTORY_BUDGET_CHARS;
+    let mut recent: Vec<(&str, String)> = Vec::new();
+    for (idx, (role, content)) in history.iter().enumerate().rev() {
+        let clipped = clip_middle(content, HISTORY_MESSAGE_CHARS);
+        let size = clipped.chars().count();
+        if size > budget && idx != 0 {
+            continue;
+        }
+        budget = budget.saturating_sub(size);
+        recent.push((role, clipped));
+    }
     let mut ctx = String::from(
         "Below are the previous conversation turns in this project. Without repeating earlier steps, directly fulfil the latest user request:\n\n",
     );
     for (role, content) in recent.into_iter().rev() {
         let tag = if role == "user" { "User" } else { "Agent" };
-        let clipped: String = content.chars().take(1_200).collect();
-        ctx.push_str(&format!("[{tag}]: {clipped}\n\n"));
+        ctx.push_str(&format!("[{tag}]: {content}\n\n"));
     }
     ctx.push_str(&format!("[New request]: {user_prompt}"));
     ctx
@@ -1863,6 +2032,100 @@ fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> S
 pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
     let raw = raw_git_diff(working_dir).await?;
     parse_git_diff_output(&raw)
+}
+
+/// Most new files looked at per turn; a folder with more (for example `node_modules` without a
+/// `.gitignore`) is not listed at all.
+const MAX_UNTRACKED_FILES: usize = 3_000;
+/// Most new files whose content goes into one diff, and the most bytes read from each.
+const MAX_NEW_FILES_SHOWN: usize = 40;
+const MAX_NEW_FILE_BYTES: u64 = 256 * 1024;
+
+type UntrackedStamp = (u64, Option<std::time::SystemTime>);
+
+/// The uncommitted state of a folder before a turn. `git diff` leaves out files git does not
+/// track yet, so new files are remembered separately by size and time.
+struct WorkingTreeSnapshot {
+    tracked: String,
+    untracked: HashMap<String, UntrackedStamp>,
+}
+
+impl WorkingTreeSnapshot {
+    async fn take(working_dir: &Path) -> Option<Self> {
+        let (tracked, untracked) =
+            tokio::join!(raw_git_diff(working_dir), untracked_files(working_dir));
+        Some(Self {
+            tracked: tracked?,
+            untracked: untracked.unwrap_or_default(),
+        })
+    }
+
+    /// What changed in `working_dir` since this snapshot.
+    async fn changes_since(&self, working_dir: &Path) -> Option<RealGitDiff> {
+        let now = Self::take(working_dir).await?;
+        let mut raw = diff_changed_since(&self.tracked, &now.tracked);
+        let mut new_files: Vec<&String> = now
+            .untracked
+            .iter()
+            .filter(|(path, stamp)| self.untracked.get(*path) != Some(stamp))
+            .map(|(path, _)| path)
+            .collect();
+        new_files.sort();
+        for path in new_files.into_iter().take(MAX_NEW_FILES_SHOWN) {
+            if let Some(section) = new_file_section(working_dir, path) {
+                if !raw.is_empty() && !raw.ends_with('\n') {
+                    raw.push('\n');
+                }
+                raw.push_str(&section);
+            }
+        }
+        parse_git_diff_output(&raw)
+    }
+}
+
+/// Files in `working_dir` that git neither tracks nor ignores.
+async fn untracked_files(working_dir: &Path) -> Option<HashMap<String, UntrackedStamp>> {
+    let raw = run_git_readonly(
+        working_dir,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .await?;
+    let paths: Vec<&str> = raw.split('\0').filter(|p| !p.is_empty()).collect();
+    if paths.len() > MAX_UNTRACKED_FILES {
+        return None;
+    }
+    Some(
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let meta = std::fs::symlink_metadata(working_dir.join(path)).ok()?;
+                meta.is_file()
+                    .then(|| (path.to_string(), (meta.len(), meta.modified().ok())))
+            })
+            .collect(),
+    )
+}
+
+/// A new file written as a `git diff` section; `None` for binary, empty or very large files.
+fn new_file_section(working_dir: &Path, path: &str) -> Option<String> {
+    let full = working_dir.join(path);
+    if std::fs::symlink_metadata(&full).ok()?.len() > MAX_NEW_FILE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(std::fs::read(&full).ok()?).ok()?;
+    if text.is_empty() || text.contains('\0') {
+        return None;
+    }
+    let mut section = format!(
+        "diff --git a/{path} b/{path}\nnew file\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        text.lines().count()
+    );
+    for line in text.lines() {
+        section.push('+');
+        section.push_str(line);
+        section.push('\n');
+    }
+    Some(section)
 }
 
 /// Keeps only the per-file sections of `after` that are new or different from `before`, so
@@ -1890,6 +2153,21 @@ fn diff_changed_since(before: &str, after: &str) -> String {
 
 /// Hardened `git diff` of `working_dir` as raw text (`Some("")` when there are no changes).
 async fn raw_git_diff(working_dir: &Path) -> Option<String> {
+    run_git_readonly(
+        working_dir,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+        ],
+    )
+    .await
+}
+
+/// Runs a git command that only reads, without repo-configured helpers and with a time limit.
+async fn run_git_readonly(working_dir: &Path, args: &[&str]) -> Option<String> {
     if !working_dir.is_dir() {
         return None;
     }
@@ -1897,13 +2175,11 @@ async fn raw_git_diff(working_dir: &Path) -> Option<String> {
     cmd.args([
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "core.quotePath=false",
         "--no-optional-locks",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--unified=3",
     ])
+    .args(args)
     .current_dir(working_dir)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -1925,7 +2201,8 @@ async fn raw_git_diff(working_dir: &Path) -> Option<String> {
 /// headers by position (headers only occur between `diff --git` and the first `@@`), so removed
 /// lines such as `-- sql comment` and added `++ x` lines are counted correctly.
 fn parse_git_diff_output(raw: &str) -> Option<RealGitDiff> {
-    let mut file_path = String::from("workspace");
+    const MAX_FILES_NAMED: usize = 6;
+    let mut files: Vec<String> = Vec::new();
     let mut additions = 0usize;
     let mut deletions = 0usize;
     let mut lines = Vec::new();
@@ -1941,10 +2218,10 @@ fn parse_git_diff_output(raw: &str) -> Option<RealGitDiff> {
                 in_hunk = true;
             } else {
                 if let Some(rest) = line.strip_prefix("+++ ") {
-                    if file_path == "workspace" && rest != "/dev/null" {
+                    if rest != "/dev/null" {
                         // `b/<path>`, or the bare path with `diff.noprefix`.
                         let p = rest.trim();
-                        file_path = p.strip_prefix("b/").unwrap_or(p).to_string();
+                        files.push(p.strip_prefix("b/").unwrap_or(p).to_string());
                     }
                 }
                 continue;
@@ -1964,6 +2241,15 @@ fn parse_git_diff_output(raw: &str) -> Option<RealGitDiff> {
         return None;
     }
 
+    let file_path = match files.len() {
+        0 => "workspace".to_string(),
+        n if n > MAX_FILES_NAMED => format!(
+            "{} (+{} more)",
+            files[..MAX_FILES_NAMED].join(", "),
+            n - MAX_FILES_NAMED
+        ),
+        _ => files.join(", "),
+    };
     Some(RealGitDiff {
         file_path: redact_sensitive_text(&file_path),
         additions,
@@ -2090,6 +2376,16 @@ fn checked_cli_reply(provider: &str, success: bool, reply: String, stderr: &str)
         anyhow::bail!("{provider} returned an empty reply");
     }
     Ok(reply)
+}
+
+/// The Judge reply from Claude's JSON output, or the reason there is none.
+fn checked_claude_review(success: bool, stdout: &str, stderr: &str) -> Result<String> {
+    match parse_claude_cli_output(stdout) {
+        Ok((text, _)) => checked_cli_reply("Claude Arbiter", success, text, stderr),
+        Err(ClaudeOutputError::MissingSession(detail) | ClaudeOutputError::Failed(detail)) => {
+            checked_cli_reply("Claude Arbiter", false, detail, stderr)
+        }
+    }
 }
 
 /// Executes a 100% REAL turn against the selected Company SDK / CLI in `working_dir`.
@@ -2252,26 +2548,43 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
         EffortLevel::Max => "max",
     });
 
-    let prompt_with_checklist =
-        if !initial_tasks.is_empty() && report.provider_id != ProviderId::MorseApi {
-            let mut block = String::from("[ACTIVE PROJECT TASK CHECKLIST]\n");
-            for (idx, t) in initial_tasks.iter().enumerate() {
-                block.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
-            }
-            block.push('\n');
-            block.push_str(user_prompt);
-            block
-        } else {
-            user_prompt.to_string()
-        };
+    let prompt_with_checklist = if !initial_tasks.is_empty()
+        && report.provider_id != ProviderId::MorseApi
+    {
+        let mut block = String::from("[ACTIVE PROJECT TASK CHECKLIST]\n");
+        for (idx, t) in initial_tasks.iter().enumerate() {
+            block.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
+        }
+        block.push_str(&format!(
+                "For every step that is really finished, end your reply with its own line `{FINISHED_STEP_MARK} <number>`.\n"
+            ));
+        block.push('\n');
+        block.push_str(user_prompt);
+        block
+    } else {
+        user_prompt.to_string()
+    };
 
-    let contextual_prompt = build_contextual_prompt(history, &prompt_with_checklist);
+    let mut contextual_prompt = build_contextual_prompt(history, &prompt_with_checklist);
+    if history.is_empty()
+        && matches!(
+            report.provider_id,
+            ProviderId::OpenAiCodex | ProviderId::GoogleGemini | ProviderId::Antigravity
+        )
+    {
+        // These CLIs record every run as a session of their own; the importer leaves out the ones
+        // that belong to a Mirk chat.
+        contextual_prompt = format!(
+            "{}\n{contextual_prompt}",
+            crate::session_importer::MIRK_PROMPT_TAG
+        );
+    }
     let mut provider_session_id: Option<String> = None;
     let mut verified_turn_diff: Option<RealGitDiff> = None;
     let mut hit_round_limit = false;
     // What was already uncommitted before the turn is not the agent's work: remember it so the
     // reply only shows the files the turn itself changed.
-    let diff_baseline = raw_git_diff(&safe_dir).await;
+    let diff_baseline = WorkingTreeSnapshot::take(&safe_dir).await;
 
     let reply_text = match report.provider_id {
         ProviderId::OllamaLocal => {
@@ -2287,12 +2600,22 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 "content": prompt_with_checklist,
             }));
 
+            // A local model on the CPU can take many minutes, and loading it alone takes a while.
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(180))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(CLI_TURN_TIMEOUT)
                 .build()?;
             let mut payload = serde_json::json!({
                 "model": model.api_model_id, "messages": msgs, "stream": false,
             });
+            let chars: usize = msgs
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .map(|c| c.chars().count())
+                .sum();
+            if let Some(num_ctx) = ollama_context_size(chars, model.context_window_tokens) {
+                payload["options"] = serde_json::json!({ "num_ctx": num_ctx });
+            }
             if let Some(level) = native_effort {
                 payload["think"] = Value::from(level);
             }
@@ -2393,7 +2716,8 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                     model.api_model_id.clone(),
                 ]);
                 if let Some(level) = native_effort {
-                    a.extend(["-c".into(), format!(r#"model_reasoning_effort="{level}""#)]);
+                    // Single quotes are TOML too, and `codex.cmd` cannot be given a `"`.
+                    a.extend(["-c".into(), format!("model_reasoning_effort='{level}'")]);
                 }
                 a.push("-".into());
                 a
@@ -2470,6 +2794,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 user_prompt,
                 initial_tasks,
                 auto_finish,
+                permission_mode == mirk_core::PermissionMode::Ask,
                 on_morse_progress,
             )
             .await?;
@@ -2525,9 +2850,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     let git_diff = match verified_turn_diff {
         Some(d) => Some(d),
         None => match diff_baseline {
-            Some(before) => raw_git_diff(&safe_dir)
-                .await
-                .and_then(|after| parse_git_diff_output(&diff_changed_since(&before, &after))),
+            Some(before) => before.changes_since(&safe_dir).await,
             None => extract_real_git_diff(&safe_dir).await,
         },
     };
@@ -2545,7 +2868,26 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
 
 /// Hard timeout for the secondary read-only Arbiter (`Hakem`) pass so a slow or rate-limited
 /// judge never stalls a completed worker reply.
-const ARBITER_REVIEW_TIMEOUT: Duration = Duration::from_secs(45);
+const ARBITER_REVIEW_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Context to ask Ollama for. Its default is small and it silently drops the start of a longer
+/// conversation; a larger one costs memory, so it is only requested when the text needs it.
+fn ollama_context_size(prompt_chars: usize, model_max: usize) -> Option<usize> {
+    const ROOM_FOR_REPLY: usize = 2_048;
+    let needed = prompt_chars / 3 + ROOM_FOR_REPLY;
+    if needed <= 4_096 {
+        return None;
+    }
+    let size = needed.next_power_of_two();
+    Some(if model_max > 0 {
+        size.min(model_max)
+    } else {
+        size
+    })
+}
+
+/// Below this the Judge's rubric says "needs_changes" (see [`build_arbiter_review_prompt`]).
+pub const JUDGE_ADVISORY_MIN_SCORE: f64 = 80.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbiterReviewOutput {
@@ -2553,7 +2895,10 @@ pub struct ArbiterReviewOutput {
     pub judge_model_name: String,
     /// `"approved"` | `"advisory"` | `"needs_changes"`
     pub verdict: String,
-    pub score: f64,
+    /// `None` when the Judge gave no usable score. Never filled with a guess: the score is shown
+    /// to the user and teaches the router.
+    #[serde(default)]
+    pub score: Option<f64>,
     pub summary: String,
     pub issues: Vec<String>,
     /// Rubric scores ([`mirk_core::JUDGE_CRITERIA`]) when the Judge returned them.
@@ -2733,6 +3078,54 @@ fn extract_first_json_object(raw: &str) -> Option<&str> {
     None
 }
 
+/// Reads the overall score: a number, or text such as `"97"` or `"97/100"`.
+fn parse_judge_score(raw: Option<&Value>) -> Option<f64> {
+    let raw = raw?;
+    let score = raw.as_f64().or_else(|| {
+        let text = raw.as_str()?;
+        let number = text.trim().split(['/', '%']).next()?;
+        number.trim().parse::<f64>().ok()
+    })?;
+    score.is_finite().then(|| score.clamp(0.0, 100.0))
+}
+
+/// Overall score from the Judge's own rubric scores when it left the total out: their mean,
+/// capped by the prompt's rule that the total is at most 10 above the lowest criterion.
+fn criteria_score(criteria: &[mirk_core::JudgeCriterion]) -> Option<f64> {
+    if criteria.is_empty() {
+        return None;
+    }
+    let mean = criteria.iter().map(|c| c.score).sum::<f64>() / criteria.len() as f64;
+    let lowest = criteria
+        .iter()
+        .map(|c| c.score)
+        .fold(f64::INFINITY, f64::min);
+    Some(mean.min(lowest + 10.0).clamp(0.0, 100.0))
+}
+
+/// The stricter of the stated verdict and the one the rubric gives for `score`, so a reply
+/// "approved" with 60/100 is not shown as approved.
+fn settle_verdict(stated: Option<&'static str>, score: Option<f64>) -> &'static str {
+    let from_score = score.map(|s| {
+        if s >= mirk_core::arbiter::MIN_ARBITER_SCORE {
+            "approved"
+        } else if s >= JUDGE_ADVISORY_MIN_SCORE {
+            "advisory"
+        } else {
+            "needs_changes"
+        }
+    });
+    [stated, from_score]
+        .into_iter()
+        .flatten()
+        .max_by_key(|v| match *v {
+            "needs_changes" => 2,
+            "advisory" => 1,
+            _ => 0,
+        })
+        .unwrap_or("advisory")
+}
+
 /// Parses a structured JSON verdict from the Judge model (falling back cleanly if the model
 /// emitted markdown fences or plain prose) and redacts any secret literals.
 pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterReviewOutput {
@@ -2741,35 +3134,24 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
             let raw_verdict = val
                 .get("verdict")
                 .and_then(Value::as_str)
-                .unwrap_or("approved")
-                .trim()
-                .to_ascii_lowercase();
-            let verdict = match raw_verdict.as_str() {
-                "approved" | "pass" | "passed" | "ok" | "clean" => "approved",
+                .map(|v| v.trim().to_ascii_lowercase().replace([' ', '-'], "_"));
+            let stated = raw_verdict.as_deref().map(|v| match v {
+                "approved" | "approve" | "pass" | "passed" | "ok" | "clean" => "approved",
                 "needs_changes" | "fail" | "failed" | "rejected" | "critical" => "needs_changes",
                 _ => "advisory",
-            }
-            .to_string();
-            let default_score = match verdict.as_str() {
-                "approved" => 97.0,
-                "advisory" => 88.0,
-                _ => 68.0,
-            };
-            let score = val
-                .get("score")
-                .and_then(Value::as_f64)
-                .filter(|s| s.is_finite())
-                .map(|s| s.clamp(0.0, 100.0))
-                .unwrap_or(default_score);
+            });
+            let criteria = parse_judge_criteria(&val);
+            let score = parse_judge_score(val.get("score")).or_else(|| criteria_score(&criteria));
+            let verdict = settle_verdict(stated, score).to_string();
             let summary_raw = val
                 .get("summary")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(match verdict.as_str() {
-                    "approved" => "Verified: solution aligns with the request and passes checks.",
+                    "approved" => "The Judge approved the reply without a comment.",
                     "needs_changes" => "Judge flagged issues that should be reviewed before relying on this output.",
-                    _ => "Verified with minor advisory notes.",
+                    _ => "The Judge gave no comment.",
                 });
             let summary: String = redact_sensitive_text(summary_raw)
                 .chars()
@@ -2777,7 +3159,6 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
                 .collect();
             let findings = parse_judge_findings(&val, &verdict);
             let issues: Vec<String> = findings.iter().map(|f| f.text.clone()).collect();
-            let criteria = parse_judge_criteria(&val);
 
             return ArbiterReviewOutput {
                 judge_model_slug: model.slug.clone(),
@@ -2792,20 +3173,17 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
         }
     }
 
+    // Prose instead of the requested JSON: show what the Judge said, but never as an approval.
     let first_line = raw
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with("```"))
-        .unwrap_or("Review completed.");
-    let lower = first_line.to_ascii_lowercase();
-    let flagged = ["vulnerability", "bug", "error", "unsafe", "flaw", "broken"]
-        .iter()
-        .any(|k| lower.contains(k));
+        .unwrap_or("The Judge returned no usable answer.");
     ArbiterReviewOutput {
         judge_model_slug: model.slug.clone(),
         judge_model_name: model.name.clone(),
-        verdict: if flagged { "advisory" } else { "approved" }.to_string(),
-        score: if flagged { 85.0 } else { 96.0 },
+        verdict: "advisory".to_string(),
+        score: None,
         summary: redact_sensitive_text(first_line)
             .chars()
             .take(280)
@@ -2925,9 +3303,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
             .await?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let (text, _) =
-                parse_claude_cli_output(&stdout).unwrap_or_else(|_| (String::new(), None));
-            checked_cli_reply("Claude Arbiter", out.status.success(), text, &stderr)?
+            checked_claude_review(out.status.success(), &stdout, &stderr)?
         }
         ProviderId::OpenAiCodex => {
             let mut extra = Vec::new();
@@ -3032,9 +3408,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
                 .await?;
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let (text, _) =
-                    parse_claude_cli_output(&stdout).unwrap_or_else(|_| (String::new(), None));
-                checked_cli_reply("Claude Arbiter", out.status.success(), text, &stderr)?
+                checked_claude_review(out.status.success(), &stdout, &stderr)?
             } else {
                 let gemini_bin = locate_sdk_binary(&["gemini"], &[])
                     .context("Gemini CLI not found for Antigravity Arbiter review")?;
@@ -3433,6 +3807,29 @@ mod hardening_tests {
     }
 
     #[test]
+    fn a_tool_that_did_not_answer_is_left_alone_for_a_while() {
+        let bin = Path::new("gemini.cmd");
+        let t0 = Instant::now();
+        let (short, long) = (Duration::from_secs(4), Duration::from_secs(12));
+        let stamp: FileStamp = (std::time::UNIX_EPOCH + Duration::from_secs(100), 10);
+        let mut cache = VersionCache::default();
+        assert!(!cache.failed_recently(bin, "--version", t0, short));
+        cache.put_failure(bin, "--version", t0, short);
+        assert!(cache.failed_recently(bin, "--version", t0, short));
+        assert!(
+            !cache.failed_recently(bin, "--version", t0, long),
+            "a caller with more patience may still ask"
+        );
+        assert!(!cache.failed_recently(bin, "--version", t0 + VERSION_FAILURE_TTL, short));
+        cache.put(bin, "--version", stamp, t0, "0.70.1".into());
+        assert!(!cache.failed_recently(bin, "--version", t0, short));
+        assert_eq!(
+            cache.get_stale(bin, "--version", stamp).as_deref(),
+            Some("0.70.1")
+        );
+    }
+
+    #[test]
     fn partial_output_and_limit_notices_do_not_complete_a_failed_turn() {
         let partial =
             checked_cli_reply("Gemini", false, "partial answer".into(), "connection lost");
@@ -3532,7 +3929,7 @@ model = "gpt-mini"
         let turn = diff_changed_since(&before, &after);
         assert_eq!(turn, format!("{b_new}{c}"));
         let d = parse_git_diff_output(&turn).unwrap();
-        assert_eq!(d.file_path, "b.rs");
+        assert_eq!(d.file_path, "b.rs, c.rs");
         assert_eq!((d.additions, d.deletions), (2, 2));
 
         // A clean tree before the turn keeps the whole diff.
@@ -3812,7 +4209,7 @@ mod arbiter_review_tests {
         );
         assert_eq!(clean.judge_model_slug, "claude-fable-5-2");
         assert_eq!(clean.verdict, "approved");
-        assert_eq!(clean.score, 98.5);
+        assert_eq!(clean.score, Some(98.5));
         assert!(clean.issues.is_empty());
 
         // 2. Markdown-fenced JSON with secret leak + out-of-range score clamping
@@ -3821,7 +4218,7 @@ mod arbiter_review_tests {
             &model,
         );
         assert_eq!(fenced.verdict, "needs_changes");
-        assert_eq!(fenced.score, 100.0);
+        assert_eq!(fenced.score, Some(100.0));
         assert!(
             !fenced
                 .summary
@@ -3842,7 +4239,158 @@ mod arbiter_review_tests {
             &model,
         );
         assert_eq!(prose.verdict, "advisory");
-        assert_eq!(prose.score, 85.0);
+        assert_eq!(prose.score, None);
+    }
+
+    #[tokio::test]
+    async fn new_files_show_up_as_the_turns_work() {
+        let dir = std::env::temp_dir().join(format!("mirk-newfile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status();
+        if !git.is_ok_and(|s| s.success()) {
+            return;
+        }
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(dir.join("old.txt"), "mine\n").unwrap();
+        let before = WorkingTreeSnapshot::take(&dir).await.unwrap();
+        assert!(before.changes_since(&dir).await.is_none());
+
+        std::fs::write(dir.join("src/yeni şey.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "x\n").unwrap();
+        std::fs::write(dir.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
+        let diff = before.changes_since(&dir).await.unwrap();
+        assert_eq!(diff.file_path, "src/yeni şey.rs");
+        assert_eq!((diff.additions, diff.deletions), (2, 0));
+
+        std::fs::write(dir.join("old.txt"), "mine\nand more\n").unwrap();
+        let diff = before.changes_since(&dir).await.unwrap();
+        assert_eq!(diff.file_path, "old.txt, src/yeni şey.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_chats_keep_their_beginning_and_newest_messages() {
+        let mut history = vec![("user".to_string(), "FIRST REQUEST".to_string())];
+        for i in 0..40 {
+            history.push((
+                "assistant".to_string(),
+                format!("reply {i} {}", "x".repeat(3_000)),
+            ));
+        }
+        let prompt = build_contextual_prompt(&history, "go on");
+        assert!(prompt.contains("FIRST REQUEST"));
+        assert!(prompt.contains("reply 39 ") && prompt.contains("reply 25 "));
+        assert!(!prompt.contains("reply 3 "));
+        assert!(prompt.chars().count() < HISTORY_BUDGET_CHARS + 2_000);
+        assert!(prompt.find("reply 38 ") < prompt.find("reply 39 "));
+        let clipped = clip_middle(&format!("start{}end", "ş".repeat(20_000)), 900);
+        assert!(clipped.starts_with("start") && clipped.ends_with("end"));
+    }
+
+    #[test]
+    fn only_steps_the_model_reports_are_finished() {
+        let mut reply = "Done.\n[finished-step] 1\n- `[finished-step] 3`".to_string();
+        assert_eq!(take_finished_steps(&mut reply), [1, 3]);
+        assert_eq!(reply, "Done.");
+        let mut plain = "Step 1 is done\n".to_string();
+        assert!(take_finished_steps(&mut plain).is_empty());
+        assert_eq!(plain, "Step 1 is done\n");
+    }
+
+    #[test]
+    fn ollama_gets_a_larger_context_only_when_needed() {
+        assert_eq!(ollama_context_size(2_000, 32_768), None);
+        assert_eq!(ollama_context_size(30_000, 131_072), Some(16_384));
+        assert_eq!(ollama_context_size(300_000, 32_768), Some(32_768));
+    }
+
+    #[test]
+    fn codex_effort_can_pass_through_a_cmd_launcher() {
+        crate::sdk_bin::check_launch_args(
+            Path::new("codex.cmd"),
+            &["exec", "-c", "model_reasoning_effort='high'", "-"],
+            crate::sdk_bin::Platform::Windows,
+        )
+        .unwrap();
+    }
+
+    /// Stop must end the real agent, not only the `.cmd` launcher in front of it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stopping_a_turn_ends_what_the_launcher_started() {
+        let dir = std::env::temp_dir().join(format!("mirk-tree-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agent.cmd");
+        // The launcher waits for one program and then starts a second one, which writes a file
+        // after about eight seconds. Stopping the first must not let the second one through.
+        std::fs::write(
+            &script,
+            "@echo off\r\necho x > started.txt\r\nping -n 30 127.0.0.1 >nul\r\ncmd /c \"ping -n 9 127.0.0.1 >nul & echo x > survived.txt\"\r\n",
+        )
+        .unwrap();
+        let mut cmd = cli_command(&script, &[]).unwrap();
+        cmd.current_dir(&dir);
+        let turn = tokio::spawn(run_cli_with_timeout(
+            cmd,
+            None,
+            Duration::from_secs(60),
+            "test agent",
+        ));
+        for _ in 0..200 {
+            if dir.join("started.txt").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dir.join("started.txt").exists());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        turn.abort();
+        let _ = turn.await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(!dir.join("survived.txt").exists(), "the agent kept running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_judge_score_is_never_invented() {
+        let model = judge_spec();
+        let review = |raw: &str| parse_arbiter_verdict(raw, &model);
+
+        for raw in [
+            r#"{"verdict":"approved","summary":"Fine."}"#,
+            r#"{"verdict":"needs_changes","issues":["Wrong result"]}"#,
+        ] {
+            assert_eq!(review(raw).score, None, "{raw}");
+        }
+        // Praise in prose, or nothing at all, is not an approval.
+        for raw in ["Looks great to me!", "", "```\n```"] {
+            let v = review(raw);
+            assert_eq!((v.verdict.as_str(), v.score), ("advisory", None), "{raw:?}");
+        }
+
+        // A total the Judge did give, or that follows from its own rubric, is used.
+        assert_eq!(
+            review(r#"{"verdict":"approved","score":"97/100"}"#).score,
+            Some(97.0)
+        );
+        let rubric =
+            review(r#"{"verdict":"approved","criteria":{"correctness":60,"clarity":100}}"#);
+        assert_eq!(rubric.score, Some(70.0));
+        assert_eq!(rubric.verdict, "needs_changes");
+
+        // Verdict and score that disagree: the stricter one wins.
+        assert_eq!(
+            review(r#"{"verdict":"approved","score":60}"#).verdict,
+            "needs_changes"
+        );
+        assert_eq!(
+            review(r#"{"verdict":"needs_changes","score":99}"#).verdict,
+            "needs_changes"
+        );
+        assert_eq!(review(r#"{"score":85}"#).verdict, "advisory");
     }
 
     #[test]
@@ -3945,7 +4493,7 @@ mod arbiter_review_tests {
         .unwrap();
 
         assert_eq!(out.verdict, "approved");
-        assert_eq!(out.score, 97.0);
+        assert_eq!(out.score, Some(97.0));
         let ran_in = std::fs::read_to_string(&pwd_record).unwrap();
         assert!(
             ran_in.trim().contains("mirk-arbiter-sandbox"),

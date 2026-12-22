@@ -20,10 +20,7 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use mirk_adapters::{
-    build_dynamic_schemas_for_selection, generate_devsly_pkce_challenge, BenchLmSyncClient,
-    BENCHLM_ATTRIBUTION,
-};
+use mirk_adapters::{build_dynamic_schemas_for_selection, BenchLmSyncClient, BENCHLM_ATTRIBUTION};
 use mirk_bridge::{
     clear_provider_api_key, compile_handoff_capsule, credentials_from_env,
     delete_morse_session_jsonl, discover_cloud_agent_sessions,
@@ -193,6 +190,8 @@ pub struct AppState {
     chat_workers: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     in_flight_chats: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     chat_abort_handles: Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>>,
+    /// Models whose last run failed for another reason than a usage limit.
+    recent_failures: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Bearer token every `/api` and `/ws` request must present.
     auth_token: Arc<str>,
     limiter: Arc<auth::RateLimiter>,
@@ -280,10 +279,15 @@ impl AppState {
                 }
             }
         }
+        let mut router = SmartRouter::new();
+        match store.router_outcomes() {
+            Ok(rows) => router.restore_outcomes(rows),
+            Err(err) => warn!("loading what the router learned failed: {err}"),
+        }
         Self {
             mode,
             store,
-            router: Arc::new(Mutex::new(SmartRouter::new())),
+            router: Arc::new(Mutex::new(router)),
             benchlm_reference: Arc::new(Mutex::new(initial_benchlm)),
             skills: Arc::new(Mutex::new(SkillEngine::with_devsly_catalog())),
             breakers: Arc::new(Mutex::new(HashMap::new())),
@@ -294,6 +298,7 @@ impl AppState {
             chat_workers: Arc::new(Mutex::new(HashMap::new())),
             in_flight_chats: Arc::new(Mutex::new(HashMap::new())),
             chat_abort_handles: Arc::new(Mutex::new(HashMap::new())),
+            recent_failures: Arc::new(Mutex::new(HashMap::new())),
             auth_token: Arc::from(token),
             limiter: Arc::new(auth::RateLimiter::new(600, Duration::from_secs(10))),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
@@ -595,6 +600,110 @@ impl AppState {
             }
         }
         self.broadcast_usage_snapshot(all_reports);
+    }
+
+    /// Context the next message in this chat brings along, for the router.
+    fn chat_context_tokens(&self, thread_id: Option<&str>) -> usize {
+        let messages = thread_id
+            .and_then(|id| self.store.list_messages(id).ok())
+            .unwrap_or_default();
+        let mut history = 0;
+        for m in messages.iter().rev() {
+            history += mirk_core::estimate_tokens(&m.content);
+            if history >= MAX_HISTORY_TOKENS
+                || m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG)
+            {
+                break;
+            }
+        }
+        BASE_CONTEXT_TOKENS + history.min(MAX_HISTORY_TOKENS)
+    }
+
+    /// Claude continues its own session, so its next turn in this chat reads most of the context
+    /// from its cache. The router counts that when it compares costs.
+    fn note_warm_session(&self, session_id: &str, provider: ProviderId) {
+        if provider == ProviderId::ClaudeCode {
+            if let Ok(mut r) = self.router.lock() {
+                r.mark_session_warm(session_id, provider.engine_family());
+            }
+        }
+    }
+
+    /// Ends the chat turn running in `session_id`, together with the CLI it started.
+    fn stop_running_turn(&self, session_id: &str) {
+        if let Some((_, abort_handle)) = self
+            .chat_abort_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+        {
+            abort_handle.abort();
+        }
+        self.in_flight_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+    }
+
+    fn note_model_failure(&self, slug: &str) {
+        self.recent_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slug.to_string(), std::time::Instant::now());
+    }
+
+    fn clear_model_failure(&self, slug: &str) {
+        self.recent_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(slug);
+    }
+
+    /// Leaves models whose last run failed out of Auto for a while, unless nothing else is left.
+    fn without_recent_failures(&self, allowed: HashSet<String>) -> HashSet<String> {
+        let mut failures = self
+            .recent_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        failures.retain(|_, at| at.elapsed() < MODEL_FAILURE_PAUSE);
+        let rest: HashSet<String> = allowed
+            .iter()
+            .filter(|slug| !failures.contains_key(*slug))
+            .cloned()
+            .collect();
+        if rest.is_empty() {
+            allowed
+        } else {
+            rest
+        }
+    }
+
+    /// Teaches the router how a model did on a reviewed turn, and saves it for the next start.
+    fn learn_from_review(
+        &self,
+        worker: &ProviderModelSpec,
+        category: mirk_core::TaskCategory,
+        passed: bool,
+        score: f64,
+    ) {
+        let learned = self.router.lock().ok().and_then(|mut r| {
+            r.record_outcome(
+                worker.provider_id.engine_family(),
+                Some(&worker.slug),
+                category,
+                passed,
+                score,
+            );
+            r.model_outcome(&worker.slug, category)
+        });
+        if let Some(outcome) = learned {
+            if let Err(err) = self
+                .store
+                .save_router_outcome(&worker.slug, category, outcome)
+            {
+                warn!("saving what the router learned failed: {err}");
+            }
+        }
     }
 
     pub fn connected_agents(&self) -> Vec<ConnectedAgentInfo> {
@@ -1633,7 +1742,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/compress/preview", get(compress_preview_handler))
         .route("/api/v1/workflows/default", get(default_workflow_handler))
         .route("/api/v1/workflows/compile", post(compile_workflow_handler))
-        .route("/api/v1/devsly/oauth-pkce", get(devsly_pkce_handler))
         .route(
             "/api/v1/external-sessions/scan",
             post(scan_external_sessions_handler),
@@ -2572,6 +2680,12 @@ async fn delete_provider_history_handler(
     let Some(pid) = ProviderId::from_slug(&provider_id) else {
         return json_error(StatusCode::BAD_REQUEST, "Unknown provider id");
     };
+    // A turn still running in one of these chats would keep working for a chat that is gone.
+    if let Ok(sessions) = state.store.session_ids_by_sources(pid.history_sources()) {
+        for session_id in sessions {
+            state.stop_running_turn(&session_id);
+        }
+    }
     match state.store.delete_threads_by_sources(pid.history_sources()) {
         Ok(n) => {
             info!(
@@ -2875,15 +2989,28 @@ async fn discover_local_projects_handler() -> impl IntoResponse {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let roots = [
-        home.join("Projects"),
-        home.join("Desktop"),
-        home.join("Documents").join("GitHub"),
-        home.join("source").join("repos"),
-        home.join("code"),
-        home.join("workspace"),
-        home.join("repos"),
-    ];
+    // OneDrive moves Desktop and Documents into its own folder on many Windows computers.
+    let mut bases = vec![home.clone()];
+    for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Some(dir) = std::env::var_os(var).map(PathBuf::from) {
+            if !bases.contains(&dir) {
+                bases.push(dir);
+            }
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for base in &bases {
+        roots.push(base.join("Desktop"));
+        roots.push(base.join("Documents"));
+        roots.push(base.join("Documents").join("GitHub"));
+    }
+    for name in ["Projects", "code", "dev", "workspace", "repos", "GitHub"] {
+        roots.push(home.join(name));
+    }
+    roots.push(home.join("source").join("repos"));
+    /// Folders looked at / projects listed per place, so a huge folder cannot stall the dialog.
+    const MAX_LOOKED_AT: usize = 1_000;
+    const MAX_LISTED: usize = 40;
 
     let mut projects = Vec::new();
     let mut seen = HashSet::new();
@@ -2905,8 +3032,12 @@ async fn discover_local_projects_handler() -> impl IntoResponse {
         if !root.is_dir() {
             continue;
         }
+        let mut listed = 0;
         if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.filter_map(|e| e.ok()).take(24) {
+            for entry in entries.filter_map(|e| e.ok()).take(MAX_LOOKED_AT) {
+                if listed >= MAX_LISTED {
+                    break;
+                }
                 let p = entry.path();
                 if !p.is_dir() {
                     continue;
@@ -2920,6 +3051,7 @@ async fn discover_local_projects_handler() -> impl IntoResponse {
                     let path_str = p.to_string_lossy().to_string();
                     if seen.insert(path_str.clone()) {
                         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            listed += 1;
                             projects.push(serde_json::json!({
                                 "name": name,
                                 "path": path_str,
@@ -2984,6 +3116,9 @@ async fn put_connection_handler(
 #[derive(Deserialize)]
 struct RoutePreviewBody {
     prompt: String,
+    /// The open chat: its length and its warm session count, as they do when the message is sent.
+    #[serde(default)]
+    thread_id: Option<String>,
     mode: Option<RoutingMode>,
     budget_usd: Option<f64>,
     model_override: Option<String>,
@@ -2998,14 +3133,22 @@ async fn route_preview_handler(
     State(state): State<AppState>,
     Json(body): Json<RoutePreviewBody>,
 ) -> impl IntoResponse {
-    let mut profile = classify_task(&body.prompt, 4_800);
+    let context_tokens = state.chat_context_tokens(body.thread_id.as_deref());
+    let session_id = body
+        .thread_id
+        .as_deref()
+        .and_then(|id| state.store.get_thread(id).ok().flatten())
+        .map_or_else(|| "preview".to_string(), |t| t.session_id);
+    let mut profile = classify_task(&body.prompt, context_tokens);
     let perm_mode = body
         .permission_mode
         .unwrap_or(mirk_core::PermissionMode::Ask);
     profile.requires_human_approval =
-        mirk_core::requires_approval_for_mode(&body.prompt, perm_mode);
+        mirk_core::requires_approval_for_mode(&body.prompt, perm_mode)
+            || (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+                && mirk_core::asks_for_changes(&body.prompt));
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
-    let budget = body.budget_usd.unwrap_or(3.0);
+    let budget = body.budget_usd.unwrap_or(CHAT_TURN_BUDGET_USD);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
     let (providers, active_models) = refresh_live_providers_and_router(&state).await;
@@ -3060,9 +3203,9 @@ async fn route_preview_handler(
                 let decomp = if !is_pinned_override {
                     decompose_and_plan(
                         &r,
-                        "preview",
+                        &session_id,
                         &body.prompt,
-                        4_800,
+                        context_tokens,
                         mode,
                         budget,
                         &HashSet::new(),
@@ -3077,7 +3220,7 @@ async fn route_preview_handler(
                     .map(|d| d.monolithic_routing.clone())
                     .or_else(|| {
                         r.route_with_connections(
-                            "preview",
+                            &session_id,
                             &profile,
                             mode,
                             budget,
@@ -3729,6 +3872,10 @@ async fn delete_thread_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    // A turn that is still running would keep changing files for a chat that no longer exists.
+    if let Ok(Some(thread)) = state.store.get_thread(&thread_id) {
+        state.stop_running_turn(&thread.session_id);
+    }
     if let Err(err) = state.store.delete_thread(&thread_id) {
         return internal_error("Deleting the thread", &err);
     }
@@ -3887,6 +4034,9 @@ async fn post_thread_message_handler(
 struct CancelThreadBody {
     #[serde(default)]
     clear_queue: bool,
+    /// Empties the queue and leaves the running turn alone.
+    #[serde(default)]
+    queue_only: bool,
     #[serde(default)]
     queue_id: Option<String>,
 }
@@ -3905,16 +4055,34 @@ async fn cancel_thread_turn_handler(
             .into_response();
     };
 
-    if let Some(qid) = body
+    let single = body
         .queue_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let (machine, removed) = match state.store.remove_queued_command(&thread.session_id, qid) {
-            Ok(res) => res,
-            Err(err) => return internal_error("Removing queued message", &err),
+        .filter(|s| !s.is_empty());
+    if single.is_some() || body.queue_only {
+        let mut machine = match state.store.get_or_create_session(&thread.session_id) {
+            Ok(m) => m,
+            Err(err) => return internal_error("Reading the queue", &err),
         };
+        let ids: Vec<String> = match single {
+            Some(qid) => vec![qid.to_string()],
+            None => machine
+                .pending_queue
+                .iter()
+                .map(|q| q.queue_id.clone())
+                .collect(),
+        };
+        let mut removed = false;
+        for qid in &ids {
+            match state.store.remove_queued_command(&thread.session_id, qid) {
+                Ok((m, done)) => {
+                    machine = m;
+                    removed |= done;
+                }
+                Err(err) => return internal_error("Removing queued message", &err),
+            }
+        }
         state.broadcast_session_snapshot(&machine);
         let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
         let messages = state.store.list_messages(&thread_id).unwrap_or_default();
@@ -3936,19 +4104,7 @@ async fn cancel_thread_turn_handler(
             .into_response();
     }
 
-    if let Some((_, abort_handle)) = state
-        .chat_abort_handles
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&thread.session_id)
-    {
-        abort_handle.abort();
-    }
-    state
-        .in_flight_chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&thread.session_id);
+    state.stop_running_turn(&thread.session_id);
 
     let (machine, promoted) = match state.store.force_reset_session(
         &thread.session_id,
@@ -3993,6 +4149,16 @@ async fn cancel_thread_turn_handler(
     )
         .into_response()
 }
+
+/// Cost ceiling the router plans one chat turn with; the preview must use the same one.
+const CHAT_TURN_BUDGET_USD: f64 = 4.0;
+/// System prompt, tools and the files a turn usually reads.
+const BASE_CONTEXT_TOKENS: usize = 4_800;
+/// Most of a conversation that is sent along with a message.
+const MAX_HISTORY_TOKENS: usize = 20_000;
+
+/// How long Auto avoids a model after its run failed.
+const MODEL_FAILURE_PAUSE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 const COMPACT_CHECKPOINT_SLUG: &str = "mirk-context-compactor";
 
@@ -4080,12 +4246,30 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
             lines.join("\n")
         )
     };
-    let saved_pct = if compacted.raw_chars > summary_text.len() && compacted.raw_chars > 0 {
-        (((compacted.raw_chars - summary_text.len()) * 100) / compacted.raw_chars).clamp(15, 95)
-            as u8
-    } else {
-        25
-    };
+    let before_chars: usize = pairs.iter().map(|(_, text)| text.chars().count()).sum();
+    let after_chars = summary_text.chars().count();
+    if after_chars >= before_chars {
+        // A summary longer than the chat would only cost more.
+        let tasks = state
+            .store
+            .list_thread_tasks(&thread_id)
+            .unwrap_or_default();
+        let session = state.store.get_or_create_session(&thread.session_id).ok();
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "already_compact",
+                "saved_pct": 0,
+                "compacted_turns": 0,
+                "thread": thread,
+                "messages": all_msgs,
+                "tasks": tasks,
+                "session": session,
+            })),
+        )
+            .into_response();
+    }
+    let saved_pct = ((before_chars - after_chars) * 100 / before_chars) as u8;
 
     let checkpoint_msg = ChatMessageRecord {
         message_id: format!("compact-{}", new_id("c")),
@@ -4093,14 +4277,14 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
         seq: 0,
         role: "assistant".to_string(),
         content: format!(
-            "<think>\n{summary_text}\n</think>\n\n**Context compacted** · Summarized **{}** message(s) and freed **~{}%** of context window tokens. Subsequent API calls will use this compact memory checkpoint for faster responses.",
+            "<think>\n{summary_text}\n</think>\n\n**Context compacted** · **{}** message(s) are now a summary that is **{}%** shorter. The next replies continue from this summary.",
             pairs.len(),
             saved_pct
         ),
         model_slug: Some(COMPACT_CHECKPOINT_SLUG.to_string()),
         model_name: Some("Mirk Context Compactor".to_string()),
         effort: None,
-        selection_reason: Some(format!("Saved ~{saved_pct}% context tokens")),
+        selection_reason: Some(format!("Conversation text {saved_pct}% shorter")),
         saved_tokens_pct: Some(f64::from(saved_pct)),
         code_diff: None,
         handoff: None,
@@ -4585,7 +4769,8 @@ async fn run_chat_message(
         }
     }
 
-    let profile = classify_task(&body.prompt, 4_800);
+    let context_tokens = state.chat_context_tokens(Some(&thread_id));
+    let profile = classify_task(&body.prompt, context_tokens);
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
@@ -4682,6 +4867,9 @@ async fn run_chat_message(
         .as_deref()
         .is_some_and(|p| !p.is_empty() && p != "auto")
         && pinned_fallback_note.is_none();
+    if !is_pinned_active && !body.handoff {
+        allowed_slugs = state.without_recent_failures(allowed_slugs);
+    }
 
     let (routing, decomposition) = state
         .router
@@ -4693,9 +4881,9 @@ async fn run_chat_message(
                     &r,
                     &thread.session_id,
                     &body.prompt,
-                    4_800,
+                    context_tokens,
                     mode,
-                    4.0,
+                    CHAT_TURN_BUDGET_USD,
                     &HashSet::new(),
                     Some(&allowed_slugs),
                     body.effort_override,
@@ -4711,7 +4899,7 @@ async fn run_chat_message(
                         &thread.session_id,
                         &profile,
                         mode,
-                        4.0,
+                        CHAT_TURN_BUDGET_USD,
                         &HashSet::new(),
                         Some(&allowed_slugs),
                         body.effort_override,
@@ -4856,7 +5044,20 @@ async fn run_chat_message(
     let perm_mode = body
         .permission_mode
         .unwrap_or(mirk_core::PermissionMode::Ask);
-    let requires_approval = mirk_core::requires_approval_for_mode(&body.prompt, perm_mode);
+    // "Ask First", chosen in the app, also covers ordinary changes: without an approval the agents
+    // may only read, so asking them for an edit would end in a refusal.
+    let requires_approval = mirk_core::requires_approval_for_mode(&body.prompt, perm_mode)
+        || (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+            && mirk_core::asks_for_changes(&body.prompt));
+    // Read-only is for a person who chose "Ask First" and has not approved. A request without a mode
+    // (handoff, `mirk session send`) works like the app's default, behind the strict gate above.
+    let exec_perm = match body.permission_mode {
+        None => mirk_core::PermissionMode::AutoEdit,
+        Some(mirk_core::PermissionMode::Ask) if approval == ExecutionApproval::Granted => {
+            mirk_core::PermissionMode::AutoEdit
+        }
+        Some(mode) => mode,
+    };
 
     if requires_approval && approval != ExecutionApproval::Granted {
         let gate_task = ThreadTaskItem {
@@ -4874,7 +5075,7 @@ async fn run_chat_message(
             seq: 0,
             role: "assistant".to_string(),
             content: format!(
-                "Critical action detected (`{}`). The session was locked in `WAITING_APPROVAL` before **{}** (`Effort: {}`) runs. Approve below to continue.",
+                "**Your approval is needed** before **{1}** (`Effort: {2}`) works on: `{0}`\n\nIf you approve, it may change files in this project folder for this request.",
                 body.prompt.chars().take(60).collect::<String>(),
                 planned_display_label,
                 chosen_effort
@@ -5092,6 +5293,88 @@ on GitHub if your tools allow and follow what applies; never install anything wi
     let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
     let used_checklist_in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    // Live progress of one provider call, labelled with the model that really runs. A relay step
+    // must not replace the relay's own task list with the step's private checklist.
+    let progress_for = |provider: &ProviderProbeReport,
+                        spec: &ProviderModelSpec,
+                        effort: &str,
+                        owns_checklist: bool| {
+        let stream_tx = state.events_tx.clone();
+        let stream_sid = thread.session_id.clone();
+        let stream_tid = task_id.clone();
+        let stream_src = provider.provider_id.as_str().to_string();
+        let stream_mname = spec.name.clone();
+        let stream_effort = effort.to_string();
+        let term_hub_cb = state.terminals.clone();
+        let term_thread_id = thread_id.clone();
+        let term_wdir = working_dir.clone();
+        let store_cb = state.store.clone();
+        let used_chk_cb = Arc::clone(&used_checklist_in_turn);
+        move |prog: mirk_bridge::MorseLiveProgress| match prog {
+            mirk_bridge::MorseLiveProgress::Stage { phase, detail } => {
+                let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
+                    session_id: stream_sid.clone(),
+                    agent_source: stream_src.clone(),
+                    model_name: stream_mname.clone(),
+                    phase,
+                    detail,
+                    subagent_label: None,
+                    progress_pct: 62,
+                });
+            }
+            mirk_bridge::MorseLiveProgress::Draft {
+                draft_markdown,
+                detail,
+            } => {
+                let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
+                    session_id: stream_sid.clone(),
+                    agent_source: stream_src.clone(),
+                    model_name: stream_mname.clone(),
+                    phase: "writing".to_string(),
+                    detail,
+                    subagent_label: None,
+                    progress_pct: 70,
+                });
+                let _ = stream_tx.send(ServerWsEvent::AgentStreamChunk {
+                    session_id: stream_sid.clone(),
+                    job_id: stream_tid.clone(),
+                    stream: mirk_core::protocol::StreamChannel::AssistantDraft,
+                    line: draft_markdown,
+                });
+            }
+            ref term_ev @ mirk_bridge::MorseLiveProgress::TerminalCommand { .. } => {
+                term_hub_cb.record_ai_progress(
+                    &term_thread_id,
+                    &stream_sid,
+                    &term_wdir,
+                    term_ev,
+                    &stream_tx,
+                );
+            }
+            mirk_bridge::MorseLiveProgress::TasksChanged { .. } if !owns_checklist => {}
+            mirk_bridge::MorseLiveProgress::TasksChanged { tasks } => {
+                used_chk_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                let items: Vec<ThreadTaskItem> = tasks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, t)| ThreadTaskItem {
+                        task_id: t.id,
+                        thread_id: term_thread_id.clone(),
+                        step_index: idx + 1,
+                        title: t.title,
+                        status: t.status,
+                        model_name: stream_mname.clone(),
+                        effort: stream_effort.clone(),
+                    })
+                    .collect();
+                let _ = store_cb.replace_thread_tasks(&term_thread_id, &items);
+                broadcast_thread_tasks_raw(&store_cb, &stream_tx, &term_thread_id, &stream_sid);
+            }
+        }
+    };
+    // Finished steps of a relay that failed later: their files are on disk, so the user sees them.
+    let mut partial_relay: Option<(String, Option<RealGitDiff>)> = None;
+
     let turn_execution: Result<
         (String, Option<RealGitDiff>),
         (ProviderProbeReport, ProviderModelSpec, String),
@@ -5248,6 +5531,11 @@ Write in the exact same human language as the Overarching User Request.\n",
                     &completed_relays,
                     &downstream_titles,
                 );
+                let mut relay_prompt = baton.prompt_for_agent;
+                if let Some(ref context) = terminal_context_capsule {
+                    relay_prompt.push('\n');
+                    relay_prompt.push_str(context);
+                }
                 all_relay_budgets_satisfied &= baton.budget_satisfied;
                 contracts_preserved &= baton.contracts_preserved;
                 let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
@@ -5265,7 +5553,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                     subagent_label: Some(format!("Step {}/{total_steps}", idx + 1)),
                     progress_pct: (20 + (idx * 55 / total_steps)) as u8,
                 });
-                (baton.prompt_for_agent, baton.baton_tokens)
+                (relay_prompt, baton.baton_tokens)
             };
 
             let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
@@ -5298,8 +5586,13 @@ Write in the exact same human language as the Overarching User Request.\n",
                 &active_creds,
                 &[],
                 false,
-                perm_mode,
-                None,
+                exec_perm,
+                Some(&progress_for(
+                    &step_provider,
+                    &step_spec,
+                    &step_effort,
+                    false,
+                )),
             )
             .await;
 
@@ -5362,8 +5655,8 @@ Write in the exact same human language as the Overarching User Request.\n",
                                     &active_creds,
                                     &[],
                                     false,
-                                    perm_mode,
-                                    None,
+                                    exec_perm,
+                                    Some(&progress_for(&alt_prov, &alt_spec, &alt_effort, false)),
                                 )
                                 .await;
                             if retry.is_ok() {
@@ -5439,6 +5732,16 @@ Write in the exact same human language as the Overarching User Request.\n",
         }
 
         if let Some(failure) = pipeline_failure {
+            for step in &plan.steps[step_outputs.len()..] {
+                let step_task = format!("{task_id}-step-{}", step.subtask.step_index);
+                // The failed step keeps its own status; the ones after it never started.
+                if step.subtask.step_index != plan.steps[step_outputs.len()].subtask.step_index {
+                    let _ = state.store.update_task_status(&step_task, "cancelled");
+                }
+            }
+            if !step_outputs.is_empty() {
+                partial_relay = Some((synthesize_multi_agent_reply(&step_outputs), latest_diff));
+            }
             Err(failure)
         } else {
             chosen_spec = final_worker_spec.clone();
@@ -5466,21 +5769,23 @@ Write in the exact same human language as the Overarching User Request.\n",
             )
         });
 
-        let claude_session =
-            if !body.handoff && chosen_provider.provider_id == ProviderId::ClaudeCode {
-                thread_claude_session_id(thread.resume_cmd.as_deref())
-            } else {
-                None
-            };
+        let claude_slugs: HashSet<String> = chosen_provider
+            .models
+            .iter()
+            .map(|m| m.slug.clone())
+            .collect();
+        // After "Compact context" the old session still holds everything that was compacted, so
+        // Claude starts a new one from the summary.
+        let claude_session = if !body.handoff
+            && chosen_provider.provider_id == ProviderId::ClaudeCode
+            && !compacted_since_last_claude_reply(&prior_messages, &claude_slugs)
+        {
+            thread_claude_session_id(thread.resume_cmd.as_deref())
+        } else {
+            None
+        };
         let claude_catch_up = match &claude_session {
-            Some(_) => {
-                let slugs: HashSet<String> = chosen_provider
-                    .models
-                    .iter()
-                    .map(|m| m.slug.clone())
-                    .collect();
-                turns_since_last_claude_reply(&prior_messages, &slugs)
-            }
+            Some(_) => turns_since_last_claude_reply(&prior_messages, &claude_slugs),
             None => Vec::new(),
         };
         let claude_resume =
@@ -5493,77 +5798,6 @@ Write in the exact same human language as the Overarching User Request.\n",
                 });
 
         let active_creds = state.discovery.creds();
-        let stream_tx = state.events_tx.clone();
-        let stream_sid = thread.session_id.clone();
-        let stream_tid = task_id.clone();
-        let stream_src = chosen_provider.provider_id.as_str().to_string();
-        let stream_mname = chosen_spec.name.clone();
-        let stream_effort = chosen_effort.clone();
-        let term_hub_cb = state.terminals.clone();
-        let term_thread_id = thread_id.clone();
-        let term_wdir = working_dir.clone();
-        let store_cb = state.store.clone();
-        let used_chk_cb = Arc::clone(&used_checklist_in_turn);
-        let morse_progress_cb = move |prog: mirk_bridge::MorseLiveProgress| match prog {
-            mirk_bridge::MorseLiveProgress::Stage { phase, detail } => {
-                let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
-                    session_id: stream_sid.clone(),
-                    agent_source: stream_src.clone(),
-                    model_name: stream_mname.clone(),
-                    phase,
-                    detail,
-                    subagent_label: None,
-                    progress_pct: 62,
-                });
-            }
-            mirk_bridge::MorseLiveProgress::Draft {
-                draft_markdown,
-                detail,
-            } => {
-                let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
-                    session_id: stream_sid.clone(),
-                    agent_source: stream_src.clone(),
-                    model_name: stream_mname.clone(),
-                    phase: "writing".to_string(),
-                    detail,
-                    subagent_label: None,
-                    progress_pct: 70,
-                });
-                let _ = stream_tx.send(ServerWsEvent::AgentStreamChunk {
-                    session_id: stream_sid.clone(),
-                    job_id: stream_tid.clone(),
-                    stream: mirk_core::protocol::StreamChannel::AssistantDraft,
-                    line: draft_markdown,
-                });
-            }
-            ref term_ev @ mirk_bridge::MorseLiveProgress::TerminalCommand { .. } => {
-                term_hub_cb.record_ai_progress(
-                    &term_thread_id,
-                    &stream_sid,
-                    &term_wdir,
-                    term_ev,
-                    &stream_tx,
-                );
-            }
-            mirk_bridge::MorseLiveProgress::TasksChanged { tasks } => {
-                used_chk_cb.store(true, std::sync::atomic::Ordering::Relaxed);
-                let items: Vec<ThreadTaskItem> = tasks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, t)| ThreadTaskItem {
-                        task_id: t.id,
-                        thread_id: term_thread_id.clone(),
-                        step_index: idx + 1,
-                        title: t.title,
-                        status: t.status,
-                        model_name: stream_mname.clone(),
-                        effort: stream_effort.clone(),
-                    })
-                    .collect();
-                let _ = store_cb.replace_thread_tasks(&term_thread_id, &items);
-                broadcast_thread_tasks_raw(&store_cb, &stream_tx, &term_thread_id, &stream_sid);
-            }
-        };
 
         if auto_finish {
             let pre_tasks = state
@@ -5614,6 +5848,8 @@ Write in the exact same human language as the Overarching User Request.\n",
         let mut prev_progress_sig: Option<(usize, String)> = None;
         let mut stall_streak = 0usize;
         let mut first_pass_error: Option<String> = None;
+        // The session this turn's own first pass ran in: later passes continue it.
+        let mut pass_session: Option<String> = None;
 
         for pass_idx in 0..max_passes {
             let pass_initial_tasks: Vec<mirk_bridge::MorseTaskStep> = if auto_finish {
@@ -5642,16 +5878,31 @@ Write in the exact same human language as the Overarching User Request.\n",
                 &working_dir,
                 &rolling_history,
                 &pass_prompt,
-                if pass_idx == 0 { claude_resume } else { None },
+                if pass_idx == 0 {
+                    claude_resume
+                } else {
+                    pass_session
+                        .as_deref()
+                        .map(|session_id| mirk_bridge::providers::ClaudeResume {
+                            session_id,
+                            catch_up: &[],
+                            fork: false,
+                        })
+                },
                 &active_creds,
                 &pass_initial_tasks,
                 auto_finish,
-                perm_mode,
-                Some(&morse_progress_cb),
+                exec_perm,
+                Some(&progress_for(
+                    &chosen_provider,
+                    &chosen_spec,
+                    &chosen_effort,
+                    true,
+                )),
             )
             .await;
 
-            // Automatic rate-limit failover across all remaining non-exhausted providers/models on Pass 1
+            // Pass 1 in Auto: when a model hits its limit or its CLI fails, another one answers.
             if pass_idx == 0 {
                 if let Err(ref first_err) = single_res {
                     let err_str = first_err.to_string();
@@ -5665,19 +5916,39 @@ Write in the exact same human language as the Overarching User Request.\n",
                             &err_str,
                         );
                     }
-                    if !is_pinned_active && !body.handoff && hit_limit.is_some() {
+                    // A turn that ran into the time limit has worked for an hour: say so instead
+                    // of starting it all over with another model.
+                    let timed_out = err_str.contains(" timed out after ");
+                    if hit_limit.is_none() {
+                        state.note_model_failure(&chosen_spec.slug);
+                    }
+                    if !is_pinned_active && !body.handoff && !timed_out {
                         let fresh_limits = state.model_limit_status(&providers);
                         let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
                             fresh_limits.get(slug).map(|s| s.exhausted).unwrap_or(false)
                         });
                         rem.remove(&chosen_spec.slug);
+                        if hit_limit.is_none() {
+                            // A missing CLI or an expired sign-in affects all of its models.
+                            let elsewhere: HashSet<String> = active_models
+                                .iter()
+                                .filter(|m| {
+                                    m.provider_id != chosen_spec.provider_id
+                                        && rem.contains(&m.slug)
+                                })
+                                .map(|m| m.slug.clone())
+                                .collect();
+                            if !elsewhere.is_empty() {
+                                rem = elsewhere;
+                            }
+                        }
                         if !rem.is_empty() {
                             let fallback_rt = state.router.lock().ok().and_then(|r| {
                                 r.route_with_connections(
                                     &thread.session_id,
                                     &profile,
                                     mode,
-                                    4.0,
+                                    CHAT_TURN_BUDGET_USD,
                                     &HashSet::new(),
                                     Some(&rem),
                                     body.effort_override,
@@ -5727,12 +5998,18 @@ Write in the exact same human language as the Overarching User Request.\n",
                                             &active_creds,
                                             &pass_initial_tasks,
                                             auto_finish,
-                                            perm_mode,
-                                            None,
+                                            exec_perm,
+                                            Some(&progress_for(
+                                                &alt_prov, &alt_spec, &alt_effort, true,
+                                            )),
                                         )
                                         .await;
                                     if retry.is_ok() {
                                         failover_recoveries += 1;
+                                        reason = format!(
+                                            "{} failed, so {} answered · {reason}",
+                                            chosen_spec.name, alt_spec.name
+                                        );
                                         chosen_spec = alt_spec.clone();
                                         chosen_provider = alt_prov.clone();
                                         chosen_effort = alt_effort.clone();
@@ -5749,18 +6026,24 @@ Write in the exact same human language as the Overarching User Request.\n",
             }
 
             match single_res {
-                Ok(out) => {
+                Ok(mut out) => {
+                    state.clear_model_failure(&chosen_spec.slug);
                     if chosen_provider.provider_id == ProviderId::ClaudeCode {
                         if let Some(sid) = out.provider_session_id.as_deref() {
-                            if claude_session.as_deref() != Some(sid) {
+                            let known = pass_session.as_deref().or(claude_session.as_deref());
+                            if known != Some(sid) {
                                 let _ = state.store.link_thread_external_session(
                                     &thread_id,
                                     sid,
                                     &format!("claude --resume {sid}"),
                                 );
                             }
+                            state
+                                .note_warm_session(&thread.session_id, chosen_provider.provider_id);
+                            pass_session = Some(sid.to_string());
                         }
                     }
+                    let reported_done = mirk_bridge::take_finished_steps(&mut out.content);
                     let pass_had_diff = out.git_diff.is_some();
                     merge_turn_diffs(&mut accumulated_diff, out.git_diff);
                     pass_contents.push(out.content.clone());
@@ -5769,21 +6052,20 @@ Write in the exact same human language as the Overarching User Request.\n",
                         break;
                     }
 
-                    // For non-Morse CLI providers without `update_task`, advance the active checklist step per pass.
+                    // CLIs have no `update_task` tool: they name the steps they finished in their
+                    // reply, and only those are ticked off.
                     if chosen_provider.provider_id != ProviderId::MorseApi {
-                        let cur = state
-                            .store
-                            .list_thread_tasks(&thread_id)
-                            .unwrap_or_default();
-                        if let Some(active_item) = cur.iter().find(|t| t.status == "in_progress") {
-                            let _ = state
-                                .store
-                                .update_task_status(&active_item.task_id, "completed");
-                            if let Some(next_p) = cur.iter().find(|t| t.status == "pending") {
-                                let _ = state
-                                    .store
-                                    .update_task_status(&next_p.task_id, "in_progress");
+                        let mut finished = 0usize;
+                        for number in &reported_done {
+                            let item = number
+                                .checked_sub(1)
+                                .and_then(|i| pass_initial_tasks.get(i));
+                            if let Some(item) = item.filter(|t| t.status != "completed") {
+                                let _ = state.store.update_task_status(&item.id, "completed");
+                                finished += 1;
                             }
+                        }
+                        if finished > 0 {
                             broadcast_thread_tasks_raw(
                                 &state.store,
                                 &state.events_tx,
@@ -5911,6 +6193,11 @@ Write in the exact same human language as the Overarching User Request.\n",
                         .build_ai_context_capsule(&thread_id, &working_dir);
                     let term_prefix = fresh_term.map(|c| format!("{c}\n")).unwrap_or_default();
 
+                    let how_to_report = if chosen_provider.provider_id == ProviderId::MorseApi {
+                        "call `update_task(step, \"completed\")` as each step finishes"
+                    } else {
+                        "report each finished step as described in the task checklist"
+                    };
                     pass_prompt = if checklist_block.is_empty() {
                         format!(
                             "{term_prefix}[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
@@ -5925,7 +6212,7 @@ Your previous pass reached the tool-call round limit before finishing. Continue 
 Original user goal:\n{base_single_prompt}\n\n\
 Current project task checklist:\n{checklist_block}\n\
 Continue immediately with the `in_progress` and `pending` tasks above without repeating `completed` steps. \
-Apply and verify all required workspace edits/commands, call `update_task(step, \"completed\")` as each step finishes, and provide a concise final summary in the user's language once all steps are `completed`.",
+Apply and verify all required workspace edits/commands, {how_to_report}, and provide a concise final summary in the user's language once all steps are `completed`.",
                             pass_idx + 2,
                             max_passes
                         )
@@ -6031,8 +6318,18 @@ Apply and verify all required workspace edits/commands, call `update_task(step, 
                             .await
                             {
                                 Ok(mut review) => {
+                                    // The worker's own result, before the Judge's findings helped
+                                    // it: this is what tells the router how good the model is.
+                                    let first_pass = review.score.map(|score| {
+                                        let passed = review.verdict != "needs_changes"
+                                            && score >= mirk_bridge::JUDGE_ADVISORY_MIN_SCORE;
+                                        (passed, score)
+                                    });
+                                    let score_text = review
+                                        .score
+                                        .map_or("no score".to_string(), |s| format!("{s:.0}/100"));
                                     // Bounded 1-round Self-Healing Refinement when Judge scores < 95.0 (`MIN_ARBITER_SCORE`)
-                                    if review.score < MIN_ARBITER_SCORE
+                                    if review.score.is_none_or(|s| s < MIN_ARBITER_SCORE)
                                         && (review.verdict == "needs_changes"
                                             || !review.issues.is_empty())
                                     {
@@ -6046,13 +6343,13 @@ Apply and verify all required workspace edits/commands, call `update_task(step, 
                                                 model_name: final_worker_spec.name.clone(),
                                                 phase: "refining".to_string(),
                                                 detail: format!(
-                                                    "Score {:.0}/100 < 95 gate — {} refining Judge findings...",
-                                                    review.score, final_worker_spec.name
+                                                    "Judge: {score_text} (gate 95) — {} refining Judge findings...",
+                                                    final_worker_spec.name
                                                 ),
                                                 subagent_label: Some("95+ Self-Healing".to_string()),
                                                 progress_pct: 91,
                                             });
-                                        judge_initial_score = Some(review.score);
+                                        judge_initial_score = review.score;
                                         let issues_list = if !review.findings.is_empty() {
                                             review
                                                 .findings
@@ -6082,12 +6379,12 @@ Apply and verify all required workspace edits/commands, call `update_task(step, 
                                             "[MIRK 95+ QUALITY GATE REFINEMENT]\n\
 Original User Request:\n{}\n\n\
 Current Deliverable:\n{}\n\n\
-Judge ({}) Review ({:.0}/100 — target ≥ 95/100):\nSummary: {}\nSpecific Findings to Fix:\n{}\n\n\
+Judge ({}) Review ({} — target ≥ 95/100):\nSummary: {}\nSpecific Findings to Fix:\n{}\n\n\
 Produce the complete, corrected deliverable addressing every finding above while preserving the user's language and seamless structure. Do NOT mention the Judge in your reply.",
                                             body.prompt,
                                             current_content,
                                             judge_spec.name,
-                                            review.score,
+                                            score_text,
                                             review.summary,
                                             issues_list
                                         );
@@ -6103,16 +6400,16 @@ Produce the complete, corrected deliverable addressing every finding above while
                                                 &judge_creds,
                                                 &[],
                                                 false,
-                                                perm_mode,
+                                                exec_perm,
                                                 None,
                                             )
                                             .await
                                         {
-                                            current_content = refined_out.content;
+                                            let refined_content = refined_out.content;
+                                            // Files the refinement changed are on disk either way.
                                             if refined_out.git_diff.is_some() {
                                                 current_diff = refined_out.git_diff;
                                             }
-                                            refinement_applied = true;
                                             if let Ok(re_review) =
                                                 execute_arbiter_review_turn_with_creds(
                                                     judge_provider,
@@ -6120,28 +6417,41 @@ Produce the complete, corrected deliverable addressing every finding above while
                                                     profile.category.label(),
                                                     &judge_request,
                                                     &worker_attribution,
-                                                    &current_content,
+                                                    &refined_content,
                                                     current_diff.as_ref(),
                                                     &judge_creds,
                                                 )
                                                 .await
                                             {
-                                                review = re_review;
+                                                // Keep the first answer unless the Judge rates the
+                                                // new one higher; its findings then still apply.
+                                                let improved = match (re_review.score, review.score) {
+                                                    (Some(new), Some(old)) => new > old,
+                                                    (Some(_), None) => true,
+                                                    (None, _) => false,
+                                                };
+                                                if improved {
+                                                    current_content = refined_content;
+                                                    review = re_review;
+                                                    refinement_applied = true;
+                                                }
                                             }
                                         }
                                     }
 
-                                    if let Ok(mut r) = state.router.lock() {
-                                        r.record_outcome(
-                                            final_worker_spec.provider_id.engine_family(),
-                                            Some(&final_worker_spec.slug),
+                                    // A relay's score covers several models, so it says nothing
+                                    // certain about the last one.
+                                    if let Some((passed, score)) =
+                                        first_pass.filter(|_| !is_multi_agent)
+                                    {
+                                        state.learn_from_review(
+                                            &final_worker_spec,
                                             profile.category,
-                                            review.score >= MIN_ARBITER_SCORE
-                                                || review.verdict != "needs_changes",
-                                            review.score,
+                                            passed,
+                                            score,
                                         );
                                     }
-                                    external_judge_score = Some(review.score);
+                                    external_judge_score = review.score;
                                     ext_verdict_info = Some((review, judge_cand.role_reason));
                                 }
                                 Err(arb_err) => {
@@ -6283,6 +6593,8 @@ Produce the complete, corrected deliverable addressing every finding above while
             run_check_issues.extend(hygiene_findings);
 
             arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
+                let judge_unscored = review.score.is_none();
+                let judge_score = review.score.unwrap_or(scorecard.total_score);
                 let mut issues = review.issues;
                 let mut findings = review.findings;
                 // A judge approval cannot hide a failed run check (leaked secret, lost turn).
@@ -6302,9 +6614,9 @@ Produce the complete, corrected deliverable addressing every finding above while
                     } else {
                         review.verdict
                     };
-                    (verdict, review.score.min(scorecard.total_score))
+                    (verdict, judge_score.min(scorecard.total_score))
                 } else {
-                    (review.verdict, review.score)
+                    (review.verdict, judge_score)
                 };
                 ArbiterVerdictData {
                     judge_model_slug: review.judge_model_slug,
@@ -6321,6 +6633,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                     refinement_applied,
                     pipeline_steps: pipeline_steps_summary,
                     criteria: review.criteria,
+                    judge_unscored,
                     findings,
                     initial_score: judge_initial_score.filter(|_| refinement_applied),
                 }
@@ -6354,6 +6667,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                     refinement_applied: false,
                     pipeline_steps: pipeline_steps_summary,
                     criteria: Vec::new(),
+                    judge_unscored: false,
                     findings: Vec::new(),
                     initial_score: None,
                 }
@@ -6399,7 +6713,20 @@ Produce the complete, corrected deliverable addressing every finding above while
             };
             chosen_provider = failed_provider;
             chosen_spec = failed_spec.clone();
-            (text, None, "failed", failed_spec.name)
+            match partial_relay {
+                Some((finished, diff)) => (
+                    format!("{finished}\n\n---\n\n**The remaining steps did not run.** {text}"),
+                    diff.map(|d| CodeDiffSnippet {
+                        file_path: d.file_path,
+                        additions: d.additions,
+                        deletions: d.deletions,
+                        lines: d.lines,
+                    }),
+                    "failed",
+                    failed_spec.name,
+                ),
+                None => (text, None, "failed", failed_spec.name),
+            }
         }
     };
 
@@ -6617,23 +6944,53 @@ fn turns_since_last_claude_reply(
 ) -> Vec<(String, String)> {
     let mut tail = Vec::new();
     for m in messages.iter().rev() {
-        let from_claude = m.role == "assistant"
-            && match m.model_slug.as_deref() {
-                Some(slug) => claude_model_slugs.contains(slug),
-                // Imported Claude Code / Claude app turns carry no Mirk model slug
-                None => m
-                    .model_name
-                    .as_deref()
-                    .map(|n| n.to_ascii_lowercase().contains("claude"))
-                    .unwrap_or(false),
-            };
-        if from_claude {
+        if is_claude_session_reply(m, claude_model_slugs) {
             break;
         }
-        tail.push((m.role.clone(), m.content.clone()));
+        // Errors and approval cards are Mirk's own notes, not part of the conversation.
+        if !m.message_id.starts_with("error-") && !m.message_id.starts_with("gate-") {
+            tail.push((m.role.clone(), m.content.clone()));
+        }
     }
     tail.reverse();
     tail
+}
+
+/// Whether `m` was written inside the chat's own Claude session, so that resuming it brings the
+/// message back. Relay steps, replies the Judge had reworked and Mirk's notes were not.
+fn is_claude_session_reply(m: &ChatMessageRecord, claude_model_slugs: &HashSet<String>) -> bool {
+    if m.role != "assistant"
+        || ["error-", "gate-", "compact-"]
+            .iter()
+            .any(|p| m.message_id.starts_with(p))
+    {
+        return false;
+    }
+    if m.arbiter
+        .as_ref()
+        .is_some_and(|a| a.refinement_applied || !a.pipeline_steps.is_empty())
+    {
+        return false;
+    }
+    match m.model_slug.as_deref() {
+        Some(slug) => claude_model_slugs.contains(slug),
+        // Imported Claude Code / Claude app turns carry no Mirk model slug
+        None => m
+            .model_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("claude")),
+    }
+}
+
+fn compacted_since_last_claude_reply(
+    messages: &[ChatMessageRecord],
+    claude_model_slugs: &HashSet<String>,
+) -> bool {
+    messages
+        .iter()
+        .rev()
+        .take_while(|m| !is_claude_session_reply(m, claude_model_slugs))
+        .any(|m| m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG))
 }
 
 /// Largest accepted Claude export upload (the ZIP from Claude's 'Export data' e-mail).
@@ -7198,12 +7555,20 @@ async fn patch_task_status_handler(
     AxumPath(task_id): AxumPath<String>,
     State(state): State<AppState>,
     Json(body): Json<PatchTaskBody>,
-) -> impl IntoResponse {
-    let _ = state.store.update_task_status(&task_id, &body.status);
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "task_id": task_id, "status": body.status })),
-    )
+) -> axum::response::Response {
+    const STATUSES: [&str; 5] = ["pending", "in_progress", "completed", "failed", "cancelled"];
+    if !STATUSES.contains(&body.status.as_str()) {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown task status");
+    }
+    match state.store.update_task_status(&task_id, &body.status) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "task_id": task_id, "status": body.status })),
+        )
+            .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "This step no longer exists"),
+        Err(err) => internal_error("Updating the step", &err),
+    }
 }
 
 async fn delete_task_handler(
@@ -7358,6 +7723,7 @@ async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse
         .load_or_sync(&default_benchlm_cache_path(), true)
         .await;
     let count = snap.models.len();
+    let stale = snap.stale;
     let _ = state.store.ensure_catalog_connections_seeded(&snap.models);
     if let Ok(mut bench_ref) = state.benchlm_reference.lock() {
         *bench_ref = snap.models;
@@ -7367,7 +7733,7 @@ async fn sync_models_handler(State(state): State<AppState>) -> impl IntoResponse
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "status": "synced",
+            "status": if stale { "offline" } else { "synced" },
             "attribution": snap.attribution,
             "source_last_updated": snap.source_last_updated,
             "count": count,
@@ -7421,12 +7787,6 @@ async fn compile_workflow_handler(
     }
 }
 
-async fn devsly_pkce_handler() -> impl IntoResponse {
-    let pkce =
-        generate_devsly_pkce_challenge("mirk-studio", "http://127.0.0.1:7420/oauth/callback");
-    (StatusCode::OK, Json(pkce))
-}
-
 async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.store.list_sessions() {
         Ok(list) => (
@@ -7477,7 +7837,25 @@ async fn post_command_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<AppState>,
     Json(body): Json<RestSubmitBody>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    // The session of a chat runs like a message typed into that chat.
+    if let Ok(Some(thread_id)) = state.store.thread_id_of_session(&session_id) {
+        let message = PostThreadMessageBody {
+            prompt: body.prompt,
+            model_override: None,
+            effort_override: None,
+            attached_skills: None,
+            mode: body.mode,
+            arbiter_mode: None,
+            auto_finish: None,
+            permission_mode: body
+                .requires_approval_on_commit
+                .unwrap_or(false)
+                .then_some(mirk_core::PermissionMode::Ask),
+            handoff: false,
+        };
+        return submit_chat_message(thread_id, state, message).await;
+    }
     let task_id = body.task_id.unwrap_or_else(|| new_id("task"));
     let origin = body.origin.unwrap_or(ClientOrigin::Cli);
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
@@ -7491,7 +7869,18 @@ async fn post_command_handler(
         mode,
         req_approval,
     ) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            let mut out = serde_json::to_value(&resp).unwrap_or_default();
+            if state.connected_agents().is_empty() {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "note".to_string(),
+                        "Waiting: no agent is connected. Start one with `mirk agent`, or use the session of a chat.".into(),
+                    );
+                }
+            }
+            (StatusCode::OK, Json(out)).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -8095,7 +8484,10 @@ mod security_tests {
 
 #[cfg(test)]
 mod claude_link_tests {
-    use super::{thread_claude_session_id, turns_since_last_claude_reply};
+    use super::{
+        compacted_since_last_claude_reply, thread_claude_session_id, turns_since_last_claude_reply,
+        COMPACT_CHECKPOINT_SLUG,
+    };
     use mirk_store::ChatMessageRecord;
     use std::collections::HashSet;
 
@@ -8165,11 +8557,94 @@ mod claude_link_tests {
         ];
         assert!(turns_since_last_claude_reply(&imported, &slugs).is_empty());
     }
+
+    #[test]
+    fn notes_and_replies_from_outside_the_session_do_not_hide_missed_turns() {
+        let slugs: HashSet<String> = ["claude-sonnet".to_string()].into();
+        let claude = |id: &str| msg("assistant", id, Some("claude-sonnet"), Some("Claude"));
+        let messages = [
+            msg("user", "q1", None, None),
+            claude("in session"),
+            msg("user", "q2", None, None),
+            claude("error-task-2"),
+            msg("user", "q3", None, None),
+            claude("gate-task-3"),
+        ];
+        let missed: Vec<String> = turns_since_last_claude_reply(&messages, &slugs)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(missed, ["q2", "q3"]);
+
+        // After a compaction the old session is left, until Claude has answered again.
+        let mut compacted = messages[..2].to_vec();
+        assert!(!compacted_since_last_claude_reply(&compacted, &slugs));
+        compacted.push(msg(
+            "assistant",
+            "compact-1",
+            Some(COMPACT_CHECKPOINT_SLUG),
+            None,
+        ));
+        assert!(compacted_since_last_claude_reply(&compacted, &slugs));
+        compacted.push(claude("new session"));
+        assert!(!compacted_since_last_claude_reply(&compacted, &slugs));
+    }
 }
 
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_model_is_left_out_of_auto_unless_it_is_the_only_one() {
+        let s = state(DaemonMode::Local);
+        let both: HashSet<String> = ["a", "b"].map(String::from).into();
+        s.note_model_failure("a");
+        assert_eq!(
+            s.without_recent_failures(both.clone()),
+            HashSet::from(["b".to_string()])
+        );
+        let only_a = HashSet::from(["a".to_string()]);
+        assert_eq!(s.without_recent_failures(only_a.clone()), only_a);
+        s.clear_model_failure("a");
+        assert_eq!(s.without_recent_failures(both.clone()), both);
+    }
+
+    #[test]
+    fn what_a_review_taught_is_there_after_a_restart() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let first = AppState::new(DaemonMode::Local, store.clone());
+        let model: ProviderModelSpec = serde_json::from_value(serde_json::json!({
+            "slug": "test-model",
+            "api_model_id": "test-model",
+            "name": "Test model",
+            "provider_id": "claude_code",
+            "company": "Anthropic",
+            "overall_score": null,
+            "coding_score": null,
+            "reasoning_score": null,
+            "context_window_tokens": 200_000,
+            "supports_effort": false,
+            "source": "live",
+            "runnable_via": "cli"
+        }))
+        .unwrap();
+        let cat = mirk_core::TaskCategory::ComplexCode;
+        first.learn_from_review(&model, cat, true, 90.0);
+        let learned = first
+            .router
+            .lock()
+            .unwrap()
+            .model_outcome("test-model", cat);
+        assert!(learned.is_some());
+        let second = AppState::new(DaemonMode::Local, store);
+        let restored = second
+            .router
+            .lock()
+            .unwrap()
+            .model_outcome("test-model", cat);
+        assert_eq!(restored, learned);
+    }
 
     fn state(mode: DaemonMode) -> AppState {
         AppState::new(mode, MirkStore::open_in_memory().unwrap())

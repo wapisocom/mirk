@@ -1904,13 +1904,6 @@ pub fn antigravity_fallback_models() -> Vec<DiscoveredModel> {
             200_000,
             true,
         ),
-        mk(
-            "agy-gpt-oss-120b",
-            "gpt-oss-120b",
-            "GPT-OSS 120B (Medium)",
-            128_000,
-            false,
-        ),
     ]
 }
 
@@ -2774,7 +2767,8 @@ pub async fn claude_aliases_from_cli(
     Ok(Some(out))
 }
 
-const CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shorter than [`CLI_LIST_BUDGET`], so the `--help` fallback still gets its turn.
+const CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The control request the Agent SDK sends first. The CLI answers with its model menu and exits
 /// when stdin closes; no conversation turn is started.
@@ -2918,8 +2912,18 @@ fn merge_live_with_offline(
     api_runs_via_cli: bool,
 ) -> Vec<DiscoveredModel> {
     for l in &mut live {
-        if api_runs_via_cli || offline.iter().any(|o| o.api_model_id == l.api_model_id) {
+        let known = offline.iter().find(|o| o.api_model_id == l.api_model_id);
+        if api_runs_via_cli || known.is_some() {
             l.runnable_via = RunnableVia::Both;
+        }
+        // The API lists names only; the CLI knows the effort levels and the context size.
+        if let Some(o) = known {
+            l.supports_thinking = l.supports_thinking.or(o.supports_thinking);
+            l.supports_effort = l.supports_effort.or(o.supports_effort);
+            l.context_window_tokens = l.context_window_tokens.or(o.context_window_tokens);
+            if l.effort_levels.is_empty() {
+                l.effort_levels = o.effort_levels.clone();
+            }
         }
     }
     for o in offline {

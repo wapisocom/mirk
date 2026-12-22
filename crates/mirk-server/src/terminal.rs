@@ -336,21 +336,7 @@ fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .output();
-    }
+    mirk_bridge::sdk_bin::kill_process_tree(pid);
 }
 
 /// Parses standalone directory-change commands (`cd`, `cd /d`, `chdir`, `Set-Location`, `sl`)
@@ -376,7 +362,11 @@ fn parse_builtin_cd(raw: &str) -> Option<&str> {
         "set-location ",
         "sl ",
     ] {
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        // `get`: the cut may fall inside a letter such as `ğ`.
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             let target = trimmed[prefix.len()..]
                 .trim()
                 .trim_matches('"')
@@ -385,6 +375,18 @@ fn parse_builtin_cd(raw: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// `cmd /C <command>` with UTF-8 output. The command line is passed as typed: the usual argument
+/// quoting would turn `"` into `\"`, which `cmd` does not understand.
+fn cmd_shell(command: &str) -> Command {
+    let mut c = Command::new("cmd");
+    let command = mirk_bridge::shell_text::cmd_utf8(command);
+    #[cfg(windows)]
+    c.raw_arg(format!("/S /C \"{command}\""));
+    #[cfg(not(windows))]
+    c.args(["/C", &command]);
+    c
 }
 
 fn is_builtin_clear(raw: &str) -> bool {
@@ -852,15 +854,11 @@ impl WorkspaceTerminalHub {
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    &trimmed,
+                    &mirk_bridge::shell_text::powershell_utf8(&trimmed),
                 ]);
                 c
             }
-            TerminalShell::Cmd => {
-                let mut c = Command::new("cmd");
-                c.args(["/C", &trimmed]);
-                c
-            }
+            TerminalShell::Cmd => cmd_shell(&trimmed),
             TerminalShell::Bash => {
                 let mut c = Command::new("bash");
                 c.args(["-c", &trimmed]);
@@ -882,9 +880,8 @@ impl WorkspaceTerminalHub {
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(_) if chosen_shell == TerminalShell::Powershell && cfg!(target_os = "windows") => {
-                let mut fb = Command::new("cmd");
-                fb.args(["/C", &trimmed])
-                    .current_dir(&exec_cwd)
+                let mut fb = cmd_shell(&trimmed);
+                fb.current_dir(&exec_cwd)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -960,12 +957,18 @@ impl WorkspaceTerminalHub {
                 tokio::spawn(async move {
                     let Some(mut s) = pipe else { return };
                     let mut buf = [0u8; 2048];
+                    let mut text = mirk_bridge::shell_text::Utf8Chunks::default();
                     loop {
                         match s.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) | Err(_) => {
+                                let rest = text.finish();
+                                if !rest.is_empty() {
+                                    hub.stream_output(&meta, &rest, &tx);
+                                }
+                                break;
+                            }
                             Ok(n) => {
-                                let piece =
-                                    redact_sensitive_text(&String::from_utf8_lossy(&buf[..n]));
+                                let piece = redact_sensitive_text(&text.push(&buf[..n]));
                                 hub.stream_output(&meta, &piece, &tx);
                             }
                         }
@@ -1030,6 +1033,15 @@ impl WorkspaceTerminalHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_with_turkish_letters_do_not_break_the_cd_check() {
+        for raw in ["echo ğ", "ş", "cd", "ağaç", "git ışık"] {
+            let _ = parse_builtin_cd(raw);
+        }
+        assert_eq!(parse_builtin_cd("cd Öğrenci"), Some("Öğrenci"));
+        assert_eq!(parse_builtin_cd("CD \"Yeni Klasör\""), Some("Yeni Klasör"));
+    }
 
     fn ai_line(cmd_id: &str, phase: &str, chunk: Option<&str>) -> MorseLiveProgress {
         MorseLiveProgress::TerminalCommand {

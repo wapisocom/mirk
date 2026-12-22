@@ -90,7 +90,8 @@ async fn failed_chat_turns_and_explicit_project_reattachment() {
     std::fs::create_dir_all(&old).unwrap();
     std::fs::create_dir_all(&independent).unwrap();
 
-    // The first chat fails, the second returns an empty body field and the third succeeds.
+    // The first message fails, the second gets an empty reply (both on each of the two models, since
+    // Auto tries the other one) and the third succeeds.
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
     let mock = Router::new()
@@ -107,12 +108,12 @@ async fn failed_chat_turns_and_explicit_project_reattachment() {
             post(move |Json(request): Json<Value>| {
                 let attempt = counter.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    if attempt == 0 {
+                    if attempt < 2 {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             Json(json!({"error": "fixture failure"})),
                         )
-                    } else if attempt == 1 {
+                    } else if attempt < 4 {
                         (StatusCode::OK, Json(json!({"message": {"content": ""}})))
                     } else if request["messages"].as_array().unwrap().last().unwrap()["content"] == "Read effort" {
                         let level = request["think"].as_str().unwrap_or("missing");
@@ -204,7 +205,11 @@ async fn failed_chat_turns_and_explicit_project_reattachment() {
     let response = studio.message(&thread, "Summarize the notes").await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     studio.assert_failed(&thread, "Summarize the notes").await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "Auto tries the other model once"
+    );
     let response = studio.message(&thread, "Describe the changes").await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     studio.assert_failed(&thread, "Describe the changes").await;
@@ -214,7 +219,7 @@ async fn failed_chat_turns_and_explicit_project_reattachment() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
+        4,
         "a missing directory must stop the turn before execution"
     );
 
@@ -239,7 +244,7 @@ async fn failed_chat_turns_and_explicit_project_reattachment() {
         reply["messages"].as_array().unwrap().last().unwrap()["content"],
         "fixture reply"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 
     let gpt_oss = runnable[0]["models"]
         .as_array()

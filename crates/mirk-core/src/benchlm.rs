@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::router::{EngineId, RoutingMode, TaskCategory, TaskProfile};
+use crate::router::{
+    count_prompt_keywords, has_math_expression, EngineId, RoutingMode, TaskCategory, TaskProfile,
+};
 
 /// Eight canonical capability dimensions published by BenchLM (`categoryScores`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -249,6 +251,56 @@ impl BenchLmLeaderboardRow {
     }
 }
 
+/// Words (English and Turkish) that raise the weight of the Math axis.
+const MATH_AXIS_KEYWORDS: &[&str] = &[
+    "math",
+    "mathematics",
+    "matemati",
+    "formula",
+    "formül",
+    "algorithm",
+    "algoritma",
+    "bayesian",
+    "matrix",
+    "matris",
+    "determinant",
+    "knapsack",
+    "optimiz",
+    "calculus",
+    "integral",
+    "derivative",
+    "türev",
+    "equation",
+    "denklem",
+    "theorem",
+    "teorem",
+    "prove",
+    "proof",
+    "ispat",
+    "kanıtla",
+    "probability",
+    "olasılı",
+    "statistics",
+    "istatisti",
+    "geometry",
+    "geometri",
+    "algebra",
+    "cebir",
+    "polynomial",
+    "polinom",
+    "logarithm",
+    "logaritma",
+    "trigonometry",
+    "trigonometri",
+    "factorial",
+    "faktöriyel",
+    "diferansiyel",
+    "permutation",
+    "permütasyon",
+    "asal sayı",
+    "prime number",
+];
+
 /// Projects a `TaskProfile` onto the 8 BenchLM capability axes:
 /// `[Agentic, Coding, Reasoning, Multimodal, Knowledge, Multilingual, InstructionFollowing, Math]`
 /// such that $\sum_{d=1}^8 \phi_d(T) = 1.0$.
@@ -268,23 +320,18 @@ pub fn project_task_to_benchlm_axes(task: &TaskProfile) -> [f64; 8] {
         TaskCategory::GraphicsVisual => [0.10, 0.24, 0.14, 0.36, 0.04, 0.03, 0.07, 0.02],
     };
 
-    let lower = task.raw_prompt.to_lowercase();
-    // Boost Multilingual axis when non-ASCII (e.g., Turkish `ş, ğ, ı, ö, ü, ç`) is present
-    if !task.raw_prompt.is_ascii() {
+    // Boost Multilingual axis when non-English letters (e.g., Turkish `ş, ğ, ı, ö, ü, ç`) are
+    // present. Symbols, emoji and Greek letters in a formula are not a language.
+    if task
+        .raw_prompt
+        .chars()
+        .any(|c| !c.is_ascii() && c.is_alphabetic() && !('\u{370}'..='\u{3ff}').contains(&c))
+    {
         w[5] += 0.10;
     }
     // Boost Math axis when mathematical/algorithmic keywords appear
-    if [
-        "math",
-        "formül",
-        "algoritma",
-        "bayesian",
-        "matrix",
-        "knapsack",
-        "optimiz",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
+    if count_prompt_keywords(&task.raw_prompt, MATH_AXIS_KEYWORDS) > 0
+        || has_math_expression(&task.raw_prompt)
     {
         w[7] += 0.14;
     }
@@ -352,6 +399,7 @@ pub struct RankedModelCandidate {
     pub creator: String,
     pub engine_family: EngineId,
     pub feasible: bool,
+    #[serde(with = "crate::router::score_or_null")]
     pub utility: f64,
     pub benchlm_lcb_score: f64,
     pub blended_quality_q: f64,

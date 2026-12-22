@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 7;
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -262,6 +262,10 @@ pub struct ArbiterVerdictData {
     /// Rubric scores from the Judge model (empty for older records and run-checks-only turns).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub criteria: Vec<mirk_core::JudgeCriterion>,
+    /// The Judge reviewed the reply but gave no usable score; `score` then holds the run checks
+    /// only and must not be shown as the Judge's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub judge_unscored: bool,
     /// `issues` with severity and a suggested fix, when the Judge gave them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<mirk_core::JudgeFinding>,
@@ -474,6 +478,18 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                 )?;
             }
         }
+        8 => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS router_outcomes (
+                    model_slug TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    success REAL NOT NULL,
+                    failure REAL NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (model_slug, category)
+                 );",
+            )?;
+        }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
     tx.pragma_update(None, "user_version", version)?;
@@ -634,6 +650,53 @@ impl MirkStore {
             out.insert(k, v);
         }
         Ok(out)
+    }
+
+    /// What Judge reviews taught the router, saved so that a restart does not forget it.
+    pub fn router_outcomes(&self) -> Result<Vec<(String, TaskCategory, f64, f64)>> {
+        let guard = self.lock();
+        let mut stmt =
+            guard.prepare("SELECT model_slug, category, success, failure FROM router_outcomes")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (slug, category, success, failure) = row?;
+            // A category this build does not know (written by another version) is skipped.
+            if let Ok(category) = serde_json::from_value(serde_json::Value::String(category)) {
+                out.push((slug, category, success, failure));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_router_outcome(
+        &self,
+        model_slug: &str,
+        category: TaskCategory,
+        (success, failure): (f64, f64),
+    ) -> Result<()> {
+        let category = serde_json::to_value(category)?;
+        self.lock().execute(
+            "INSERT INTO router_outcomes (model_slug, category, success, failure, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(model_slug, category) DO UPDATE SET success = excluded.success,
+                failure = excluded.failure, updated_at = excluded.updated_at",
+            params![
+                model_slug,
+                category.as_str(),
+                success,
+                failure,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn set_provider_enabled(&self, provider_id: &str, enabled: bool) -> Result<()> {
@@ -1212,6 +1275,18 @@ impl MirkStore {
         Self::get_thread_in(&guard, thread_id)
     }
 
+    /// The chat a session belongs to; `None` for sessions of remote agents.
+    pub fn thread_id_of_session(&self, session_id: &str) -> Result<Option<String>> {
+        let guard = self.lock();
+        Ok(guard
+            .query_row(
+                "SELECT thread_id FROM chat_threads WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn update_thread_title(&self, thread_id: &str, title: &str) -> Result<()> {
         let guard = self.lock();
         guard.execute(
@@ -1773,6 +1848,21 @@ impl MirkStore {
     /// Deletes every thread imported from the given source agents (e.g. `claude_code`),
     /// including all derived session data (see [`Self::delete_thread`]).
     /// Returns the number of threads removed.
+    /// Sessions of the chats [`Self::delete_threads_by_sources`] would remove.
+    pub fn session_ids_by_sources(&self, sources: &[&str]) -> Result<Vec<String>> {
+        let guard = self.lock();
+        let mut stmt =
+            guard.prepare("SELECT session_id FROM chat_threads WHERE source_agent = ?1")?;
+        let mut out = Vec::new();
+        for src in sources {
+            let rows = stmt.query_map(params![src], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn delete_threads_by_sources(&self, sources: &[&str]) -> Result<usize> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2034,13 +2124,14 @@ impl MirkStore {
         Ok(())
     }
 
-    pub fn update_task_status(&self, task_id: &str, status: &str) -> Result<()> {
+    /// `false` when there is no such step (any more).
+    pub fn update_task_status(&self, task_id: &str, status: &str) -> Result<bool> {
         let guard = self.lock();
-        guard.execute(
+        let changed = guard.execute(
             "UPDATE thread_tasks SET status = ?2 WHERE task_id = ?1",
             params![task_id, status],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn delete_task(&self, task_id: &str) -> Result<Option<String>> {
@@ -2061,10 +2152,12 @@ impl MirkStore {
         Ok(thread_id)
     }
 
+    /// Removes every step nothing will happen to any more.
     pub fn clear_completed_tasks(&self, thread_id: &str) -> Result<usize> {
         let guard = self.lock();
         let deleted = guard.execute(
-            "DELETE FROM thread_tasks WHERE thread_id = ?1 AND status = 'completed'",
+            "DELETE FROM thread_tasks WHERE thread_id = ?1
+               AND status IN ('completed', 'failed', 'cancelled')",
             params![thread_id],
         )?;
         Ok(deleted)
@@ -2206,6 +2299,7 @@ impl MirkStore {
                 params![session_id],
             )?;
 
+            Self::note_lost_chat_work(&tx, &machine)?;
             machine.active_task = None;
             machine.pending_queue.clear();
             machine.verification_attempts = 0;
@@ -2231,6 +2325,81 @@ impl MirkStore {
 
         tx.commit()?;
         Ok(recovered)
+    }
+
+    /// Writes into the chat what a restart interrupted: a running turn is never replayed (it may
+    /// have changed files already), and queued messages would otherwise vanish with their text.
+    fn note_lost_chat_work(tx: &Transaction<'_>, machine: &SessionMachine) -> Result<()> {
+        let note = |thread_id: &str, id: String, role: &str, content: String| {
+            Self::insert_message(
+                tx,
+                &ChatMessageRecord {
+                    message_id: id,
+                    thread_id: thread_id.to_string(),
+                    seq: 0,
+                    role: role.to_string(),
+                    content,
+                    model_slug: None,
+                    model_name: (role == "assistant").then(|| "Mirk".to_string()),
+                    effort: None,
+                    selection_reason: None,
+                    saved_tokens_pct: None,
+                    code_diff: None,
+                    handoff: None,
+                    arbiter: None,
+                    needs_approval: false,
+                    created_at: Utc::now().to_rfc3339(),
+                },
+            )
+        };
+        let thread_exists = |thread_id: &str| -> Result<bool> {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE thread_id = ?1)",
+                params![thread_id],
+                |r| r.get(0),
+            )?)
+        };
+        if let Some((task, chat)) = machine
+            .active_task
+            .as_ref()
+            .and_then(|t| t.chat.as_ref().map(|c| (t, c)))
+        {
+            if thread_exists(&chat.thread_id)? {
+                let text = if machine.state == SessionState::WaitingApproval {
+                    "Mirk was closed while this request was waiting for your approval, so it did not run. Send it again to run it."
+                } else {
+                    "Mirk was closed while this reply was being written. Files may already have been changed. Send the request again to continue."
+                };
+                note(
+                    &chat.thread_id,
+                    format!("error-restart-{}", task.task_id),
+                    "assistant",
+                    text.to_string(),
+                )?;
+            }
+        }
+        for queued in &machine.pending_queue {
+            let Some(chat) = queued.chat.as_ref() else {
+                continue;
+            };
+            if !thread_exists(&chat.thread_id)? {
+                continue;
+            }
+            note(
+                &chat.thread_id,
+                format!("restart-{}", queued.task_id),
+                "user",
+                queued.prompt.clone(),
+            )?;
+            note(
+                &chat.thread_id,
+                format!("error-restart-{}", queued.task_id),
+                "assistant",
+                "This message was still in the queue when Mirk was closed, so it did not run. Send it again to run it."
+                    .to_string(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Cancels/unlocks the active turn on `session_id` (optionally clearing `pending_queue`),
@@ -3349,6 +3518,81 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_restart_leaves_queued_messages_in_the_chat() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let thread = store.create_thread("th-q", "proj", "Queue").unwrap();
+        let sid = thread.session_id.clone();
+        for (task, prompt) in [("t-1", "running"), ("t-2", "Kuyruktaki mesajım")] {
+            store
+                .submit_with_chat(
+                    &sid,
+                    task,
+                    prompt,
+                    ClientOrigin::DesktopStudio,
+                    false,
+                    Some(mirk_core::state_machine::ChatTurn {
+                        thread_id: "th-q".to_string(),
+                        request: serde_json::json!({ "prompt": prompt }),
+                        approval: Default::default(),
+                        claimed: true,
+                        needs_resubmission: false,
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
+        let messages = store.list_messages("th-q").unwrap();
+        assert!(messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == "Kuyruktaki mesajım"));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.message_id.starts_with("error-restart-"))
+                .count(),
+            2
+        );
+        // A second start has nothing left to report.
+        assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 0);
+        assert_eq!(store.list_messages("th-q").unwrap().len(), messages.len());
+    }
+
+    #[test]
+    fn router_outcomes_survive_a_reopen_and_skip_unknown_categories() {
+        let path = temp_db_path("outcomes");
+        {
+            let store = MirkStore::open(&path).unwrap();
+            assert!(store.router_outcomes().unwrap().is_empty());
+            for v in [(1.0, 0.0), (1.9, 0.1)] {
+                store
+                    .save_router_outcome("claude-opus-5-5", TaskCategory::Algorithms, v)
+                    .unwrap();
+            }
+            store
+                .lock()
+                .execute(
+                    "INSERT INTO router_outcomes VALUES ('x', 'from_the_future', 1, 1, '')",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = MirkStore::open(&path).unwrap();
+        assert_eq!(
+            store.router_outcomes().unwrap(),
+            [(
+                "claude-opus-5-5".to_string(),
+                TaskCategory::Algorithms,
+                1.9,
+                0.1
+            )]
+        );
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]

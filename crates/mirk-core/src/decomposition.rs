@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 use crate::router::{
-    classify_task, count_prompt_keywords, score_task_categories, ArbiterCandidate, EffortLevel,
-    EngineId, RoutingDecision, RoutingMode, SmartRouter, TaskCategory, TaskProfile,
+    classify_task, count_prompt_keywords, fold_text, score_task_categories, ArbiterCandidate,
+    EffortLevel, EngineId, RoutingDecision, RoutingMode, SmartRouter, TaskCategory, TaskProfile,
 };
 use crate::token_engine::{compact_git_diff, estimate_tokens, skeletonize_source};
 
@@ -315,11 +315,11 @@ fn extract_explicit_clauses(prompt: &str) -> Vec<String> {
         "; ",
     ];
 
-    let lower = trimmed.to_lowercase();
-    // Only index ASCII connector boundaries when `lower.len() == trimmed.len()` or match directly on char boundaries of `trimmed`.
     let mut split_ranges: Vec<(usize, usize)> = Vec::new();
     let mut paren_depth = 0i32;
     let bytes = trimmed.as_bytes();
+    let folded_connectors: Vec<(usize, String)> =
+        CONNECTORS.iter().map(|c| (c.len(), fold_text(c))).collect();
     let mut pos = 0usize;
 
     while pos < bytes.len() {
@@ -332,15 +332,17 @@ fn extract_explicit_clauses(prompt: &str) -> Vec<String> {
             b')' | b']' | b'}' => paren_depth = (paren_depth - 1).max(0),
             _ => {}
         }
-        if paren_depth == 0 && trimmed.is_char_boundary(pos) {
+        // Every connector starts with one of these bytes.
+        if paren_depth == 0 && matches!(bytes[pos], b' ' | b',' | b'.' | b';') {
             let tail = &trimmed[pos..];
             let mut matched_len = None;
-            for conn in CONNECTORS {
+            for (conn_len, conn) in &folded_connectors {
+                let conn_len = *conn_len;
                 // Case-insensitive prefix check on `tail` preserving exact UTF-8 byte length in `trimmed`.
-                if tail.len() >= conn.len() && tail.is_char_boundary(conn.len()) {
-                    let head = &tail[..conn.len()];
-                    if head.to_lowercase() == *conn {
-                        matched_len = Some(conn.len());
+                if tail.len() >= conn_len && tail.is_char_boundary(conn_len) {
+                    let head = &tail[..conn_len];
+                    if fold_text(head) == *conn {
+                        matched_len = Some(conn_len);
                         break;
                     }
                 }
@@ -353,7 +355,6 @@ fn extract_explicit_clauses(prompt: &str) -> Vec<String> {
         }
         pos += 1;
     }
-    let _ = lower;
 
     if split_ranges.is_empty() {
         return vec![trimmed.to_string()];
@@ -1143,6 +1144,9 @@ pub fn extract_completed_step_relay(
     }
 }
 
+/// Room for the user's whole request in a relay prompt.
+const RELAY_GOAL_TOKENS: usize = 2_000;
+
 /// Compiles the seamless continuation prompt & Context Relay Baton for downstream Agent $i+1$,
 /// strictly enforcing `baton_tokens <= budget_limit` while preserving upstream public interfaces.
 pub fn compile_relay_baton(
@@ -1152,13 +1156,20 @@ pub fn compile_relay_baton(
     upstream_completed: &[CompletedStepRelay],
     downstream_remaining_titles: &[String],
 ) -> CompiledRelayBaton {
-    let budget_limit = current_step.relay_token_budget.clamp(700, 4_000);
+    // The budget is for upstream results. The step's own instructions are never cut, and the
+    // user's request gets room of its own, because only the first step sees the chat history.
+    let base_budget = current_step.relay_token_budget.clamp(700, 4_000);
+    let objective = current_step.subtask.objective.trim();
+    let goal_budget = (base_budget / 4).max(RELAY_GOAL_TOKENS);
+    let own_text =
+        estimate_tokens(objective) + estimate_tokens(global_user_prompt.trim()).min(goal_budget);
+    let budget_limit = base_budget + own_text.saturating_sub(base_budget / 2);
     let raw_upstream_tokens: usize = upstream_completed
         .iter()
         .map(|u| u.raw_reply_tokens.max(u.relay_capsule_tokens))
         .sum();
 
-    let clipped_goal = truncate_to_token_budget(global_user_prompt.trim(), budget_limit / 4);
+    let clipped_goal = truncate_to_token_budget(global_user_prompt.trim(), goal_budget);
 
     let mut header = format!(
         "[MIRK SEAMLESS MULTI-AGENT RELAY — STEP {}/{}]\n\
@@ -1187,7 +1198,7 @@ Overarching User Request:\n{}\n",
 4. Reuse the exact function names, types, structs, DOM/SVG IDs, and file paths established upstream.\n",
         current_step.subtask.step_index,
         total_steps,
-        truncate_to_token_budget(&current_step.subtask.objective, budget_limit / 4),
+        objective,
     );
 
     let fixed_overhead = estimate_tokens(&header) + estimate_tokens(&footer) + 40;
@@ -1562,7 +1573,7 @@ mod tests {
             "Implement Dijkstra shortest path and draw an SVG visualization",
             &step2,
             2,
-            &[relay1],
+            std::slice::from_ref(&relay1),
             &[],
         );
         assert!(
@@ -1572,6 +1583,17 @@ mod tests {
         );
         assert!(baton.contracts_preserved);
         assert!(baton.prompt_for_agent.contains("PathResult"));
+
+        // A long task text reaches the step whole, and still leaves room for the upstream result.
+        let objective = format!(
+            "Draw the graph. {} LAST DETAIL",
+            "Use blue nodes. ".repeat(600)
+        );
+        step2.subtask.objective = objective.clone();
+        let long = compile_relay_baton("Draw it", &step2, 2, std::slice::from_ref(&relay1), &[]);
+        assert!(long.prompt_for_agent.contains(&objective));
+        assert!(long.prompt_for_agent.contains("PathResult"));
+        assert!(long.budget_satisfied);
         assert!(baton.prompt_for_agent.contains("src/graph.rs"));
     }
 }

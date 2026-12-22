@@ -118,6 +118,7 @@ pub fn resolve_cli(program: &str) -> Option<PathBuf> {
     dirs.iter()
         .flat_map(|d| exts.iter().map(move |e| d.join(format!("{program}{e}"))))
         .find(|p| p.is_file())
+        .or_else(|| mirk_bridge::locate_sdk_binary(&[program], &[]))
 }
 
 /// `{"agy": {"installed": true, ...}, ...}` for the Cloud tab.
@@ -156,30 +157,6 @@ pub fn try_slot() -> Option<OwnedSemaphorePermit> {
         .ok()
 }
 
-/// Variables that describe a running Claude Code session, not the user's own setup.
-fn is_parent_session_var(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "CLAUDECODE",
-        "CLAUDE_PID",
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SESSION_ATTENDED",
-        "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
-        "CLAUDE_CODE_TERMINAL_MCP_TOOLS",
-        "CLAUDE_CODE_ACCOUNT_UUID",
-        "CLAUDE_CODE_ORGANIZATION_UUID",
-        "CLAUDE_CODE_USER_EMAIL",
-        "CLAUDE_CODE_DESKTOP_APP_VERSION",
-    ];
-    const PREFIXES: &[&str] = &[
-        "CLAUDE_CODE_HOST_",
-        "CLAUDE_CODE_CHILD_",
-        "CLAUDE_CODE_MESSAGING_",
-        "CLAUDE_AGENT_SDK_",
-    ];
-    EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
-}
-
 fn command_for(exe: &Path, args: &[&str], cwd: &Path) -> CommandBuilder {
     let ext = exe
         .extension()
@@ -202,7 +179,7 @@ fn command_for(exe: &Path, args: &[&str], cwd: &Path) -> CommandBuilder {
     // would make the CLI think it is nested inside it. Each cloud session starts clean.
     for (key, _) in std::env::vars_os() {
         let Some(key) = key.to_str() else { continue };
-        if is_parent_session_var(key) {
+        if mirk_bridge::sdk_bin::is_parent_session_var(key) {
             cmd.env_remove(key);
         }
     }
@@ -401,10 +378,14 @@ mod tests {
 
     #[test]
     fn only_parent_session_variables_are_cleared() {
-        assert!(is_parent_session_var("CLAUDECODE"));
-        assert!(is_parent_session_var("CLAUDE_CODE_HOST_SESSION_ID"));
-        assert!(!is_parent_session_var("CLAUDE_CODE_USE_BEDROCK"));
-        assert!(!is_parent_session_var("PATH"));
+        assert!(mirk_bridge::sdk_bin::is_parent_session_var("CLAUDECODE"));
+        assert!(mirk_bridge::sdk_bin::is_parent_session_var(
+            "CLAUDE_CODE_HOST_SESSION_ID"
+        ));
+        assert!(!mirk_bridge::sdk_bin::is_parent_session_var(
+            "CLAUDE_CODE_USE_BEDROCK"
+        ));
+        assert!(!mirk_bridge::sdk_bin::is_parent_session_var("PATH"));
     }
 
     #[test]

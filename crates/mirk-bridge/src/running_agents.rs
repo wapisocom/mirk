@@ -142,7 +142,13 @@ pub fn match_running_agents(provider: ProviderId, rows: &str, own_pid: u32) -> V
         })
         .collect();
     let parents: HashMap<u32, u32> = parsed.iter().map(|&(p, pp, _, _)| (p, pp)).collect();
-    let own_children = descendants_of(&parents, own_pid);
+    let mut own_children = descendants_of(&parents, own_pid);
+    // Another Mirk (a second window, `mirkd`) checks its providers the same way.
+    for &(pid, _, name, cmdline) in &parsed {
+        if base_name(if name.is_empty() { cmdline } else { name }).starts_with("mirk") {
+            own_children.extend(descendants_of(&parents, pid));
+        }
+    }
     let mut found = Vec::new();
     for (pid, _, name, cmdline) in parsed {
         let exe = base_name(if name.is_empty() { cmdline } else { name });
@@ -269,6 +275,16 @@ mod tests {
             match_running_agents(ProviderId::ClaudeCode, "x|1|claude|claude\n\n|", 1).is_empty()
         );
         assert!(match_running_agents(ProviderId::ClaudeCode, "5|claude|claude", 1).is_empty());
+    }
+
+    #[test]
+    fn never_reports_what_another_mirk_started() {
+        let rows = "\
+999|1|mirk.exe|mirk.exe studio
+1000|1|mirkd.exe|mirkd.exe --bind 127.0.0.1:7512
+1001|1000|cmd.exe|cmd.exe /c gemini.cmd --experimental-acp
+1002|1001|node.exe|\"node\" \"C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\" --experimental-acp";
+        assert!(match_running_agents(ProviderId::GoogleGemini, rows, 999).is_empty());
     }
 
     #[test]

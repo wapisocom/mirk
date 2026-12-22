@@ -2,10 +2,7 @@ mod session_client;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use mirk_adapters::{
-    build_dynamic_schemas_for_selection, generate_devsly_pkce_challenge, BenchLmSyncClient,
-    BENCHLM_ATTRIBUTION,
-};
+use mirk_adapters::{build_dynamic_schemas_for_selection, BenchLmSyncClient, BENCHLM_ATTRIBUTION};
 use mirk_bridge::{
     discover_installed_clis, is_path_hygienic, normalize_path_for_dialect, quote_shell_arg,
     run_persistent_tunnel, BridgeConfig, ShellDialect,
@@ -163,7 +160,7 @@ enum Commands {
     },
     /// Compile and preview multi-node Workflow DAG with per-step BenchLM model routing
     Workflow,
-    /// Generate OAuth 2.1 + PKCE (`S256`) authorization challenge for linking `devsly.io/mcp`
+    /// Show how to connect DevSly (skill suggestions and live lookups)
     DevslyAuth,
     /// Run the 5-stage Ultra Token Compressor on a file or directory under a strict B_step token budget
     Compress {
@@ -410,7 +407,12 @@ async fn main() -> Result<()> {
             let cache = cache.unwrap_or_else(default_benchlm_cache_path);
             let snap = syncer.load_or_sync(&cache, force).await;
             println!(
-                "Synced {} BenchLM model profiles (source updated: {}, {})",
+                "{} {} BenchLM model profiles (source updated: {}, {})",
+                if snap.stale {
+                    "Could not reach BenchLM. Still using"
+                } else {
+                    "Synced"
+                },
                 snap.models.len(),
                 snap.source_last_updated,
                 snap.attribution
@@ -566,12 +568,9 @@ async fn main() -> Result<()> {
         }
 
         Commands::DevslyAuth => {
-            let pkce =
-                generate_devsly_pkce_challenge("mirk-cli", "http://127.0.0.1:7420/oauth/callback");
-            println!("=== DEVSLY MCP OAUTH 2.1 + PKCE (S256) ===");
-            println!("Open URL : {}", pkce.authorization_url);
-            println!("State    : {}", pkce.state);
-            println!("Challenge: {}", pkce.code_challenge_s256);
+            println!("Skill suggestions from the DevSly catalog work without signing in.");
+            println!("For live domain, DNS and site lookups, add a DevSly API key in Mirk Studio:");
+            println!("  Provider connections -> DevSly -> paste the key (create one at https://devsly.io)");
         }
 
         Commands::Compress {

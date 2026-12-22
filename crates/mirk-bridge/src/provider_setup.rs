@@ -30,9 +30,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
-pub const LOGIN_POLL_MAX_WAIT: Duration = Duration::from_secs(120);
+pub const LOGIN_POLL_MAX_WAIT: Duration = Duration::from_secs(300);
 pub const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const ACP_EARLY_WAIT: Duration = Duration::from_secs(6);
+/// Node can take many seconds to start the Gemini CLI for the first time.
+const ACP_EARLY_WAIT: Duration = Duration::from_secs(15);
 const ACP_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------------------------------------
@@ -1233,6 +1234,29 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
             }
             Some(bin) => {
                 tokio::task::spawn_blocking(move || {
+                    // `ollama list` also starts Ollama when it is not running. Only a computer
+                    // without any model needs the big download.
+                    let listed =
+                        sdk_bin::run_blocking(&bin, &["list"], Duration::from_secs(30), None);
+                    let models = listed
+                        .ok()
+                        .filter(|run| run.code == Some(0))
+                        .map_or(0, |run| {
+                            run.stdout
+                                .lines()
+                                .skip(1)
+                                .filter(|l| !l.trim().is_empty())
+                                .count()
+                        });
+                    if models > 0 {
+                        return SdkActionDetail::new(
+                            provider,
+                            "login",
+                            true,
+                            format!("Ollama is running with {models} model(s)."),
+                        )
+                        .next(NextStep::Verify);
+                    }
                     terminal_login(
                         provider,
                         &bin,

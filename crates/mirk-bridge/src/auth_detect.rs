@@ -694,11 +694,24 @@ pub fn antigravity_auth(
     claude: Option<&AuthReport>,
     app_installed: bool,
 ) -> AuthReport {
-    if signed_in_account {
+    // The desktop app cannot be driven from outside: without one of the CLIs no chat can run.
+    if signed_in_account
+        && [gemini, claude]
+            .into_iter()
+            .flatten()
+            .any(|r| r.state.usable())
+    {
         return AuthReport::new(
             AuthState::Authenticated,
             AuthSource::DesktopApp,
             "Antigravity account connected",
+        );
+    }
+    if signed_in_account {
+        return AuthReport::new(
+            AuthState::NotAuthenticated,
+            AuthSource::DesktopApp,
+            "Antigravity is signed in, but Mirk runs its models through the Gemini CLI or Claude Code. Connect one of them first.",
         );
     }
     let usable_cli = [gemini, claude]
@@ -1063,7 +1076,12 @@ mod tests {
             true,
         );
         assert_eq!(unknown_cli.state, AuthState::NotAuthenticated);
-        let with_account = antigravity_auth(true, None, None, true);
+        // A signed-in desktop app without a CLI cannot answer a chat.
+        let account_only = antigravity_auth(true, None, None, true);
+        assert_eq!(account_only.state, AuthState::NotAuthenticated);
+        assert!(account_only.detail.contains("Gemini CLI or Claude Code"));
+        let claude = AuthReport::new(AuthState::Unknown, AuthSource::SecureStorage, "x");
+        let with_account = antigravity_auth(true, None, Some(&claude), true);
         assert_eq!(with_account.state, AuthState::Authenticated);
     }
 

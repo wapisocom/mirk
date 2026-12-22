@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::benchlm::{
@@ -229,10 +230,9 @@ impl RoutingMode {
             Self::EconomyUltraToken => (0.25, 0.20, 0.42, 0.13),
             Self::HyperSpeed => (0.25, 0.20, 0.15, 0.40),
             Self::Custom { w1, w2, w3, w4 } => {
-                let a = w1.max(0.0);
-                let b = w2.max(0.0);
-                let c = w3.max(0.0);
-                let d = w4.max(0.0);
+                // An infinite or NaN weight would turn every utility into NaN.
+                let clean = |w: f64| if w.is_finite() { w.max(0.0) } else { 0.0 };
+                let (a, b, c, d) = (clean(w1), clean(w2), clean(w3), clean(w4));
                 let sum = a + b + c + d;
                 if sum <= f64::EPSILON {
                     (0.44, 0.24, 0.18, 0.14)
@@ -293,6 +293,20 @@ pub mod tuple_map {
     }
 }
 
+/// Serde adapter for scores that may be `-inf` (an infeasible candidate). JSON has no infinity:
+/// `serde_json` writes `null`, which a plain `f64` cannot read back.
+pub mod score_or_null {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &f64, ser: S) -> Result<S::Ok, S::Error> {
+        value.is_finite().then_some(*value).serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<f64, D::Error> {
+        Ok(Option::<f64>::deserialize(de)?.unwrap_or(f64::NEG_INFINITY))
+    }
+}
+
 /// Total-order descending comparison; NaN sorts last (worst) so it can never win a ranking.
 pub(crate) fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
     let key = |x: f64| if x.is_nan() { f64::NEG_INFINITY } else { x };
@@ -343,6 +357,12 @@ const PREFIX_MATCH_STEMS: &[&str] = &[
     "geometri",
     "cebir",
     "istatisti",
+    "matris",
+    "polinom",
+    "logaritma",
+    "trigonometri",
+    "determinant",
+    "sorun",
 ];
 
 /// Inflections accepted after an English keyword (`fix` -> `fixed`, `log` -> `logging`).
@@ -350,7 +370,27 @@ const ENGLISH_SUFFIXES: [&str; 11] = [
     "s", "es", "ed", "d", "ing", "er", "ers", "ment", "ments", "ging", "gy",
 ];
 
-/// Splits lower-cased text into alphanumeric words (punctuation, `-`, `_`, `/` act as separators).
+/// Lower-cases text and folds Turkish letters to ASCII, so `SİL`, `Sil` and `sil`, or `GÜVENLİK`,
+/// `güvenlik` and `guvenlik`, are the same word. Plain `to_lowercase` is not enough: it turns `İ`
+/// into `i` plus a combining dot (which splits the word) and the Turkish capital `I` into `i`.
+pub(crate) fn fold_text(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(|c| match c {
+            'ı' | 'î' => 'i',
+            'ş' => 's',
+            'ğ' => 'g',
+            'ü' | 'û' => 'u',
+            'ö' => 'o',
+            'ç' => 'c',
+            'â' => 'a',
+            other => other,
+        })
+        .collect()
+}
+
+/// Splits folded text (see [`fold_text`]) into alphanumeric words (punctuation, `-`, `_`, `/` act as separators).
 fn tokenize_words(lower: &str) -> Vec<&str> {
     lower
         .split(|c: char| !c.is_alphanumeric())
@@ -358,12 +398,18 @@ fn tokenize_words(lower: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `word` must already be folded; `kw` is folded here.
 fn word_matches_keyword(word: &str, kw: &str) -> bool {
-    if word == kw {
+    let prefix_mode = !kw.is_ascii() || PREFIX_MATCH_STEMS.contains(&kw);
+    let folded = if kw.is_ascii() {
+        Cow::Borrowed(kw)
+    } else {
+        Cow::Owned(fold_text(kw))
+    };
+    if word == folded {
         return true;
     }
-    let prefix_mode = !kw.is_ascii() || PREFIX_MATCH_STEMS.contains(&kw);
-    match word.strip_prefix(kw) {
+    match word.strip_prefix(folded.as_ref()) {
         Some(rest) if prefix_mode => !rest.is_empty(),
         // A bare `d` suffix only inflects words ending in `e` (`migrate` -> `migrated`, never `ui` -> `uid`).
         Some("d") => kw.ends_with('e'),
@@ -412,7 +458,7 @@ const LOCAL_ACCESS_KEYWORDS: [&str; 18] = [
 ];
 
 /// Destructive / irreversible / outward-facing operations that must pass the human gate.
-const APPROVAL_KEYWORDS: [&str; 33] = [
+const APPROVAL_KEYWORDS: [&str; 35] = [
     "git push",
     "git reset",
     "git clean",
@@ -445,6 +491,8 @@ const APPROVAL_KEYWORDS: [&str; 33] = [
     "canlıya",
     "prodüksiyon",
     "sil",
+    "silin",
+    "silip",
     "yayınla",
 ];
 
@@ -497,17 +545,90 @@ pub fn requires_approval_for_mode(prompt: &str, mode: PermissionMode) -> bool {
     match mode {
         PermissionMode::FullAuto => false,
         PermissionMode::Ask => {
-            let lower = prompt.to_lowercase();
+            let lower = fold_text(prompt);
             let words = tokenize_words(&lower);
             needs_human_approval(&lower, &words)
         }
         PermissionMode::AutoEdit => {
-            let lower = prompt.to_lowercase();
+            let lower = fold_text(prompt);
             let words = tokenize_words(&lower);
             count_keywords(&words, &CATASTROPHIC_APPROVAL_KEYWORDS) > 0
                 || has_shell_pipe_or_raw_device_write(&lower)
         }
     }
+}
+
+/// Words that ask for something to be made, changed or run (after [`fold_text`]).
+const CHANGE_REQUEST_KEYWORDS: &[&str] = &[
+    "edit",
+    "fix",
+    "add",
+    "change",
+    "modify",
+    "update",
+    "create",
+    "write",
+    "implement",
+    "refactor",
+    "rename",
+    "move",
+    "remove",
+    "replace",
+    "install",
+    "run",
+    "build",
+    "generate",
+    "apply",
+    "convert",
+    "migrate",
+    "upgrade",
+    "optimize",
+    "improve",
+    "clean up",
+    "set up",
+    "commit",
+    "düzelt",
+    "ekle",
+    "değiştir",
+    "güncelle",
+    "oluştur",
+    "yaz",
+    "yap",
+    "uygula",
+    "kur",
+    "çalıştır",
+    "kaldır",
+    "taşı",
+    "geliştir",
+    "iyileştir",
+    "dönüştür",
+    "yeniden adlandır",
+    "derle",
+    "üret",
+    "tamamla",
+    "temizle",
+    "bağla",
+    "hallet",
+    "çöz",
+    "düzenle",
+    "tasarla",
+    "düzeltir",
+    "ekler",
+    "yazar",
+    "yapar",
+    "yapalım",
+    "ekleyelim",
+    "düzeltelim",
+    "yapıver",
+    "yapsana",
+    "eklesene",
+];
+
+/// Whether `prompt` asks for a change rather than an answer. Used by "Ask First", where asking
+/// once too often is better than a change nobody approved.
+pub fn asks_for_changes(prompt: &str) -> bool {
+    let lower = fold_text(prompt);
+    count_keywords(&tokenize_words(&lower), CHANGE_REQUEST_KEYWORDS) > 0
 }
 
 const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
@@ -604,6 +725,26 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
             "geometri",
             "cebir",
             "istatisti",
+            "proof",
+            "factorial",
+            "polynomial",
+            "logarithm",
+            "trigonometry",
+            "determinant",
+            "eigenvalue",
+            "permutation",
+            "combinatorics",
+            "prime number",
+            "differential equation",
+            "matris",
+            "polinom",
+            "logaritma",
+            "trigonometri",
+            "diferansiyel",
+            "faktöriyel",
+            "permütasyon",
+            "asal sayı",
+            "kanıtla",
         ],
     ),
     (
@@ -667,6 +808,16 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
             "debug",
             "regression",
             "crash",
+            "broken",
+            "not working",
+            "doesn t work",
+            "sorun",
+            "bozuk",
+            "bozuldu",
+            "çalışmıyor",
+            "açılmıyor",
+            "çöküyor",
+            "çöktü",
         ],
     ),
     (
@@ -742,13 +893,39 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
 /// Returns all task categories with $\ge 1$ word-boundary keyword hit in `prompt`, ordered by
 /// priority (tie-breaker) with their distinct hit counts.
 pub fn score_task_categories(prompt: &str) -> Vec<(TaskCategory, usize)> {
-    let lower = prompt.to_lowercase();
+    let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
+    category_scores(prompt, &words)
+}
+
+fn category_scores(prompt: &str, words: &[&str]) -> Vec<(TaskCategory, usize)> {
+    let formula = has_math_expression(prompt);
     CATEGORY_KEYWORDS
         .iter()
-        .map(|(cat, kws)| (*cat, category_hits(*cat, &words, kws)))
+        .map(|(cat, kws)| {
+            let written_maths = usize::from(formula && *cat == TaskCategory::Algorithms);
+            (*cat, category_hits(*cat, words, kws) + written_maths)
+        })
         .filter(|(_, n)| *n > 0)
         .collect()
+}
+
+/// `true` for maths written in symbols instead of words: `∫ x² dx`, `√2`, `x^2 - 5x + 6 = 0`.
+/// A power counts only next to an operator, so `120 m²` or a `^1.2.3` version range do not.
+pub(crate) fn has_math_expression(text: &str) -> bool {
+    if text.contains(['∫', '∑', '√', '∂', '∏', '∇', '∞']) {
+        return true;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let has_power = chars
+        .windows(2)
+        .any(|w| matches!(w[1], '²' | '³') && (w[0].is_ascii_alphabetic() || w[0] == ')'))
+        || chars.windows(3).any(|w| {
+            w[1] == '^'
+                && (w[0].is_ascii_alphanumeric() || w[0] == ')')
+                && (w[2].is_ascii_digit() || w[2] == '(')
+        });
+    has_power && text.contains(['=', '+', '*', '/', '-', '−'])
 }
 
 /// Security keywords that name a topic, not a security task: "refactor the auth module" is
@@ -767,7 +944,7 @@ fn category_hits(category: TaskCategory, words: &[&str], kws: &[&str]) -> usize 
 }
 
 pub(crate) fn count_prompt_keywords(prompt: &str, kws: &[&str]) -> usize {
-    let lower = prompt.to_lowercase();
+    let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
     count_keywords(&words, kws)
 }
@@ -785,7 +962,7 @@ fn weak_local_signal(lower: &str, words: &[&str]) -> bool {
 /// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
 /// `build`/`guide` and `log` does not fire on `catalog`.
 pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> TaskProfile {
-    let lower = prompt.to_lowercase();
+    let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
 
     let requires_local_access = count_keywords(&words, &LOCAL_ACCESS_KEYWORDS) > 0
@@ -796,10 +973,8 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     let requires_human_approval = needs_human_approval(&lower, &words);
 
     // Score every category by number of distinct keyword hits; ties resolve by priority order.
-    let best = CATEGORY_KEYWORDS
-        .iter()
-        .map(|(cat, kws)| (*cat, category_hits(*cat, &words, kws)))
-        .filter(|(_, n)| *n > 0)
+    let best = category_scores(prompt, &words)
+        .into_iter()
         // `max_by_key` keeps the LAST maximum; iterate reversed so the earliest (highest
         // priority) category wins ties.
         .rev()
@@ -849,7 +1024,7 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
             .take(5)
             .enumerate()
             .map(|(idx, clause)| {
-                let sub_lower = clause.to_lowercase();
+                let sub_lower = fold_text(clause);
                 let sub_words = tokenize_words(&sub_lower);
                 let sub_local = requires_local_access
                     || count_keywords(
@@ -930,6 +1105,7 @@ pub struct CandidateScore {
     pub top_model_name: String,
     pub recommended_effort: EffortLevel,
     pub feasible: bool,
+    #[serde(with = "score_or_null")]
     pub utility: f64,
     pub q_quality: f64,
     pub f_ctx: f64,
@@ -1957,8 +2133,26 @@ impl SmartRouter {
             {
                 return Some(build(m, *a, "Peer review Arbiter"));
             }
+            // A second opinion from a model of about the same strength beats a model that
+            // reviews its own work.
+            const PEER_MARGIN: f64 = 0.10;
+            if let Some((m, a)) = pool
+                .iter()
+                .filter(|(m, a)| {
+                    m.slug != worker_slug && judge_score(m, *a) >= worker_q - PEER_MARGIN
+                })
+                .max_by(|(ma, aa), (mb, ab)| {
+                    cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab))
+                })
+            {
+                return Some(build(m, *a, "Peer review Arbiter"));
+            }
             if let Some((m, a)) = pool.iter().find(|(m, _)| m.slug == worker_slug) {
-                return Some(build(m, *a, "Self-review Arbiter (only model connected)"));
+                return Some(build(
+                    m,
+                    *a,
+                    "Self-review Arbiter (no other suitable model)",
+                ));
             }
         }
 
@@ -2105,6 +2299,8 @@ impl SmartRouter {
         let mut model_rankings: Vec<RankedModelCandidate> = Vec::with_capacity(active_models.len());
         let mut model_efforts: HashMap<String, EffortLevel> = HashMap::new();
         let mut model_archetypes: HashMap<String, ModelArchetype> = HashMap::new();
+        // (context fit, cost, latency) exactly as used in the utility, for the per-engine summary.
+        let mut model_terms: HashMap<String, (f64, f64, f64)> = HashMap::new();
 
         for (model, toks, arch) in &model_meta {
             let effort = Self::optimal_effort_calibrated(
@@ -2179,6 +2375,7 @@ impl SmartRouter {
             // Population-calibrated half-saturation latency normalization
             let est_latency_ms = model.estimated_step_latency_ms(eff_out_tokens);
             let l_latency_norm = est_latency_ms / (est_latency_ms + cal.latency_half_sat_ms);
+            model_terms.insert(model.slug.clone(), (f_ctx, c_cost_norm, l_latency_norm));
 
             let retains_90pct = feasible
                 && max_feasible_bench_score > 0.0
@@ -2260,18 +2457,10 @@ impl SmartRouter {
                     .get(&best_in_family.slug)
                     .copied()
                     .unwrap_or(ModelArchetype::General);
-                let f_ctx = if task.requires_local_access {
-                    if best_in_family.feasible {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.5
-                };
-                let c_cost_norm = (best_in_family.estimated_cost_usd / budget).clamp(0.0, 1.0);
-                let l_latency_norm = best_in_family.estimated_latency_ms
-                    / (best_in_family.estimated_latency_ms + cal.latency_half_sat_ms);
+                let (f_ctx, c_cost_norm, l_latency_norm) = model_terms
+                    .get(&best_in_family.slug)
+                    .copied()
+                    .unwrap_or_default();
                 let rationale = if !best_in_family.feasible {
                     if arch == ModelArchetype::ArbiterJudge && non_arbiter_feasible_exists {
                         "Reserved as read-only Arbiter (Judge)".to_string()
@@ -2385,6 +2574,27 @@ impl SmartRouter {
         })
     }
 
+    /// What Judge reviews taught the router about one model, as decayed (success, failure) mass.
+    pub fn model_outcome(&self, slug: &str, category: TaskCategory) -> Option<(f64, f64)> {
+        self.model_outcomes
+            .get(&(slug.to_string(), category))
+            .copied()
+    }
+
+    /// Restores outcomes saved by an earlier run; malformed rows are ignored.
+    pub fn restore_outcomes(
+        &mut self,
+        rows: impl IntoIterator<Item = (String, TaskCategory, f64, f64)>,
+    ) {
+        for (slug, category, success, failure) in rows {
+            let valid = |v: f64| v.is_finite() && v >= 0.0;
+            if valid(success) && valid(failure) {
+                self.model_outcomes
+                    .insert((slug, category), (success, failure));
+            }
+        }
+    }
+
     /// Updates both engine-level and per-model Empirical Bayes posteriors with exponential decay
     /// (`DECAY = 0.96`) so live 95+ Arbiter feedback continuously revises model selection as
     /// models improve, degrade, or newly enter the workspace.
@@ -2407,8 +2617,9 @@ impl SmartRouter {
                 .or_insert((0.0, 0.0));
             let s = (arbiter_score_100 / 100.0).clamp(0.0, 1.0);
             if passed {
+                // The missing part of the score is failure mass: an 80/100 pass is not a perfect one.
                 entry.0 = entry.0 * MODEL_DECAY + s;
-                entry.1 *= MODEL_DECAY;
+                entry.1 = entry.1 * MODEL_DECAY + (1.0 - s);
             } else {
                 entry.0 *= MODEL_DECAY;
                 entry.1 = entry.1 * MODEL_DECAY + 1.0;
@@ -2581,6 +2792,183 @@ mod tests {
     }
 
     #[test]
+    fn capital_and_plain_turkish_letters_route_like_the_correct_spelling() {
+        for (variants, expected) in [
+            (
+                ["ispatla: kök 2", "İspatla: kök 2", "İSPATLA: KÖK 2"],
+                TaskCategory::Algorithms,
+            ),
+            (
+                ["güvenlik açığı", "GÜVENLİK AÇIĞI", "guvenlik acigi"],
+                TaskCategory::SecurityAudit,
+            ),
+            (
+                ["şema çiz", "ŞEMA ÇİZ", "sema ciz"],
+                TaskCategory::GraphicsVisual,
+            ),
+        ] {
+            for p in variants {
+                assert_eq!(classify_task(p, 100).category, expected, "{p}");
+            }
+        }
+        // Decomposed input (letter + combining mark), as macOS file names and some editors send it.
+        assert_eq!(fold_text("s\u{327}ema I\u{307}KON"), "sema ikon");
+    }
+
+    #[test]
+    fn capital_turkish_letters_do_not_skip_the_approval_gate() {
+        for p in [
+            "sil tüm dosyaları",
+            "SİL tüm dosyaları",
+            "YAYINLA",
+            "yayinla",
+            "CANLIYA AL",
+            "PRODÜKSİYON",
+        ] {
+            assert!(requires_approval_for_mode(p, PermissionMode::Ask), "{p}");
+        }
+        for p in ["CANLIYA AL", "canliya al", "PRODÜKSİYON"] {
+            assert!(
+                requires_approval_for_mode(p, PermissionMode::AutoEdit),
+                "{p}"
+            );
+        }
+        for p in ["silver theme", "silent mode", "açıkla", "hello"] {
+            assert!(!requires_approval_for_mode(p, PermissionMode::Ask), "{p}");
+        }
+    }
+
+    #[test]
+    fn maths_written_in_symbols_or_turkish_is_deep_reasoning() {
+        for p in [
+            "x^2 - 5x + 6 = 0 çöz",
+            "∫ x² dx sonucunu bul",
+            "matris determinantını hesapla",
+            "(a+b)^2 = ?",
+        ] {
+            assert_eq!(
+                classify_task(p, 100).category,
+                TaskCategory::Algorithms,
+                "{p}"
+            );
+        }
+        for p in [
+            "120 m² ev ilanı yaz",
+            "lodash ^4.17.21 kullan",
+            "renk kombinasyonu öner",
+        ] {
+            assert_ne!(
+                classify_task(p, 100).category,
+                TaskCategory::Algorithms,
+                "{p}"
+            );
+        }
+        // The Math axis weighs the same in both languages.
+        let math =
+            |p: &str| crate::benchlm::project_task_to_benchlm_axes(&classify_task(p, 100))[7];
+        assert!((math("matematik problemi") - math("math problem")).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_reported_problem_is_debugging_not_a_quick_edit() {
+        for p in [
+            "sorunu çöz, uygulama açılmıyor",
+            "giriş butonu çalışmıyor",
+            "login doesn't work",
+        ] {
+            assert_eq!(
+                classify_task(p, 100).category,
+                TaskCategory::Debugging,
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_weak_pass_teaches_less_than_a_strong_one_and_survives_a_restart() {
+        let cat = TaskCategory::ComplexCode;
+        let mut router = SmartRouter::new();
+        for _ in 0..6 {
+            router.record_outcome(EngineId::Codex, Some("strong"), cat, true, 98.0);
+            router.record_outcome(EngineId::Codex, Some("weak"), cat, true, 80.0);
+        }
+        let rate = |r: &SmartRouter, slug: &str| {
+            let (s, f) = r.model_outcome(slug, cat).unwrap();
+            s / (s + f)
+        };
+        assert!((rate(&router, "strong") - 0.98).abs() < 1e-9);
+        assert!((rate(&router, "weak") - 0.80).abs() < 1e-9);
+        assert!(router.is_empirically_proven("strong", cat));
+        assert!(!router.is_empirically_proven("weak", cat));
+
+        let (s, f) = router.model_outcome("weak", cat).unwrap();
+        let mut restarted = SmartRouter::new();
+        restarted.restore_outcomes([
+            ("weak".to_string(), cat, s, f),
+            ("broken".to_string(), cat, f64::NAN, 1.0),
+            ("broken".to_string(), cat, -1.0, 1.0),
+        ]);
+        assert_eq!(restarted.model_outcome("weak", cat), Some((s, f)));
+        assert_eq!(restarted.model_outcome("broken", cat), None);
+    }
+
+    #[test]
+    fn decision_with_infeasible_models_reads_back_from_json() {
+        let router = SmartRouter::new();
+        let task = classify_task("src/main.rs içindeki hatayı düzelt", 4_800);
+        let d = router
+            .route("s", &task, RoutingMode::Balanced, 4.0, &HashSet::new())
+            .unwrap();
+        assert!(d.model_rankings.iter().any(|m| !m.feasible));
+        let back: RoutingDecision =
+            serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back.selected_model_slug, d.selected_model_slug);
+        for (a, b) in d.model_rankings.iter().zip(&back.model_rankings) {
+            // JSON may change the last digit of a float, but never the infeasible marker.
+            assert_eq!(a.utility.is_finite(), b.utility.is_finite(), "{}", a.slug);
+            assert!(
+                !a.feasible || (a.utility - b.utility).abs() < 1e-9,
+                "{}",
+                a.slug
+            );
+        }
+    }
+
+    #[test]
+    fn ask_first_recognises_requests_for_a_change() {
+        for p in [
+            "README dosyasını düzelt",
+            "DÜZELT şunu",
+            "giris ekranina buton ekle",
+            "add a login page",
+            "Fix the failing test",
+        ] {
+            assert!(asks_for_changes(p), "{p}");
+        }
+        for p in [
+            "merhaba",
+            "Bu proje ne işe yarıyor?",
+            "what does this project do?",
+        ] {
+            assert!(!asks_for_changes(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn broken_custom_weights_still_rank_models() {
+        for bad in [f64::INFINITY, f64::NAN, -1.0] {
+            let mode = RoutingMode::Custom {
+                w1: bad,
+                w2: 1.0,
+                w3: 1.0,
+                w4: 1.0,
+            };
+            let (a, b, c, d) = mode.normalized_weights();
+            assert!((a + b + c + d - 1.0).abs() < 1e-9, "{bad}");
+        }
+    }
+
+    #[test]
     fn debugging_is_not_shadowed_by_weak_ui_or_devops_hits() {
         let t = classify_task("debug the panic and fix this error in the parser", 0);
         assert_eq!(t.category, TaskCategory::Debugging);
@@ -2628,7 +3016,7 @@ mod tests {
         assert_eq!(back.model_outcomes.len(), router.model_outcomes.len());
         assert_eq!(back.engine_posteriors.len(), router.engine_posteriors.len());
         let (ok, fail) = back.model_outcomes[&("some-model".to_string(), TaskCategory::Debugging)];
-        assert!(ok > 0.9 && fail == 0.0);
+        assert!(ok > 0.9 && fail < 0.1);
     }
 
     fn unrated(slug: &str, ctx: usize, local: bool) -> BenchLmModelProfile {

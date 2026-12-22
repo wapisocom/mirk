@@ -218,9 +218,9 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .get(format!("{base}/api/v1/providers"))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -304,9 +304,9 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -321,9 +321,9 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -380,7 +380,11 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     let healed_http = http
         .post(format!("{base}/api/v1/threads/{tid}/messages"))
         .json(&json!({
-            "prompt": "Verify session works immediately after interrupt",
+            // Long enough that a summary of the chat is shorter than the chat (step 3c).
+            "prompt": format!(
+                "Verify session works immediately after interrupt.{}",
+                " Look at every file again.".repeat(40)
+            ),
             "model_override": deepseek_slug,
             "arbiter_mode": "off",
         }))
@@ -401,9 +405,9 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .post(format!("{base}/api/v1/threads/{tid}/compact"))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -415,9 +419,9 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .delete(format!("{base}/api/v1/providers/morse_api/api-key"))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -433,9 +437,9 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
         .get(format!("{base}/api/v1/threads/{tid}"))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -580,9 +584,9 @@ async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() 
         .json(&json!({ "api_key": VALID_KEY, "base_url": morse_base }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap();
+        .await;
 
     let created: Value = http
         .post(format!("{base}/api/v1/threads"))
@@ -593,9 +597,9 @@ async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() 
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -607,9 +611,9 @@ async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() 
         .json(&json!({ "command": "cd sub" }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -620,9 +624,9 @@ async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() 
         .json(&json!({ "command": "echo FATAL_COMPILE_ERR_991 && exit 1" }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap();
+        .await;
 
     // Wait briefly for the async shell command to exit
     for _ in 0..30 {
@@ -648,9 +652,9 @@ async fn integrated_workspace_terminal_shares_context_and_mirrors_ai_commands() 
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap();
+        .await;
 
     let prompts = seen_prompts.lock().unwrap().clone();
     assert!(
@@ -899,9 +903,9 @@ async fn auto_finish_plans_checklist_and_continues_api_passes_until_all_tasks_co
         .json(&json!({ "api_key": VALID_KEY, "base_url": morse_base }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap();
+        .await;
 
     let created: Value = http
         .post(format!("{base}/api/v1/threads"))
@@ -912,9 +916,9 @@ async fn auto_finish_plans_checklist_and_continues_api_passes_until_all_tasks_co
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -929,9 +933,9 @@ async fn auto_finish_plans_checklist_and_continues_api_passes_until_all_tasks_co
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -969,9 +973,9 @@ async fn auto_finish_plans_checklist_and_continues_api_passes_until_all_tasks_co
         .json(&json!({ "all": false }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -1120,9 +1124,9 @@ async fn auto_permissions_bypasses_file_operation_gates_and_auto_grants_timid_mo
         .json(&json!({ "api_key": VALID_KEY, "base_url": morse_base }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap();
+        .await;
 
     let created: Value = http
         .post(format!("{base}/api/v1/threads"))
@@ -1133,9 +1137,9 @@ async fn auto_permissions_bypasses_file_operation_gates_and_auto_grants_timid_mo
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -1152,9 +1156,9 @@ async fn auto_permissions_bypasses_file_operation_gates_and_auto_grants_timid_mo
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -1183,9 +1187,9 @@ async fn auto_permissions_bypasses_file_operation_gates_and_auto_grants_timid_mo
         }))
         .send()
         .await
+        .map(ok_or_explain)
         .unwrap()
-        .error_for_status()
-        .unwrap()
+        .await
         .json()
         .await
         .unwrap();
@@ -1195,4 +1199,16 @@ async fn auto_permissions_bypasses_file_operation_gates_and_auto_grants_timid_mo
     handle.abort();
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+/// Like `error_for_status().unwrap()`, but the failure shows what the server answered.
+async fn ok_or_explain(res: reqwest::Response) -> reqwest::Response {
+    if res.status().is_success() {
+        return res;
+    }
+    let (status, url) = (res.status(), res.url().clone());
+    panic!(
+        "{status} from {url}: {}",
+        res.text().await.unwrap_or_default()
+    );
 }

@@ -25,10 +25,15 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const MORSE_DEFAULT_BASE: &str = "https://inference.trymorse.ai/v1";
-const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(180);
+/// Covers a whole streamed answer; a stalled stream ends much sooner (idle limit below).
+const MORSE_TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MORSE_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(50);
-const MORSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
-const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Thinking models can be silent for a while between two pieces of an answer.
+const MORSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Builds and test suites need minutes; Stop ends a command at any time.
+const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long output is still read after a command ended while something it started keeps running.
+const MORSE_CMD_OUTPUT_GRACE: Duration = Duration::from_secs(2);
 const MAX_AGENT_TOOL_ROUNDS: usize = 24;
 const MAX_FILE_READ_BYTES: usize = 28_672;
 const MAX_CMD_OUTPUT_BYTES: usize = 16_384;
@@ -138,7 +143,9 @@ pub fn load_stored_credentials(home: &Path) -> StoredApiCredentials {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return StoredApiCredentials::default();
     };
-    let mut parsed: StoredApiCredentials = serde_json::from_str(&raw).unwrap_or_default();
+    // Editors on Windows like to put a byte order mark in front.
+    let raw = raw.trim_start_matches('\u{feff}');
+    let mut parsed: StoredApiCredentials = serde_json::from_str(raw).unwrap_or_default();
     parsed.morse_api_key = clean_opt(parsed.morse_api_key);
     parsed.morse_base_url = clean_opt(parsed.morse_base_url);
     parsed.anthropic_api_key = clean_opt(parsed.anthropic_api_key);
@@ -148,6 +155,26 @@ pub fn load_stored_credentials(home: &Path) -> StoredApiCredentials {
     parsed.devsly_api_key = clean_opt(parsed.devsly_api_key);
     parsed.jules_api_key = clean_opt(parsed.jules_api_key);
     parsed
+}
+
+/// The saved keys, to change one and write the file again. A file that exists but cannot be read
+/// is an error: treating it as empty would erase every other key in it.
+pub(crate) fn credentials_to_change(home: &Path) -> Result<StoredApiCredentials> {
+    let path = credentials_vault_path(home);
+    if path.exists() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("Cannot read {}", path.display()))?;
+        let raw = raw.trim_start_matches('\u{feff}').trim();
+        if !raw.is_empty() {
+            serde_json::from_str::<StoredApiCredentials>(raw).with_context(|| {
+                format!(
+                    "{} is damaged. Nothing was changed, so the other saved keys are not lost. Repair or remove the file first",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(load_stored_credentials(home))
 }
 
 /// Writes `~/.mirk/credentials.json` (private to the user).
@@ -215,7 +242,7 @@ pub fn save_provider_api_key(
     base_url: Option<&str>,
 ) -> Result<()> {
     let key = validate_api_key_input(api_key)?;
-    let mut creds = load_stored_credentials(home);
+    let mut creds = credentials_to_change(home)?;
     let clean_base = base_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -252,7 +279,7 @@ pub fn clear_provider_api_key(home: &Path, provider: ProviderId) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let mut creds = load_stored_credentials(home);
+    let mut creds = credentials_to_change(home)?;
     match provider {
         ProviderId::MorseApi => {
             creds.morse_api_key = None;
@@ -741,6 +768,8 @@ struct WorkspaceEditTracker {
     last_write_error: Option<String>,
     read_or_search_count: usize,
     tasks: Vec<MorseTaskStep>,
+    /// "Ask First" without an approval: nothing on this computer may change.
+    read_only: bool,
 }
 
 impl WorkspaceEditTracker {
@@ -1279,6 +1308,57 @@ fn search_single_file(root: &Path, file: &Path, query: &str, hits: &mut Vec<Stri
     }
 }
 
+/// Reads a command's output to the end, so that it never blocks on a full pipe, but keeps and
+/// shows only the first part.
+async fn pump_command_output<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<&mut R>,
+    kept: &Mutex<Vec<u8>>,
+    show: impl Fn(String),
+) {
+    let Some(pipe) = pipe else { return };
+    let mut chunk = [0u8; 4096];
+    let mut text = crate::shell_text::Utf8Chunks::default();
+    while let Ok(n) = pipe.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let room = {
+            let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+            let room = (MAX_CMD_OUTPUT_BYTES * 2).saturating_sub(kept.len()).min(n);
+            kept.extend_from_slice(&chunk[..room]);
+            room
+        };
+        if room > 0 {
+            show(text.push(&chunk[..room]));
+        }
+    }
+}
+
+/// Captured output as the model gets it: both ends of a long output, because errors come last.
+fn command_text(kept: &Mutex<Vec<u8>>) -> String {
+    let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    let text: String = String::from_utf8_lossy(&kept)
+        .chars()
+        .take(MAX_CMD_OUTPUT_BYTES)
+        .collect();
+    redact_sensitive_text(text.trim())
+}
+
+/// Why a write must not happen: `read_file` hides secrets, and a model that writes back what it
+/// read would replace the real values with the placeholder.
+fn redaction_would_be_saved(file: &Path, new_content: &str) -> Option<String> {
+    const PLACEHOLDERS: [&str; 2] = ["[REDACTED_SECRET]", "[REDACTED_PRIVATE_KEY]"];
+    let current = std::fs::read(file).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let current = current.unwrap_or_default();
+    PLACEHOLDERS
+        .iter()
+        .any(|p| new_content.matches(p).count() > current.matches(p).count())
+        .then(|| {
+            "Not saved: the new text contains a [REDACTED_…] placeholder. Mirk hides secret values in read_file; writing the placeholder would destroy the real value. Use edit_file on the other lines and leave lines with a hidden value untouched."
+                .to_string()
+        })
+}
+
 async fn execute_workspace_tool(
     workspace_root: &Path,
     name: &str,
@@ -1286,6 +1366,17 @@ async fn execute_workspace_tool(
     tracker: &mut WorkspaceEditTracker,
     on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Value {
+    if tracker.read_only
+        && !matches!(
+            name,
+            "list_dir" | "read_file" | "search_files" | "plan_tasks" | "set_tasks" | "update_task"
+        )
+    {
+        return json!({
+            "ok": false,
+            "error": "Ask First is on: this request may only read. Say what you would change and that the user can ask for it directly to approve it."
+        });
+    }
     match name {
         "list_dir" => {
             tracker.read_or_search_count += 1;
@@ -1427,6 +1518,10 @@ async fn execute_workspace_tool(
                 }
             }
             let rel_disp = relative_display_path(workspace_root, &file);
+            if let Some(err) = redaction_would_be_saved(&file, raw_content) {
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "path": rel_disp, "error": err });
+            }
             tracker.snapshot_before(&rel_disp, &file);
             match write_and_verify_on_disk(&file, raw_content) {
                 Ok(()) => {
@@ -1535,6 +1630,10 @@ async fn execute_workspace_tool(
                 }
             };
 
+            if let Some(err) = redaction_would_be_saved(&file, &updated) {
+                tracker.last_write_error = Some(err.clone());
+                return json!({ "ok": false, "path": rel_disp, "error": err });
+            }
             tracker.snapshot_before(&rel_disp, &file);
             match write_and_verify_on_disk(&file, &updated) {
                 Ok(()) => {
@@ -1573,7 +1672,7 @@ async fn execute_workspace_tool(
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    cmd_str,
+                    &crate::shell_text::powershell_utf8(cmd_str),
                 ]);
                 c
             } else {
@@ -1624,108 +1723,53 @@ async fn execute_workspace_tool(
                 });
             }
 
-            struct ChildTreeKillGuard {
-                pid: Option<u32>,
-                disarmed: bool,
-            }
-            impl Drop for ChildTreeKillGuard {
-                fn drop(&mut self) {
-                    if self.disarmed {
-                        return;
-                    }
-                    let Some(pid) = self.pid else {
-                        return;
-                    };
-                    #[cfg(target_os = "windows")]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &pid.to_string()])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .output();
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        let _ = std::process::Command::new("kill")
-                            .args(["-9", &pid.to_string()])
-                            .output();
-                    }
-                }
-            }
-            let mut kill_guard = ChildTreeKillGuard {
-                pid: child.id(),
-                disarmed: false,
-            };
+            let mut kill_guard = crate::sdk_bin::ProcessTreeGuard::new(child.id());
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
+            // Outside the time limit, so that a command which runs into it still returns what it
+            // printed so far.
+            let out_bytes = Mutex::new(Vec::new());
+            let err_bytes = Mutex::new(Vec::new());
+            let emit = |phase: &str, piece: String| {
+                if let Some(cb) = on_progress {
+                    cb(MorseLiveProgress::TerminalCommand {
+                        cmd_id: cmd_id.clone(),
+                        phase: phase.to_string(),
+                        cwd: cwd_str.clone(),
+                        command: safe_cmd_display.clone(),
+                        chunk: Some(redact_sensitive_text(&piece)),
+                        exit_code: None,
+                        duration_ms: None,
+                    });
+                }
+            };
             let wait_fut = async {
-                let read_out = async {
-                    let mut buf = Vec::new();
-                    if let Some(ref mut s) = stdout_pipe {
-                        let mut chunk = [0u8; 2048];
-                        while buf.len() < MAX_CMD_OUTPUT_BYTES * 2 {
-                            match s.read(&mut chunk).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&chunk[..n]);
-                                    if let Some(cb) = on_progress {
-                                        let piece = redact_sensitive_text(
-                                            &String::from_utf8_lossy(&chunk[..n]),
-                                        );
-                                        cb(MorseLiveProgress::TerminalCommand {
-                                            cmd_id: cmd_id.clone(),
-                                            phase: "stdout".to_string(),
-                                            cwd: cwd_str.clone(),
-                                            command: safe_cmd_display.clone(),
-                                            chunk: Some(piece),
-                                            exit_code: None,
-                                            duration_ms: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    buf
+                let readers = async {
+                    tokio::join!(
+                        pump_command_output(stdout_pipe.as_mut(), &out_bytes, |p| emit(
+                            "stdout", p
+                        )),
+                        pump_command_output(stderr_pipe.as_mut(), &err_bytes, |p| emit(
+                            "stderr", p
+                        )),
+                    )
                 };
-                let read_err = async {
-                    let mut buf = Vec::new();
-                    if let Some(ref mut s) = stderr_pipe {
-                        let mut chunk = [0u8; 2048];
-                        while buf.len() < MAX_CMD_OUTPUT_BYTES * 2 {
-                            match s.read(&mut chunk).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&chunk[..n]);
-                                    if let Some(cb) = on_progress {
-                                        let piece = redact_sensitive_text(
-                                            &String::from_utf8_lossy(&chunk[..n]),
-                                        );
-                                        cb(MorseLiveProgress::TerminalCommand {
-                                            cmd_id: cmd_id.clone(),
-                                            phase: "stderr".to_string(),
-                                            cwd: cwd_str.clone(),
-                                            command: safe_cmd_display.clone(),
-                                            chunk: Some(piece),
-                                            exit_code: None,
-                                            duration_ms: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
+                tokio::pin!(readers);
+                let status = tokio::select! {
+                    status = child.wait() => {
+                        // Something the command left running can hold the output open forever.
+                        let _ = tokio::time::timeout(MORSE_CMD_OUTPUT_GRACE, &mut readers).await;
+                        return status;
                     }
-                    buf
+                    _ = &mut readers => child.wait().await,
                 };
-                let (out_bytes, err_bytes, status) = tokio::join!(read_out, read_err, child.wait());
-                status.map(|st| (st, out_bytes, err_bytes))
+                status
             };
 
             let elapsed_ms = || started_at.elapsed().as_millis() as u64;
             match tokio::time::timeout(MORSE_TOOL_CMD_TIMEOUT, wait_fut).await {
-                Ok(Ok((status, out_bytes, err_bytes))) => {
-                    kill_guard.disarmed = true;
+                Ok(Ok(status)) => {
+                    kill_guard.disarm();
                     let code = status.code().unwrap_or(-1);
                     if let Some(cb) = on_progress {
                         cb(MorseLiveProgress::TerminalCommand {
@@ -1738,19 +1782,12 @@ async fn execute_workspace_tool(
                             duration_ms: Some(elapsed_ms()),
                         });
                     }
-                    let stdout: String = String::from_utf8_lossy(&out_bytes)
-                        .chars()
-                        .take(MAX_CMD_OUTPUT_BYTES)
-                        .collect();
-                    let stderr: String = String::from_utf8_lossy(&err_bytes)
-                        .chars()
-                        .take(MAX_CMD_OUTPUT_BYTES)
-                        .collect();
+                    let (stdout, stderr) = (command_text(&out_bytes), command_text(&err_bytes));
                     json!({
                         "ok": status.success(),
                         "exit_code": code,
-                        "stdout": redact_sensitive_text(stdout.trim()),
-                        "stderr": redact_sensitive_text(stderr.trim()),
+                        "stdout": stdout,
+                        "stderr": stderr,
                     })
                 }
                 Ok(Err(e)) => {
@@ -1784,7 +1821,9 @@ async fn execute_workspace_tool(
                     }
                     json!({
                         "ok": false,
-                        "error": format!("Command timed out after {}s (process tree terminated)", MORSE_TOOL_CMD_TIMEOUT.as_secs())
+                        "error": format!("Command timed out after {}s (process tree terminated)", MORSE_TOOL_CMD_TIMEOUT.as_secs()),
+                        "stdout": command_text(&out_bytes),
+                        "stderr": command_text(&err_bytes)
                     })
                 }
             }
@@ -2626,6 +2665,7 @@ pub async fn execute_morse_agent_turn_streaming_with_diff(
         user_prompt,
         &[],
         false,
+        false,
         on_progress,
     )
     .await
@@ -2644,6 +2684,7 @@ pub async fn execute_morse_agent_turn_streaming_with_tasks(
     user_prompt: &str,
     initial_tasks: &[MorseTaskStep],
     auto_finish: bool,
+    read_only: bool,
     on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Result<MorseTurnOutcome> {
     let base = normalize_morse_base_url(Some(base_url));
@@ -2683,6 +2724,9 @@ Rules:\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
+    if read_only {
+        system_prompt.push_str("\n\nASK FIRST MODE (overrides WORKSPACE AUTO-PERMISSIONS): the user has not approved changes for this request. Only read and search. If a change is needed, describe it and say that asking for it directly will show an approval button.");
+    }
     if !initial_tasks.is_empty() {
         system_prompt.push_str("\n\n[ACTIVE PROJECT TASK CHECKLIST]\n");
         for (idx, t) in initial_tasks.iter().enumerate() {
@@ -2733,6 +2777,7 @@ Rules:\n\
     let mut executed_steps: Vec<String> = Vec::new();
     let mut tracker = WorkspaceEditTracker {
         tasks: initial_tasks.to_vec(),
+        read_only,
         ..Default::default()
     };
     let mut save_gate_nudged = false;
@@ -3961,6 +4006,8 @@ async fn send_morse_chat_with_fallback(
             .map(str::to_string);
         let body = resp.text().await.unwrap_or_default();
 
+        // What is dropped here is only remembered (above) once a request without it succeeded, so
+        // a 400 with another cause does not turn tools off for good.
         // Automatically adapt and remember if this model refuses `tools`, `reasoning_effort`, or `role: "tool"`.
         if status.as_u16() == 400 && attempt < 4 {
             let lower = body.to_ascii_lowercase();
@@ -3970,14 +4017,12 @@ async fn send_morse_chat_with_fallback(
                 cur_tools = None;
                 *allow_tools_out = false;
                 caps.allow_tools = false;
-                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
             if mentions_effort && cur_effort.is_some() {
                 cur_effort = None;
                 *effort_out = None;
                 caps.allow_effort = false;
-                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
             let has_tool_roles = messages.iter().any(|m| {
@@ -3990,7 +4035,6 @@ async fn send_morse_chat_with_fallback(
                 *allow_tools_out = false;
                 caps.allow_tools = false;
                 caps.flatten_tools = true;
-                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
             if cur_tools.is_some() || cur_effort.is_some() {
@@ -4000,7 +4044,6 @@ async fn send_morse_chat_with_fallback(
                 *effort_out = None;
                 caps.allow_tools = false;
                 caps.allow_effort = false;
-                save_model_wire_caps(base, model_id, caps);
                 continue;
             }
         }
@@ -4332,6 +4375,78 @@ mod tests {
         assert!(resolve_workspace_path(&dir, "src/lib.rs").is_ok());
         assert!(resolve_workspace_path(&dir, "../outside.txt").is_err());
         assert!(resolve_workspace_path(&dir, "/etc/passwd").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hidden_secrets_are_never_written_over_real_ones() {
+        let dir = std::env::temp_dir().join(format!("mirk-redact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = "{\n  \"password\": \"Enter your password\",\n  \"title\": \"Login\"\n}\n";
+        std::fs::write(dir.join("en.json"), real).unwrap();
+        let mut tracker = WorkspaceEditTracker::default();
+        let write = json!({
+            "path": "en.json",
+            "content": "{\n  \"password\": [REDACTED_SECRET],\n  \"title\": \"Sign in\"\n}\n"
+        });
+        let res = execute_workspace_tool(&dir, "write_file", &write, &mut tracker, None).await;
+        assert_eq!(res["ok"], false);
+        assert_eq!(std::fs::read_to_string(dir.join("en.json")).unwrap(), real);
+
+        // The other lines can still be edited.
+        let edit = json!({ "path": "en.json", "old_text": "\"Login\"", "new_text": "\"Sign in\"" });
+        let res = execute_workspace_tool(&dir, "edit_file", &edit, &mut tracker, None).await;
+        assert_eq!(res["ok"], true, "{res}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_first_lets_morse_read_but_not_change_anything() {
+        let dir = std::env::temp_dir().join(format!("mirk-askfirst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let mut tracker = WorkspaceEditTracker {
+            read_only: true,
+            ..Default::default()
+        };
+        for (tool, args) in [
+            ("write_file", json!({ "path": "a.txt", "content": "x" })),
+            ("delete_file", json!({ "path": "a.txt" })),
+            ("run_command", json!({ "command": "echo x > b.txt" })),
+        ] {
+            let res = execute_workspace_tool(&dir, tool, &args, &mut tracker, None).await;
+            assert_eq!(res["ok"], false, "{tool}");
+        }
+        let args = json!({ "path": "a.txt" });
+        let res = execute_workspace_tool(&dir, "read_file", &args, &mut tracker, None).await;
+        assert_eq!(res["ok"], true);
+        assert!(!dir.join("b.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "hello\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Used to fill the pipe, hang until the time limit and return nothing.
+    #[tokio::test]
+    async fn a_command_with_a_lot_of_output_finishes() {
+        let dir = std::env::temp_dir().join(format!("mirk-output-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = if cfg!(windows) {
+            "'şğ → ok'; ('line of output number 123456 ' * 20000)"
+        } else {
+            "echo 'şğ → ok'; for i in $(seq 20000); do echo line of output number $i; done"
+        };
+        let args = json!({ "command": command });
+        let mut tracker = WorkspaceEditTracker::default();
+        let run = execute_workspace_tool(&dir, "run_command", &args, &mut tracker, None);
+        let res = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("the command must not hang");
+        assert_eq!(res["ok"], true, "{res}");
+        let out = res["stdout"].as_str().unwrap();
+        assert!(out.starts_with("şğ → ok"), "{}", &out[..40.min(out.len())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1046,6 +1046,14 @@ fn parse_claude_code_jsonl_str(
     if turns.is_empty() {
         return Ok(None);
     }
+    // A chat's own Claude session is linked to it; only runs outside of one are left out here.
+    if turns
+        .iter()
+        .find(|t| t.role == "user")
+        .is_some_and(|t| is_mirk_run(&t.content) && !t.content.starts_with(MIRK_CONTEXT_PREFIX))
+    {
+        return Ok(None);
+    }
 
     // The file name is the session id `claude --resume` wants; `sessionId` values inside a file
     // can belong to the session it was resumed/forked from.
@@ -1084,6 +1092,22 @@ fn parse_claude_code_jsonl_str(
 /// CLI's own session record of such a run must not come back as a separate chat.
 pub const MIRK_CONTEXT_PROMPT_MARKER: &str =
     "Below are the previous conversation turns in this project.";
+
+/// First line of a prompt Mirk sends to a CLI that keeps its own record of the run.
+pub const MIRK_PROMPT_TAG: &str = "[Sent from Mirk]";
+
+/// Whether a CLI session was started by Mirk itself (a chat turn, a relay step or a Judge review).
+/// Its content already is in the Mirk chat, so importing it would show it twice.
+fn is_mirk_run(first_user_text: &str) -> bool {
+    [
+        MIRK_PROMPT_TAG,
+        MIRK_CONTEXT_PROMPT_MARKER,
+        "[MIRK SEAMLESS MULTI-AGENT",
+        "You are Mirk's read-only Arbiter",
+    ]
+    .iter()
+    .any(|marker| first_user_text.trim_start().starts_with(marker))
+}
 
 /// Instruction / environment preambles Codex records as ordinary user messages.
 const CODEX_BOILERPLATE_PREFIXES: &[&str] = &[
@@ -1472,7 +1496,7 @@ fn parse_generic_agent_jsonl_str(
     ) && turns
         .iter()
         .find(|t| t.role == "user")
-        .is_some_and(|t| t.content.starts_with(MIRK_CONTEXT_PROMPT_MARKER))
+        .is_some_and(|t| is_mirk_run(&t.content))
     {
         return Ok(None);
     }
@@ -1797,7 +1821,7 @@ fn parse_gemini_cli_jsonl_str(
     if turns
         .iter()
         .find(|t| t.role == "user")
-        .is_some_and(|t| t.content.starts_with(MIRK_CONTEXT_PROMPT_MARKER))
+        .is_some_and(|t| is_mirk_run(&t.content))
     {
         return Ok(None);
     }
@@ -1862,7 +1886,7 @@ fn parse_gemini_cli_json_file_with_map(
     if turns
         .iter()
         .find(|t| t.role == "user")
-        .is_some_and(|t| t.content.starts_with(MIRK_CONTEXT_PROMPT_MARKER))
+        .is_some_and(|t| is_mirk_run(&t.content))
     {
         return None;
     }

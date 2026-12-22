@@ -814,7 +814,7 @@ echo 'Codex SDK: queued reply'
                     let args = std::fs::read_to_string(proj_dir.join("codex-args.txt")).unwrap();
                     assert!(args
                         .lines()
-                        .any(|arg| arg == r#"model_reasoning_effort="high""#));
+                        .any(|arg| arg == "model_reasoning_effort='high'"));
                 }
                 assert!(!messages.iter().any(|m| m.needs_approval));
                 break;

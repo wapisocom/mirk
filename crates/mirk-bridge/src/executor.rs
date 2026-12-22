@@ -152,8 +152,8 @@ fn local_model_from_env() -> String {
 /// Resolves the launch plan for a local AI CLI (`claude`, `gemini`, `codex`, `ollama`).
 /// Honors `MIRK_CLAUDE_BIN` / `MIRK_GEMINI_BIN` / `MIRK_CODEX_BIN` / `MIRK_OLLAMA_BIN` overrides.
 ///
-/// The prompt is delivered on stdin wherever the CLI supports it (Claude Code, Codex via `exec -`,
-/// Ollama); Gemini receives it as `--prompt=<text>`, which cannot be re-parsed as another flag.
+/// The prompt is delivered on stdin (Claude Code, Codex via `exec -`, Ollama, and Gemini, where an
+/// empty `--prompt` only selects the non-interactive mode), so it can never be parsed as a flag.
 pub fn resolve_engine_launch(engine: EngineId, prompt: &str) -> EngineLaunch {
     match engine {
         EngineId::ClaudeCode => EngineLaunch {
@@ -165,8 +165,8 @@ pub fn resolve_engine_launch(engine: EngineId, prompt: &str) -> EngineLaunch {
         },
         EngineId::Gemini => EngineLaunch {
             program: std::env::var("MIRK_GEMINI_BIN").unwrap_or_else(|_| "gemini".to_string()),
-            args: vec![format!("--prompt={prompt}")],
-            stdin: None,
+            args: vec!["--prompt= ".to_string()],
+            stdin: Some(prompt.to_string()),
         },
         EngineId::Codex => EngineLaunch {
             program: std::env::var("MIRK_CODEX_BIN").unwrap_or_else(|_| "codex".to_string()),
@@ -187,6 +187,9 @@ pub fn resolve_engine_launch(engine: EngineId, prompt: &str) -> EngineLaunch {
 pub fn resolve_engine_invocation(engine: EngineId, prompt: &str) -> (String, Vec<String>) {
     let launch = resolve_engine_launch(engine, prompt);
     let mut args = launch.args;
+    if engine == EngineId::Gemini {
+        return (launch.program, vec![format!("--prompt={prompt}")]);
+    }
     if launch.stdin.is_some() {
         if engine == EngineId::Codex {
             args.pop(); // drop the `-` (read-from-stdin) marker
@@ -304,15 +307,9 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
         }
         #[cfg(windows)]
         {
-            let mut tk = Command::new("taskkill");
-            tk.args(["/T", "/F", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // The GUI Studio has no console: without this flag every kill flashes a window.
-            apply_no_window_tokio(&mut tk);
-            let _ = tk.status().await;
+            let stop = move || crate::sdk_bin::kill_process_tree(pid);
+            let _ = tokio::task::spawn_blocking(stop).await;
         }
-        let _ = pid;
     }
     let _ = child.kill().await;
 }
@@ -398,6 +395,9 @@ pub async fn stream_process_with(
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(working_dir)
+        // The connection's own secret is none of the agent's business.
+        .env_remove("MIRK_AGENT_TOKEN")
+        .env_remove("MIRK_TOKEN")
         .stdin(if stdin_data.is_some() {
             Stdio::piped()
         } else {
@@ -601,7 +601,13 @@ pub async fn execute_bridge_job_with_policy(
         verify_cmd_permitted(vcmd, policy.verify_allowlist.as_deref())?;
     }
 
-    let launch = resolve_engine_launch(engine, prompt_or_cmd);
+    let mut launch = resolve_engine_launch(engine, prompt_or_cmd);
+    // npm installs `claude.cmd` / `codex.cmd`, which Windows does not find by the bare name.
+    if !launch.program.contains(['/', '\\']) {
+        if let Some(found) = crate::sdk_bin::locate_sdk_binary(&[launch.program.as_str()], &[]) {
+            launch.program = found.to_string_lossy().into_owned();
+        }
+    }
     let _ = tx.send(StreamLine {
         channel: StreamChannel::System,
         line: format!(
@@ -684,9 +690,9 @@ mod tests {
         let ollama = resolve_engine_launch(EngineId::LocalLlm, nasty);
         assert!(!ollama.args.iter().any(|a| a.contains(nasty)));
 
-        // Gemini cannot take stdin reliably: the prompt is glued to the flag instead.
         let gemini = resolve_engine_launch(EngineId::Gemini, nasty);
-        assert_eq!(gemini.args, [format!("--prompt={nasty}")]);
+        assert!(!gemini.args.iter().any(|a| a.contains(nasty)));
+        assert_eq!(gemini.stdin.as_deref(), Some(nasty));
 
         // Legacy argv API: prompt only ever appears after `--` (or glued to `--prompt=`).
         for engine in [EngineId::ClaudeCode, EngineId::Codex, EngineId::LocalLlm] {

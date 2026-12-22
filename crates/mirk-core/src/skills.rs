@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-use crate::router::TaskCategory;
+use crate::router::{fold_text, TaskCategory};
 
 pub const EMBEDDING_DIM: usize = 128;
 
@@ -20,6 +20,8 @@ pub struct DeterministicSemanticEmbedder;
 impl DeterministicSemanticEmbedder {
     fn expand_bilingual_synonyms(text: &str) -> String {
         let lower = text.to_lowercase();
+        // "ARAYÜZ" and "arayuz" mean the same as "arayüz".
+        let folded = fold_text(text);
         let mut extra = String::new();
         let map = [
             ("tasarım", " design ui audit css page contrast layout "),
@@ -36,7 +38,7 @@ impl DeterministicSemanticEmbedder {
             ("yayınla", " publish skill repository github "),
         ];
         for (tr, en) in map {
-            if lower.contains(tr) {
+            if folded.contains(&fold_text(tr)) {
                 extra.push_str(en);
             }
         }

@@ -664,6 +664,38 @@ fn parse_clock_reset_ts(lower: &str, now: i64) -> Option<i64> {
     Some(candidate)
 }
 
+/// "37 minutes", "12.5s", "1h30m", "2 hours 5 min": the parts are added up.
+fn parse_wait_seconds(text: &str) -> Option<i64> {
+    let mut rest = text;
+    let mut total = 0.0;
+    let mut found = false;
+    loop {
+        rest = rest.trim_start();
+        let num: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let Ok(n) = num.trim_end_matches('.').parse::<f64>() else {
+            break;
+        };
+        rest = rest[num.len()..].trim_start();
+        let unit: String = rest.chars().take_while(|c| c.is_alphabetic()).collect();
+        let secs = match unit.as_str() {
+            u if u.starts_with("ms") => 0.001,
+            u if u.starts_with("saat") || u.starts_with('h') => 3_600.0,
+            u if u.starts_with("dk") || u.starts_with("dak") => 60.0,
+            u if u.starts_with("gün") || u.starts_with('d') => 86_400.0,
+            u if u.starts_with('s') => 1.0,
+            u if u.is_empty() && found => break,
+            _ => 60.0,
+        };
+        total += n * secs;
+        found = true;
+        rest = &rest[unit.len()..];
+    }
+    found.then_some(total.ceil() as i64)
+}
+
 /// Detects a usage-limit / quota error in SDK output. Returns the reset time (unix seconds)
 /// when it can be parsed, otherwise `now + 1h`.
 pub fn detect_limit_error(text: &str, now: i64) -> Option<i64> {
@@ -721,21 +753,7 @@ pub fn detect_limit_error(text: &str, now: i64) -> Option<i64> {
     // "try again in 37 minutes" / "resets in 2 hours"
     for marker in ["again in ", "resets in ", "reset in "] {
         if let Some(pos) = lower.find(marker) {
-            let rest = &lower[pos + marker.len()..];
-            let num: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if let Ok(n) = num.parse::<i64>() {
-                let unit = rest[num.len()..].trim_start();
-                let secs = if unit.starts_with('h') || unit.starts_with("saat") {
-                    n * 3600
-                } else if unit.starts_with('d') && !unit.starts_with("dk")
-                    || unit.starts_with("gün")
-                {
-                    n * 86_400
-                } else if unit.starts_with('s') && !unit.starts_with("saat") {
-                    n
-                } else {
-                    n * 60
-                };
+            if let Some(secs) = parse_wait_seconds(&lower[pos + marker.len()..]) {
                 return Some(now + secs.max(15));
             }
         }
@@ -903,6 +921,17 @@ mod tests {
         )
         .is_some());
         assert!(detect_limit_error("RESOURCE_EXHAUSTED: quota", now).is_some());
+        for (wait, secs) in [
+            ("62.5s", 63),
+            ("1h30m", 5_400),
+            ("2 hours", 7_200),
+            ("37 minutes.", 2_220),
+            ("250ms", 15),
+            ("3 days", 259_200),
+        ] {
+            let text = format!("Rate limit reached, please try again in {wait}");
+            assert_eq!(detect_limit_error(&text, now), Some(now + secs), "{wait}");
+        }
         assert!(detect_limit_error("Here is your refactored function", now).is_none());
     }
 

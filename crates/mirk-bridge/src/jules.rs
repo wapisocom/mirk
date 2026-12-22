@@ -62,13 +62,13 @@ pub fn jules_key_source(home: &Path) -> &'static str {
 
 pub fn save_jules_api_key(home: &Path, api_key: &str) -> Result<()> {
     let key = validate_api_key_input(api_key)?;
-    let mut creds = load_stored_credentials(home);
+    let mut creds = crate::morse_agent::credentials_to_change(home)?;
     creds.jules_api_key = Some(key);
     crate::morse_agent::write_stored_credentials(home, &creds)
 }
 
 pub fn clear_jules_api_key(home: &Path) -> Result<()> {
-    let mut creds = load_stored_credentials(home);
+    let mut creds = crate::morse_agent::credentials_to_change(home)?;
     if creds.jules_api_key.take().is_none() {
         return Ok(());
     }

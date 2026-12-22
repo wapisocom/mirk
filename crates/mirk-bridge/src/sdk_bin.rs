@@ -619,6 +619,38 @@ pub fn check_launch_args(bin: &Path, args: &[&str], plat: Platform) -> Result<()
     args.iter().try_for_each(|a| validate_arg(a, via_cmd))
 }
 
+/// Variables that describe a running Claude Code session, not the user's own setup.
+pub fn is_parent_session_var(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+        "CLAUDE_CODE_TERMINAL_MCP_TOOLS",
+        "CLAUDE_CODE_ACCOUNT_UUID",
+        "CLAUDE_CODE_ORGANIZATION_UUID",
+        "CLAUDE_CODE_USER_EMAIL",
+        "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    ];
+    const PREFIXES: &[&str] = &[
+        "CLAUDE_CODE_HOST_",
+        "CLAUDE_CODE_CHILD_",
+        "CLAUDE_CODE_MESSAGING_",
+        "CLAUDE_AGENT_SDK_",
+    ];
+    EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// The names of those variables that are set right now.
+fn parent_session_vars() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| is_parent_session_var(key))
+        .collect()
+}
+
 /// `std::process::Command` for a CLI after argument validation.
 pub fn cli_std_command(bin: &Path, args: &[&str]) -> Result<std::process::Command, ArgError> {
     check_launch_args(bin, args, Platform::current())?;
@@ -632,6 +664,11 @@ pub fn cli_command(bin: &Path, args: &[&str]) -> Result<tokio::process::Command,
     check_launch_args(bin, args, Platform::current())?;
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args);
+    // A Mirk started from a Claude Code session would otherwise start every CLI "inside" it, and
+    // Claude refuses to run nested.
+    for key in parent_session_vars() {
+        cmd.env_remove(key);
+    }
     Ok(cmd)
 }
 
@@ -639,6 +676,107 @@ pub fn cli_command(bin: &Path, args: &[&str]) -> Result<tokio::process::Command,
 pub fn cli_command_owned(bin: &Path, args: &[String]) -> Result<tokio::process::Command, ArgError> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     cli_command(bin, &refs)
+}
+
+/// Ends a CLI together with everything it started, unless [`ProcessTreeGuard::disarm`] was called.
+///
+/// npm-installed CLIs are `.cmd` launchers on Windows: killing only the direct child ends
+/// `cmd.exe` and leaves the real agent editing files. Declare the guard *after* the child, so it
+/// drops first: once the launcher is gone, its children can no longer be found.
+pub struct ProcessTreeGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessTreeGuard {
+    pub fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    /// The process ended by itself; its id may already belong to another program.
+    pub fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+/// Stops process `pid` and, on Windows, its descendants.
+pub fn kill_process_tree(pid: u32) {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let said = kill_known_tree(pid);
+    if cfg!(target_os = "windows") {
+        let stopped = pids_in_taskkill_output(&said, std::process::id());
+        // One process alone was not waiting for another one, so nothing can have followed it.
+        if stopped.len() > 1 {
+            std::thread::spawn(move || stop_late_starters(&stopped, since));
+        }
+    }
+}
+
+/// Runs the system's own stop command and returns what it printed.
+fn kill_known_tree(pid: u32) -> String {
+    let pid = pid.to_string();
+    let mut cmd;
+    if cfg!(target_os = "windows") {
+        cmd = std::process::Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid]);
+    } else {
+        cmd = std::process::Command::new("kill");
+        cmd.args(["-9", &pid]);
+    }
+    apply_no_window_std(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// The process ids `taskkill` names. Its sentences are translated, the numbers are not. It also
+/// names the parent of the first process, which is Mirk (`own_pid`).
+fn pids_in_taskkill_output(said: &str, own_pid: u32) -> std::collections::BTreeSet<u32> {
+    said.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .filter(|&n| n != own_pid && n != 0)
+        .collect()
+}
+
+/// `taskkill /T` ends the innermost program first. A shell that was waiting for it goes on for a
+/// moment and may start its next command, which is not on taskkill's list. This finds such
+/// programs. Windows reuses process ids, so only a program that started after `since` (Unix
+/// milliseconds) and whose parent is really gone is stopped. A process that now has the parent's
+/// id but is younger than the program is not its parent.
+fn stop_late_starters(stopped: &std::collections::BTreeSet<u32>, since: u128) {
+    let filter = stopped
+        .iter()
+        .map(|p| format!("ParentProcessId={p}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let script = format!(
+        "function Test-Parent($c) {{ \
+         $p=Get-Process -Id $c.ParentProcessId -ErrorAction SilentlyContinue; \
+         $p -and -not ($p.StartTime -gt $c.CreationDate) }}; \
+         $t=[DateTimeOffset]::FromUnixTimeMilliseconds({since}).LocalDateTime; \
+         Get-CimInstance Win32_Process -Filter '{filter}' | \
+         Where-Object {{ $_.CreationDate -ge $t -and \
+         -not (Test-Parent $_) }} | \
+         ForEach-Object {{ $_.ProcessId }}"
+    );
+    let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+    let limit = Duration::from_secs(20);
+    if let Ok(run) = run_blocking(Path::new("powershell.exe"), &args, limit, None) {
+        for pid in run.stdout.lines().filter_map(|l| l.trim().parse().ok()) {
+            kill_known_tree(pid);
+        }
+    }
 }
 
 /// Result of a short blocking CLI run.
@@ -743,6 +881,7 @@ pub fn run_blocking_with_input(
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
             Ok(None) => {
+                kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(RunError::Timeout);
@@ -1003,6 +1142,52 @@ mod tests {
             Err(ArgError::Nul)
         );
         assert!(is_cmd_script(cmd) && is_cmd_script(Path::new("x.BAT")) && !is_cmd_script(exe));
+    }
+
+    #[test]
+    fn stopped_processes_are_read_in_any_language() {
+        let said = "SUCCESS: The process with PID 22328 (child process of PID 17928) has been terminated.\r\n\
+                    BAŞARILI: PID 17928 işlemi (PID 99 alt işlemi) sonlandırıldı.\r\n";
+        let pids: Vec<u32> = pids_in_taskkill_output(said, 99).into_iter().collect();
+        assert_eq!(pids, [17928, 22328], "Mirk itself (99) is not one of them");
+        assert!(pids_in_taskkill_output("", 99).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_program_started_after_the_stop_is_a_late_starter() {
+        let dir = std::env::temp_dir().join(format!("mirk-late-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = || {
+            let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            since_epoch.unwrap().as_millis()
+        };
+        // A launcher that ends at once and leaves a program behind, which writes a file later.
+        let leave_behind = |file: &str| {
+            let script = dir.join(format!("{file}.cmd"));
+            let line = format!("ping -n 14 127.0.0.1 >nul & echo x > {file}.txt");
+            std::fs::write(&script, format!("@start \"\" /b cmd /c \"{line}\"\r\n")).unwrap();
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.arg("/c").arg(&script).current_dir(&dir);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply_no_window_std(&mut cmd);
+            let mut launcher = cmd.spawn().unwrap();
+            let _ = launcher.wait();
+            launcher.id()
+        };
+        let before = now();
+        let older = leave_behind("older");
+        std::thread::sleep(Duration::from_millis(50));
+        let since = now();
+        let late = leave_behind("late");
+        assert!(before < since);
+        stop_late_starters(&[older, late].into(), since);
+        std::thread::sleep(Duration::from_secs(16));
+        assert!(!dir.join("late.txt").exists(), "the late one is stopped");
+        assert!(dir.join("older.txt").exists(), "the older one is not ours");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
