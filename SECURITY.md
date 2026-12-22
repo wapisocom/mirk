@@ -106,9 +106,11 @@ requests and pushes to `main` and before every release. Test fixtures only conta
 obviously fake tokens (allow-listed in `.gitleaks.toml` for source files only).
 
 Release hygiene: CI runs `cargo fmt`, `clippy -D warnings`, the test suite, `cargo audit`
-and `cargo deny`; releases are built from version tags with `--locked`, ship a
-`SHA256SUMS` file and a GitHub build-provenance attestation. Binaries are **not**
-code-signed. Installers are pinned to a release tag and verify checksums (see README).
+and `cargo deny`; releases are built from version tags with `--locked`. The Windows
+programs are code-signed (`CN=WAPI Solutions LLC`, since v0.7.2), uploaded by the maintainer
+and listed in `SHA256SUMS.txt`. macOS and Linux files are built by GitHub, listed in
+`SHA256SUMS` with a build-provenance attestation, and **not** signed.
+Installers are pinned to a release tag and verify checksums (see README).
 
 ## Known limitations
 

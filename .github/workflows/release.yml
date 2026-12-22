@@ -1,6 +1,9 @@
 name: Release
 
-# Releases are cut ONLY from version tags and only after the full CI gate passes.
+# Runs ONLY for version tags and only publishes after the full CI gate passes.
+# The Windows programs are code-signed on the maintainer's computer and uploaded with the
+# release itself. This workflow builds them as a check, but never publishes them: they are not
+# signed here and would replace the signed ones. It adds the macOS and Linux command line.
 # workflow_dispatch builds the binaries as artifacts for inspection but never publishes.
 on:
   push:
@@ -85,18 +88,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.target_label }}
+          # Only `dist-*` is published; the unsigned Windows build stays here for inspection.
+          name: ${{ matrix.target_label == 'windows-x64' && 'unsigned' || 'dist' }}-${{ matrix.target_label }}
           path: dist/*
           if-no-files-found: error
 
   publish:
-    name: Checksums, provenance, release
+    name: Add macOS and Linux files to the release
     needs: [ci, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write        # create the GitHub release
+      contents: write        # add files to the GitHub release
       id-token: write        # keyless provenance attestation
       attestations: write
     steps:
@@ -105,6 +109,13 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
+
+      - name: Refuse unsigned Windows programs
+        run: |
+          if find dist -iname '*.exe' | grep .; then
+            echo "Windows programs are signed and uploaded by hand; never publish these." >&2
+            exit 1
+          fi
 
       - name: Generate SHA256SUMS
         working-directory: dist
@@ -120,9 +131,14 @@ jobs:
         with:
           subject-path: dist/*
 
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+      # Without --clobber an upload never replaces a file that is already in the release.
+      - name: Upload to the existing GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            echo "Create the release with the signed Windows files first, then run this job again." >&2
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/*

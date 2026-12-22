@@ -149,9 +149,10 @@ irm https://raw.githubusercontent.com/wapisocom/mirk/v0.5.0/scripts/install.ps1 
 
 Options: `--version <tag>`, `--from-source`, `--yes` (`-Version`, `-FromSource`, `-Yes` on Windows).
 
-Release binaries are published for Windows x64, macOS arm64 and Linux x64 with a `SHA256SUMS` file and a
-GitHub build-provenance attestation (`gh attestation verify <file> --repo wapisocom/mirk`). They are not
-code-signed (no Authenticode / notarization), so SmartScreen or Gatekeeper may warn.
+The Windows x64 programs are code-signed (Authenticode, `CN=WAPI Solutions LLC`, since v0.7.2) and listed in
+`SHA256SUMS.txt`. SmartScreen may still warn until a new version is widely used. When a release also has macOS
+arm64 and Linux x64 files, GitHub built them: they are listed in `SHA256SUMS`, have a build-provenance
+attestation (`gh attestation verify <file> --repo wapisocom/mirk`) and are not notarized, so Gatekeeper may warn.
 
 ### Build from source
 

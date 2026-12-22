@@ -14,6 +14,11 @@ regexTarget = "line"
 regexes = ['''api_model_id''']
 
 [[allowlists]]
+description = "Unmodified xterm.js 6.0.0: minified key handling code looks like an API key"
+targetRules = ["generic-api-key"]
+paths = ['''^apps/studio/public/vendor/xterm\.js$''']
+
+[[allowlists]]
 description = "Obviously fake credentials used by the redaction unit tests (source files only)"
 condition = "AND"
 paths = ['''crates/.*\.rs$''', '''apps/studio/public/app\.js$''']
