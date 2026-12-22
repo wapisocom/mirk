@@ -266,7 +266,8 @@ pub async fn watch_session(
                     attempt = 0;
                     if matches!(
                         serde_json::from_str::<mirk_core::protocol::ServerWsEvent>(&txt),
-                        Ok(mirk_core::protocol::ServerWsEvent::UsageUpdated { .. }
+                        Ok(mirk_core::protocol::ServerWsEvent::ToolSetupUpdated { .. }
+                            | mirk_core::protocol::ServerWsEvent::UsageUpdated { .. }
                             | mirk_core::protocol::ServerWsEvent::TerminalEvent { .. }
                             | mirk_core::protocol::ServerWsEvent::TasksUpdated { .. })
                     ) {
@@ -306,13 +307,15 @@ fn format_event(txt: &str) -> String {
 }
 
 /// Is a real Mirk daemon answering on `base_url`? (a bare TCP connect only proves that
-/// *something* listens there).
+/// *something* listens there). A free port is found out quickly; a Mirk that is there gets time to
+/// answer, because on a busy computer it can take more than a second.
 pub async fn is_mirk_running(base_url: &str) -> bool {
     let Ok(url) = endpoint(base_url, &["health"]) else {
         return false;
     };
     let Ok(http) = Client::builder()
-        .timeout(Duration::from_millis(800))
+        .connect_timeout(Duration::from_millis(800))
+        .timeout(Duration::from_secs(5))
         .build()
     else {
         return false;

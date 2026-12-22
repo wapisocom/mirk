@@ -473,6 +473,8 @@ pub struct ProviderTurnOutput {
     pub provider_session_id: Option<String>,
     /// True when the agent exhausted its per-pass tool-round budget and may need a continuation pass.
     pub hit_round_limit: bool,
+    /// Tokens and cost of this turn, when the provider reports them to Mirk (Morse).
+    pub usage: Option<crate::morse_agent::MorseUsage>,
 }
 
 pub use crate::provider_setup::{install_provider_sdk, launch_provider_sdk_login};
@@ -815,8 +817,7 @@ fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
     if failed() {
         return None;
     }
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg(arg);
+    let mut cmd = crate::sdk_bin::cli_std_command(bin, &[arg]).ok()?;
     apply_no_window_std(&mut cmd);
     let version = probe_output_with_timeout(cmd, limit)
         .filter(|out| out.status.success())
@@ -955,7 +956,7 @@ async fn probe_ollama_models_quick() -> (bool, Vec<ProviderModelSpec>) {
         base: ollama_base_from_host(creds.ollama_host.as_deref()),
     };
     let client =
-        discovery_http_client_with(Duration::from_millis(400), Duration::from_millis(1500));
+        discovery_http_client_with(Duration::from_millis(1000), Duration::from_millis(4000));
     match d.discover_live(&client).await {
         Ok(models) => (
             true,
@@ -1116,7 +1117,7 @@ pub(crate) fn check_antigravity_install_and_auth(
             None,
             None,
             false,
-            "Antigravity desktop app or AGY CLI not found".to_string(),
+            "Antigravity is not set up yet. Press Connect and Mirk sets it up.".to_string(),
         );
     }
 
@@ -1320,10 +1321,8 @@ pub async fn probe_all_providers_detailed_with(
             })
             .await
             .unwrap_or_else(|| not_signed_in("Claude Code probe failed"))
-        } else if desktop_app.is_some() {
-            not_signed_in("Claude desktop app detected · click 'Install Claude Code' so Mirk can chat with your Claude account (official installer, no Node.js needed)")
         } else {
-            not_signed_in("Claude Code is not installed yet · click 'Install Claude Code' (official installer, no Node.js needed)")
+            not_signed_in("Claude Code is not set up yet. Press Connect and Mirk sets it up.")
         };
         let (mut models, info) = models_for(ProviderId::ClaudeCode, discovered, &creds, &home);
         let version = quick_version_async(bin.clone()).await;
@@ -1343,7 +1342,7 @@ pub async fn probe_all_providers_detailed_with(
             version,
             bin,
             desktop_app,
-            install_hint: "Official installer: claude.ai/install (no Node.js needed)",
+            install_hint: "Mirk sets this up by itself",
             login_hint: "claude auth login (browser OAuth · no API key needed)",
             models,
             info,
@@ -1359,13 +1358,13 @@ pub async fn probe_all_providers_detailed_with(
         let installed = bin.is_some();
         let auth = if installed {
             let (h, b) = (home.clone(), bin.clone());
-            blocking(move || auth_detect::detect_codex_auth(&AuthEnv::real(&h), b.as_deref()))
-                .await
-                .unwrap_or_else(|| not_signed_in("Codex probe failed"))
-        } else if desktop_app.is_some() {
-            not_signed_in("Codex desktop app detected · Mirk needs the Codex CLI to run it (`npm i -g @openai/codex`)")
+            blocking(move || {
+                auth_detect::detect_codex_auth(&AuthEnv::real(&h), b.as_deref(), false)
+            })
+            .await
+            .unwrap_or_else(|| not_signed_in("Codex probe failed"))
         } else {
-            not_signed_in("OpenAI Codex SDK is not installed yet (`npm i -g @openai/codex`)")
+            not_signed_in("Codex is not set up yet. Press Connect and Mirk sets it up.")
         };
         let (mut models, info) = models_for(ProviderId::OpenAiCodex, discovered, &creds, &home);
         let version = quick_version_async(bin.clone()).await;
@@ -1385,7 +1384,7 @@ pub async fn probe_all_providers_detailed_with(
             version,
             bin,
             desktop_app,
-            install_hint: "npm install -g @openai/codex",
+            install_hint: "Mirk sets this up by itself",
             login_hint: "codex login (ChatGPT account OAuth · no API key needed)",
             models,
             info,
@@ -1404,10 +1403,8 @@ pub async fn probe_all_providers_detailed_with(
             blocking(move || auth_detect::detect_gemini_auth(&AuthEnv::real(&h)).report)
                 .await
                 .unwrap_or_else(|| not_signed_in("Gemini probe failed"))
-        } else if desktop_app.is_some() {
-            not_signed_in("Gemini Windows app detected · Mirk needs the Gemini CLI to run it (`npm i -g @google/gemini-cli`)")
         } else {
-            not_signed_in("Google Gemini CLI is not installed yet (`npm i -g @google/gemini-cli`)")
+            not_signed_in("Gemini is not set up yet. Press Connect and Mirk sets it up.")
         };
         let version = quick_version_async(bin.clone()).await;
         let model_hint = version
@@ -1423,7 +1420,7 @@ pub async fn probe_all_providers_detailed_with(
             version,
             bin,
             desktop_app,
-            install_hint: "npm install -g @google/gemini-cli",
+            install_hint: "Mirk sets this up by itself",
             login_hint: "Sign in from the browser with Google OAuth",
             models,
             info,
@@ -1437,8 +1434,17 @@ pub async fn probe_all_providers_detailed_with(
         let bin = provider_cli_binary_async(ProviderId::OllamaLocal).await;
         let (daemon_alive, live_models, info) = match discovered.get(&ProviderId::OllamaLocal) {
             Some(o) => {
-                let (m, info) = models_for(ProviderId::OllamaLocal, discovered, &creds, &home);
-                (o.error.is_none(), m, info)
+                let (mut m, info) = models_for(ProviderId::OllamaLocal, discovered, &creds, &home);
+                let mut alive = o.error.is_none();
+                // One slow answer on a busy computer does not mean that Ollama was closed.
+                if !alive && bin.is_some() {
+                    let (answers, models) = probe_ollama_models_quick().await;
+                    alive = answers;
+                    if m.is_empty() {
+                        m = models;
+                    }
+                }
+                (alive, m, info)
             }
             None => {
                 let (alive, m) = probe_ollama_models_quick().await;
@@ -1453,13 +1459,12 @@ pub async fn probe_all_providers_detailed_with(
                 live_models.len()
             )
         } else if daemon_alive {
-            "Ollama is running but no models are downloaded yet (`ollama pull qwen2.5-coder:7b`)"
-                .to_string()
+            "Ollama is running but has no model yet. Press Connect to download one.".to_string()
         } else if installed {
             "Ollama is installed but not running. Start the Ollama app, then press Verify."
                 .to_string()
         } else {
-            "Ollama is not installed (ollama.com)".to_string()
+            "Optional: runs models on this computer.".to_string()
         };
         let auth = AuthReport {
             state: if signed {
@@ -1558,7 +1563,7 @@ pub async fn probe_all_providers_detailed_with(
                 app.is_some(),
             )
         } else {
-            not_signed_in("Antigravity desktop app or AGY CLI not found")
+            not_signed_in("Antigravity is not set up yet. Press Connect and Mirk sets it up.")
         };
         let (mut models, info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
         if runs_gemini || runs_claude {
@@ -1578,7 +1583,7 @@ pub async fn probe_all_providers_detailed_with(
             version: quick_version_async(bin.clone()).await,
             bin,
             desktop_app: app,
-            install_hint: "Install Antigravity Desktop / AGY CLI",
+            install_hint: "Mirk sets this up by itself",
             login_hint: "Open the Antigravity app and sign in with your Google account",
             models,
             info,
@@ -2606,6 +2611,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     let mut provider_session_id: Option<String> = None;
     let mut verified_turn_diff: Option<RealGitDiff> = None;
     let mut hit_round_limit = false;
+    let mut usage = None;
     // What was already uncommitted before the turn is not the agent's work: remember it so the
     // reply only shows the files the turn itself changed.
     let diff_baseline = WorkingTreeSnapshot::take(&safe_dir).await;
@@ -2673,7 +2679,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["claude"], &extra))
-                .context("Claude Code SDK binary not found")?;
+                .context("Claude Code is still being set up. Try again in a moment.")?;
 
             // Continue the thread's existing Claude session when there is one: Claude keeps
             // the full context, Mirk only sends the new request (plus turns other agents
@@ -2727,7 +2733,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["codex"], &extra))
-                .context("OpenAI Codex SDK binary not found")?;
+                .context("Codex is still being set up. Try again in a moment.")?;
 
             ensure_safe_model_id(&model.api_model_id)?;
             let build_codex_args = |include_full_auto: bool| -> Vec<String> {
@@ -2792,7 +2798,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["gemini"], &extra))
-                .context("Google Gemini CLI not found")?;
+                .context("Gemini is still being set up. Try again in a moment.")?;
 
             run_gemini_print(
                 &bin,
@@ -2825,6 +2831,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
             .await?;
             verified_turn_diff = outcome.verified_diff;
             hit_round_limit = outcome.hit_round_limit;
+            usage = Some(outcome.usage);
             outcome.content
         }
         ProviderId::Antigravity => {
@@ -2888,6 +2895,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
         git_diff,
         provider_session_id,
         hit_round_limit,
+        usage,
     })
 }
 

@@ -2313,6 +2313,7 @@ impl MorseDiscovery {
             .and_then(Value::as_str)
             .unwrap_or("");
         let name = sanitize_display_name(label, id);
+        crate::morse_agent::note_cache_discount(id, item);
         let mut m = DiscoveredModel::new(id, &name, ModelSource::Live, RunnableVia::Both);
         m.context_window_tokens = opt_usize(item, "context_length").or_else(|| {
             item.get("tiers").and_then(Value::as_array).and_then(|arr| {

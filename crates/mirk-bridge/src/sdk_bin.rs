@@ -223,20 +223,29 @@ pub fn claude_desktop_bundled_cli_dir(get: EnvGet, home: &Path) -> Option<PathBu
     None
 }
 
-/// Newest `<root>/<version>/bin` directory (nvm layout `~/.nvm/versions/node/vX.Y.Z/bin`).
-fn newest_versioned_bin(root: &Path, subdir: &str) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(root).ok()?;
-    rd.flatten()
+/// Every `<root>/<version>/bin` directory, newest first (nvm layout
+/// `~/.nvm/versions/node/vX.Y.Z/bin`): a tool may be installed under one version only.
+fn versioned_bins(root: &Path, subdir: &str) -> Vec<PathBuf> {
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
-        .max_by_key(|p| {
-            version_key(
-                &p.file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-            )
-        })
+        .collect();
+    versions.sort_by_cached_key(|p| {
+        std::cmp::Reverse(version_key(
+            &p.file_name().unwrap_or_default().to_string_lossy(),
+        ))
+    });
+    versions
+        .into_iter()
         .map(|p| if subdir.is_empty() { p } else { p.join(subdir) })
+        .collect()
+}
+
+fn newest_versioned_bin(root: &Path, subdir: &str) -> Option<PathBuf> {
+    versioned_bins(root, subdir).into_iter().next()
 }
 
 /// Every directory a provider CLI may live in, in priority order, **without** consulting `PATH`
@@ -266,12 +275,17 @@ pub fn candidate_dirs(
     match plat {
         Platform::Windows => {
             if let Some(appdata) = get("APPDATA") {
-                dirs.push(PathBuf::from(appdata).join("npm"));
+                let base = PathBuf::from(appdata);
+                dirs.push(base.join("npm"));
+                let fnm = get("FNM_DIR").map_or_else(|| base.join("fnm"), PathBuf::from);
+                dirs.extend(versioned_bins(&fnm.join("node-versions"), "installation"));
             }
             if let Some(local) = get("LOCALAPPDATA") {
                 let base = PathBuf::from(local);
                 dirs.push(base.join("Programs").join("Antigravity").join("bin"));
                 dirs.push(base.join("Programs").join("Antigravity"));
+                // Where Google's own `agy` installer puts it.
+                dirs.push(base.join("agy").join("bin"));
                 dirs.push(base.join("Programs").join("Ollama"));
                 dirs.push(base.join("Programs").join("claude-code"));
                 dirs.push(
@@ -312,9 +326,10 @@ pub fn candidate_dirs(
             let nvm_dir = get("NVM_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".nvm"));
-            if let Some(d) = newest_versioned_bin(&nvm_dir.join("versions").join("node"), "bin") {
-                dirs.push(d);
-            }
+            dirs.extend(versioned_bins(
+                &nvm_dir.join("versions").join("node"),
+                "bin",
+            ));
             // fnm
             if let Some(v) = get("FNM_MULTISHELL_PATH") {
                 dirs.push(PathBuf::from(v).join("bin"));
@@ -329,7 +344,15 @@ pub fn candidate_dirs(
             ] {
                 dirs.push(home.join(rel));
             }
+            for rel in [
+                ".local/share/fnm/node-versions",
+                "Library/Application Support/fnm/node-versions",
+                ".fnm/node-versions",
+            ] {
+                dirs.extend(versioned_bins(&home.join(rel), "installation/bin"));
+            }
             dirs.push(home.join(".asdf").join("shims"));
+            dirs.push(home.join(".local/share/mise/shims"));
             if let Some(v) = get("PNPM_HOME") {
                 dirs.push(PathBuf::from(v));
             }
@@ -350,6 +373,13 @@ pub fn candidate_dirs(
     if plat == Platform::Windows {
         dirs.push(home.join(".npm-global"));
     }
+    // What Mirk set up itself comes last, so the person's own installation wins.
+    let tools = home.join(".mirk").join("tools");
+    if names.contains(&"codex") {
+        dirs.extend(newest_versioned_bin(&tools.join("codex"), "bin"));
+    }
+    let node_bin = if plat == Platform::Windows { "" } else { "bin" };
+    dirs.extend(newest_versioned_bin(&tools.join("node"), node_bin));
     if names.contains(&"claude") {
         if let Some(d) = claude_desktop_bundled_cli_dir(get, home) {
             dirs.push(d);
@@ -480,10 +510,11 @@ pub fn npm_global_prefix() -> Option<PathBuf> {
     cached_or(
         &NPM_PREFIX_CACHE,
         |v| {
+            // After an install `forget_lookup_caches` starts over at once.
             if v.is_some() {
                 Duration::from_secs(600)
             } else {
-                Duration::from_secs(30)
+                Duration::from_secs(300)
             }
         },
         || {
@@ -498,35 +529,57 @@ pub fn npm_global_prefix() -> Option<PathBuf> {
     )
 }
 
+/// The machine and user `PATH` saved in the Windows registry, read directly: starting a hidden
+/// PowerShell for two values was slow, and antivirus programs take that for an attack.
+#[cfg(target_os = "windows")]
+fn registry_path_value() -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    let read = |root, key: &str| -> Option<String> {
+        winreg::RegKey::predef(root)
+            .open_subkey_with_flags(key, KEY_READ)
+            .ok()?
+            .get_value::<String, _>("Path")
+            .ok()
+            .map(|v| v.trim_matches(|c| c == ';' || c == '\0').to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let parts: Vec<String> = [
+        read(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        read(HKEY_CURRENT_USER, "Environment"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn registry_path_value() -> Option<String> {
+    None
+}
+
 /// `PATH` as a fresh login shell (Unix) / the registry (Windows) would see it. Only used when
-/// the normal lookup found nothing; cached for a minute.
+/// the normal lookup found nothing; cached for a minute on Unix, where it starts a shell.
 pub fn refreshed_path_value() -> Option<String> {
+    if Platform::current() == Platform::Windows {
+        return registry_path_value().map(|p| expand_percent_vars(&p, &real_env));
+    }
     cached_or(
         &REFRESHED_PATH_CACHE,
         |_| Duration::from_secs(60),
         || {
-            if Platform::current() == Platform::Windows {
-                let mut cmd = std::process::Command::new("powershell.exe");
-                cmd.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')",
-                ]);
-                let out = run_capture(cmd, Duration::from_secs(5))?;
-                let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
-                Some(expand_percent_vars(line, &real_env))
-            } else {
-                let shell = real_env("SHELL")
-                    .filter(|s| Path::new(s).is_file())
-                    .unwrap_or_else(|| "/bin/sh".to_string());
-                let mut cmd = std::process::Command::new(shell);
-                cmd.args(["-lc", "printf %s \"$PATH\""]);
-                let out = run_capture(cmd, Duration::from_secs(3))?;
-                // A noisy profile may print banners: the PATH is the last line.
-                let line = out.lines().map(str::trim).rfind(|l| !l.is_empty())?;
-                (line.len() < 32 * 1024 && !line.contains('\0')).then(|| line.to_string())
-            }
+            let shell = real_env("SHELL")
+                .filter(|s| Path::new(s).is_file())
+                .unwrap_or_else(|| "/bin/sh".to_string());
+            let mut cmd = std::process::Command::new(shell);
+            cmd.args(["-lc", "printf %s \"$PATH\""]);
+            let out = run_capture(cmd, Duration::from_secs(3))?;
+            // A noisy profile may print banners: the PATH is the last line.
+            let line = out.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+            (line.len() < 32 * 1024 && !line.contains('\0')).then(|| line.to_string())
         },
     )
 }
@@ -656,7 +709,22 @@ pub fn cli_std_command(bin: &Path, args: &[&str]) -> Result<std::process::Comman
     check_launch_args(bin, args, Platform::current())?;
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args);
+    if let Some(path) = path_with_mirk_node(bin) {
+        cmd.env("PATH", path);
+    }
     Ok(cmd)
+}
+
+pub(crate) fn is_mirk_node_dir(dir: &Path) -> bool {
+    dir.starts_with(user_home_dir().join(".mirk").join("tools").join("node"))
+}
+
+/// The `PATH` for a launcher in Mirk's own Node.js folder: it starts `node` by name.
+fn path_with_mirk_node(bin: &Path) -> Option<std::ffi::OsString> {
+    let dir = bin.parent().filter(|d| is_mirk_node_dir(d))?;
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let all = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest));
+    std::env::join_paths(all).ok()
 }
 
 /// `tokio::process::Command` for a CLI after argument validation.
@@ -668,6 +736,9 @@ pub fn cli_command(bin: &Path, args: &[&str]) -> Result<tokio::process::Command,
     // Claude refuses to run nested.
     for key in parent_session_vars() {
         cmd.env_remove(key);
+    }
+    if let Some(path) = path_with_mirk_node(bin) {
+        cmd.env("PATH", path);
     }
     Ok(cmd)
 }
@@ -937,6 +1008,16 @@ pub async fn locate_sdk_binary_async(names: &[&str], extra: &[PathBuf]) -> Optio
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_saved_windows_path_is_read_without_starting_a_program() {
+        let started = Instant::now();
+        let path = refreshed_path_value().expect("Windows always has a machine PATH");
+        assert!(path.to_lowercase().contains("system32"), "{path}");
+        assert!(!path.to_lowercase().contains("%systemroot%"), "{path}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mirk-sdkbin-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1057,9 +1138,13 @@ mod tests {
         );
         let has = |p: PathBuf| dirs.contains(&p);
         assert!(has(PathBuf::from("/custom/npm-prefix/bin")));
-        // Newest nvm version wins over lexicographic order (v9 < v20).
-        assert!(has(nvm.join("v20.11.1").join("bin")));
-        assert!(!has(nvm.join("v9.0.0").join("bin")));
+        // Every nvm version counts, the newest first (v9 < v20).
+        let place = |v: &str| {
+            let bin = nvm.join(v).join("bin");
+            dirs.iter().position(|d| *d == bin).unwrap()
+        };
+        assert!(place("v20.11.1") < place("v18.19.0"));
+        assert!(place("v18.19.0") < place("v9.0.0"));
         assert!(has(home.join(".volta/bin")));
         assert!(has(home.join(".local/bin")));
         assert!(has(home.join(".npm-global/bin")));
@@ -1174,16 +1259,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_a_program_started_after_the_stop_is_a_late_starter() {
+        let wait_until = |done: &dyn Fn() -> bool| {
+            (0..100).any(|_| {
+                let is_done = done();
+                if !is_done {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                is_done
+            })
+        };
         let dir = std::env::temp_dir().join(format!("mirk-late-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let now = || {
             let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             since_epoch.unwrap().as_millis()
         };
-        // A launcher that ends at once and leaves a program behind, which writes a file later.
+        // A launcher that ends at once and leaves a program behind, which keeps a file open.
         let leave_behind = |file: &str| {
             let script = dir.join(format!("{file}.cmd"));
-            let line = format!("ping -n 31 127.0.0.1 >nul & echo x > {file}.txt");
+            let line = format!("ping -n 900 127.0.0.1 > {file}.txt");
             std::fs::write(&script, format!("@start \"\" /b cmd /c \"{line}\"\r\n")).unwrap();
             let mut cmd = std::process::Command::new("cmd.exe");
             cmd.arg("/c").arg(&script).current_dir(&dir);
@@ -1193,29 +1287,22 @@ mod tests {
             apply_no_window_std(&mut cmd);
             let mut launcher = cmd.spawn().unwrap();
             let _ = launcher.wait();
+            wait_until(&|| dir.join(format!("{file}.txt")).exists());
             launcher.id()
         };
+        // Windows does not delete a file that a running program keeps open.
+        let has_ended = |file: &str| std::fs::remove_file(dir.join(format!("{file}.txt"))).is_ok();
         let before = now();
         let older = leave_behind("older");
         std::thread::sleep(Duration::from_millis(50));
         let since = now();
         let late = leave_behind("late");
         assert!(before < since);
-        let started = Instant::now();
         stop_late_starters(&[older, late].into(), since);
-        let took = started.elapsed();
-        std::thread::sleep(Duration::from_secs(33).saturating_sub(took));
-        for _ in 0..60 {
-            if dir.join("older.txt").exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        assert!(
-            !dir.join("late.txt").exists(),
-            "the late one is stopped (the search took {took:?})"
-        );
-        assert!(dir.join("older.txt").exists(), "the older one is not ours");
+        assert!(wait_until(&|| has_ended("late")), "the late one is stopped");
+        assert!(!has_ended("older"), "the older one is not ours");
+        stop_late_starters(&[older].into(), before);
+        assert!(wait_until(&|| has_ended("older")), "nothing stays behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

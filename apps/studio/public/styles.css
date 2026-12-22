@@ -2067,8 +2067,8 @@ body.is-desktop-app .app-titlebar {
   position: fixed;
   inset: 0;
   z-index: 160;
-  background-color: rgba(0, 0, 0, 0.58);
-  backdrop-filter: blur(8px);
+  /* No blur: it was worked out again for the whole window whenever something moved behind it. */
+  background-color: rgba(0, 0, 0, 0.66);
   display: none;
   align-items: center;
   justify-content: center;
@@ -3420,6 +3420,10 @@ body.is-desktop-app .app-titlebar {
   inset: -8px;
   border-radius: 50%;
   border: 1px dashed var(--border-strong);
+}
+
+/* The stage is hidden, not removed, when closed: turning then kept the graphics card busy. */
+.ide-shell.stage-takeover .core-outer-ring {
   animation: spinOrbit 18s linear infinite;
 }
 
@@ -3626,35 +3630,34 @@ body.is-desktop-app .app-titlebar {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: textShimmer 1.8s linear infinite;
+  background-position: 50% 0;
+  animation: textShimmer 1.8s ease-in-out infinite;
 }
 
+/* Endless animations change only opacity and transform: anything else is painted every frame. */
 @keyframes textShimmer {
-  from { background-position: 100% 0; }
-  to { background-position: -100% 0; }
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
 }
 
-/* While a turn runs: a slow glow travels around the composer and the session dot breathes. */
+/* While a turn runs: the composer's edge glows softly and the session dot breathes. */
 .composer-box {
   transition: box-shadow 260ms var(--ease-apple), border-color 260ms var(--ease-apple);
 }
 
-.ide-shell.is-working .composer-box {
-  border-color: transparent;
-  background:
-    linear-gradient(var(--bg-composer), var(--bg-composer)) padding-box,
-    conic-gradient(from var(--glow-angle, 0deg), transparent 0deg, var(--text-muted) 60deg, transparent 140deg, transparent 360deg) border-box;
-  animation: glowSpin 2.4s linear infinite;
+.ide-shell.is-working .composer-box::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1px solid var(--text-muted);
+  pointer-events: none;
+  animation: glowBreathe 2.4s ease-in-out infinite;
 }
 
-@property --glow-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
-@keyframes glowSpin {
-  to { --glow-angle: 360deg; }
+@keyframes glowBreathe {
+  0%, 100% { opacity: 0.15; }
+  50% { opacity: 0.9; }
 }
 
 .ide-shell.is-working .send-circle-btn.is-empty {
@@ -3667,8 +3670,8 @@ body.is-desktop-app .app-titlebar {
 }
 
 @keyframes dotBreathe {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-warn) 55%, transparent); }
-  50% { box-shadow: 0 0 0 5px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }
 
 .send-circle-btn:active {
@@ -3756,12 +3759,6 @@ body.is-desktop-app .app-titlebar {
   border-radius: 50%;
   background-color: currentColor;
   vertical-align: 1px;
-  animation: readyPulse 2.4s ease-in-out infinite;
-}
-
-@keyframes readyPulse {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-ok) 60%, transparent); }
-  50% { box-shadow: 0 0 0 4px transparent; }
 }
 
 .company-sdk-models-more > summary {
@@ -3877,13 +3874,26 @@ body.is-desktop-app .app-titlebar {
   transition: opacity 220ms ease, transform 320ms var(--ease-spring);
 }
 
-/* Theme switch cross-fades instead of flashing. */
-html.theme-anim,
-html.theme-anim *,
-html.theme-anim *::before,
-html.theme-anim *::after {
-  transition: background-color 320ms ease, color 320ms ease, border-color 320ms ease,
-    fill 320ms ease !important;
+/* The theme changes in one step: a fade is one transition per element, which freezes long chats. */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
+/* Messages and table rows outside the view cost nothing until they come near it. */
+.chat-column > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
+
+.chat-column > .msg-pending {
+  content-visibility: visible;
+}
+
+#brain-bench-tbody > tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 40px;
 }
 
 /* ---------- Auto-Router Judge / Arbiter Pill & Verdict Card ---------- */
@@ -5355,9 +5365,8 @@ html.theme-anim *::after {
 .slp-phase.is-err .slp-phase-dot { background-color: var(--status-err); }
 
 @keyframes slpPulse {
-  0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.5); }
-  70% { box-shadow: 0 0 0 7px rgba(251, 191, 36, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .slp-elapsed {
@@ -6384,8 +6393,13 @@ html.theme-anim *::after {
 
 .cloud-card-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  gap: 0 6px;
+  /* One line: the company name drops out before it would run under the buttons. */
+  height: 18px;
+  overflow: hidden;
+  line-height: 18px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
@@ -6407,6 +6421,7 @@ html.theme-anim *::after {
 
 .cloud-card-sub.is-ok {
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .cloud-card-sub.is-ok::before {
@@ -6542,129 +6557,25 @@ html.theme-anim *::after {
   line-height: 1.5;
   color: var(--text-muted);
 }
-/* ---------- Cloud agents: cards and the in-app session terminal ---------- */
-.cloud-card-actions.is-row {
-  justify-content: flex-end;
-  gap: 6px;
-  margin-top: 8px;
-}
 
-.cloud-card.is-missing .cloud-card-logo {
-  opacity: 0.55;
-}
-
-.cloud-card-sub code {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-}
-
-.cloud-card-sub a {
-  color: var(--text-primary);
-}
-
-.cloud-term-panel {
-  position: absolute;
-  inset: 0;
-  z-index: 40;
-  display: flex;
-  flex-direction: column;
-  background-color: #0E0E11;
-  color: #E6E6EA;
-}
-
-.cloud-term-panel[hidden] {
+/* A cloud chat's composer: the agent's name instead of the local model controls. */
+.composer-box.is-cloud .composer-pills-left > .selector-pill {
   display: none;
 }
 
-.cloud-term-head {
-  flex-shrink: 0;
-  display: flex;
+.cloud-chat-tag {
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-  background-color: #141417;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
-.cloud-term-head .cloud-card-btn {
-  background-color: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.1);
-  color: #F5F5F7;
-}
-
-.cloud-term-logo {
-  width: 22px;
-  height: 22px;
-  display: inline-grid;
-  place-items: center;
-}
-
-.cloud-term-logo svg {
-  width: 18px;
-  height: 18px;
-}
-
-.cloud-term-titles {
-  min-width: 0;
-  flex: 1;
-}
-
-.cloud-term-title {
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cloud-term-sub {
-  font-size: 11px;
-  color: #8E8E96;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cloud-term-status {
-  font-size: 11px;
-  color: #8E8E96;
-  white-space: nowrap;
-}
-
-.cloud-term-status[data-state="running"] {
-  color: #4ADE80;
-}
-
-.cloud-term-status[data-state="ended"] {
-  color: #A1A1AA;
-}
-
-.cloud-term-close {
-  appearance: none;
-  width: 28px;
-  height: 28px;
-  display: inline-grid;
-  place-items: center;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: #A1A1AA;
-  cursor: pointer;
-}
-
-.cloud-term-close:hover {
-  background-color: rgba(255, 255, 255, 0.08);
-  color: #F5F5F7;
-}
-
-.cloud-term-body {
-  flex: 1;
-  min-height: 0;
-  padding: 8px 4px 6px 12px;
-}
-
-.cloud-term-body .xterm {
-  height: 100%;
+.cloud-chat-tag svg {
+  width: 14px;
+  height: 14px;
 }
 
 /* ---------- Collapsed sidebar rail: project monograms ---------- */

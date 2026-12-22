@@ -16,6 +16,7 @@ the code; where a protection is planned but not implemented it says so.
 | Chat history, tasks, imported sessions | SQLite database. Mirk Studio (`mirk` / `mirk studio`) uses `~/.mirk/mirk.db`. The `mirkd` / `mirk daemon` commands default to **`./.mirk/mirk.db` relative to the current working directory** unless `--db` / `MIRK_DB_PATH` is set. | File permissions are restricted to your user on macOS/Linux (0600/0700); on Windows the file inherits the profile ACLs. Deleted rows are zeroed (`secure_delete`) and the WAL is truncated after deletions. Note: deleting a chat currently removes the chat record but may leave its session/queue/transition rows in the database. |
 | WebView data (Windows) | `%LOCALAPPDATA%\MirkStudio\WebView2` | Theme and UI preferences only. |
 | Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads or logs these tokens. It reads them only to check sign-in status and limits. |
+| API keys you enter | `~/.mirk/credentials.json` | Plain text. Readable only by your user on macOS/Linux (0600); on Windows the file inherits the profile ACLs. |
 
 - **Disconnecting a provider** keeps its imported chat history; only the connection is
   switched off. Deleting the imported history is a separate, explicit action ("Remove imported
@@ -43,9 +44,13 @@ Mirk itself has no telemetry, analytics or crash reporting, and the UI loads no
 third-party fonts, scripts or images. The outbound connections made by the code are:
 
 - **The AI provider you chose to run a prompt with**, through that provider's own official
-  CLI and your own account (no API keys are stored by Mirk). Direct SDK/HTTP dispatch to
-  `api.anthropic.com`, `generativelanguage.googleapis.com` and `api.openai.com` exists in
-  the code but is not used by the running app.
+  CLI and your own account. API keys you add yourself (provider keys and cloud chat keys) are
+  stored in `~/.mirk/credentials.json` and sent only to the service they belong to.
+- **Cloud chats**, only with a key you add: your messages and the repository you name go
+  directly to `generativelanguage.googleapis.com`, `api.anthropic.com` or
+  `jules.googleapis.com`.
+- **Morse** (`inference.trymorse.ai`), only with a key you add: your prompts, and the project
+  text its tools read for them, go directly to its API.
 - **Usage-limit checks.** Using the OAuth access token already held by Claude Code or the
   Gemini CLI, Mirk calls **undocumented, internal provider endpoints**
   (`api.anthropic.com/api/oauth/usage`, `cloudcode-pa.googleapis.com/v1internal`). These
@@ -59,12 +64,11 @@ third-party fonts, scripts or images. The outbound connections made by the code 
 - **Devsly** (`devsly.io`): the *Devsly connect* action only builds an OAuth authorization
   URL and opens it in your browser; the OAuth flow is not completed and no tokens are
   stored. No Devsly MCP/API traffic is sent by the app.
-- **The official Claude Code installer** (`https://claude.ai/install.ps1` / `install.sh`),
-  only when you click *Connect* (one click, no confirmation dialog; local mode only, one flow per provider at a time, audit-logged). It runs without Mirk verifying a checksum or
-  signature; review it before use.
+- **Provider tool downloads**, by themselves at start and when you click *Connect*: see
+  [Tools Mirk sets up](#tools-mirk-sets-up).
 - **Ollama** on `127.0.0.1:11434`, if installed.
-- Pointers to vendor download pages (Ollama, Node.js, Antigravity) are links shown or
-  opened in your browser, not requests made by Mirk.
+- The pointer to the Ollama download page is a link opened in your browser, not a request made
+  by Mirk.
 
 ## Claude app chats
 
@@ -98,6 +102,16 @@ disabled in release builds. On macOS and Linux the `Mirk-Studio` binary only sta
 daemon and opens your default browser. `apps/studio/src-tauri/tauri.conf.json` is an unused
 scaffold; no Tauri build is produced.
 
+## Tools Mirk sets up
+
+The local app downloads missing provider tools by itself: Claude Code from
+`downloads.claude.ai`, Codex from `releases.openai.com`, Antigravity from Google's release
+server and Gemini CLI from npm with its own copy of Node.js from `nodejs.org`. Downloads use
+HTTPS and are kept only when they match the checksum the vendor publishes. Files go to the
+vendor's usual per-user folder or to `~/.mirk/tools`; `PATH`, shell profiles and existing
+installations are not changed, no administrator rights are used and the vendors' install scripts
+are not run. `MIRK_AUTO_INSTALL=0` switches it off. A hub never does this.
+
 ## Publishing this repository
 
 The repository is intended to contain no credentials. `.gitignore` excludes databases
@@ -129,7 +143,8 @@ Installers are pinned to a release tag and verify checksums (see README).
 - Path hygiene checks are lexical and not a sandbox.
 - Other programs running under **your own user account** can reach `127.0.0.1` like any
   local app; protect your account with a password and keep your OS up to date.
-- Provider tokens are stored by the providers' own tools, not by Mirk.
+- Provider sign-in tokens are stored by the providers' own tools; API keys you enter are stored
+  by Mirk.
 - Chats you have with the Claude or Gemini desktop apps are stored in those vendors'
   clouds; Mirk only reads what their local tools keep on disk.
 

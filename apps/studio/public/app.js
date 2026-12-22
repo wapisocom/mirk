@@ -163,6 +163,10 @@ function sourceAgentMeta(source = "mirk") {
       return { label: "Ollama", badge: "Ollama", brand: providerBrand("ollama") };
     case "morse_api":
       return { label: "Morse", badge: "Morse", brand: providerBrand("morse") };
+    case "antigravity_cloud":
+      return { label: "Antigravity Cloud", badge: "AGY", brand: providerBrand("antigravity") };
+    case "claude_cloud":
+      return { label: "Claude Cloud", badge: "Claude", brand: providerBrand("claude") };
     case "jules_cloud":
       return { label: "Jules", badge: "Jules", brand: providerBrand("gemini") };
     default:
@@ -435,7 +439,7 @@ function syncStageStationStatuses() {
   const live = stageLive.turn;
   Object.entries(stageEngine.nodes).forEach(([id, n]) => {
     if (!n.providerId) return;
-    const rep = state.providers.find((p) => p.provider_id === n.providerId);
+    const rep = providerById(n.providerId);
     const el = document.getElementById(`snode-${id}`);
     const sub = document.getElementById(`snode-sub-${id}`);
     if (!el || !sub) return;
@@ -446,12 +450,15 @@ function syncStageStationStatuses() {
     } else if (rep?.ready) {
       el.classList.remove("is-offline-node");
       sub.textContent = `Connected · ${rep.models.length} models`;
+    } else if (rep?.installed && rep.authenticated && !rep.enabled) {
+      el.classList.add("is-offline-node");
+      sub.textContent = "Turned off";
     } else if (rep?.installed) {
       el.classList.add("is-offline-node");
       sub.textContent = "Sign-in required";
     } else {
       el.classList.add("is-offline-node");
-      sub.textContent = "Not connected";
+      sub.textContent = setupLabel(rep?.provider_id) || "Not connected";
     }
   });
 }
@@ -528,6 +535,9 @@ const STAGE_NODE_BY_PROVIDER = {
   google_gemini: "sdk-gemini",
   morse_api: "sdk-morse",
   ollama_local: "sdk-ollama",
+  antigravity_cloud: "sdk-antigravity",
+  claude_cloud: "sdk-claude",
+  jules_cloud: "sdk-gemini",
 };
 
 const STAGE_PHASE_LABELS = {
@@ -575,7 +585,7 @@ function stageClip(text, max) {
 }
 
 function stageProviderName(providerId) {
-  const p = state.providers.find((x) => x.provider_id === providerId);
+  const p = providerById(providerId);
   return p?.company_name || stageEngine.nodes[STAGE_NODE_BY_PROVIDER[providerId]]?.label || providerId || "Agent";
 }
 
@@ -957,16 +967,18 @@ function updateStageReplayButton() {
 function describeStageStation(nodeId) {
   const n = stageEngine.nodes[nodeId];
   if (!n) return;
-  const rep = state.providers.find((p) => p.provider_id === n.providerId);
+  const rep = providerById(n.providerId);
   const name = rep?.company_name || n.label;
   let text;
   if (rep?.ready) {
     const count = (rep.models || []).length;
     text = `${name}: connected · ${count} model${count === 1 ? "" : "s"} available to Auto`;
+  } else if (rep?.installed && rep.authenticated && !rep.enabled) {
+    text = `${name}: turned off (open Provider connections)`;
   } else if (rep?.installed) {
     text = `${name}: installed, sign-in required (open Provider connections)`;
   } else {
-    text = `${name}: not connected (open Provider connections to set it up)`;
+    text = `${name}: ${setupLabel(rep?.provider_id) || "not connected (open Provider connections to set it up)"}`;
   }
   spawnRipple(nodeId, rep?.ready ? STAGE_COLORS.verify : STAGE_COLORS.warn);
   setHudStatus(rep?.ready ? "READY" : "OFFLINE", text);
@@ -1113,6 +1125,14 @@ function renderSpatialCanvasFrame(now) {
 
   const canvas = document.getElementById("spatial-stage-canvas");
   if (!canvas) return;
+  // Only the slow dial moves while nothing happens: half the frames look the same.
+  const quiet = !stageEngine.packets.length && !stageEngine.ripples.length;
+  if (quiet && now - (stageEngine.drawnAt || 0) < 32 && !prefersReducedMotion.matches) {
+    stageEngine.rafId = requestAnimationFrame(renderSpatialCanvasFrame);
+    return;
+  }
+  const frames = Math.min(4, Math.max(1, (now - (stageEngine.drawnAt || now)) / 16.7));
+  stageEngine.drawnAt = now;
   const rect = canvas.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
   const targetW = Math.max(1, Math.floor(rect.width * dpr));
@@ -1135,7 +1155,7 @@ function renderSpatialCanvasFrame(now) {
 
   const cx = stageEngine.nodes.core.xPct * w;
   const cy = stageEngine.nodes.core.yPct * h;
-  stageEngine.tickAngle += 0.0022;
+  stageEngine.tickAngle += 0.0022 * frames;
   ctx.save();
   ctx.translate(cx, cy);
   ctx.rotate(stageEngine.tickAngle);
@@ -1386,7 +1406,9 @@ function applyUsageSnapshot(usage, modelStatus) {
   } else if (
     state.pausedPin &&
     state.modelOverride === "auto" &&
-    !state.modelStatus[state.pausedPin]?.exhausted
+    !state.modelStatus[state.pausedPin]?.exhausted &&
+    // Not while its provider is switched off or signed out.
+    state.activeModels.some((m) => m.slug === state.pausedPin && isModelSelectable(m))
   ) {
     state.modelOverride = state.pausedPin;
     state.pausedPin = null;
@@ -1395,12 +1417,140 @@ function applyUsageSnapshot(usage, modelStatus) {
   }
 }
 
+/** The server spells ChatGPT's id "open_ai_codex"; the page uses "openai_codex". */
+const providerKey = (id) => (id === "open_ai_codex" ? "openai_codex" : id);
+function providerById(id) {
+  return state.providers.find((p) => providerKey(p.provider_id) === providerKey(id));
+}
+
+const SETUP_PROGRAMS = {
+  claude_code: "claude",
+  openai_codex: "codex",
+  antigravity: "agy",
+  google_gemini: "gemini",
+};
+
+/** How the background setup of a provider's tool stands; null when there is nothing to tell. */
+function toolSetupOf(pid) {
+  const setup = state.toolSetup?.[SETUP_PROGRAMS[providerKey(pid)]];
+  return setup && setup.state !== "ready" ? setup : null;
+}
+
+function setupLabel(pid) {
+  switch (toolSetupOf(pid)?.state) {
+    case "queued":
+    case "installing":
+      return "Setting up…";
+    case "waiting_for_network":
+      return "Waiting for internet…";
+    case "retry_later":
+      return "Setup will try again soon";
+    default:
+      return "";
+  }
+}
+
+/** News from the background setup: quiet, only the card of that tool changes. */
+function applyToolSetup(tools) {
+  const before = state.toolSetup || {};
+  state.toolSetup = tools || {};
+  const nowReady = Object.keys(state.toolSetup).some(
+    (program) => state.toolSetup[program].state === "ready" && before[program] && before[program].state !== "ready"
+  );
+  if (nowReady) loadProviders();
+  else {
+    renderConnectionsModal();
+    syncStageStationStatuses();
+  }
+}
+
+/** Switches the person moved whose request is still running: provider id -> wanted state. */
+const providerWants = {};
+const providerTogglesRunning = new Set();
+
+/** Shows moved switches as wanted, whatever an answer from before the click says. */
+function overlayProviderWants() {
+  state.providers.forEach((p) => {
+    if (!(p.provider_id in providerWants)) return;
+    p.enabled = providerWants[p.provider_id];
+    p.ready = p.enabled && p.installed && p.authenticated;
+  });
+}
+
+async function toggleProvider(pid) {
+  const provider = providerById(pid);
+  if (!provider) return;
+  const before = provider.enabled;
+  providerWants[pid] = !(providerWants[pid] ?? provider.enabled);
+  overlayProviderWants();
+  renderConnectionsModal();
+  if (providerTogglesRunning.has(pid)) return; // the running request sends the new choice next
+  providerTogglesRunning.add(pid);
+  const name = provider.company_name;
+  try {
+    let sent;
+    let data;
+    do {
+      sent = providerWants[pid];
+      const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/toggle`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: sent }),
+      });
+      if (!res.ok) throw new Error(await responseErrorText(res, "The change was not saved"));
+      data = await res.json();
+    } while (providerWants[pid] !== sent);
+    delete providerWants[pid];
+    applyProvidersPayload(data);
+    showSdkBanner(
+      sent
+        ? `${name} is on. Its chats are loaded in the background.`
+        : `${name} is off. Your chats are kept; switch it on any time.`
+    );
+    loadWorkflowDrawer().catch(() => {});
+    if (sent) syncHistoryAfterConnect().catch(() => {});
+  } catch (err) {
+    delete providerWants[pid];
+    const now = providerById(pid);
+    if (now) {
+      now.enabled = before;
+      now.ready = before && now.installed && now.authenticated;
+    }
+    showSdkBanner(`Could not change ${name}: ${err?.message || err}`, true);
+    loadProviders().catch(() => {}); // show what is really saved
+  } finally {
+    providerTogglesRunning.delete(pid);
+    renderConnectionsModal();
+  }
+}
+
+/** Loads the chats of a provider that was just switched on, without moving the view. */
+async function syncHistoryAfterConnect() {
+  // A scan that is already running may have read the old switches.
+  while (historySyncInFlight) await sleepMs(500);
+  await performExternalHistorySync({ quiet: true, keepView: true });
+}
+
+function providerSwitchHtml(p) {
+  const pid = escapeHtml(p.provider_id);
+  const busy = p.provider_id in providerWants;
+  return `<button type="button" role="switch" class="apple-switch ${p.enabled ? "is-on" : ""}" aria-checked="${
+    p.enabled ? "true" : "false"
+  }"${busy ? ' aria-busy="true"' : ""} data-toggle-provider="${pid}" aria-label="Use ${escapeHtml(
+    p.company_name
+  )} in Mirk"></button>`;
+}
+
 function modelNameOf(slug) {
   return state.activeModels.find((m) => m.slug === slug)?.name || slug;
 }
 
 function applyProvidersPayload(data) {
-  if (Array.isArray(data.providers)) state.providers = data.providers;
+  if (data.tool_setup && typeof data.tool_setup === "object") state.toolSetup = data.tool_setup;
+  if (Array.isArray(data.providers)) {
+    state.providers = data.providers;
+    overlayProviderWants();
+  }
   if (Array.isArray(data.active_models)) state.activeModels = data.active_models;
   if (Array.isArray(data.benchlm_catalog)) state.benchlmCatalog = data.benchlm_catalog;
   if (data.model_state && typeof data.model_state === "object") state.modelState = data.model_state;
@@ -1413,10 +1563,19 @@ function applyProvidersPayload(data) {
   if (state.modelOverride !== "auto" && state.providers.length > 0) {
     const pinned = state.activeModels.find((m) => m.slug === state.modelOverride);
     if (!pinned || !isModelSelectable(pinned)) {
-      state.modelOverride = "auto";
-      try {
-        localStorage.setItem("mirk-model-override", "auto");
-      } catch (_) {}
+      const owner = state.providers.find((p) =>
+        (p.models || []).some((m) => m.slug === state.modelOverride)
+      );
+      if (owner && !owner.ready) {
+        // Only switched off or signed out: the choice comes back together with the provider.
+        state.pausedPin = state.modelOverride;
+        state.modelOverride = "auto";
+      } else {
+        state.modelOverride = "auto";
+        try {
+          localStorage.setItem("mirk-model-override", "auto");
+        } catch (_) {}
+      }
     }
   }
 
@@ -2308,18 +2467,30 @@ async function removeProviderApiKey(pid) {
   }
 }
 
+/* The settings window holds thousands of elements: draw it when it is open, not on every update. */
+function isBrainTabOpen(tab) {
+  return (
+    !!document.getElementById("brain-modal-backdrop")?.classList.contains("is-open") &&
+    !!document.querySelector(`[data-mtab="${tab}"]`)?.classList.contains("is-active")
+  );
+}
+
+let lastConnectionsHtml = "";
+
 function renderConnectionsModal() {
+  if (isBrainTabOpen("bench")) renderBenchTable();
+  if (!isBrainTabOpen("companies")) return;
   const list = document.getElementById("companies-toggle-list");
 
   if (list) {
-    const restoreTyped = keepTypedFields(list);
-    queueMicrotask(restoreTyped);
-    list.innerHTML = state.providers
+    const html = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
         const isApiKeyProvider = p.provider_id === "morse_api";
         // Identity badge: from the tri-state `auth_state` (the server never sends who is signed in).
-        let badgeHtml = `<span class="sdk-status-badge">Not installed</span>`;
+        let badgeHtml = `<span class="sdk-status-badge">${escapeHtml(
+          setupLabel(p.provider_id) || (p.provider_id === "ollama_local" ? "Optional" : "Ready to set up")
+        )}</span>`;
         if (p.installed) {
           if (p.auth_state === "unknown") {
             badgeHtml = `<span class="sdk-status-badge is-warn" title="${escapeHtml(
@@ -2336,7 +2507,7 @@ function renderConnectionsModal() {
         if (p.ready) {
           badgeHtml = `<span class="sdk-status-badge is-ok"><i class="status-dot" aria-hidden="true"></i>Connected</span>`;
         } else if (p.installed && p.authenticated && !p.enabled) {
-          badgeHtml = `<span class="sdk-status-badge">Disabled</span> ${badgeHtml}`;
+          badgeHtml = `<span class="sdk-status-badge">Off</span> ${badgeHtml}`;
         }
 
         const flow = connectFlows[p.provider_id];
@@ -2345,19 +2516,20 @@ function renderConnectionsModal() {
         let apiKeyFormHtml = "";
 
         if (isApiKeyProvider) {
+          const hasKey = p.authenticated || p.has_api_key;
           const showKeyInput = !p.authenticated || !!editingApiKeyProviders[p.provider_id];
           if (flow && flow.active) {
             controlsHtml = `<button type="button" class="selector-pill is-busy" disabled>${escapeHtml(flow.phase || "Verifying…")}</button>`;
-          } else if (p.authenticated) {
+          } else if (hasKey) {
             controlsHtml = `
               <div style="display:flex;align-items:center;gap:6px;">
-                <button type="button" class="mini-sync-pill" data-edit-apikey="${pidAttr}" title="Replace Morse API key">${showKeyInput ? "Cancel" : "Change key"}</button>
+                ${
+                  p.authenticated
+                    ? `<button type="button" class="mini-sync-pill" data-edit-apikey="${pidAttr}" title="Replace Morse API key">${showKeyInput ? "Cancel" : "Change key"}</button>`
+                    : ""
+                }
                 <button type="button" class="mini-sync-pill" data-clear-apikey="${pidAttr}" title="Remove saved Morse API key">Remove</button>
-                <button type="button" class="apple-switch ${
-                  p.enabled ? "is-on" : ""
-                }" data-toggle-provider="${pidAttr}" aria-label="${escapeHtml(
-              p.company_name
-            )} — toggle connection"></button>
+                ${providerSwitchHtml(p)}
               </div>`;
           } else {
             controlsHtml = `
@@ -2384,16 +2556,13 @@ function renderConnectionsModal() {
                 ${label}
               </button>
               ${p.installed ? '<button type="button" class="selector-pill" data-sdk-verify="1">Verify</button>' : ""}
+              ${p.installed ? providerSwitchHtml(p) : ""}
             </div>`;
         } else {
           controlsHtml = `
             <div style="display:flex;align-items:center;gap:8px;">
               <button type="button" class="mini-sync-pill" data-sdk-connect="${pidAttr}" data-sdk-relogin="1" title="Refresh or switch account">Reconnect</button>
-              <button type="button" class="apple-switch ${
-                p.enabled ? "is-on" : ""
-              }" data-toggle-provider="${pidAttr}" aria-label="${escapeHtml(
-            p.company_name
-          )} — toggle connection"></button>
+              ${providerSwitchHtml(p)}
             </div>`;
         }
         const flowLine = flow && flow.text
@@ -2473,11 +2642,15 @@ function renderConnectionsModal() {
               limitSummary ? ` · ${limitSummary}` : ""
             }${unavailCount > 0 ? ` · ${unavailCount} unavailable` : ""}`
           : !p.installed
-            ? "Not set up on this computer. Connect sets it up."
+            ? toolSetupOf(p.provider_id)
+              ? toolSetupOf(p.provider_id).state === "retry_later"
+                ? p.auth_detail
+                : "Mirk is setting this up for you."
+              : p.auth_detail || "Press Connect and Mirk sets it up."
             : p.auth_detail || p.sdk_label;
 
         return `
-          <div class="company-sdk-card ${p.ready ? "is-ready" : ""}">
+          <div class="company-sdk-card ${p.ready ? "is-ready" : ""}" data-pid="${pidAttr}">
             <div class="company-sdk-top">
               <div style="display:flex;align-items:center;gap:10px;min-width:0;">
                 <span class="provider-mini-badge" style="width:30px;height:30px;">${b.svg}</span>
@@ -2517,6 +2690,23 @@ function renderConnectionsModal() {
           </div>`;
       })
       .join("");
+    // Nothing new to show: keep the elements, so a click or typed text is not lost.
+    if (html === lastConnectionsHtml && list.childElementCount) return;
+    lastConnectionsHtml = html;
+    const focusedSwitch = document.activeElement?.getAttribute?.("data-toggle-provider");
+    const openCards = new Set(
+      [...list.querySelectorAll(".company-sdk-card")]
+        .filter((c) => c.querySelector("details")?.open)
+        .map((c) => c.dataset.pid)
+    );
+    queueMicrotask(keepTypedFields(list));
+    list.innerHTML = html;
+    list.querySelectorAll(".company-sdk-card").forEach((c) => {
+      if (openCards.has(c.dataset.pid)) c.querySelector("details")?.setAttribute("open", "");
+    });
+    if (focusedSwitch) {
+      list.querySelector(`[data-toggle-provider="${CSS.escape(focusedSwitch)}"]`)?.focus();
+    }
 
     list.querySelectorAll("[data-save-apikey]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2557,50 +2747,7 @@ function renderConnectionsModal() {
     });
 
     list.querySelectorAll("[data-toggle-provider]").forEach((sw) => {
-      sw.addEventListener("click", async () => {
-        const pid = sw.getAttribute("data-toggle-provider");
-        const cur = state.providers.find((x) => x.provider_id === pid);
-        if (!cur) return;
-        const turningOff = cur.enabled;
-        sw.classList.toggle("is-on", !turningOff);
-        const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/toggle`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: !turningOff }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          applyProvidersPayload(data);
-          await loadFoldersAndThreads(false);
-          if (
-            state.activeThreadId &&
-            !state.threads.some((t) => t.thread_id === state.activeThreadId)
-          ) {
-            state.activeThreadId = null;
-            state.activeThread = null;
-            state.messages = [];
-            renderEmptyOrHeader();
-            renderMessages();
-            renderTasksDrawer();
-            renderFolderTree();
-          }
-          if (turningOff) {
-            showSdkBanner(`${cur.company_name} disconnected. Your chats are kept; reconnect any time.`);
-          } else {
-            const n = data.imported_sessions || 0;
-            showSdkBanner(
-              n > 0
-                ? `${cur.company_name} reconnected · ${n} chat histories imported.`
-                : `${cur.company_name} reconnected.`
-            );
-          }
-          await loadWorkflowDrawer();
-          await updateLivePreview();
-        } else {
-          sw.classList.toggle("is-on", turningOff);
-          showSdkBanner(await responseErrorText(res, "Could not change the connection"), true);
-        }
-      });
+      sw.addEventListener("click", () => toggleProvider(sw.getAttribute("data-toggle-provider")));
     });
 
     list.querySelectorAll("[data-sdk-connect]").forEach((btn) => {
@@ -2648,8 +2795,6 @@ function renderConnectionsModal() {
       });
     });
   }
-
-  renderBenchTable();
 }
 
 function renderBenchTable() {
@@ -2734,7 +2879,7 @@ function renderBenchTable() {
  * "Reconnect" (already signed in, switch account) uses the plain sign-in call instead.
  */
 const JOB_PHASE_LABEL = {
-  installing: "Installing…",
+  installing: "Setting up…",
   signing_in: "Waiting for sign-in…",
   verifying: "Verifying…",
 };
@@ -2879,18 +3024,18 @@ async function legacyConnectProvider(pid, opts = {}) {
   try {
     // 1. install
     if (!opts.relogin && !prov()?.installed) {
-      step("Installing…", `Installing ${name()} with its official installer… this can take a few minutes.`);
+      step("Setting up…", `Setting up ${name()}… this can take a few minutes.`);
       const r = await call(`${base}/install`);
       if (r.aborted) return cancelled();
       if (r.networkError) return fail("Could not reach the Mirk service.");
-      if (!r.res.ok) return fail(await responseErrorText(r.res, "Installation failed"));
+      if (!r.res.ok) return fail(await responseErrorText(r.res, "The setup did not finish"));
       const data = await r.res.json();
       applyProvidersPayload(data);
-      if (!data.outcome?.ok) return fail(data.outcome?.message || "Installation failed.");
+      if (!data.outcome?.ok) return fail(data.outcome?.message || "The setup did not finish.");
       if (!prov()?.installed) {
         return fail(
           data.outcome?.message ||
-            `Installed, but Mirk can't find ${name()} yet. Restart Mirk so it picks up the new PATH, then press Connect again.`
+            `${name()} is almost ready. Mirk will finish setting it up shortly.`
         );
       }
     }
@@ -2976,7 +3121,13 @@ async function probeAllSdksAndHistory() {
       .map(
         (p) =>
           `${p.company_name}: ${
-            !p.installed ? "not installed" : p.needs_setup ? "needs one-time setup" : "needs sign-in"
+            !p.installed
+              ? (setupLabel(p.provider_id) || "not set up yet").toLowerCase()
+              : p.authenticated && !p.enabled
+                ? "turned off"
+                : p.needs_setup
+                  ? "needs one-time setup"
+                  : "needs sign-in"
           }`
       );
     const rejected = (data.discovery || []).filter((d) => d.error_kind === "unauthorized");
@@ -3004,7 +3155,7 @@ async function loadFoldersAndThreads(selectFirst = false) {
     // Cloud chats can be older than the first page of everything: load them on their own.
     fetch("/api/v1/threads?limit=200&origin=cloud").catch(() => null),
   ]);
-  loadCloudStatus();
+  if (state.historyTab === "cloud") loadCloudStatus();
 
   if (fRes.ok) {
     const fData = await fRes.json();
@@ -3221,7 +3372,6 @@ function setHistoryTab(tab) {
 }
 
 async function loadCloudStatus() {
-  loadCloudClis();
   try {
     const res = await fetch("/api/v1/cloud/status");
     if (!res.ok) return;
@@ -3231,441 +3381,215 @@ async function loadCloudStatus() {
   } catch (_) {}
 }
 
-/* Cloud agents. No vendor documents an API that lets another app list or drive its cloud
-   sessions, but each ships an official interactive CLI for them. Mirk runs that CLI in its own
-   terminal panel, so the cloud session works inside Mirk with the vendor's own sign-in. */
+/* Cloud agents. A cloud chat is a normal Mirk chat whose messages are answered by the vendor's
+   cloud agent, through the vendor's documented API and an API key the person added. */
 const CLOUD_AGENTS = [
-  {
-    id: "antigravity",
-    name: "Antigravity",
-    brand: "antigravity",
-    cli: "agy",
-    note: "Remote Agents",
-    actions: [
-      { profile: "agy-new", label: "New", title: "Start a new remote conversation" },
-      { profile: "agy-continue", label: "Continue", title: "Continue your last remote conversation", primary: true },
-    ],
-  },
-  {
-    id: "claude",
-    name: "Claude Code",
-    brand: "claude",
-    cli: "claude",
-    note: "Cloud sessions",
-    actions: [
-      { profile: "claude-cloud", label: "New", title: "Start a new cloud session" },
-      { profile: "claude-teleport", label: "Resume", title: "Pick a cloud session and continue it", primary: true },
-    ],
-  },
-  {
-    id: "codex",
-    name: "Codex",
-    brand: "openai",
-    cli: "codex",
-    note: "Cloud tasks",
-    actions: [{ profile: "codex-cloud", label: "Tasks", title: "Browse and start Codex cloud tasks", primary: true }],
-  },
+  { id: "antigravity", name: "Antigravity", by: "Google", brand: "antigravity", key: "Gemini API key", keySite: "Google AI Studio" },
+  { id: "claude", name: "Claude", by: "Anthropic", brand: "claude", key: "Claude API key", keySite: "Claude Console" },
+  { id: "codex", name: "Codex", by: "OpenAI", brand: "openai" },
+  { id: "jules", name: "Jules", by: "Google", brand: "gemini", key: "Jules API key", keySite: "Jules settings", keyIsFree: true },
 ];
 
-async function loadCloudClis() {
-  try {
-    const res = await fetch("/api/v1/cloud/clis");
-    if (!res.ok) return;
-    state.cloudClis = (await res.json()).clis || {};
-    if (state.historyTab === "cloud") renderFolderTree();
-  } catch (_) {}
+/** The open form in the Cloud tab: {id, kind: "key" | "new"} or null. */
+let cloudForm = null;
+let cloudBusy = null;
+
+function cloudAgentOf(thread) {
+  const id = /^(antigravity|claude|jules)_cloud$/.exec(thread?.source_agent || "")?.[1];
+  return id ? CLOUD_AGENTS.find((a) => a.id === id) : null;
 }
 
-function renderCloudAgentCard(a) {
-  const cli = state.cloudClis?.[a.cli];
-  const missing = cli && !cli.installed;
-  const running = cloudTerm.agent?.id === a.id && cloudTerm.status === "running";
-  const sub = missing
-    ? `<code>${escapeHtml(a.cli)}</code> is not installed · <a href="${escapeHtml(cli.install_url)}" target="_blank" rel="noopener noreferrer">Set up ↗</a>`
-    : running
-      ? "Running in Mirk"
-      : escapeHtml(a.note);
-  const buttons = a.actions
-    .map(
-      (act) =>
-        `<button type="button" class="cloud-card-btn${act.primary ? " is-primary" : ""}" data-cloud-run="${escapeHtml(
-          a.id
-        )}" data-cloud-profile="${escapeHtml(act.profile)}" title="${escapeHtml(act.title)}" ${missing ? "disabled" : ""}>${escapeHtml(
-          act.label
-        )}</button>`
-    )
-    .join("");
+function cloudStatusLine(a, st) {
+  if (a.id === "codex") return { text: "OpenAI does not let other apps chat with its cloud tasks yet.", tone: "muted" };
+  if (!st) return { text: "Checking…", tone: "muted" };
+  if (!st.can_chat) return { text: "Turned off in this Mirk", tone: "muted" };
+  if (!st.key_configured) return { text: "Connect it to chat with it here", tone: "muted" };
+  const sync = a.id === "jules" ? state.cloudStatus?.jules?.last_sync : null;
+  if (sync?.error) return { text: sync.error, tone: "err" };
+  const n = state.threads.filter((t) => t.source_agent === `${a.id}_cloud`).length;
+  // The green dot says that it is connected; the narrow card has no room for more.
+  return { text: n ? `${n} chat${n === 1 ? "" : "s"}` : "Connected", tone: "ok" };
+}
+
+function renderCloudForm(a, st) {
+  if (cloudForm?.id !== a.id) return "";
+  const busy = cloudBusy === a.id;
+  const off = cloudBusy ? "disabled" : "";
+  if (cloudForm.kind === "key") {
+    const page = st?.key_page || "#";
+    return `
+      <form class="cloud-key-form" data-cloud-form="${a.id}">
+        <label class="cloud-key-label" for="cloud-form-input">${escapeHtml(a.key)}</label>
+        <div class="cloud-key-row">
+          <input id="cloud-form-input" class="cloud-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" required ${off} />
+          <button type="submit" class="cloud-card-btn is-primary" ${off}>${busy ? "Checking…" : "Connect"}</button>
+        </div>
+        <div class="cloud-key-hint">Create one in <a href="${escapeHtml(page)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.keySite)} ↗</a>. ${
+          a.keyIsFree ? "" : `${escapeHtml(a.by)} bills cloud use to this key, apart from your subscription. `
+        }It is stored only on this computer.</div>
+      </form>`;
+  }
   return `
-    <div class="cloud-card${missing ? " is-missing" : ""}" data-cloud-card="${escapeHtml(a.id)}">
+      <form class="cloud-key-form" data-cloud-form="${a.id}">
+        <label class="cloud-key-label" for="cloud-form-input">GitHub repository (optional)</label>
+        <div class="cloud-key-row">
+          <input id="cloud-form-input" class="cloud-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="owner/repository" ${off} />
+          <button type="submit" class="cloud-card-btn is-primary" ${off}>${busy ? "Starting…" : "Start"}</button>
+        </div>
+      </form>`;
+}
+
+function renderCloudCard(a) {
+  const st = state.cloudStatus?.engines?.[a.id];
+  const line = cloudStatusLine(a, st);
+  const open = cloudForm?.id === a.id;
+  const off = cloudBusy ? "disabled" : "";
+  let actions = "";
+  if (a.id !== "codex" && st?.can_chat) {
+    actions = st.key_configured
+      ? `<button type="button" class="cloud-card-btn${open ? "" : " is-primary"}" data-cloud-open="${a.id}" data-cloud-kind="new" aria-expanded="${open}" aria-label="${open ? "Cancel" : `New chat with ${escapeHtml(a.name)}`}" ${off}>${open ? "Cancel" : "New"}</button>
+         <button type="button" class="cloud-card-icon-btn" data-cloud-remove="${a.id}" title="Disconnect ${escapeHtml(a.name)} (chats stay)" aria-label="Disconnect ${escapeHtml(a.name)}" ${off}>
+           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+         </button>`
+      : `<button type="button" class="cloud-card-btn" data-cloud-open="${a.id}" data-cloud-kind="key" aria-expanded="${open}" ${off}>${open ? "Cancel" : "Connect"}</button>`;
+  }
+  return `
+    <div class="cloud-card" data-cloud-card="${a.id}">
       <div class="cloud-card-head">
         <span class="cloud-card-logo" aria-hidden="true">${providerBrand(a.brand).svg}</span>
         <div class="cloud-card-text">
-          <div class="cloud-card-title">${escapeHtml(a.name)}</div>
-          <div class="cloud-card-sub${running ? " is-ok" : ""}">${sub}</div>
+          <div class="cloud-card-title">${escapeHtml(a.name)} <span class="cloud-card-by">${escapeHtml(a.by)}</span></div>
+          <div class="cloud-card-sub is-${line.tone}">${escapeHtml(line.text)}</div>
         </div>
+        <div class="cloud-card-actions">${actions}</div>
       </div>
-      <div class="cloud-card-actions is-row">${buttons}</div>
+      ${renderCloudForm(a, st)}
     </div>`;
-}
-
-/* ---------- In-app terminal for cloud sessions (xterm.js over /ws/pty) ---------- */
-const cloudTerm = { ws: null, term: null, fit: null, ro: null, agent: null, action: null, status: "idle" };
-let xtermLoading = null;
-
-function loadXterm() {
-  if (window.Terminal && window.FitAddon) return Promise.resolve();
-  if (xtermLoading) return xtermLoading;
-  const add = (src) =>
-    new Promise((resolve, reject) => {
-      const el = document.createElement("script");
-      el.src = src;
-      el.onload = resolve;
-      el.onerror = () => reject(new Error(`Could not load ${src}`));
-      document.head.appendChild(el);
-    });
-  const css = document.createElement("link");
-  css.rel = "stylesheet";
-  css.href = "/vendor/xterm.css";
-  document.head.appendChild(css);
-  xtermLoading = add("/vendor/xterm.js")
-    .then(() => add("/vendor/addon-fit.js"))
-    .catch((err) => {
-      xtermLoading = null;
-      throw err;
-    });
-  return xtermLoading;
-}
-
-function ensureCloudTermPanel() {
-  let panel = document.getElementById("cloud-term-panel");
-  if (panel) return panel;
-  panel = document.createElement("section");
-  panel.id = "cloud-term-panel";
-  panel.className = "cloud-term-panel";
-  panel.hidden = true;
-  panel.setAttribute("aria-label", "Cloud session");
-  panel.innerHTML = `
-    <header class="cloud-term-head">
-      <span class="cloud-term-logo" aria-hidden="true"></span>
-      <div class="cloud-term-titles">
-        <div class="cloud-term-title"></div>
-        <div class="cloud-term-sub"></div>
-      </div>
-      <span class="cloud-term-status" role="status"></span>
-      <button type="button" class="cloud-card-btn" data-cloud-term-restart title="Start this session again">Restart</button>
-      <button type="button" class="cloud-term-close" data-cloud-term-close title="End the session and close" aria-label="End the session and close">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
-      </button>
-    </header>
-    <div class="cloud-term-body"></div>`;
-  (document.getElementById("main-content") || document.body).appendChild(panel);
-  panel.querySelector("[data-cloud-term-close]").addEventListener("click", () => closeCloudSession(true));
-  panel.querySelector("[data-cloud-term-restart]").addEventListener("click", () => {
-    if (cloudTerm.agent && cloudTerm.action) openCloudSession(cloudTerm.agent, cloudTerm.action, true);
-  });
-  return panel;
-}
-
-function setCloudTermStatus(status, text) {
-  cloudTerm.status = status;
-  const el = document.querySelector("#cloud-term-panel .cloud-term-status");
-  if (el) {
-    el.textContent = text;
-    el.dataset.state = status;
-  }
-  if (state.historyTab === "cloud") renderFolderTree();
-}
-
-function disposeCloudTerm() {
-  const { ws, term, ro } = cloudTerm;
-  cloudTerm.ws = null;
-  cloudTerm.term = null;
-  cloudTerm.fit = null;
-  cloudTerm.ro = null;
-  if (ro) ro.disconnect();
-  if (ws) {
-    ws.onclose = null;
-    ws.onmessage = null;
-    try {
-      ws.close();
-    } catch (_) {}
-  }
-  if (term) term.dispose();
-}
-
-function closeCloudSession(confirmFirst) {
-  if (confirmFirst && cloudTerm.status === "running" && !confirm(`End the ${cloudTerm.agent?.name || "cloud"} session?`)) return;
-  disposeCloudTerm();
-  const panel = document.getElementById("cloud-term-panel");
-  if (panel) panel.hidden = true;
-  setCloudTermStatus("idle", "");
-}
-
-async function openCloudSession(agent, action, skipConfirm = false) {
-  if (!skipConfirm && cloudTerm.status === "running") {
-    if (!confirm(`End the running ${cloudTerm.agent?.name || "cloud"} session and start ${agent.name}?`)) return;
-  }
-  disposeCloudTerm();
-  try {
-    await loadXterm();
-  } catch (_) {
-    showToast("Could not load the terminal view.", true);
-    return;
-  }
-  const panel = ensureCloudTermPanel();
-  panel.hidden = false;
-  panel.querySelector(".cloud-term-logo").innerHTML = providerBrand(agent.brand).svg;
-  panel.querySelector(".cloud-term-title").textContent = `${agent.name} · ${action.title}`;
-  const cwd = state.activeThread?.working_dir || state.activeFolder || "";
-  panel.querySelector(".cloud-term-sub").textContent = cwd ? `Started in ${cwd}` : "Started in your home folder";
-  const body = panel.querySelector(".cloud-term-body");
-  body.innerHTML = "";
-
-  const term = new window.Terminal({
-    fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", Menlo, monospace',
-    fontSize: 13,
-    lineHeight: 1.15,
-    cursorBlink: true,
-    scrollback: 5000,
-    theme: {
-      background: "#0E0E11",
-      foreground: "#E6E6EA",
-      cursor: "#F5F5F7",
-      selectionBackground: "#3A3A45",
-    },
-  });
-  const fit = new window.FitAddon.FitAddon();
-  term.loadAddon(fit);
-  term.open(body);
-  try {
-    fit.fit();
-  } catch (_) {}
-  // Ctrl+C copies when text is selected; otherwise it goes to the program as usual.
-  term.attachCustomKeyEventHandler((ev) => {
-    if (ev.type === "keydown" && ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === "c" && term.hasSelection()) {
-      copyTextToClipboard(term.getSelection());
-      term.clearSelection();
-      return false;
-    }
-    return true;
-  });
-  Object.assign(cloudTerm, { term, fit, agent, action });
-  setCloudTermStatus("connecting", "Starting…");
-
-  const qs = new URLSearchParams({ profile: action.profile, cols: String(term.cols), rows: String(term.rows) });
-  if (cwd) qs.set("cwd", cwd);
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/pty?${qs}`);
-  ws.binaryType = "arraybuffer";
-  cloudTerm.ws = ws;
-  const enc = new TextEncoder();
-  ws.onmessage = (ev) => {
-    if (typeof ev.data !== "string") {
-      term.write(new Uint8Array(ev.data));
-      return;
-    }
-    let msg = null;
-    try {
-      msg = JSON.parse(ev.data);
-    } catch (_) {
-      return;
-    }
-    if (msg.type === "started") {
-      setCloudTermStatus("running", "Running");
-      const where = document.querySelector("#cloud-term-panel .cloud-term-title");
-      if (where && msg.cwd) where.title = `Runs in ${msg.cwd}`;
-    }
-    else if (msg.type === "exit") {
-      setCloudTermStatus("ended", msg.code === 0 ? "Ended" : `Ended (code ${msg.code})`);
-      term.write(`\r\n\x1b[2m[${agent.name} ended. Press Restart to start again.]\x1b[0m\r\n`);
-    } else if (msg.type === "error") {
-      setCloudTermStatus("ended", "Could not start");
-      term.write(`\r\n\x1b[31m${msg.message}\x1b[0m\r\n`);
-    }
-  };
-  ws.onclose = () => {
-    if (cloudTerm.ws !== ws) return;
-    if (cloudTerm.status === "connecting") {
-      setCloudTermStatus("ended", "Could not start");
-      term.write(`\r\n\x1b[31mMirk could not start ${agent.cli}. Check that it is installed and signed in.\x1b[0m\r\n`);
-    } else if (cloudTerm.status === "running") {
-      setCloudTermStatus("ended", "Disconnected");
-    }
-  };
-  term.onData((data) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(enc.encode(data));
-  });
-  term.onResize(({ cols, rows }) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols, rows }));
-  });
-  if (window.ResizeObserver) {
-    cloudTerm.ro = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch (_) {}
-    });
-    cloudTerm.ro.observe(body);
-  }
-  term.focus();
-}
-
-let julesFormOpen = false;
-let julesBusy = false;
-
-function julesStatusLine(j) {
-  if (!j || !j.available) return { text: "Turned off in this Mirk", tone: "muted" };
-  if (!j.key_configured) return { text: "Add an API key to list sessions", tone: "muted" };
-  const sync = j.last_sync || {};
-  if (sync.error) return { text: sync.error, tone: "err" };
-  const n = state.threads.filter((t) => t.source_agent === "jules_cloud").length;
-  const when = sync.at ? relTime(sync.at) : "";
-  const parts = [`${n} chat${n === 1 ? "" : "s"}`];
-  if (when) parts.push(when === "now" ? "synced just now" : `synced ${when} ago`);
-  return { text: `Connected · ${parts.join(" · ")}`, tone: "ok" };
 }
 
 function renderCloudPanel() {
-  const j = state.cloudStatus?.jules;
-  const line = julesStatusLine(j);
-  let julesAction = "";
-  if (j?.available && !j.key_configured) {
-    julesAction = `<button type="button" class="cloud-card-btn" data-jules-connect aria-expanded="${julesFormOpen}">${julesFormOpen ? "Cancel" : "Connect"}</button>`;
-  } else if (j?.key_configured) {
-    julesAction = `
-      <button type="button" class="cloud-card-icon-btn" data-jules-sync title="Sync Jules now" aria-label="Sync Jules now" ${julesBusy ? "disabled" : ""}>
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
-      </button>
-      ${
-        j.key_source === "settings"
-          ? `<button type="button" class="cloud-card-icon-btn" data-jules-remove title="Disconnect Jules (chats stay)" aria-label="Disconnect Jules">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
-      </button>`
-          : ""
-      }`;
-  }
-  const form =
-    j?.available && !j.key_configured && julesFormOpen
-      ? `
-      <form class="cloud-key-form" data-jules-form>
-        <label class="cloud-key-label" for="jules-key-input">Jules API key</label>
-        <div class="cloud-key-row">
-          <input id="jules-key-input" class="cloud-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" required ${julesBusy ? "disabled" : ""} />
-          <button type="submit" class="cloud-card-btn is-primary" ${julesBusy ? "disabled" : ""}>${julesBusy ? "Checking…" : "Save"}</button>
-        </div>
-        <div class="cloud-key-hint">Create one in <a href="${escapeHtml(j.key_page || "https://jules.google.com/settings#api")}" target="_blank" rel="noopener noreferrer">Jules settings ↗</a>. It is stored only on this computer.</div>
-      </form>`
-      : "";
-
-  // Jules is shown only to people who already connected it; Antigravity is Google's main card.
-  const julesCard = !j?.key_configured
-    ? ""
-    : `
-    <div class="cloud-card" data-cloud-card="jules">
-      <div class="cloud-card-head">
-        <span class="cloud-card-logo" aria-hidden="true">${providerBrand("gemini").svg}</span>
-        <div class="cloud-card-text">
-          <div class="cloud-card-title">Jules <span class="cloud-card-by">Google</span></div>
-          <div class="cloud-card-sub is-${line.tone}">${escapeHtml(line.text)}</div>
-        </div>
-        <div class="cloud-card-actions">${julesAction}</div>
-      </div>
-      ${form}
-    </div>`;
-
-  const agentCards = CLOUD_AGENTS.map(renderCloudAgentCard).join("");
-
-  return `<div class="cloud-panel" aria-label="Cloud services">${agentCards}${julesCard}</div>`;
+  // Jules is shown only to people who use it; Antigravity is Google's main card.
+  const cards = CLOUD_AGENTS.filter(
+    (a) =>
+      a.id !== "jules" ||
+      state.cloudStatus?.engines?.jules?.key_configured ||
+      state.threads.some((t) => t.source_agent === "jules_cloud")
+  );
+  return `<div class="cloud-panel" aria-label="Cloud agents">${cards.map(renderCloudCard).join("")}</div>`;
 }
 
-async function saveJulesKey(form) {
-  const input = form.querySelector("#jules-key-input");
-  const key = input?.value.trim();
-  if (!key || julesBusy) return;
-  julesBusy = true;
+async function cloudRequest(id, method, url, body) {
+  if (cloudBusy) return null;
+  cloudBusy = id;
   renderFolderTree();
   try {
-    const res = await fetch("/api/v1/cloud/jules/key", {
-      method: "PUT",
+    const res = await fetch(url, {
+      method,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ api_key: key }),
+      body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast(data.error || `Jules did not accept the key (HTTP ${res.status}).`, true);
-      return;
-    }
-    julesFormOpen = false;
-    state.cloudStatus = { ...(state.cloudStatus || {}), jules: data.jules };
-    const added = Number(data.imported_count) || 0;
-    showToast(added ? `Jules connected: ${added} chat${added === 1 ? "" : "s"} added.` : "Jules connected.");
-    await loadFoldersAndThreads(false);
+    if (res.ok) return data;
+    showToast(data.error || `That did not work (HTTP ${res.status}).`, true);
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
   } finally {
-    julesBusy = false;
-    renderFolderTree();
-    // The key never stays in the page.
-    const again = document.getElementById("jules-key-input");
-    if (again) again.value = "";
+    cloudBusy = null;
   }
-}
-
-async function removeJulesKey() {
-  if (!confirm("Disconnect Jules? Chats already imported stay in Mirk.")) return;
-  try {
-    const res = await fetch("/api/v1/cloud/jules/key", { method: "DELETE" });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast(data.error || "Could not disconnect Jules.", true);
-      return;
-    }
-    state.cloudStatus = { ...(state.cloudStatus || {}), jules: data.jules };
-    showToast("Jules disconnected.");
-    renderFolderTree();
-  } catch (_) {
-    showToast("Could not reach the Mirk service.", true);
-  }
-}
-
-async function syncJulesNow() {
-  if (julesBusy) return;
-  julesBusy = true;
   renderFolderTree();
-  try {
-    await performExternalHistorySync({ quiet: false });
-    await loadCloudStatus();
-  } finally {
-    julesBusy = false;
-    renderFolderTree();
+  return null;
+}
+
+async function submitCloudForm(a, value) {
+  if (cloudForm?.kind === "key") {
+    if (!value) return;
+    const data = await cloudRequest(a.id, "PUT", `/api/v1/cloud/${a.id}/key`, { api_key: value });
+    if (!data) return;
+    state.cloudStatus = data;
+    cloudForm = { id: a.id, kind: "new" };
+    showToast(`${a.name} is connected.`);
+    showCloudForm();
+    if (data.imported_count) await loadFoldersAndThreads(false);
+    return;
   }
+  const thread = await cloudRequest(a.id, "POST", "/api/v1/cloud/threads", { engine: a.id, repo: value || null });
+  if (!thread) return;
+  cloudForm = null;
+  state.collapsedFolders.delete(thread.folder);
+  await loadFoldersAndThreads(false);
+  await openThread(thread.thread_id);
+  renderFolderTree();
+  document.getElementById("composer-input")?.focus();
+}
+
+async function disconnectCloud(a) {
+  if (!confirm(`Disconnect ${a.name}? Its chats stay in Mirk.`)) return;
+  const data = await cloudRequest(a.id, "DELETE", `/api/v1/cloud/${a.id}/key`);
+  if (!data) return;
+  state.cloudStatus = data;
+  if (cloudForm?.id === a.id) cloudForm = null;
+  renderFolderTree();
+  showToast(`${a.name} is disconnected.`);
+}
+
+/** Draws the open form empty, so a key never stays in the page, and puts the caret in it. */
+function showCloudForm() {
+  const old = document.getElementById("cloud-form-input");
+  if (old) old.value = "";
+  renderFolderTree();
+  document.getElementById("cloud-form-input")?.focus();
 }
 
 function bindCloudPanel(container) {
-  container.querySelectorAll("[data-cloud-run]").forEach((btn) =>
+  const agent = (id) => CLOUD_AGENTS.find((a) => a.id === id);
+  container.querySelectorAll("[data-cloud-open]").forEach((btn) =>
     btn.addEventListener("click", () => {
-      const agent = CLOUD_AGENTS.find((a) => a.id === btn.getAttribute("data-cloud-run"));
-      const action = agent?.actions.find((x) => x.profile === btn.getAttribute("data-cloud-profile"));
-      if (agent && action) openCloudSession(agent, action);
+      const id = btn.dataset.cloudOpen;
+      cloudForm = cloudForm?.id === id ? null : { id, kind: btn.dataset.cloudKind };
+      showCloudForm();
     })
   );
-  container.querySelector("[data-jules-connect]")?.addEventListener("click", () => {
-    julesFormOpen = !julesFormOpen;
-    renderFolderTree();
-    if (julesFormOpen) document.getElementById("jules-key-input")?.focus();
-  });
-  container.querySelector("[data-jules-form]")?.addEventListener("submit", (ev) => {
+  container.querySelectorAll("[data-cloud-remove]").forEach((btn) =>
+    btn.addEventListener("click", () => disconnectCloud(agent(btn.dataset.cloudRemove)))
+  );
+  container.querySelector("[data-cloud-form]")?.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    saveJulesKey(ev.currentTarget);
+    const form = ev.currentTarget;
+    submitCloudForm(agent(form.dataset.cloudForm), form.querySelector("input").value.trim());
   });
-  container.querySelector("[data-jules-sync]")?.addEventListener("click", () => syncJulesNow());
-  container.querySelector("[data-jules-remove]")?.addEventListener("click", () => removeJulesKey());
 }
+
+/** In a cloud chat the agent chooses its own model, so the local controls make way for its name. */
+function syncCloudComposer() {
+  const a = cloudAgentOf(state.activeThread);
+  const box = document.querySelector(".composer-box");
+  const input = document.getElementById("composer-input");
+  if (!box || !input) return;
+  box.classList.toggle("is-cloud", Boolean(a));
+  input.placeholder = a ? `Message ${a.name} in the cloud…` : "Ask Mirk to build, fix or explain something…";
+  let tag = document.getElementById("cloud-chat-tag");
+  if (!a) {
+    tag?.remove();
+    return;
+  }
+  if (!tag) {
+    tag = document.createElement("span");
+    tag.id = "cloud-chat-tag";
+    tag.className = "cloud-chat-tag";
+    box.querySelector(".composer-pills-left")?.prepend(tag);
+  }
+  tag.innerHTML = `${providerBrand(a.brand).svg}<span>${escapeHtml(a.name)} · Cloud</span>`;
+}
+
+let lastFolderTreeHtml = null;
 
 function renderFolderTree() {
   const container = document.getElementById("folder-tree-container");
   if (!container) return;
-  // Re-rendering must not drop a key the user is typing.
-  const typedKey = document.getElementById("jules-key-input")?.value || "";
+  // Re-rendering must not drop what the user is typing.
+  const oldInput = document.getElementById("cloud-form-input");
+  const typed = oldInput?.value || "";
+  const wasTyping = Boolean(oldInput) && document.activeElement === oldInput;
   const q = state.searchQuery.toLowerCase();
   const isCloud = state.historyTab === "cloud";
   renderHistoryTabs();
@@ -3677,6 +3601,7 @@ function renderFolderTree() {
   }
 
   if (!isCloud && state.folders.length === 0 && state.threads.length === 0) {
+    lastFolderTreeHtml = null;
     container.innerHTML = `
       <div class="history-empty">
         <div class="history-empty-title">No chats yet</div>
@@ -3791,17 +3716,22 @@ function renderFolderTree() {
     listHtml = q
       ? `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`
       : isCloud
-        ? `<div class="cloud-empty">Cloud sessions run in Mirk through each tool's own command line. Pick one above to start or continue.</div>`
+        ? `<div class="cloud-empty">No cloud chats yet. They work like your other chats, but the agent runs on the vendor's computers and keeps going when Mirk is closed.</div>`
         : "";
   }
-  container.innerHTML = (isCloud ? renderCloudPanel() : "") + listHtml + moreHtml;
+  const nextHtml = (isCloud ? renderCloudPanel() : "") + listHtml + moreHtml;
+  // Most refreshes change nothing in the list: keep its rows (and the pointer's place) then.
+  if (lastFolderTreeHtml === nextHtml && container.childElementCount) return;
+  lastFolderTreeHtml = nextHtml;
+  container.innerHTML = nextHtml;
   container
     .querySelector("[data-load-more-threads]")
     ?.addEventListener("click", () => loadMoreThreads());
   if (isCloud) {
     bindCloudPanel(container);
-    const keyInput = document.getElementById("jules-key-input");
-    if (keyInput && typedKey) keyInput.value = typedKey;
+    const input = document.getElementById("cloud-form-input");
+    if (input && typed) input.value = typed;
+    if (input && wasTyping) input.focus();
   }
 }
 
@@ -3934,6 +3864,7 @@ function applyThreadPayload(data) {
   applyThreadPayload._fp = nextFp;
 
   state.activeThread = data.thread;
+  syncCloudComposer();
   state.activeThreadId = data.thread.thread_id;
   if (prevThreadId !== data.thread.thread_id) {
     // What was streaming belongs to the other chat.
@@ -3965,6 +3896,7 @@ function applyThreadPayload(data) {
   state.tasks = data.tasks || [];
   state.sessionState = data.session?.state || "IDLE";
   state.pendingQueue = nextQueue;
+  appliedSessionStamp = sessionStamp(data.session);
 
   const srcMeta = sourceAgentMeta(data.thread.source_agent);
   const crumbFolder = document.getElementById("crumb-folder-text");
@@ -4013,6 +3945,8 @@ function applyThreadPayload(data) {
   }
   if (prevThreadId !== data.thread.thread_id) {
     syncTerminalForActiveThread();
+    renderBackgroundSkillSuggestions();
+    scheduleLivePreview();
   }
   const reply = nextMsgs[nextMsgs.length - 1];
   const asked = [...nextMsgs].reverse().find((m) => m.role === "user");
@@ -4029,7 +3963,19 @@ function applyThreadPayload(data) {
 
 /** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. */
 async function createNewThread(folder) {
-  const targetFolder = folder || state.activeFolder || "workspace";
+  let targetFolder = folder || state.activeFolder || "workspace";
+  // A cloud agent's folder has no directory on this computer.
+  const cloudOnly = (name) => {
+    const inIt = state.threads.filter((t) => t.folder === name);
+    return (
+      !state.folders.find((f) => f.folder_name === name)?.working_dir &&
+      inIt.length > 0 &&
+      inIt.every((t) => threadOrigin(t) === "cloud")
+    );
+  };
+  if (cloudOnly(targetFolder)) {
+    targetFolder = state.folders.find((f) => !cloudOnly(f.folder_name))?.folder_name || "workspace";
+  }
   const folderRec = state.folders.find((f) => f.folder_name === targetFolder);
   let res;
   try {
@@ -4052,6 +3998,7 @@ async function createNewThread(folder) {
   }
   const created = await res.json();
   state.collapsedFolders.delete(targetFolder);
+  setHistoryTab("local");
   await loadFoldersAndThreads(false);
   await openThread(created.thread_id);
   document.getElementById("composer-input")?.focus();
@@ -4297,6 +4244,7 @@ function renderMessages() {
 
   if (state.messages.length === 0 && state.pendingQueue.length === 0) {
     renderMessages._prev = { key: `${state.activeThreadId || ""}`, count: 0 };
+    renderMessages._dom = null;
     const ready = state.providers.filter((p) => p.ready);
     const snap = loadSyncSnapshot();
     const synced = !!snap?.at && !snap.error;
@@ -4356,13 +4304,14 @@ function renderMessages() {
   const renderKey = `${state.activeThreadId || ""}`;
   const before = renderMessages._prev || { key: null, count: 0 };
   const freshFrom = before.key === renderKey ? before.count : state.messages.length;
-  const fresh = (idx) => (idx >= freshFrom ? " is-new" : "");
+  const scroller = document.getElementById("chat-scroller");
+  const wasNearBottom =
+    !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
 
-  col.innerHTML = state.messages
-    .map((m, idx) => {
+  const messageHtml = state.messages.map((m, idx) => {
       if (m.role === "user") {
         return `
-          <div class="msg-user-wrap${fresh(idx)}">
+          <div class="msg-user-wrap">
             <div class="msg-user-bubble">${escapeHtml(m.content)}</div>
             <div class="msg-actions is-user">
               <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
@@ -4379,7 +4328,7 @@ function renderMessages() {
           .map((s) => prettyToolName(s.trim()))
           .filter(Boolean);
         return `
-          <div class="msg-tools-line${fresh(idx)}" title="${escapeHtml(m.content)}">
+          <div class="msg-tools-line" title="${escapeHtml(m.content)}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
             <span>Ran ${escapeHtml([...new Set(names)].join(", "))}</span>
           </div>`;
@@ -4394,7 +4343,7 @@ function renderMessages() {
         !m.effort;
 
       const brand = providerBrand(m.model_slug || m.model_name || "");
-      const formattedText = formatMarkdownLite(m.content);
+      const formattedText = cachedMessageMarkdown(m.content);
       const needSdkBtn =
         m.model_name === "Mirk SDK Manager"
           ? `<div style="margin-top:6px;">
@@ -4448,7 +4397,7 @@ function renderMessages() {
           : "";
 
       return `
-        <div class="msg-ai-wrap${fresh(idx)}${continued ? " is-continued" : ""}">
+        <div class="msg-ai-wrap${continued ? " is-continued" : ""}">
           ${
             continued
               ? ""
@@ -4477,8 +4426,11 @@ function renderMessages() {
             <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}<span>Copy</span></button>
           </div>
         </div>`;
-    })
-    .join("") + pendingReplyHtml() + pendingQueueHtml();
+  });
+  const rebuilt = patchMessageColumn(col, renderKey, messageHtml, pendingReplyHtml() + pendingQueueHtml(), freshFrom);
+  // Kept messages still have their listeners from the render that created them.
+  const unbound = (selector) =>
+    [...col.querySelectorAll(selector)].filter((el) => !el._bound && (el._bound = true));
 
   // Screen readers: announce a newly arrived reply in the thread that is already open.
   const announceKey = `${state.activeThreadId || ""}`;
@@ -4494,14 +4446,14 @@ function renderMessages() {
   }
   renderMessages._prev = { key: announceKey, count: state.messages.length };
 
-  col.querySelectorAll("[data-msg-open-sdk]").forEach((btn) => {
+  unbound("[data-msg-open-sdk]").forEach((btn) => {
     btn.addEventListener("click", () => openBrainModal("companies"));
   });
-  col.querySelectorAll("[data-reconnect-chat]").forEach((btn) => {
+  unbound("[data-reconnect-chat]").forEach((btn) => {
     btn.addEventListener("click", () => openFolderModal(state.activeThreadId));
   });
 
-  col.querySelectorAll("[data-approve-inline]").forEach((btn) => {
+  unbound("[data-approve-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
       const modeAttr = btn.getAttribute("data-approve-inline");
@@ -4541,7 +4493,7 @@ function renderMessages() {
     });
   });
 
-  col.querySelectorAll("[data-reject-inline]").forEach((btn) => {
+  unbound("[data-reject-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
       btn.disabled = true;
@@ -4564,14 +4516,14 @@ function renderMessages() {
     });
   });
 
-  col.querySelectorAll("[data-queue-run-now]").forEach((btn) => {
+  unbound("[data-queue-run-now]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
       await cancelActiveTurn({ clearQueue: false });
     });
   });
 
-  col.querySelectorAll("[data-queue-remove]").forEach((btn) => {
+  unbound("[data-queue-remove]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const qid = btn.getAttribute("data-queue-remove");
       if (!qid) return;
@@ -4580,19 +4532,87 @@ function renderMessages() {
     });
   });
 
-  const scroller = document.getElementById("chat-scroller");
-  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  // A refresh in the background must not pull someone away from what they are reading.
+  const ownNewMessage = state.messages.length > freshFrom && lastMsg?.role === "user";
+  if (scroller && (rebuilt || wasNearBottom || ownNewMessage)) scrollChatToEnd(scroller);
+}
+
+/* Messages outside the view are laid out only when they come near it, so their height is a
+   guess at first: go to the end again once the last ones have their real size. */
+function scrollChatToEnd(scroller) {
+  scroller.scrollTop = scroller.scrollHeight;
+  let at = scroller.scrollTop;
+  let left = 8;
+  const again = () => {
+    // Someone who scrolls up meanwhile stays there.
+    if (scroller.scrollTop < at - 2) return;
+    scroller.scrollTop = scroller.scrollHeight;
+    at = scroller.scrollTop;
+    if (--left > 0) requestAnimationFrame(again);
+  };
+  requestAnimationFrame(again);
+}
+
+/* Formatting a long chat costs far more than comparing it: keep what was formatted. */
+const markdownCache = new Map();
+function cachedMessageMarkdown(content) {
+  const key = String(content || "");
+  let html = markdownCache.get(key);
+  if (html === undefined) {
+    html = formatMarkdownLite(key);
+    if (markdownCache.size >= 600) markdownCache.delete(markdownCache.keys().next().value);
+    markdownCache.set(key, html);
+  }
+  return html;
+}
+
+function elementsFromHtml(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  return [...tpl.content.children];
+}
+
+/* Changes only the messages that differ from the last render of the same chat. Rebuilding all
+   of them for every event made long chats stutter. Returns true when everything was rebuilt. */
+function patchMessageColumn(col, key, html, tailHtml, freshFrom) {
+  const old = renderMessages._dom;
+  const canPatch =
+    old && old.key === key && old.html.length > 0 && col.children.length >= old.html.length &&
+    !col.querySelector(".empty-welcome");
+  renderMessages._dom = { key, html };
+  if (!canPatch) {
+    col.innerHTML = html.join("") + tailHtml;
+    for (let i = freshFrom; i < html.length; i++) col.children[i]?.classList.add("is-new");
+    return true;
+  }
+  const keep = Math.min(old.html.length, html.length);
+  while (col.children.length > keep) col.lastElementChild.remove();
+  for (let i = 0; i < keep; i++) {
+    // An approval card's buttons change while they are used: always start it afresh.
+    if (old.html[i] === html[i] && !html[i].includes("data-approve-inline")) continue;
+    const node = elementsFromHtml(html[i])[0];
+    if (node) col.children[i].replaceWith(node);
+  }
+  const added = elementsFromHtml(html.slice(keep).join(""));
+  added.forEach((node, i) => {
+    if (keep + i >= freshFrom) node.classList.add("is-new");
+  });
+  col.append(...added, ...elementsFromHtml(tailHtml));
+  return false;
 }
 
 /* ---------- Live route preview (model + effort + multi-agent DAG + judge) ---------- */
 let previewTimer = null;
 function scheduleLivePreview() {
   if (previewTimer) clearTimeout(previewTimer);
-  previewTimer = setTimeout(updateLivePreview, 160);
+  previewTimer = setTimeout(updateLivePreview, 320);
 }
 
 let livePreviewSeq = 0;
+let livePreviewRequest = null;
 async function updateLivePreview() {
+  // The cloud agent routes for itself.
+  if (cloudAgentOf(state.activeThread)) return;
   const input = document.getElementById("composer-input");
   const rawVal = input?.value.trim() || "";
   const prompt = rawVal || "Code analysis";
@@ -4604,13 +4624,19 @@ async function updateLivePreview() {
     effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
     arbiter_mode: state.arbiterMode,
     permission_mode: state.permissionMode || "auto_edit",
+    // The page has the list already; it only changes with the providers.
+    include_models: state.activeModels.length === 0,
   };
 
   const seq = ++livePreviewSeq;
+  // The answer for older text is of no use any more.
+  livePreviewRequest?.abort();
+  livePreviewRequest = new AbortController();
+  const { signal } = livePreviewRequest;
   // Skill suggestions come from the local catalog in milliseconds; they must not wait for the
   // routing preview, which waits for provider discovery on a cold start.
   if (rawVal) {
-    fetch(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(rawVal)}`)
+    fetch(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(rawVal)}`, { signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d || seq !== livePreviewSeq) return;
@@ -4624,6 +4650,7 @@ async function updateLivePreview() {
   }
   try {
     const res = await fetch("/api/v1/route/preview", {
+      signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -4792,6 +4819,11 @@ function renderBackgroundSkillSuggestions() {
   const bar = document.getElementById("skill-suggest-bar");
   const chips = document.getElementById("skill-suggest-chips");
   if (!bar || !chips) return;
+  // The cloud agent takes only the text of the message.
+  if (cloudAgentOf(state.activeThread)) {
+    bar.classList.remove("is-visible");
+    return;
+  }
 
   const suggested = (state.recommendedSkills || []).filter((s) => s && s.name);
   // A skill the user attached stays on screen (and goes with the message) even when the
@@ -5366,6 +5398,14 @@ function splitStreamDraftParts(draftStr) {
 }
 
 function buildPendingHeaderMeta() {
+  const cloud = cloudAgentOf(state.activeThread);
+  if (cloud) {
+    return {
+      chipLabel: `${cloud.name} · Cloud`,
+      svg: providerBrand(cloud.brand).svg,
+      step: formatLiveStepStatus(state.liveStageDetail, "Thinking…"),
+    };
+  }
   const r = state.livePreviewRouting;
   if (state.liveStagePhase === "verifying" || state.liveStagePhase === "relaying" || state.liveStagePhase === "refining") {
     const activeName =
@@ -5438,6 +5478,24 @@ function pendingReplyHtml() {
       ${renderLiveStepBarHtml(meta.step)}
     </div>`;
 }
+
+/* Each piece of a streaming answer carries the whole answer so far and formats all of it again.
+   Draw it a few times a second instead of once per piece, and less often the longer it takes. */
+const livePaint = { timer: null, cost: 0 };
+function scheduleLivePendingDom() {
+  if (livePaint.timer) return;
+  livePaint.timer = setTimeout(() => {
+    livePaint.timer = null;
+    if (document.hidden) return;
+    const started = performance.now();
+    updateLivePendingDom();
+    livePaint.cost = performance.now() - started;
+  }, Math.min(700, Math.max(70, livePaint.cost * 6)));
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && isSessionWorking()) updateLivePendingDom();
+});
 
 /** Updates the live pending turn card in-place without touching innerHTML of #chat-messages-column! */
 function updateLivePendingDom() {
@@ -6050,6 +6108,7 @@ function openBrainModal(tab = "companies") {
     tab === "companies" ? "flex" : "none";
   document.getElementById("modal-pane-bench").style.display =
     tab === "bench" ? "flex" : "none";
+  renderConnectionsModal();
 }
 
 async function openFolderModal(threadId = null) {
@@ -6151,6 +6210,38 @@ async function refreshActiveChat(sessionId) {
 }
 
 let sessionWatchdogTimer = null;
+/** What the shown chat's session looked like when it was last loaded. */
+let appliedSessionStamp = "";
+let lastFullSessionRefreshAt = 0;
+
+function sessionStamp(session) {
+  if (!session) return "";
+  const queue = (session.pending_queue || []).map((q) => q.queue_id).join(",");
+  return `${session.state}:${session.transition_seq}:${queue}`;
+}
+
+/** Asks only for the session's state; the whole chat is loaded again when that moved on. */
+async function pollActiveSession() {
+  const sessionId = state.activeSessionId;
+  if (pollActiveSession.running || !sessionId) return;
+  pollActiveSession.running = true;
+  try {
+    let changed = Date.now() - lastFullSessionRefreshAt > 30000;
+    if (!changed) {
+      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+      changed = !res.ok || sessionStamp(await res.json()) !== appliedSessionStamp;
+    }
+    if (changed && sessionId === state.activeSessionId) {
+      lastFullSessionRefreshAt = Date.now();
+      await refreshActiveChat(sessionId);
+    }
+  } catch (_) {
+    /* the next poll tries again */
+  } finally {
+    pollActiveSession.running = false;
+  }
+}
+
 let lastWsEventAt = 0;
 let resyncTimer = null;
 
@@ -6175,6 +6266,7 @@ function ensureSessionWatchdog() {
     return;
   }
   if (sessionWatchdogTimer) return;
+  lastFullSessionRefreshAt = Date.now();
   sessionWatchdogTimer = setInterval(() => {
     const stillActive =
       ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
@@ -6191,9 +6283,11 @@ function ensureSessionWatchdog() {
     ) {
       return;
     }
-    refreshActiveChat(state.activeSessionId);
+    pollActiveSession();
   }, 3000);
 }
+
+let lastUsageNews = "";
 
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -6224,8 +6318,15 @@ function connectWebSocket() {
         resyncAfterLostEvents();
         return;
       }
+      if (msg.event === "tool_setup_updated") {
+        applyToolSetup(msg.tools);
+        return;
+      }
       if (msg.event === "usage_updated") {
         state.usageFetchedAt = Date.now();
+        const news = JSON.stringify([msg.usage, msg.model_status]);
+        if (news === lastUsageNews) return;
+        lastUsageNews = news;
         applyUsageSnapshot(msg.usage, msg.model_status);
         renderModelPopover();
         renderConnectionsModal();
@@ -6234,13 +6335,13 @@ function connectWebSocket() {
         state.liveStagePhase = msg.phase || null;
         state.liveStageDetail = msg.detail || null;
         state.liveStageModel = msg.model_name || null;
-        if (isSessionWorking()) updateLivePendingDom();
+        if (isSessionWorking()) scheduleLivePendingDom();
         stageOnActivity(msg);
       }
       if (msg.session_id === state.activeSessionId && msg.event === "agent_stream_chunk") {
         if (msg.stream === "assistant_draft" && typeof msg.line === "string") {
           state.liveStreamDraft = msg.line;
-          if (isSessionWorking()) updateLivePendingDom();
+          if (isSessionWorking()) scheduleLivePendingDom();
           stageOnDraft(msg.line);
         }
       }
@@ -6280,6 +6381,8 @@ function connectWebSocket() {
             renderMessages();
           }
           renderTasksDrawer();
+          // A late cloud answer is announced only by a snapshot: fetch what the daemon saved.
+          if (!isSessionWorking() && cloudAgentOf(state.activeThread)) refreshActiveChat(msg.session_id);
         }
         if (msg.event === "state_transitioned" &&
             ["PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
@@ -6661,7 +6764,11 @@ let historySyncInFlight = false;
 // off while nothing changes: every 85 s, then 170 s, then 340 s. Coming back to the window or a
 // scan that finds something restores the quick pace.
 let idleSyncRuns = 0;
-async function performExternalHistorySync({ quiet = false, duringBoot = false } = {}) {
+function openThreadUpdatedAt() {
+  return state.threads.find((t) => t.thread_id === state.activeThreadId)?.updated_at || "";
+}
+
+async function performExternalHistorySync({ quiet = false, duringBoot = false, keepView = false } = {}) {
   if (historySyncInFlight) return;
   historySyncInFlight = true;
   state.lastAutoSyncAt = Date.now();
@@ -6670,8 +6777,9 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
     btn.disabled = true;
     btn.classList.add("is-busy");
     btn.setAttribute("aria-busy", "true");
-    renderSyncStatus("busy");
   }
+  // On the very first start the list is empty until this scan is through: say what is going on.
+  if (!quiet || state.threads.length === 0) renderSyncStatus("busy");
   const done = () => {
     historySyncInFlight = false;
     if (!quiet && btn) {
@@ -6706,11 +6814,16 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false } 
     // During boot, bootstrapStudioBeforeReveal loads folders & threads once right after scan.
     // On post-boot quiet polls, only touch the DOM when something actually changed.
     if (!duringBoot && (!quiet || added > 0 || updated > 0 || (state.threads.length === 0 && data.threads?.length > 0))) {
+      const seen = openThreadUpdatedAt();
       await loadFoldersAndThreads(false);
-      if (data.threads?.length > 0 && !state.activeThreadId) {
+      const openChatChanged = openThreadUpdatedAt() !== seen;
+      if (keepView) {
+        // Asked for by a provider switch: the person stays where they are.
+      } else if (data.threads?.length > 0 && !state.activeThreadId) {
         await openThread(data.threads[0].thread_id);
-      } else if (updated > 0 && state.activeThreadId && !isSessionWorking()) {
-        await openThread(state.activeThreadId);
+      } else if (updated > 0 && openChatChanged && !isSessionWorking()) {
+        // Another chat that grew leaves this one alone; its own news are added in place.
+        await refreshActiveChat(state.activeSessionId);
       }
     }
 
@@ -6915,13 +7028,14 @@ function bindEvents() {
   });
 
   document.getElementById("theme-switch-btn")?.addEventListener("click", () => {
+    // Switch at once: fading every element started one transition per element and property
+    // (57,000 in a long chat) and froze the window for seconds.
     const root = document.documentElement;
-    if (!prefersReducedMotion.matches) {
-      root.classList.add("theme-anim");
-      clearTimeout(root._themeAnim);
-      root._themeAnim = setTimeout(() => root.classList.remove("theme-anim"), 380);
-    }
+    root.classList.add("theme-switching");
     applyTheme(state.theme === "dark" ? "light" : "dark");
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => root.classList.remove("theme-switching"))
+    );
   });
 
   // Real Project Folder Modal
@@ -7045,6 +7159,7 @@ function bindEvents() {
       if (state.activeThreadId === id) {
         state.activeThreadId = null;
         state.activeThread = null;
+        syncCloudComposer();
         state.activeSessionId = null;
         state.messages = [];
         state.tasks = [];
@@ -8105,7 +8220,7 @@ function providersSignature(data = null) {
   const models = data ? data.active_models || [] : state.activeModels;
   const providers = data ? data.providers || [] : state.providers;
   const slugs = models.map((m) => m.slug).sort().join(",");
-  const ready = providers.map((p) => `${p.provider_id}:${p.ready ? 1 : 0}`).join(",");
+  const ready = providers.map((p) => `${p.provider_id}:${p.ready ? 1 : 0}${p.installed ? 1 : 0}`).join(",");
   return `${slugs}|${ready}`;
 }
 

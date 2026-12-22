@@ -7,13 +7,18 @@ use mirk_core::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+mod cloud;
+pub use cloud::CloudThread;
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -111,15 +116,18 @@ fn local_origin() -> String {
 }
 
 /// SQL condition matching cloud chats; keep in step with [`thread_origin`].
-const CLOUD_THREAD_SQL: &str = r"(source_agent = 'jules_cloud'
+const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('jules_cloud', 'antigravity_cloud', 'claude_cloud')
     OR COALESCE(external_session_id, '') LIKE 'codex-cloud-%'
     OR COALESCE(external_session_id, '') LIKE 'conv\_%' ESCAPE '\')";
 
 /// `"cloud"` for chats that live in a cloud service, else `"local"`.
 pub fn thread_origin(source_agent: &str, external_session_id: Option<&str>) -> &'static str {
     let ext = external_session_id.unwrap_or("");
-    if source_agent == "jules_cloud" || ext.starts_with("codex-cloud-") || ext.starts_with("conv_")
-    {
+    let own = matches!(
+        source_agent,
+        "jules_cloud" | "antigravity_cloud" | "claude_cloud"
+    );
+    if own || ext.starts_with("codex-cloud-") || ext.starts_with("conv_") {
         "cloud"
     } else {
         "local"
@@ -194,7 +202,41 @@ pub struct ImportOutcome {
     pub updated: usize,
     /// `deleted` (tombstoned), `linked` (the session belongs to a Mirk thread).
     pub skipped_reason: Option<String>,
+    /// Digest of the source as it is stored now, for [`MirkStore::unchanged_import`].
+    #[serde(skip)]
+    pub mark: Option<u64>,
 }
+
+impl ImportedThreadInput {
+    /// Digest of all the source supplies. Message ids are random, so they are left out.
+    fn source_digest(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        (
+            &self.folder,
+            &self.working_dir,
+            &self.title,
+            &self.resume_cmd,
+            self.subagent_count,
+            &self.touched_files,
+        )
+            .hash(&mut h);
+        for m in &self.messages {
+            (&m.key, &m.role, &m.content, &m.created_at).hash(&mut h);
+        }
+        h.finish()
+    }
+}
+
+/// What this process last stored for an imported session, and how its chat looked then.
+#[derive(Clone, PartialEq)]
+struct ImportMark {
+    digest: u64,
+    keyed_messages: i64,
+    updated_at: String,
+}
+
+/// By `(source_agent, external_session_id)`.
+type ImportMarks = HashMap<(String, String), ImportMark>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeDiffSnippet {
@@ -309,6 +351,9 @@ pub struct ThreadTaskItem {
 #[derive(Clone)]
 pub struct MirkStore {
     conn: Arc<Mutex<Connection>>,
+    /// Only used while `conn` is locked.
+    import_marks: Arc<Mutex<ImportMarks>>,
+    id: usize,
 }
 
 /// After deleting chat history, make sure the removed content does not linger on
@@ -490,6 +535,20 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                  );",
             )?;
         }
+        9 => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cloud_threads (
+                    thread_id TEXT PRIMARY KEY
+                        REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                    engine TEXT NOT NULL,
+                    repo TEXT NULL,
+                    reference TEXT NOT NULL,
+                    run_id TEXT NULL,
+                    task_id TEXT NULL,
+                    url TEXT NULL
+                 );",
+            )?;
+        }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
     tx.pragma_update(None, "user_version", version)?;
@@ -621,8 +680,11 @@ impl MirkStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         migrate(&mut conn)?;
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         Ok(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             conn: Arc::new(Mutex::new(conn)),
+            import_marks: Arc::default(),
         })
     }
 
@@ -636,6 +698,15 @@ impl MirkStore {
     /// transaction that rolls back when its guard unwinds, so the connection is still consistent.
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_import_marks(&self) -> MutexGuard<'_, ImportMarks> {
+        self.import_marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Same value for all clones of this store, different from any other opened by this process.
+    pub fn handle_id(&self) -> usize {
+        self.id
     }
 
     pub fn provider_preferences(&self) -> Result<HashMap<String, bool>> {
@@ -937,6 +1008,28 @@ impl MirkStore {
              WHERE provider_id = ?1 AND available = 1",
             params![provider, Utc::now().to_rfc3339()],
         )?;
+        Ok(n)
+    }
+
+    /// Makes these models of `provider` available again (it was switched on, but its list could not
+    /// be read anew). Nothing else about them changes.
+    pub fn mark_provider_models_available(
+        &self,
+        provider: &str,
+        slugs: &[String],
+    ) -> Result<usize> {
+        let mut guard = self.lock();
+        let tx = guard.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let mut n = 0;
+        for slug in slugs {
+            n += tx.execute(
+                "UPDATE connected_models SET available = 1, updated_at = ?3
+                 WHERE provider_id = ?1 AND slug = ?2 AND available = 0",
+                params![provider, slug, now],
+            )?;
+        }
+        tx.commit()?;
         Ok(n)
     }
 
@@ -1394,6 +1487,256 @@ impl MirkStore {
         Ok(n > 0)
     }
 
+    fn skipped_import_in(
+        conn: &Connection,
+        external_session_id: &str,
+    ) -> Result<Option<ImportOutcome>> {
+        let reason = if Self::is_tombstoned_in(conn, external_session_id)? {
+            "deleted"
+        } else {
+            let linked: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM linked_external_sessions WHERE external_session_id = ?1)",
+                params![external_session_id],
+                |r| r.get(0),
+            )?;
+            if !linked {
+                return Ok(None);
+            }
+            "linked"
+        };
+        Ok(Some(ImportOutcome {
+            skipped_reason: Some(reason.to_string()),
+            ..Default::default()
+        }))
+    }
+
+    fn import_mark_in(conn: &Connection, thread_id: &str, digest: u64) -> Result<ImportMark> {
+        Ok(conn.query_row(
+            "SELECT updated_at, (SELECT COUNT(*) FROM chat_messages
+                WHERE thread_id = ?1 AND external_message_key IS NOT NULL)
+               FROM chat_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| {
+                Ok(ImportMark {
+                    digest,
+                    updated_at: r.get(0)?,
+                    keyed_messages: r.get(1)?,
+                })
+            },
+        )?)
+    }
+
+    /// What importing a session again would answer when its source did not change since it was
+    /// stored with `mark` ([`ImportOutcome::mark`]). `None`: its chat is gone, or was touched or
+    /// written from another copy since, so the source has to be read and imported again.
+    pub fn unchanged_import(
+        &self,
+        source_agent: &str,
+        external_session_id: &str,
+        mark: Option<u64>,
+    ) -> Result<Option<ImportOutcome>> {
+        let guard = self.lock();
+        if let Some(skipped) = Self::skipped_import_in(&guard, external_session_id)? {
+            return Ok(Some(skipped));
+        }
+        let key = (source_agent.to_string(), external_session_id.to_string());
+        let Some(stored) = self
+            .lock_import_marks()
+            .get(&key)
+            .filter(|m| Some(m.digest) == mark)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let tid: Option<String> = guard
+            .query_row(
+                "SELECT thread_id FROM chat_threads
+                  WHERE external_session_id = ?1 AND source_agent = ?2
+                  ORDER BY created_at ASC LIMIT 1",
+                params![external_session_id, source_agent],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(tid) = tid else { return Ok(None) };
+        if Self::import_mark_in(&guard, &tid, stored.digest)? != stored {
+            return Ok(None);
+        }
+        Ok(Some(ImportOutcome {
+            thread_id: Some(tid),
+            mark,
+            ..Default::default()
+        }))
+    }
+
+    /// The outcome when [`Self::upsert_imported_session`] would leave every row as it is. Each
+    /// check mirrors a write there; `None` whenever one of them could change something. The cheap
+    /// thread facts come first, and messages are compared only when this process has not stored
+    /// this very source before.
+    fn unchanged_import_in(
+        &self,
+        conn: &Connection,
+        input: &ImportedThreadInput,
+        digest: u64,
+    ) -> Result<Option<ImportOutcome>> {
+        let ext = input.external_session_id.as_str();
+        if let Some(skipped) = Self::skipped_import_in(conn, ext)? {
+            return Ok(Some(skipped));
+        }
+        struct Stored {
+            tid: String,
+            updated_at: String,
+            folder: String,
+            working_dir: Option<String>,
+            binding: Option<String>,
+            resume_cmd: Option<String>,
+            subagent_count: i64,
+            imported_title: Option<String>,
+        }
+        let cur = conn
+            .query_row(
+                "SELECT t.thread_id, t.updated_at, t.folder, t.working_dir, t.dir_binding,
+                        t.resume_cmd, t.subagent_count,
+                        (SELECT s.imported_title FROM imported_sources s
+                          WHERE s.external_session_id = ?1 AND s.thread_id = t.thread_id)
+                   FROM chat_threads t
+                  WHERE t.external_session_id = ?1 AND t.source_agent = ?2
+                  ORDER BY t.created_at ASC LIMIT 1",
+                params![ext, input.source_agent],
+                |r| {
+                    Ok(Stored {
+                        tid: r.get(0)?,
+                        updated_at: r.get(1)?,
+                        folder: r.get(2)?,
+                        working_dir: r.get(3)?,
+                        binding: r.get(4)?,
+                        resume_cmd: r.get(5)?,
+                        subagent_count: r.get(6)?,
+                        imported_title: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(cur) = cur else { return Ok(None) };
+        let tid = cur.tid;
+
+        // Same source title as last time: a renamed chat keeps its name, any other has this one.
+        if cur.imported_title.as_ref() != Some(&input.title)
+            || (input.resume_cmd.is_some() && input.resume_cmd != cur.resume_cmd)
+            || cur.subagent_count != input.subagent_count as i64
+            || (cur.binding.is_none() && input.working_dir.is_some())
+        {
+            return Ok(None);
+        }
+        let authored: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key IS NULL
+                AND (selection_reason IS NULL OR selection_reason NOT LIKE 'Imported from %'))",
+            params![tid],
+            |r| r.get(0),
+        )?;
+        let attached = matches!(cur.binding.as_deref(), Some("folder" | "thread"));
+        if !attached {
+            if input.working_dir.is_some() && input.working_dir != cur.working_dir {
+                return Ok(None);
+            }
+            if !authored && input.folder != cur.folder {
+                return Ok(None);
+            }
+        }
+        let timestamps = || {
+            input
+                .messages
+                .iter()
+                .filter_map(|m| m.created_at.as_deref())
+        };
+        if let Some(newest) = timestamps().max() {
+            let current = cur.updated_at.as_str();
+            if newest != current && !(authored && newest < current) {
+                return Ok(None);
+            }
+        }
+        let folder_dir: Option<Option<String>> = conn
+            .query_row(
+                "SELECT working_dir FROM project_folders WHERE folder_name = ?1",
+                params![cur.folder],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match folder_dir {
+            Some(dir) if dir.is_some() || cur.working_dir.is_none() => {}
+            _ => return Ok(None),
+        }
+        let files: HashSet<String> = {
+            let mut stmt =
+                conn.prepare("SELECT file_path FROM imported_thread_files WHERE thread_id = ?1")?;
+            let rows = stmt.query_map(params![tid], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let wanted: HashSet<&str> = input.touched_files.iter().map(String::as_str).collect();
+        if files.len() != wanted.len() || !files.iter().all(|f| wanted.contains(f.as_str())) {
+            return Ok(None);
+        }
+
+        let key = (input.source_agent.clone(), ext.to_string());
+        let mark = Self::import_mark_in(conn, &tid, digest)?;
+        let stored_before = self
+            .lock_import_marks()
+            .get(&key)
+            .is_some_and(|m| m.digest == digest && m.keyed_messages == mark.keyed_messages);
+        if !stored_before
+            && (input.messages.is_empty()
+                || !Self::has_same_messages(conn, &tid, input, timestamps().min())?)
+        {
+            return Ok(None);
+        }
+        self.lock_import_marks().insert(key, mark);
+        Ok(Some(ImportOutcome {
+            thread_id: Some(tid),
+            mark: Some(digest),
+            ..Default::default()
+        }))
+    }
+
+    /// Every message of `input` is stored with the same text, and no "Tools run" placeholder is
+    /// left that an import would drop (see [`Self::upsert_imported_session`]).
+    fn has_same_messages(
+        conn: &Connection,
+        thread_id: &str,
+        input: &ImportedThreadInput,
+        oldest: Option<&str>,
+    ) -> Result<bool> {
+        let mut wanted: HashMap<&str, &str> = HashMap::new();
+        for m in &input.messages {
+            if wanted
+                .insert(&m.key, &m.content)
+                .is_some_and(|c| c != m.content)
+            {
+                return Ok(false);
+            }
+        }
+        let mut found = 0usize;
+        let mut stmt = conn.prepare(
+            "SELECT external_message_key, content, created_at FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key IS NOT NULL",
+        )?;
+        let mut rows = stmt.query(params![thread_id])?;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            match wanted.get(key) {
+                Some(content) if row.get_ref(1)?.as_str()? == *content => found += 1,
+                Some(_) => return Ok(false),
+                None => {
+                    let placeholder = key.to_ascii_lowercase().ends_with(":tools");
+                    let created_at = row.get_ref(2)?.as_str()?;
+                    if placeholder && oldest.is_some_and(|o| created_at >= o) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(found == wanted.len())
+    }
+
     /// Creates or updates the thread of an imported provider session in ONE transaction.
     ///
     /// * Idempotent: messages are matched by their stable key, so re-importing a transcript that
@@ -1403,8 +1746,17 @@ impl MirkStore {
     /// * Threads imported by an older build (no keys) are rebuilt when they hold only imported
     ///   messages, otherwise their identical turns are matched by role and content.
     /// * Deleted (tombstoned) and Mirk-linked sessions are skipped unless `force` is set.
+    /// * An unchanged session is only read: no write lock, no write.
     pub fn upsert_imported_session(&self, input: &ImportedThreadInput) -> Result<ImportOutcome> {
+        let digest = input.source_digest();
         let mut guard = self.lock();
+        if !input.force {
+            // Deferred: one consistent view, without taking the write lock.
+            let view = guard.transaction()?;
+            if let Some(outcome) = self.unchanged_import_in(&view, input, digest)? {
+                return Ok(outcome);
+            }
+        }
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ext = input.external_session_id.as_str();
         let now = Utc::now().to_rfc3339();
@@ -1471,6 +1823,7 @@ impl MirkStore {
         let mut outcome = ImportOutcome {
             thread_id: Some(tid.clone()),
             created,
+            mark: Some(digest),
             ..Default::default()
         };
 
@@ -1766,7 +2119,10 @@ impl MirkStore {
                 insert.execute(params![tid, path])?;
             }
         }
+        let mark = Self::import_mark_in(&tx, &tid, digest)?;
         tx.commit()?;
+        self.lock_import_marks()
+            .insert((input.source_agent.clone(), ext.to_string()), mark);
         Ok(outcome)
     }
 
@@ -2380,10 +2736,26 @@ impl MirkStore {
                         task.prompt.clone(),
                     )?;
                 }
+                let handoff = chat.request["handoff"] == true;
+                // `Some(true)`: the cloud agent has exactly this message. `Some(false)`: a cloud chat
+                // whose message was still waiting here.
+                let cloud_has_it: Option<bool> = tx
+                    .query_row(
+                        "SELECT run_id IS NOT NULL AND task_id IS ?2 FROM cloud_threads
+                          WHERE thread_id = ?1",
+                        params![chat.thread_id, task.task_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .filter(|_| !handoff);
                 let text = if never_started {
                     "Mirk was closed before this message was started, so it did not run. Send it again to run it."
                 } else if machine.state == SessionState::WaitingApproval {
                     "Mirk was closed while this request was waiting for your approval, so it did not run. Send it again to run it."
+                } else if cloud_has_it == Some(false) {
+                    "Mirk was closed before this message reached the cloud agent. Send it again to run it."
+                } else if cloud_has_it == Some(true) {
+                    "Mirk was closed before the cloud agent answered. The agent keeps working, and its answer appears here by itself. There is no need to send the message again."
                 } else {
                     "Mirk was closed while this reply was being written. Files may already have been changed. Send the request again to continue."
                 };
@@ -3052,6 +3424,137 @@ mod tests {
         assert_eq!(t.updated_at, "2024-01-02T09:00:30+00:00");
     }
 
+    fn total_changes(store: &MirkStore) -> i64 {
+        store
+            .lock()
+            .query_row("SELECT total_changes()", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_session_is_not_written_again() {
+        let path = temp_db_path("unchanged-import");
+        let t0 = "2024-01-01T10:00:00+00:00";
+        let mut a = imp_input(
+            "th",
+            "s",
+            &[
+                ("u1", "user", "hello", Some(t0)),
+                ("a1", "assistant", "hi", Some("2024-01-01T10:00:05+00:00")),
+                ("a2:tools", "assistant", "Tools run: Read", Some(t0)),
+            ],
+        );
+        a.touched_files = vec!["b.rs".into(), "a.rs".into(), "a.rs".into()];
+        let first = {
+            let store = MirkStore::open(&path).unwrap();
+            store.upsert_imported_session(&a).unwrap()
+        };
+        // Compared with the stored rows after a restart, by digest from then on.
+        let store = MirkStore::open(&path).unwrap();
+        let before = total_changes(&store);
+        for _ in 0..2 {
+            let again = store.upsert_imported_session(&a).unwrap();
+            assert!(!again.created);
+            assert_eq!((again.appended, again.updated), (0, 0));
+            assert_eq!(again.thread_id.as_deref(), Some("th"));
+            assert_eq!(again.mark, first.mark);
+            assert_eq!(total_changes(&store), before);
+        }
+        // Renaming moves the chat to the top; the next import puts it back by its last message,
+        // once.
+        store.update_thread_title("th", "Mine").unwrap();
+        let ask = || store.unchanged_import("claude_code", "s", first.mark);
+        assert!(ask().unwrap().is_none());
+        store.upsert_imported_session(&a).unwrap();
+        assert!(ask().unwrap().is_some());
+        let renamed = total_changes(&store);
+        store.upsert_imported_session(&a).unwrap();
+        assert_eq!(total_changes(&store), renamed);
+        assert_eq!(store.get_thread("th").unwrap().unwrap().title, "Mine");
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn every_kind_of_change_in_the_source_is_still_written() {
+        type Edit = fn(&mut ImportedThreadInput);
+        let edits: [(&str, Edit); 9] = [
+            ("text", |i| i.messages[0].content = "edited".into()),
+            ("removed placeholder", |i| {
+                i.messages.pop();
+            }),
+            ("newer time", |i| {
+                i.messages[1].created_at = Some("2024-01-02T00:00:00+00:00".into())
+            }),
+            ("title", |i| i.title = "Other".into()),
+            ("folder", |i| i.folder = "elsewhere".into()),
+            ("directory", |i| i.working_dir = Some("/w/other".into())),
+            ("resume", |i| i.resume_cmd = Some("other".into())),
+            ("sub-agents", |i| i.subagent_count = 3),
+            ("files", |i| i.touched_files = vec!["x.rs".into()]),
+        ];
+        for (what, edit) in edits {
+            let store = MirkStore::open_in_memory().unwrap();
+            let t0 = Some("2024-01-01T10:00:00+00:00");
+            let mut a = imp_input(
+                "th",
+                "s",
+                &[
+                    ("u1", "user", "hello", t0),
+                    ("a1", "assistant", "hi", t0),
+                    ("a2:tools", "assistant", "Tools run: Read", t0),
+                ],
+            );
+            store.upsert_imported_session(&a).unwrap();
+            store.upsert_imported_session(&a).unwrap();
+            let before = total_changes(&store);
+            edit(&mut a);
+            store.upsert_imported_session(&a).unwrap();
+            assert!(total_changes(&store) > before, "{what} was not stored");
+            let after = total_changes(&store);
+            store.upsert_imported_session(&a).unwrap();
+            assert_eq!(total_changes(&store), after, "{what} was stored twice");
+        }
+    }
+
+    #[test]
+    fn a_source_counts_as_unchanged_only_for_the_chat_it_was_stored_in() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let a = imp_input("th", "s", &[("u1", "user", "x", None)]);
+        let ask = |mark| store.unchanged_import("claude_code", "s", mark).unwrap();
+        assert!(ask(None).is_none(), "never imported");
+        let mark = store.upsert_imported_session(&a).unwrap().mark;
+        assert!(mark.is_some());
+        assert_eq!(ask(mark).unwrap().thread_id.as_deref(), Some("th"));
+        assert!(ask(None).is_none());
+
+        // Another copy of the session (an upload) was written over it.
+        let mut other = a.clone();
+        other.force = true;
+        other.messages[0].content = "older text".into();
+        store.upsert_imported_session(&other).unwrap();
+        assert!(ask(mark).is_none());
+        assert_eq!(store.upsert_imported_session(&a).unwrap().updated, 1);
+        assert!(ask(mark).is_some());
+
+        // History of a provider deleted: importing it again is allowed and needs the source.
+        store.delete_threads_by_sources(&["claude_code"]).unwrap();
+        assert!(ask(mark).is_none());
+        // Deleted by the user: stays away, without reading the source.
+        store.upsert_imported_session(&a).unwrap();
+        store.delete_thread("th").unwrap();
+        let gone = ask(mark).unwrap();
+        assert_eq!(gone.skipped_reason.as_deref(), Some("deleted"));
+        // Another database knows nothing about it.
+        let empty = MirkStore::open_in_memory().unwrap();
+        assert!(empty
+            .unchanged_import("claude_code", "s", mark)
+            .unwrap()
+            .is_none());
+        assert_ne!(empty.handle_id(), store.handle_id());
+        assert_eq!(store.clone().handle_id(), store.handle_id());
+    }
+
     #[test]
     fn explicit_project_and_thread_paths_survive_reopen_and_reimport() {
         let path = temp_db_path("reattach-rescan");
@@ -3575,6 +4078,42 @@ mod tests {
         // A second start has nothing left to report.
         assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 0);
         assert_eq!(store.list_messages("th-q").unwrap().len(), messages.len());
+    }
+
+    #[test]
+    fn a_restart_says_whether_the_cloud_agent_has_the_message() {
+        for (asked_by, says) in [
+            ("t-1", "keeps working"),
+            ("t-0", "before this message reached"),
+        ] {
+            let store = MirkStore::open_in_memory().unwrap();
+            let thread = store.create_thread("th-c", "proj", "Cloud").unwrap();
+            store
+                .save_cloud_thread(&CloudThread {
+                    thread_id: "th-c".into(),
+                    engine: "claude".into(),
+                    repo: None,
+                    reference: "{}".into(),
+                    run_id: Some("r1".into()),
+                    task_id: Some(asked_by.into()),
+                    url: None,
+                })
+                .unwrap();
+            let chat = mirk_core::state_machine::ChatTurn {
+                thread_id: "th-c".to_string(),
+                request: serde_json::json!({ "prompt": "hello" }),
+                approval: Default::default(),
+                claimed: true,
+                needs_resubmission: false,
+            };
+            let from = ClientOrigin::DesktopStudio;
+            store
+                .submit_with_chat(&thread.session_id, "t-1", "hello", from, false, Some(chat))
+                .unwrap();
+            assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
+            let messages = store.list_messages("th-c").unwrap();
+            assert!(messages.last().unwrap().content.contains(says), "{says}");
+        }
     }
 
     #[test]

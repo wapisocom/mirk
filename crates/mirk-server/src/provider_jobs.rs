@@ -20,8 +20,8 @@ use axum::response::IntoResponse;
 use chrono::Utc;
 use mirk_bridge::{
     cancel_provider_login, install_provider_sdk_detailed, launch_provider_sdk_login_detailed,
-    login_status_poll, provider_auth_status, AuthState, CancelHandle, NextStep, ProviderAuthStatus,
-    ProviderId, SdkActionDetail, SdkActionOutcome,
+    login_status_poll, provider_auth_status, tool_install::Tool, AuthState, CancelHandle, NextStep,
+    ProviderAuthStatus, ProviderId, SdkActionDetail, SdkActionOutcome,
 };
 use serde::Serialize;
 use std::future::Future;
@@ -76,18 +76,7 @@ pub(crate) fn provider_name(pid: ProviderId) -> &'static str {
 }
 
 fn installing_message(pid: ProviderId) -> String {
-    match pid {
-        ProviderId::GoogleGemini => {
-            "Installing Gemini CLI (official npm package @google/gemini-cli)…".to_string()
-        }
-        ProviderId::ClaudeCode => {
-            "Installing Claude Code with Anthropic's official installer…".to_string()
-        }
-        ProviderId::OpenAiCodex => {
-            "Installing Codex (official npm package @openai/codex)…".to_string()
-        }
-        other => format!("Setting up {}…", provider_name(other)),
-    }
+    format!("Setting up {}…", provider_name(pid))
 }
 
 impl AppState {
@@ -156,9 +145,32 @@ impl AppState {
     pub(crate) async fn run_install(&self, pid: ProviderId) -> SdkActionDetail {
         match &self.provider_runner {
             Some(run) => detail_from_runner(run, pid, "install").await,
-            None => install_provider_sdk_detailed(pid)
-                .await
-                .unwrap_or_else(|e| failed_detail(pid, "install", e.to_string())),
+            None => {
+                // Joins the background setup; a tool that is there gets its normal update below.
+                if let Some(tool) = Tool::from_provider(pid).filter(|_| self.tool_setup.is_on()) {
+                    let there = tokio::task::spawn_blocking(move || tool.find().is_some());
+                    if !there.await.unwrap_or(false) {
+                        return match self.ensure_tool(tool).await {
+                            Ok(()) => SdkActionDetail {
+                                next_step: NextStep::Login,
+                                ..action_detail(
+                                    pid,
+                                    "install",
+                                    true,
+                                    format!("{} is ready.", provider_name(pid)),
+                                )
+                            },
+                            Err(e) => SdkActionDetail {
+                                next_step: NextStep::Install,
+                                ..failed_detail(pid, "install", e.message)
+                            },
+                        };
+                    }
+                }
+                install_provider_sdk_detailed(pid)
+                    .await
+                    .unwrap_or_else(|e| failed_detail(pid, "install", e.to_string()))
+            }
         }
     }
 
@@ -173,11 +185,15 @@ impl AppState {
 }
 
 fn failed_detail(pid: ProviderId, action: &str, message: String) -> SdkActionDetail {
+    action_detail(pid, action, false, message)
+}
+
+fn action_detail(pid: ProviderId, action: &str, ok: bool, message: String) -> SdkActionDetail {
     SdkActionDetail {
         outcome: SdkActionOutcome {
             provider_id: pid,
             action: action.to_string(),
-            ok: false,
+            ok,
             message,
         },
         next_step: NextStep::None,
@@ -242,41 +258,31 @@ async fn run_connect_job(
 
     // 1. installed?
     let mut st = provider_auth_status(pid, true).await;
-    if !st.installed {
+    // Antigravity counts as installed with its desktop app alone; its command-line tool is set up
+    // too, but signing in does not depend on it.
+    if !st.installed || state.tool_is_missing(pid).await {
+        let needed = !st.installed;
         state.job_phase(pid, "installing", installing_message(pid));
         let Some(detail) = or_cancelled(&cancel, state.run_install(pid)).await else {
             return state.job_cancelled(pid);
         };
-        if !detail.outcome.ok {
+        if !detail.outcome.ok && needed {
             return state.job_fail(pid, detail.outcome.message.clone(), detail.next_step);
         }
         mirk_bridge::sdk_bin::forget_lookup_caches();
         st = provider_auth_status(pid, true).await;
         if !st.installed {
-            let cmd = match pid {
-                ProviderId::GoogleGemini => "gemini",
-                ProviderId::ClaudeCode => "claude",
-                ProviderId::OpenAiCodex => "codex",
-                ProviderId::Antigravity => "antigravity",
-                ProviderId::MorseApi => "morse",
-                ProviderId::OllamaLocal => "ollama",
-            };
-            // Antigravity / Ollama installs are a download the person completes: they press
-            // Connect again afterwards.
-            let msg = if matches!(pid, ProviderId::Antigravity | ProviderId::OllamaLocal) {
-                format!(
-                    "{} Install {name}, then press Connect again.",
-                    detail.outcome.message
+            // Ollama is a download the person completes: they press Connect again afterwards.
+            let (msg, next) = if pid == ProviderId::OllamaLocal {
+                (
+                    "Finish the Ollama download, then press Connect again.".to_string(),
+                    NextStep::Install,
                 )
             } else {
-                format!(
-                    "Installed, but Mirk can't find the \"{cmd}\" command yet. Restart Mirk so it picks up the new PATH."
+                (
+                    format!("{name} is almost ready. Mirk will finish setting it up shortly."),
+                    NextStep::Verify,
                 )
-            };
-            let next = if matches!(pid, ProviderId::Antigravity | ProviderId::OllamaLocal) {
-                NextStep::Install
-            } else {
-                NextStep::Restart
             };
             return state.job_fail(pid, msg, next);
         }
@@ -342,7 +348,9 @@ async fn run_connect_job(
         format!("Verifying {name} and loading its models…"),
     );
     let _ = state.store.set_provider_enabled(pid.as_str(), true);
-    let imported = import_allowed_local_sessions(&state.store, Some(pid));
+    // Reading its chat history can take minutes; nobody should wait for that to use it.
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || import_allowed_local_sessions(&store, Some(pid)));
     let refreshed = state.refresh_provider_system_forced(pid).await;
     let Some(d) = refreshed
         .details
@@ -355,7 +363,6 @@ async fn run_connect_job(
             NextStep::Verify,
         );
     };
-    let _ = imported;
     if d.report.ready {
         let n = d.report.models.len();
         state.job_update(pid.as_str(), |v| {

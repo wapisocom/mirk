@@ -13,6 +13,7 @@
 
 use super::{AppState, Duration, HashMap, HashSet, ProviderModelSpec, ProviderProbeReport};
 use chrono::{DateTime, Utc};
+use mirk_bridge::tool_install::Tool;
 use mirk_bridge::{
     build_provider_routing_profiles, credentials_from_env_and_home, discoverer_for,
     probe_all_providers_detailed_with, DiscoveredModel, DiscoveryOutcome, DiscoveryService,
@@ -210,10 +211,7 @@ impl AppState {
                 .service
                 .discover_all(&creds, &home, false)
                 .await;
-            let prefs = state.store.provider_preferences().unwrap_or_default();
-            let mut details =
-                probe_all_providers_detailed_with(&prefs, &outcomes, &creds, &home).await;
-            state.mark_api_keys(&mut details);
+            let details = state.probe_details(&outcomes).await;
             let reports: Vec<ProviderProbeReport> =
                 details.iter().map(|d| d.report.clone()).collect();
             state.apply_provider_reports(&reports, &outcomes);
@@ -229,11 +227,7 @@ impl AppState {
     pub(crate) async fn refresh_providers_cached(&self) -> ProviderRefresh {
         self.seed_discovery_from_store();
         let outcomes = self.cached_outcomes();
-        let creds = self.discovery.creds();
-        let home = self.discovery.home();
-        let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut details = probe_all_providers_detailed_with(&prefs, &outcomes, &creds, &home).await;
-        self.mark_api_keys(&mut details);
+        let details = self.probe_details(&outcomes).await;
         let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
         self.spawn_background_discovery();
@@ -290,11 +284,7 @@ impl AppState {
         &self,
         outcomes: HashMap<ProviderId, DiscoveryOutcome>,
     ) -> ProviderRefresh {
-        let creds = self.discovery.creds();
-        let home = self.discovery.home();
-        let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut details = probe_all_providers_detailed_with(&prefs, &outcomes, &creds, &home).await;
-        self.mark_api_keys(&mut details);
+        let details = self.probe_details(&outcomes).await;
         let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
         ProviderRefresh {
@@ -303,6 +293,27 @@ impl AppState {
             active_models,
             outcomes,
         }
+    }
+
+    /// Probes every provider. The on/off choices are read again afterwards: a probe can take
+    /// seconds, and a switch moved meanwhile must not jump back.
+    async fn probe_details(
+        &self,
+        outcomes: &HashMap<ProviderId, DiscoveryOutcome>,
+    ) -> Vec<ProviderProbeDetail> {
+        let creds = self.discovery.creds();
+        let home = self.discovery.home();
+        let prefs = self.store.provider_preferences().unwrap_or_default();
+        let mut details = probe_all_providers_detailed_with(&prefs, outcomes, &creds, &home).await;
+        let now = self.store.provider_preferences().unwrap_or(prefs);
+        for d in &mut details {
+            let r = &mut d.report;
+            let usable = r.installed && r.authenticated;
+            r.enabled = now.get(r.provider_id.as_str()).copied().unwrap_or(usable);
+            r.ready = r.enabled && usable;
+        }
+        self.mark_api_keys(&mut details);
+        details
     }
 
     /// Align `has_api_key` / `api_key_prefix` with the active credentials and re-score against the
@@ -317,6 +328,11 @@ impl AppState {
         for d in details {
             d.report.has_api_key = creds.has_api_key(d.report.provider_id);
             d.report.api_key_prefix = creds.masked_prefix(d.report.provider_id);
+            let setup = Tool::from_provider(d.report.provider_id)
+                .and_then(|t| self.tool_setup.view(t.program()));
+            if let Some(setup) = setup.filter(|v| v.state != "ready" && !d.report.installed) {
+                d.report.auth_detail = setup.message;
+            }
             if !reference.is_empty() {
                 mirk_bridge::apply_benchlm_scores(&mut d.report.models, &reference);
             }
@@ -378,6 +394,21 @@ impl AppState {
             // Ready: persist only an error-free run we have not stored yet.
             let Some(o) = outcome else { continue };
             if o.error.is_some() || o.source == ModelSource::LastGood {
+                // Its list could not be read anew, but it is on: the known models work again.
+                if !matches!(prev, Some((_, true))) {
+                    let slugs: Vec<String> = rep.models.iter().map(|m| m.slug.clone()).collect();
+                    match self
+                        .store
+                        .mark_provider_models_available(pid.as_str(), &slugs)
+                    {
+                        Ok(_) => {
+                            applied.insert(pid, (o.fetched_at, true));
+                        }
+                        Err(err) => {
+                            warn!("marking {} models available failed: {err}", pid.as_str());
+                        }
+                    }
+                }
                 continue;
             }
             if prev == Some((o.fetched_at, true)) {

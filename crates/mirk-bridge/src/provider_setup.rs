@@ -14,10 +14,11 @@
 use crate::auth_detect::{self, AuthEnv, AuthReport, AuthState};
 use crate::path_norm::{try_quote_shell_arg, ShellDialect};
 use crate::providers::{
-    check_antigravity_install_and_auth, display_path, launch_desktop_path, open_system_url,
-    provider_cli_binary, provider_cli_binary_async, ProviderId, SdkActionOutcome,
+    check_antigravity_install_and_auth, launch_desktop_path, open_system_url, provider_cli_binary,
+    provider_cli_binary_async, ProviderId, SdkActionOutcome,
 };
 use crate::sdk_bin::{self, Platform};
+use crate::tool_install::{self, InstallPlaces, Tool};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 pub const LOGIN_POLL_MAX_WAIT: Duration = Duration::from_secs(300);
@@ -195,7 +195,7 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
                 None => AuthReport {
                     state: AuthState::NotAuthenticated,
                     source: auth_detect::AuthSource::None,
-                    detail: "Claude Code is not installed".to_string(),
+                    detail: "Claude Code is not set up yet".to_string(),
                     needs_setup: false,
                 },
             };
@@ -203,7 +203,7 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
         }
         ProviderId::OpenAiCodex => {
             let bin = provider_cli_binary(provider);
-            let rep = auth_detect::detect_codex_auth(&env, bin.as_deref());
+            let rep = auth_detect::detect_codex_auth(&env, bin.as_deref(), fresh);
             status_from(provider, bin.is_some(), &rep)
         }
         ProviderId::GoogleGemini => {
@@ -214,10 +214,7 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
         ProviderId::Antigravity => {
             let (installed, _bin, app, signed_in, _detail) =
                 check_antigravity_install_and_auth(&home);
-            let g = provider_cli_binary(ProviderId::GoogleGemini)
-                .map(|_| auth_detect::detect_gemini_auth(&env).report);
-            let c = provider_cli_binary(ProviderId::ClaudeCode)
-                .map(|b| auth_detect::detect_claude_auth(&env, Some(&b), fresh));
+            let (g, c) = antigravity_clis(&env, fresh);
             let rep =
                 auth_detect::antigravity_auth(signed_in, g.as_ref(), c.as_ref(), app.is_some());
             status_from(provider, installed, &rep)
@@ -274,6 +271,15 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
             }
         }
     }
+}
+
+/// Sign-in state of the Gemini CLI and Claude Code: Antigravity chats run through one of them.
+fn antigravity_clis(env: &AuthEnv, fresh: bool) -> (Option<AuthReport>, Option<AuthReport>) {
+    let gemini = provider_cli_binary(ProviderId::GoogleGemini)
+        .map(|_| auth_detect::detect_gemini_auth(env).report);
+    let claude = provider_cli_binary(ProviderId::ClaudeCode)
+        .map(|b| auth_detect::detect_claude_auth(env, Some(&b), fresh));
+    (gemini, claude)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -461,13 +467,15 @@ pub fn summarize_npm_failure(stderr: &str, stdout: &str) -> String {
     }
 }
 
-fn node_major(text: &str) -> Option<u64> {
-    text.trim()
-        .trim_start_matches('v')
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
+/// A launcher the person's own npm made: not the vendor's program, and not what Mirk set up in its
+/// own Node.js folder.
+fn came_with_npm(bin: &Path) -> bool {
+    if bin.parent().is_some_and(sdk_bin::is_mirk_node_dir) {
+        return false;
+    }
+    sdk_bin::is_cmd_script(bin)
+        || std::fs::canonicalize(bin)
+            .is_ok_and(|real| real.components().any(|c| c.as_os_str() == "node_modules"))
 }
 
 /// Installs the official CLI of `provider` (compat wrapper around the detailed variant).
@@ -488,16 +496,18 @@ pub async fn install_provider_sdk_with(
     let label = provider_label(provider);
     match provider {
         ProviderId::Antigravity => {
-            if opts.open_pages {
-                open_system_url("https://antigravity.google/download");
+            let has_it = tokio::task::spawn_blocking(|| Tool::Antigravity.find().is_some());
+            if has_it.await.unwrap_or(false) {
+                // It updates itself.
+                return Ok(SdkActionDetail::new(
+                    provider,
+                    "install",
+                    true,
+                    "Antigravity is ready. Next: sign in.",
+                )
+                .next(NextStep::Login));
             }
-            Ok(SdkActionDetail::new(
-                provider,
-                "install",
-                true,
-                "The official Antigravity download page was opened in your browser. Click 'Verify' after installing.",
-            )
-            .next(NextStep::Verify))
+            Ok(install_official(Tool::Antigravity).await)
         }
         ProviderId::OllamaLocal => {
             if opts.open_pages {
@@ -519,14 +529,17 @@ pub async fn install_provider_sdk_with(
         )
         .next(NextStep::Login)),
         ProviderId::ClaudeCode | ProviderId::OpenAiCodex | ProviderId::GoogleGemini => {
-            if provider == ProviderId::ClaudeCode && opts.npm_bin.is_none() {
-                let native = install_claude_code_native(opts.timeout).await;
-                if native.outcome.ok
-                    || sdk_bin::locate_sdk_binary_async(&["npm"], &[])
-                        .await
-                        .is_none()
-                {
-                    return Ok(native);
+            // An npm installation the person already has is updated with npm; everything else comes
+            // straight from the vendor and needs no Node.js.
+            if opts.npm_bin.is_none() {
+                if let Some(tool) = Tool::from_provider(provider) {
+                    let by_npm = tokio::task::spawn_blocking(move || {
+                        tool.find().is_some_and(|bin| came_with_npm(&bin))
+                            && sdk_bin::locate_sdk_binary(&["npm"], &[]).is_some()
+                    });
+                    if !by_npm.await.unwrap_or(false) {
+                        return Ok(install_official(tool).await);
+                    }
                 }
             }
             let pkg = npm_package(provider).unwrap_or_default();
@@ -535,46 +548,14 @@ pub async fn install_provider_sdk_with(
                 None => sdk_bin::locate_sdk_binary_async(&["npm"], &[]).await,
             };
             let Some(npm) = npm else {
-                if opts.open_pages {
-                    open_system_url("https://nodejs.org/en/download");
-                }
-                let need = if provider == ProviderId::GoogleGemini {
-                    "Node.js 20 or newer"
-                } else {
-                    "Node.js"
-                };
                 return Ok(SdkActionDetail::new(
                     provider,
                     "install",
                     false,
-                    format!("{label} needs {need}. We opened nodejs.org — install it, then press Connect again."),
+                    format!("{label} could not be set up yet. Mirk will try again."),
                 )
                 .next(NextStep::Install));
             };
-            if provider == ProviderId::GoogleGemini && opts.npm_bin.is_none() {
-                if let Some(node) = sdk_bin::locate_sdk_binary_async(&["node"], &[]).await {
-                    let major = tokio::task::spawn_blocking(move || {
-                        sdk_bin::run_blocking(&node, &["--version"], Duration::from_secs(5), None)
-                            .ok()
-                            .and_then(|r| node_major(&r.stdout))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if major.is_some_and(|m| m < 20) {
-                        if opts.open_pages {
-                            open_system_url("https://nodejs.org/en/download");
-                        }
-                        return Ok(SdkActionDetail::new(
-                            provider,
-                            "install",
-                            false,
-                            "Gemini CLI needs Node.js 20 or newer. We opened nodejs.org — install it, then press Connect again.",
-                        )
-                        .next(NextStep::Install));
-                    }
-                }
-            }
 
             let spec = format!("{pkg}@latest");
             let mut cmd = match sdk_bin::cli_command(
@@ -639,7 +620,7 @@ pub async fn install_provider_sdk_with(
                     provider,
                     "install",
                     true,
-                    format!("{label} installed (`{pkg}`). Next: sign in."),
+                    format!("{label} is ready. Next: sign in."),
                 )
                 .next(NextStep::Login))
             } else {
@@ -647,75 +628,53 @@ pub async fn install_provider_sdk_with(
                     provider,
                     "install",
                     false,
-                    format!("Installed, but Mirk can't find the \"{name}\" command yet. Restart Mirk so it picks up the new PATH."),
+                    format!("{label} is almost ready. Mirk will finish setting it up shortly."),
                 )
-                .next(NextStep::Restart))
+                .next(NextStep::Verify))
             }
         }
     }
 }
 
-/// Runs Anthropic's official native installer (`claude.ai/install`), which needs no Node.js.
-async fn install_claude_code_native(timeout: Duration) -> SdkActionDetail {
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("powershell.exe");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex",
-        ]);
-        c
+/// Sets up `tool` from its vendor's own download (see [`tool_install`]).
+async fn install_official(tool: Tool) -> SdkActionDetail {
+    let provider = tool.provider();
+    let label = provider_label(provider);
+    let done = |ok: bool, m: String| SdkActionDetail::new(provider, "install", ok, m);
+    let find = move || async move {
+        tokio::task::spawn_blocking(move || tool.find())
+            .await
+            .ok()
+            .flatten()
     };
-    #[cfg(not(target_os = "windows"))]
-    let mut cmd = {
-        let mut c = Command::new("bash");
-        c.args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"]);
-        c
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    sdk_bin::apply_no_window_tokio(&mut cmd);
-    let result = tokio::time::timeout(timeout, cmd.output()).await;
-    let mk = |ok: bool, m: String| SdkActionDetail::new(ProviderId::ClaudeCode, "install", ok, m);
+    let was_there = find().await.is_some();
+    let mut result = tool_install::install_tool(tool, &InstallPlaces::default()).await;
     sdk_bin::forget_lookup_caches();
-    if let Some(bin) = sdk_bin::locate_sdk_binary_async(&["claude"], &[]).await {
-        return mk(
-            true,
-            format!(
-                "Claude Code installed ({}). Next: sign in.",
-                display_path(&bin)
-            ),
-        )
-        .next(NextStep::Login);
+    if let Err(e) = &result {
+        tracing::warn!(
+            tool = tool.program(),
+            code = e.code.as_str(),
+            "setup failed: {e}"
+        );
+    }
+    let bin = find().await;
+    let found = bin.is_some();
+    // An installer can complain at the end and still leave a working program.
+    if let (Err(_), false, Some(bin)) = (&result, was_there, &bin) {
+        if tool_install::tool_answers(bin).await {
+            result = Ok(());
+        }
     }
     match result {
-        Ok(Ok(out)) => {
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            );
-            let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-            let tail = lines[lines.len().saturating_sub(3)..].join(" ");
-            mk(
-                false,
-                format!(
-                    "The Claude Code installer did not finish: {}",
-                    tail.chars().take(300).collect::<String>()
-                ),
-            )
+        Ok(()) if found => {
+            done(true, format!("{label} is ready. Next: sign in.")).next(NextStep::Login)
         }
-        Ok(Err(e)) => mk(false, format!("Could not start the Claude Code installer: {e}")),
-        Err(_) => mk(
+        Ok(()) => done(
             false,
-            "The Claude Code installer didn't finish within 10 minutes. Check your internet connection and press Connect to retry.".to_string(),
-        ),
+            format!("{label} is almost ready. Mirk will finish setting it up shortly."),
+        )
+        .next(NextStep::Verify),
+        Err(e) => done(false, e.message(label)).next(NextStep::Install),
     }
 }
 
@@ -733,12 +692,15 @@ pub struct TerminalLaunch {
 }
 
 fn posix_command_line(bin: &Path, args: &[&str]) -> Result<String, String> {
-    let mut parts = vec![
-        try_quote_shell_arg(&bin.to_string_lossy(), ShellDialect::Posix)
-            .map_err(|e| e.to_string())?,
-    ];
+    let quote = |s: &str| try_quote_shell_arg(s, ShellDialect::Posix).map_err(|e| e.to_string());
+    let mut parts = Vec::new();
+    // The launchers in Mirk's own Node.js folder start `node` by name.
+    if let Some(dir) = bin.parent().filter(|d| sdk_bin::is_mirk_node_dir(d)) {
+        parts.push(format!("PATH={}:\"$PATH\"", quote(&dir.to_string_lossy())?));
+    }
+    parts.push(quote(&bin.to_string_lossy())?);
     for a in args {
-        parts.push(try_quote_shell_arg(a, ShellDialect::Posix).map_err(|e| e.to_string())?);
+        parts.push(quote(a)?);
     }
     Ok(parts.join(" "))
 }
@@ -882,6 +844,24 @@ fn manual_line(program: &str, args: &[&str]) -> String {
         .join(" ")
 }
 
+/// The command a person can paste: the short name when their `PATH` has it, else the full path
+/// (the tools Mirk sets up are not on `PATH`).
+fn manual_command(provider: ProviderId, bin: &Path, args: &[&str]) -> String {
+    let short = manual_line(cli_command_name(provider), args);
+    let dirs = sdk_bin::real_env("PATH")
+        .map(|p| sdk_bin::split_path_list(&p, Platform::current()))
+        .unwrap_or_default();
+    if bin.parent().is_some_and(|d| dirs.iter().any(|p| p == d)) {
+        return short;
+    }
+    if cfg!(windows) {
+        // As PowerShell, the normal Windows terminal, wants it.
+        let path = bin.to_string_lossy().replace('\'', "''");
+        return manual_line(&format!("& '{path}'"), args);
+    }
+    posix_command_line(bin, args).unwrap_or(short)
+}
+
 /// Starts a sign-in in a real terminal, or explains how to do it by hand.
 fn terminal_login(
     provider: ProviderId,
@@ -890,7 +870,7 @@ fn terminal_login(
     title: &str,
     after: &str,
 ) -> SdkActionDetail {
-    let manual = manual_line(cli_command_name(provider), args);
+    let manual = manual_command(provider, bin, args);
     match open_terminal(bin, args, title) {
         Ok(()) => SdkActionDetail::new(
             provider,
@@ -1173,7 +1153,7 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
             provider,
             "login",
             false,
-            format!("Install {name} first: press Connect to install it."),
+            format!("{name} is still being set up. Try again in a moment."),
         )
         .next(NextStep::Install)
     };
@@ -1199,7 +1179,7 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
                 let headless = !gui_available(Platform::current());
                 tokio::task::spawn_blocking(move || {
                     if headless {
-                        let manual = "codex login --device-auth".to_string();
+                        let manual = manual_command(provider, &bin, &["login", "--device-auth"]);
                         SdkActionDetail::new(
                             provider,
                             "login",
@@ -1225,7 +1205,9 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
             None => missing("the Gemini CLI"),
             Some(bin) => gemini_login(provider, bin, cancel).await?,
         },
-        ProviderId::Antigravity => antigravity_login(provider),
+        ProviderId::Antigravity => {
+            tokio::task::spawn_blocking(move || antigravity_login(provider)).await?
+        }
         ProviderId::OllamaLocal => match provider_cli_binary(provider) {
             None => {
                 open_system_url("https://ollama.com/download");
@@ -1329,6 +1311,17 @@ async fn gemini_login(
 fn antigravity_login(provider: ProviderId) -> SdkActionDetail {
     let home = sdk_bin::user_home_dir();
     let (_, bin, app, signed_in, detail) = check_antigravity_install_and_auth(&home);
+    let (gemini, claude) = antigravity_clis(&AuthEnv::real(&home), false);
+    let can_chat = [gemini, claude].iter().flatten().any(|r| r.state.usable());
+    // No sign-in in Antigravity itself can help here, so nobody is left waiting for one.
+    if !can_chat || (app.is_none() && bin.is_some() && !signed_in) {
+        return SdkActionDetail::new(
+            provider,
+            "login",
+            false,
+            "Antigravity models run through Claude Code or Gemini in Mirk. Connect one of those first; Antigravity is then ready by itself.",
+        );
+    }
     let launched = match (app.as_deref(), bin.as_deref()) {
         (Some(a), _) if launch_desktop_path(a) => true,
         (_, Some(b)) if launch_desktop_path(b) => true,
@@ -1360,12 +1353,11 @@ fn antigravity_login(provider: ProviderId) -> SdkActionDetail {
         )
         .next(NextStep::Verify)
     } else {
-        open_system_url("https://antigravity.google/download");
         SdkActionDetail::new(
             provider,
             "login",
             false,
-            "Antigravity app not found; the official download page was opened.",
+            "Antigravity is still being set up. Try again in a moment.",
         )
         .next(NextStep::Install)
     }
@@ -1408,13 +1400,6 @@ mod tests {
         let odd = "npm warn x\nsomething broke\nnpm notice y\n";
         assert_eq!(summarize_npm_failure(odd, ""), "something broke");
         assert!(!summarize_npm_failure("", "").is_empty());
-    }
-
-    #[test]
-    fn node_version_parse() {
-        assert_eq!(node_major("v22.11.0\n"), Some(22));
-        assert_eq!(node_major("18.0.0"), Some(18));
-        assert_eq!(node_major("oops"), None);
     }
 
     #[test]
@@ -1495,6 +1480,40 @@ mod tests {
         assert_eq!(l.program, "/usr/bin/gnome-terminal");
         assert_eq!(l.args[0], "--");
         assert!(l.args.last().unwrap().contains("'/x/gemini'"));
+    }
+
+    #[test]
+    fn a_tool_outside_path_is_named_with_its_full_path() {
+        let bin = Path::new("/nowhere/it's here/codex");
+        let line = manual_command(ProviderId::OpenAiCodex, bin, &["login"]);
+        assert!(
+            line.contains("/nowhere/it") && line.contains("login"),
+            "{line}"
+        );
+        let on_path = sdk_bin::real_env("PATH")
+            .and_then(|p| sdk_bin::split_path_list(&p, Platform::current()).pop())
+            .unwrap();
+        let line = manual_command(ProviderId::OpenAiCodex, &on_path.join("codex"), &["login"]);
+        assert_eq!(line, "codex login");
+    }
+
+    #[test]
+    fn mirks_own_gemini_finds_its_node_in_a_terminal() {
+        let node = sdk_bin::user_home_dir()
+            .join(".mirk")
+            .join("tools")
+            .join("node");
+        let bin = node.join("24.0.0").join("bin").join("gemini");
+        let line = posix_command_line(&bin, &[]).unwrap();
+        assert!(
+            line.starts_with("PATH=") && line.contains(":\"$PATH\" "),
+            "{line}"
+        );
+        let other = posix_command_line(Path::new("/usr/bin/gemini"), &[]).unwrap();
+        assert!(!other.contains("PATH="), "{other}");
+        // Mirk replaces its own copy; only the person's own npm installation is updated with npm.
+        assert!(!came_with_npm(&node.join("24.0.0").join("gemini.cmd")));
+        assert!(came_with_npm(Path::new("/npm/gemini.cmd")));
     }
 
     #[test]

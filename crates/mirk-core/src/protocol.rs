@@ -80,6 +80,10 @@ pub enum ServerWsEvent {
         session_id: String,
         report: ArbiterReport,
     },
+    /// A command-line tool is being set up in the background, or that ended.
+    ToolSetupUpdated {
+        tools: serde_json::Value,
+    },
     UsageUpdated {
         usage: serde_json::Value,
         model_status: serde_json::Value,

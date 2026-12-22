@@ -16,7 +16,7 @@ what each session did.
 
 </div>
 
-> **Status: early / pre-1.0 (v0.3.x).** Some documented components are specified but not wired up yet
+> **Status: early / pre-1.0 (v0.7.x).** Some documented components are specified but not wired up yet
 > (see [Status of features](#status-of-features)). Run the daemon on `127.0.0.1` only. Hub mode is for
 > trusted networks behind TLS. See [SECURITY.md](./SECURITY.md).
 
@@ -40,8 +40,9 @@ Mirk's goals:
 - **Right model for the job.** A heuristic router scores your *connected* models against the task
   (using public [BenchLM.ai](https://benchlm.ai) benchmark data) and picks a model and an effort level. You can
   always override it.
-- **Local first.** Everything runs on your computer. Nothing leaves it unless you explicitly start a CLI
-  that talks to its own provider.
+- **Local first.** Your chats and history stay on your computer. Your prompts go only to the provider you use,
+  through its own CLI or, for cloud chats and API-key providers, its API. Mirk also downloads missing provider
+  tools and public benchmark data; see [SECURITY.md](./SECURITY.md).
 
 Mirk is for developers who use more than one AI coding agent and want one place to resume, review and
 steer them.
@@ -105,6 +106,14 @@ imported from a small sample Claude Code transcript.
 
 ### Providers
 - **Local CLIs:** Claude Code, Codex, Gemini CLI, Ollama (child processes with time limits and output caps).
+- **Tools set themselves up.** When Mirk opens, it sets up the tools that are missing (Claude Code, Codex,
+  Antigravity, Gemini) in the background, one at a time, from the vendors' own download servers and with
+  their published checksums. Nothing that is already there is changed, and signing in stays with you. Set
+  `MIRK_AUTO_INSTALL=0` to switch this off; *Connect* then sets up a tool when you press it.
+- **Cloud chats.** The *Cloud* tab chats with Antigravity and Claude (and Jules, if you connected it in an earlier version) running on the vendor's
+  computers, through their documented APIs and an API key you add (cloud use is billed to that key, apart
+  from a subscription). An answer that arrives while Mirk is closed is picked up on the next start. OpenAI has
+  no documented way to chat with Codex cloud tasks from another app yet.
 - **Cross-OS paths.** Windows, Git Bash, WSL and POSIX paths are normalised and quoted for the target shell.
 
 ### Operations
@@ -268,8 +277,6 @@ the known limitations before exposing hub mode anywhere.
 | Direct provider SDK dispatcher, Devsly MCP client / OAuth, Phase 4 orchestrator | **Planned / stub code**, not used by the running app |
 | PostgreSQL | **Planned.** Only SQLite is supported. `crates/mirk-store/migrations/001_init_postgres.sql` is an unused draft |
 | Tauri packaging (.dmg / .AppImage / .deb / .msi) | **Planned.** Not built or released. See `apps/studio/src-tauri/` |
-
-An independent review of the codebase is in [`MIRK_ANALIZ_RAPORU.md`](./MIRK_ANALIZ_RAPORU.md) (Turkish).
 
 ---
 

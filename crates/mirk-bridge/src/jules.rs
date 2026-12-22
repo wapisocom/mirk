@@ -235,7 +235,7 @@ pub async fn fetch_jules_sessions(
     Ok(imported.into_iter().flatten().collect())
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -249,7 +249,7 @@ fn urlencode(s: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // Conversion
 
-fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+pub(crate) fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut cur = v;
     for k in path {
         cur = cur.get(*k)?;
@@ -258,7 +258,7 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 }
 
 /// The session id: `id`, else the last part of `name` (`sessions/{id}`).
-fn session_id(session: &Value) -> Option<String> {
+pub(crate) fn session_id(session: &Value) -> Option<String> {
     str_at(session, &["id"])
         .map(ToString::to_string)
         .or_else(|| {
@@ -275,7 +275,7 @@ fn repo_folder(session: &Value) -> String {
         .unwrap_or_else(|| JULES_FOLDER.to_string())
 }
 
-fn pull_requests(session: &Value) -> Vec<(String, String)> {
+pub(crate) fn pull_requests(session: &Value) -> Vec<(String, String)> {
     session
         .get("outputs")
         .and_then(Value::as_array)
@@ -293,7 +293,7 @@ fn pull_requests(session: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn plan_text(plan: &Value) -> Option<String> {
+pub(crate) fn plan_text(plan: &Value) -> Option<String> {
     let mut steps: Vec<(i64, String)> = plan
         .get("steps")
         .and_then(Value::as_array)?
@@ -316,7 +316,7 @@ fn plan_text(plan: &Value) -> Option<String> {
     Some(format!("Plan:\n{}", lines.join("\n")))
 }
 
-fn patch_paths(patch: &str, out: &mut BTreeSet<String>) {
+pub(crate) fn patch_paths(patch: &str, out: &mut BTreeSet<String>) {
     for line in patch.lines() {
         if let Some(path) = line.strip_prefix("+++ b/") {
             let path = path.trim();

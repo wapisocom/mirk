@@ -903,6 +903,11 @@ pub fn build_routing_profiles(
 /// Verified December 2026 BenchLM Leaderboard Catalog (`BenchAlign v6.0`, attributed to BenchLM.ai).
 /// Used immediately offline and refreshed via `BenchLmSyncClient` from `https://benchlm.ai/api/data/leaderboard`.
 pub fn embedded_benchlm_catalog() -> Vec<BenchLmModelProfile> {
+    static CATALOG: std::sync::OnceLock<Vec<BenchLmModelProfile>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(build_embedded_catalog).clone()
+}
+
+fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
     vec![
         BenchLmModelProfile {
             slug: "claude-fable-5-2".to_string(),

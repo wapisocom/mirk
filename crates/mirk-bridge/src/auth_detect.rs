@@ -120,9 +120,26 @@ fn claude_cache() -> &'static Mutex<Option<HashMap<CacheKey, (Instant, AuthRepor
     &CLAUDE_STATUS_CACHE
 }
 
+/// What a cached Codex answer was based on: size and time of the files a sign-in changes.
+type CodexStamp = [Option<(std::time::SystemTime, u64)>; 2];
+
+struct CodexEntry {
+    at: Instant,
+    stamp: CodexStamp,
+    report: AuthReport,
+}
+
+/// Program, home and Codex folder the answer belongs to.
+type CodexKey = (PathBuf, PathBuf, PathBuf);
+
+static CODEX_STATUS_CACHE: Mutex<Option<HashMap<CodexKey, CodexEntry>>> = Mutex::new(None);
+
 /// Forgets cached CLI answers (call after a sign-in attempt so the next check is real).
 pub fn invalidate_auth_cache() {
     if let Ok(mut g) = claude_cache().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = CODEX_STATUS_CACHE.lock() {
         *g = None;
     }
 }
@@ -298,8 +315,8 @@ pub fn detect_claude_auth(env: &AuthEnv, bin: Option<&Path>, fresh: bool) -> Aut
 // Codex
 // ---------------------------------------------------------------------------------------------
 
-/// Interprets `codex login status`: exit 0 = signed in, exit 1 = not signed in; anything else
-/// (crash, timeout, old CLI without the command) is inconclusive.
+/// Interprets `codex login status`: exit 0 = signed in, exit 1 saying so = not signed in;
+/// anything else (crash, unreadable settings, old CLI without the command) is inconclusive.
 pub fn parse_codex_login_status(
     code: Option<i32>,
     stdout: &str,
@@ -319,11 +336,17 @@ pub fn parse_codex_login_status(
                 format!("Codex: {}", line.chars().take(120).collect::<String>()),
             ))
         }
-        Some(1) => Some(AuthReport::new(
-            AuthState::NotAuthenticated,
-            AuthSource::Cli,
-            "Waiting for ChatGPT sign-in (`codex login`)",
-        )),
+        Some(1)
+            if [stdout, stderr]
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("not logged in")) =>
+        {
+            Some(AuthReport::new(
+                AuthState::NotAuthenticated,
+                AuthSource::Cli,
+                "Waiting for ChatGPT sign-in (`codex login`)",
+            ))
+        }
         _ => None,
     }
 }
@@ -381,15 +404,45 @@ pub fn codex_auth_from_files(env: &AuthEnv) -> AuthReport {
     )
 }
 
-pub fn detect_codex_auth(env: &AuthEnv, bin: Option<&Path>) -> AuthReport {
-    if let Some(b) = bin {
-        if let Ok(run) = run_pinned(env, b, &["login", "status"]) {
-            if let Some(rep) = parse_codex_login_status(run.code, &run.stdout, &run.stderr) {
-                return rep;
+/// Codex sign-in state. The CLI's answer is kept for a short while, because this is asked on every
+/// provider refresh; a changed `auth.json` / `config.toml` or `fresh` always asks again.
+pub fn detect_codex_auth(env: &AuthEnv, bin: Option<&Path>, fresh: bool) -> AuthReport {
+    let Some(b) = bin else {
+        return codex_auth_from_files(env);
+    };
+    let dir = codex_home_dir(env);
+    let stamp: CodexStamp = ["auth.json", "config.toml"].map(|f| {
+        let meta = std::fs::metadata(dir.join(f)).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    });
+    let key = (b.to_path_buf(), env.home.to_path_buf(), dir);
+    // Held while the CLI runs: callers that ask at the same time share one answer.
+    let mut cache = CODEX_STATUS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if !fresh {
+        if let Some(e) = cache.as_ref().and_then(|m| m.get(&key)) {
+            let ttl = if e.report.state == AuthState::Authenticated {
+                CLAUDE_POSITIVE_TTL
+            } else {
+                CLAUDE_NEGATIVE_TTL
+            };
+            if e.stamp == stamp && e.at.elapsed() < ttl {
+                return e.report.clone();
             }
         }
     }
-    codex_auth_from_files(env)
+    let report = run_pinned(env, b, &["login", "status"])
+        .ok()
+        .and_then(|run| parse_codex_login_status(run.code, &run.stdout, &run.stderr))
+        .unwrap_or_else(|| codex_auth_from_files(env));
+    cache.get_or_insert_with(HashMap::new).insert(
+        key,
+        CodexEntry {
+            at: Instant::now(),
+            stamp,
+            report: report.clone(),
+        },
+    );
+    report
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1118,16 +1171,16 @@ mod tests {
             let no = script(&dir, "codex-no", "echo 'Not logged in'; exit 1");
             let odd = script(&dir, "codex-odd", "echo boom >&2; exit 7");
             assert_eq!(
-                detect_codex_auth(&env, Some(&yes)).state,
+                detect_codex_auth(&env, Some(&yes), true).state,
                 AuthState::Authenticated
             );
             assert_eq!(
-                detect_codex_auth(&env, Some(&no)).state,
+                detect_codex_auth(&env, Some(&no), true).state,
                 AuthState::NotAuthenticated
             );
             // Inconclusive CLI -> file fallback (no auth.json -> not signed in).
             assert_eq!(
-                detect_codex_auth(&env, Some(&odd)).state,
+                detect_codex_auth(&env, Some(&odd), true).state,
                 AuthState::NotAuthenticated
             );
             write(
@@ -1135,9 +1188,38 @@ mod tests {
                 r#"{"tokens":{"access_token":"a"}}"#,
             );
             assert_eq!(
-                detect_codex_auth(&env, Some(&odd)).state,
+                detect_codex_auth(&env, Some(&odd), true).state,
                 AuthState::Authenticated
             );
+        }
+
+        #[test]
+        fn codex_is_asked_once_until_its_sign_in_changes() {
+            let dir = tmp("cx-once");
+            let home = tmp("cx-once-home");
+            let m = HashMap::new();
+            let g = env_from_map(&m);
+            let env = env_with(&home, &m, &g, Platform::Linux);
+            let count = dir.join("count");
+            let cli = script(
+                &dir,
+                "codex-count",
+                &format!("echo x >> '{}'; echo 'Logged in'; exit 0", count.display()),
+            );
+            let starts = || {
+                std::fs::read_to_string(&count)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+            detect_codex_auth(&env, Some(&cli), false);
+            detect_codex_auth(&env, Some(&cli), false);
+            assert_eq!(starts(), 1);
+            write(&home.join(".codex/auth.json"), "{}");
+            detect_codex_auth(&env, Some(&cli), false);
+            assert_eq!(starts(), 2);
+            detect_codex_auth(&env, Some(&cli), true);
+            assert_eq!(starts(), 3);
         }
 
         #[test]

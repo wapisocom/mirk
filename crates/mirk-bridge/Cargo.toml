@@ -25,6 +25,9 @@ tracing.workspace = true
 uuid.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.10"
+
 [lints]
 workspace = true
 

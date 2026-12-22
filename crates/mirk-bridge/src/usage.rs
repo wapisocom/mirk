@@ -518,7 +518,14 @@ pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<Provid
             ProviderId::ClaudeCode => claude_shared.clone().unwrap_or_else(|| {
                 ProviderUsage::empty(ProviderId::ClaudeCode, "claude_oauth_usage")
             }),
-            ProviderId::OpenAiCodex => fetch_codex_usage(&home),
+            ProviderId::OpenAiCodex => {
+                let home = home.to_path_buf();
+                tokio::task::spawn_blocking(move || fetch_codex_usage(&home))
+                    .await
+                    .unwrap_or_else(|_| {
+                        ProviderUsage::empty(ProviderId::OpenAiCodex, "codex_rollout")
+                    })
+            }
             ProviderId::GoogleGemini => gemini_shared
                 .clone()
                 .unwrap_or_else(|| ProviderUsage::empty(ProviderId::GoogleGemini, "gemini_quota")),

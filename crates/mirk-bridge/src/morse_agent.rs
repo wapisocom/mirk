@@ -16,10 +16,10 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -36,11 +36,81 @@ const MORSE_TOOL_CMD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MORSE_CMD_OUTPUT_GRACE: Duration = Duration::from_secs(2);
 const MAX_AGENT_TOOL_ROUNDS: usize = 24;
 const MAX_FILE_READ_BYTES: usize = 28_672;
-const MAX_CMD_OUTPUT_BYTES: usize = 16_384;
-const COMPACT_RECENT_MESSAGES: usize = 6;
-const COMPACT_TRIGGER_CHARS: usize = 16_000;
-const COMPACT_RECENT_MSG_CAP: usize = 6_000;
-const COMPACT_SUMMARY_MAX_CHARS: usize = 3_200;
+const MAX_SEARCH_HITS: usize = 50;
+/// What the model gets of a command's output, per stream: the start says what ran, the end holds
+/// the errors and the totals.
+const CMD_OUTPUT_HEAD_CHARS: usize = 3_000;
+const CMD_OUTPUT_TAIL_CHARS: usize = 9_000;
+const MAX_CMD_LIVE_BYTES: usize = 32_768;
+/// Last resort for a single tool result. A full `read_file` fits even with every byte escaped.
+const MAX_TOOL_RESULT_CHARS: usize = 60_000;
+
+// Morse bills the beginning of a request at a fraction of the price (about 1/5 to 1/20) as long
+// as it is identical to an earlier request, so everything here only appends. Repeated text is
+// still not free, and every tool call repeats all of it. That is why the limits are modest: old
+// messages are dropped rarely and many at once, not a few in every turn.
+/// Chat history longer than this is cut ...
+const HISTORY_HIGH_WATER: usize = 24_000;
+/// ... down to this, and then left alone until it has grown to the upper mark again.
+const HISTORY_LOW_WATER: usize = 8_000;
+const HISTORY_MESSAGE_CAP: usize = 12_000;
+const HISTORY_SUMMARY_CHARS: usize = 4_000;
+/// `/compact` keeps nothing but the summary, so that one says more.
+const FULL_SUMMARY_CHARS: usize = 8_000;
+const MEMORY_MARK: &str = "[Compacted Conversation Memory";
+/// Tool rounds of one turn are only shortened above this size. From about here on, repeating
+/// everything in each further round costs more than sending a shortened version once.
+const TURN_COMPACT_CHARS: usize = 120_000;
+
+/// How much text a request repeats before the oldest part is shortened.
+#[derive(Debug, Clone, Copy)]
+struct RepeatLimits {
+    history_high: usize,
+    history_low: usize,
+    turn: usize,
+}
+
+const CACHED_REPEATS: RepeatLimits = RepeatLimits {
+    history_high: HISTORY_HIGH_WATER,
+    history_low: HISTORY_LOW_WATER,
+    turn: TURN_COMPACT_CHARS,
+};
+/// Some models bill cached input like any other input: there every repetition costs the full
+/// price, so little is repeated.
+const FULL_PRICE_REPEATS: RepeatLimits = RepeatLimits {
+    history_high: 9_000,
+    history_low: 5_000,
+    turn: 24_000,
+};
+
+/// Whether each model of the price list gives a discount on cached input.
+static CACHE_DISCOUNTS: RwLock<Option<HashMap<String, bool>>> = RwLock::new(None);
+
+/// Remembers from an entry of Morse's model list whether repeated input is cheaper.
+pub(crate) fn note_cache_discount(model: &str, item: &Value) {
+    let tiers = item.get("tiers").and_then(Value::as_array);
+    let prices = tiers.into_iter().flatten().filter_map(|t| {
+        let price = |key: &str| t["price"][key].as_u64();
+        price("prompt_micros_per_mtok").zip(price("cached_prompt_micros_per_mtok"))
+    });
+    // Which tier answers is not known in advance, so all of them have to be at least halved.
+    let halved: Vec<bool> = prices.map(|(full, cached)| cached * 2 <= full).collect();
+    if !halved.is_empty() {
+        CACHE_DISCOUNTS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(model.to_string(), halved.iter().all(|h| *h));
+    }
+}
+
+fn repeat_limits(model: &str) -> RepeatLimits {
+    let known = CACHE_DISCOUNTS.read().unwrap_or_else(|e| e.into_inner());
+    match known.as_ref().and_then(|m| m.get(model)) {
+        Some(false) => FULL_PRICE_REPEATS,
+        _ => CACHED_REPEATS,
+    }
+}
 
 fn morse_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -60,6 +130,8 @@ struct MorseModelWireCaps {
     allow_tools: bool,
     allow_effort: bool,
     flatten_tools: bool,
+    /// `stream_options: {"include_usage": true}`
+    stream_usage: bool,
 }
 
 impl Default for MorseModelWireCaps {
@@ -68,6 +140,7 @@ impl Default for MorseModelWireCaps {
             allow_tools: true,
             allow_effort: true,
             flatten_tools: false,
+            stream_usage: true,
         }
     }
 }
@@ -114,6 +187,15 @@ pub struct StoredApiCredentials {
     /// Google Jules API key for the cloud chat list (see [`crate::jules`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jules_api_key: Option<String>,
+    /// Keys of the cloud chats (see [`crate::cloud_keys`]). Kept apart from the two above so a
+    /// cloud key never makes the local Claude Code or Gemini CLI use paid API access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_gemini_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_anthropic_api_key: Option<String>,
+    /// The agent and environment Mirk made with that Claude key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_claude_agent: Option<(String, String)>,
 }
 
 impl std::fmt::Debug for StoredApiCredentials {
@@ -126,6 +208,11 @@ impl std::fmt::Debug for StoredApiCredentials {
             .field("gemini_api_key", &self.gemini_api_key.is_some())
             .field("devsly_api_key", &self.devsly_api_key.is_some())
             .field("jules_api_key", &self.jules_api_key.is_some())
+            .field("cloud_gemini_api_key", &self.cloud_gemini_api_key.is_some())
+            .field(
+                "cloud_anthropic_api_key",
+                &self.cloud_anthropic_api_key.is_some(),
+            )
             .finish()
     }
 }
@@ -154,6 +241,8 @@ pub fn load_stored_credentials(home: &Path) -> StoredApiCredentials {
     parsed.gemini_api_key = clean_opt(parsed.gemini_api_key);
     parsed.devsly_api_key = clean_opt(parsed.devsly_api_key);
     parsed.jules_api_key = clean_opt(parsed.jules_api_key);
+    parsed.cloud_gemini_api_key = clean_opt(parsed.cloud_gemini_api_key);
+    parsed.cloud_anthropic_api_key = clean_opt(parsed.cloud_anthropic_api_key);
     parsed
 }
 
@@ -440,7 +529,7 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "list_dir",
-                "description": "List files and directories inside a workspace directory.",
+                "description": "List files and directories inside a workspace directory. Directory names end with `/`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1227,7 +1316,7 @@ fn apply_smart_edit(
         .lines()
         .enumerate()
         .take(45)
-        .map(|(i, l)| format!("{}: {}", i + 1, l))
+        .map(|(i, l)| format!("{}: {}", i + 1, l.chars().take(200).collect::<String>()))
         .collect::<Vec<_>>()
         .join("\n");
     Err(format!(
@@ -1250,7 +1339,7 @@ fn search_workspace_recursive(
     depth: usize,
     hits: &mut Vec<String>,
 ) {
-    if hits.len() >= 80 || depth == 0 {
+    if hits.len() >= MAX_SEARCH_HITS || depth == 0 {
         return;
     }
     if dir.is_file() {
@@ -1261,7 +1350,7 @@ fn search_workspace_recursive(
         return;
     };
     for entry in rd.flatten() {
-        if hits.len() >= 80 {
+        if hits.len() >= MAX_SEARCH_HITS {
             break;
         }
         let p = entry.path();
@@ -1301,18 +1390,41 @@ fn search_single_file(root: &Path, file: &Path, query: &str, hits: &mut Vec<Stri
         if line.to_lowercase().contains(&q_lower) {
             let clipped: String = line.trim().chars().take(180).collect();
             hits.push(format!("{rel}:{}: {clipped}", idx + 1));
-            if hits.len() >= 80 {
+            if hits.len() >= MAX_SEARCH_HITS {
                 break;
             }
         }
     }
 }
 
-/// Reads a command's output to the end, so that it never blocks on a full pipe, but keeps and
-/// shows only the first part.
+/// Both ends of a command's output. More than the model gets, so that secrets are recognised
+/// before the text is cut.
+#[derive(Default)]
+struct KeptOutput {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+}
+
+impl KeptOutput {
+    const HEAD_BYTES: usize = 16_384;
+    const TAIL_BYTES: usize = 49_152;
+
+    fn push(&mut self, chunk: &[u8]) {
+        let room = (Self::HEAD_BYTES - self.head.len()).min(chunk.len());
+        self.head.extend_from_slice(&chunk[..room]);
+        self.tail.extend(&chunk[room..]);
+        let extra = self.tail.len().saturating_sub(Self::TAIL_BYTES);
+        self.tail.drain(..extra);
+        self.total += chunk.len();
+    }
+}
+
+/// Reads a command's output to the end, so that it never blocks on a full pipe, but shows only
+/// the first part live and keeps only both ends.
 async fn pump_command_output<R: tokio::io::AsyncRead + Unpin>(
     pipe: Option<&mut R>,
-    kept: &Mutex<Vec<u8>>,
+    kept: &Mutex<KeptOutput>,
     show: impl Fn(String),
 ) {
     let Some(pipe) = pipe else { return };
@@ -1324,8 +1436,8 @@ async fn pump_command_output<R: tokio::io::AsyncRead + Unpin>(
         }
         let room = {
             let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-            let room = (MAX_CMD_OUTPUT_BYTES * 2).saturating_sub(kept.len()).min(n);
-            kept.extend_from_slice(&chunk[..room]);
+            let room = MAX_CMD_LIVE_BYTES.saturating_sub(kept.total).min(n);
+            kept.push(&chunk[..n]);
             room
         };
         if room > 0 {
@@ -1335,13 +1447,37 @@ async fn pump_command_output<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Captured output as the model gets it: both ends of a long output, because errors come last.
-fn command_text(kept: &Mutex<Vec<u8>>) -> String {
+fn command_text(kept: &Mutex<KeptOutput>) -> String {
     let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    let text: String = String::from_utf8_lossy(&kept)
-        .chars()
-        .take(MAX_CMD_OUTPUT_BYTES)
-        .collect();
-    redact_sensitive_text(text.trim())
+    let clean = |bytes: &[u8]| redact_sensitive_text(String::from_utf8_lossy(bytes).trim());
+    let tail: Vec<u8> = kept.tail.iter().copied().collect();
+    let (start, end) = if kept.total == kept.head.len() + tail.len() {
+        let all = clean(&[kept.head.as_slice(), &tail].concat());
+        if all.chars().count() <= CMD_OUTPUT_HEAD_CHARS + CMD_OUTPUT_TAIL_CHARS {
+            return all;
+        }
+        (all.clone(), all)
+    } else {
+        (clean(&kept.head), clean(&tail))
+    };
+    let head: String = start.chars().take(CMD_OUTPUT_HEAD_CHARS).collect();
+    let skip = end.chars().count().saturating_sub(CMD_OUTPUT_TAIL_CHARS);
+    let tail: String = end.chars().skip(skip).collect();
+    format!("{head}\n…[middle of the output left out; filter the command to see it]…\n{tail}")
+}
+
+/// A tool result as it is added to the conversation. Cut here once and never changed later:
+/// rewriting an earlier message makes everything after it cost the full price again.
+fn tool_result_text(result: &Value) -> String {
+    let text = result.to_string();
+    if text.len() <= MAX_TOOL_RESULT_CHARS {
+        return text;
+    }
+    clip_middle_preserving_ends(
+        &text,
+        MAX_TOOL_RESULT_CHARS * 2 / 3,
+        MAX_TOOL_RESULT_CHARS / 3,
+    )
 }
 
 /// Why a write must not happen: `read_file` hides secrets, and a model that writes back what it
@@ -1397,14 +1533,9 @@ async fn execute_workspace_tool(
                     omitted_build_dirs.push(fname);
                     continue;
                 }
-                let kind = if is_dir { "dir" } else { "file" };
-                entries.push(json!({ "name": fname, "type": kind }));
+                entries.push(if is_dir { format!("{fname}/") } else { fname });
             }
-            entries.sort_by(|a, b| {
-                a.get("name")
-                    .and_then(Value::as_str)
-                    .cmp(&b.get("name").and_then(Value::as_str))
-            });
+            entries.sort();
             omitted_build_dirs.sort();
             json!({
                 "ok": true,
@@ -1445,19 +1576,29 @@ async fn execute_workspace_tool(
                 .unwrap_or_else(|| (start + 350).min(total))
                 .max(start);
             let mut out = String::new();
-            for (idx, line) in lines[start..end].iter().enumerate() {
-                let piece = format!("{}: {}\n", start + idx + 1, line);
+            let mut shown_end = start;
+            for line in &lines[start..end] {
+                let mut piece = format!("{}: {}\n", shown_end + 1, line);
                 if out.len() + piece.len() > MAX_FILE_READ_BYTES {
-                    out.push_str("...[truncated]...\n");
-                    break;
+                    if !out.is_empty() {
+                        out.push_str(&format!(
+                            "...[truncated: continue with start_line={}]...\n",
+                            shown_end + 1
+                        ));
+                        break;
+                    }
+                    // One huge line (minified code): asking for it again would not help.
+                    piece = piece.chars().take(MAX_FILE_READ_BYTES / 4).collect();
+                    piece.push_str("...[rest of this line left out]...\n");
                 }
                 out.push_str(&piece);
+                shown_end += 1;
             }
             json!({
                 "ok": true,
                 "path": relative_display_path(workspace_root, &file),
                 "total_lines": total,
-                "shown_range": [start + 1, end],
+                "shown_range": [start + 1, shown_end],
                 "content": redact_sensitive_text(&out)
             })
         }
@@ -1481,7 +1622,11 @@ async fn execute_workspace_tool(
                 .unwrap_or_else(|_| workspace_root.to_path_buf());
             let mut hits = Vec::new();
             search_workspace_recursive(&root, &target, query, 6, &mut hits);
-            json!({ "ok": true, "matches": hits })
+            let mut found = json!({ "ok": true, "matches": hits });
+            if hits.len() >= MAX_SEARCH_HITS {
+                found["note"] = Value::from("There are more matches: narrow `query` or `path`.");
+            }
+            found
         }
         "write_file" | "create_file" => {
             tracker.write_attempts += 1;
@@ -1728,8 +1873,8 @@ async fn execute_workspace_tool(
             let mut stderr_pipe = child.stderr.take();
             // Outside the time limit, so that a command which runs into it still returns what it
             // printed so far.
-            let out_bytes = Mutex::new(Vec::new());
-            let err_bytes = Mutex::new(Vec::new());
+            let out_bytes = Mutex::new(KeptOutput::default());
+            let err_bytes = Mutex::new(KeptOutput::default());
             let emit = |phase: &str, piece: String| {
                 if let Some(cb) = on_progress {
                     cb(MorseLiveProgress::TerminalCommand {
@@ -1935,7 +2080,6 @@ async fn execute_workspace_tool(
                 .map(|(idx, t)| {
                     json!({
                         "step": idx + 1,
-                        "id": t.id,
                         "title": t.title,
                         "status": t.status,
                     })
@@ -2229,6 +2373,9 @@ fn clip_middle_preserving_ends(text: &str, head_chars: usize, tail_chars: usize)
 }
 
 fn extract_mentioned_paths(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if out.len() >= 16 {
+        return;
+    }
     const EXTS: &[&str] = &[
         ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".md", ".toml", ".json", ".yaml", ".yml",
         ".html", ".css", ".go", ".java", ".c", ".cpp", ".h", ".sql", ".sh", ".ps1",
@@ -2254,9 +2401,10 @@ fn extract_mentioned_paths(text: &str, out: &mut Vec<String>, seen: &mut HashSet
     }
 }
 
-/// Deterministically compacts long chat histories so API turns stay fast on Morse's TEE enclave
-/// while preserving recent turns verbatim and older goals, file paths, and outcomes in a compact capsule.
-pub fn compact_conversation_history(history: &[(String, String)]) -> CompactedHistory {
+/// The messages a model needs from a stored chat (no thinking, no tool tags) and the size of the
+/// original. Every message is treated on its own: a rule that depends on how old a message is
+/// would change it from one turn to the next.
+fn clean_history(history: &[(String, String)]) -> (Vec<(String, String)>, usize) {
     let mut cleaned: Vec<(String, String)> = Vec::with_capacity(history.len());
     let mut raw_chars = 0usize;
     for (role, content) in history {
@@ -2264,158 +2412,213 @@ pub fn compact_conversation_history(history: &[(String, String)]) -> CompactedHi
             continue;
         }
         raw_chars += content.len();
-        let (_, no_think) = split_think_blocks(content);
-        let (clean_body, _) = extract_inline_tool_calls(&no_think, 0);
-        if !clean_body.is_empty() {
-            cleaned.push((role.clone(), clean_body));
+        let (thoughts, no_think) = split_think_blocks(content);
+        // The message `/compact` leaves behind carries its summary like a thought.
+        let memory = thoughts.into_iter().find(|t| t.starts_with(MEMORY_MARK));
+        let body = memory.unwrap_or_else(|| extract_inline_tool_calls(&no_think, 0).0);
+        if !body.is_empty() {
+            let body = clip_middle_preserving_ends(
+                &body,
+                HISTORY_MESSAGE_CAP * 2 / 3,
+                HISTORY_MESSAGE_CAP / 3,
+            );
+            cleaned.push((role.clone(), body));
         }
     }
+    (cleaned, raw_chars)
+}
 
-    let cleaned_chars: usize = cleaned.iter().map(|(_, c)| c.len()).sum();
-    if cleaned.len() <= COMPACT_RECENT_MESSAGES && cleaned_chars <= COMPACT_TRIGGER_CHARS {
-        return CompactedHistory {
-            summary_capsule: None,
-            recent_messages: cleaned,
-            raw_chars,
-            compacted_chars: cleaned_chars,
-            compacted_turn_count: 0,
-            saved_pct: if raw_chars > cleaned_chars && raw_chars > 0 {
-                (((raw_chars - cleaned_chars) * 100) / raw_chars).min(95) as u8
-            } else {
-                0
-            },
-        };
+/// How many of the oldest messages are left out. Walks the chat from its start the way it grew,
+/// so later messages never change a cut that was made before.
+fn stable_history_cut(messages: &[(String, String)], limits: RepeatLimits) -> usize {
+    let mut cut = 0usize;
+    let mut kept_chars = 0usize;
+    for (last, (_, text)) in messages.iter().enumerate() {
+        kept_chars += text.len();
+        if kept_chars <= limits.history_high {
+            continue;
+        }
+        // The last question and its answer always stay, and the rest starts with a question.
+        while cut + 1 < last && (kept_chars > limits.history_low || messages[cut].0 != "user") {
+            kept_chars -= messages[cut].1.len();
+            cut += 1;
+        }
     }
+    cut
+}
 
-    let keep_n = if cleaned_chars > COMPACT_TRIGGER_CHARS * 2 && cleaned.len() > 4 {
-        4
-    } else {
-        COMPACT_RECENT_MESSAGES.min(cleaned.len())
-    };
-    let split_at = cleaned.len().saturating_sub(keep_n);
-    let (older, recent_slice) = cleaned.split_at(split_at);
-
-    let recent_messages: Vec<(String, String)> = recent_slice
-        .iter()
-        .map(|(role, text)| {
-            (
-                role.clone(),
-                clip_middle_preserving_ends(
-                    text,
-                    COMPACT_RECENT_MSG_CAP * 2 / 3,
-                    COMPACT_RECENT_MSG_CAP / 3,
-                ),
-            )
-        })
-        .collect();
-
-    if older.is_empty() {
-        let comp_chars: usize = recent_messages.iter().map(|(_, c)| c.len()).sum();
-        let saved = if raw_chars > comp_chars && raw_chars > 0 {
-            (((raw_chars - comp_chars) * 100) / raw_chars).min(95) as u8
-        } else {
-            0
-        };
-        return CompactedHistory {
-            summary_capsule: None,
-            recent_messages,
-            raw_chars,
-            compacted_chars: comp_chars,
-            compacted_turn_count: 0,
-            saved_pct: saved,
-        };
-    }
+/// Goals, file names and outcomes of `older` in at most about `max_chars`. The newest
+/// `detailed` messages are quoted at length.
+fn summarize_messages(older: &[(String, String)], max_chars: usize, detailed: usize) -> String {
+    let mut summary = format!("{MEMORY_MARK} — {} earlier message(s)]\n", older.len());
 
     let mut files = Vec::new();
     let mut seen_files = HashSet::new();
-    let mut bullets = Vec::new();
-    for (role, text) in older {
+    for (_, text) in older.iter().rev() {
         extract_mentioned_paths(text, &mut files, &mut seen_files);
-        let one_line = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if one_line.is_empty() {
-            continue;
-        }
-        if role == "user" {
-            let snippet = clip_middle_preserving_ends(&one_line, 140, 60);
-            bullets.push(format!("- User asked: {snippet}"));
-        } else {
-            let snippet = clip_middle_preserving_ends(&one_line, 150, 90);
-            bullets.push(format!("- Assistant outcome: {snippet}"));
-        }
     }
-
-    // Keep the freshest summary lines within `COMPACT_SUMMARY_MAX_CHARS`.
-    let mut kept_bullets = Vec::new();
-    let mut used = 240usize;
-    for b in bullets.into_iter().rev() {
-        if used + b.len() > COMPACT_SUMMARY_MAX_CHARS {
-            break;
-        }
-        used += b.len() + 1;
-        kept_bullets.push(b);
-    }
-    kept_bullets.reverse();
-
-    let mut summary = format!(
-        "[Compacted Conversation Memory — {} earlier message(s)]\n",
-        older.len()
-    );
     if !files.is_empty() {
         summary.push_str(&format!("Referenced files: {}\n", files.join(", ")));
     }
-    summary.push_str(&kept_bullets.join("\n"));
 
-    let comp_chars = summary.len() + recent_messages.iter().map(|(_, c)| c.len()).sum::<usize>();
-    let saved = if raw_chars > comp_chars && raw_chars > 0 {
-        (((raw_chars - comp_chars) * 100) / raw_chars).min(95) as u8
-    } else {
-        0
-    };
+    // An earlier summary stands for many messages, so it is not cut down to a single line.
+    let is_memory = |text: &str| text.starts_with(MEMORY_MARK);
+    if let Some((_, memory)) = older.iter().rev().find(|(_, text)| is_memory(text)) {
+        let body = memory.split_once('\n').map(|(_, b)| b).unwrap_or("");
+        let body = clip_middle_preserving_ends(body, max_chars / 4, max_chars / 4);
+        summary.push_str(&format!("Before that:\n{body}\nSince then:\n"));
+    }
 
+    // The freshest lines matter most.
+    let mut kept_lines = Vec::new();
+    let mut used = summary.len();
+    for (age, (role, text)) in older.iter().rev().enumerate() {
+        if is_memory(text) {
+            continue;
+        }
+        let who = if role == "user" {
+            "User asked"
+        } else {
+            "Assistant outcome"
+        };
+        let snippet = if age < detailed {
+            clip_middle_preserving_ends(text, 1_000, 500)
+        } else {
+            let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            clip_middle_preserving_ends(&one_line, 150, 80)
+        };
+        let line = format!("- {who}: {snippet}");
+        if used + line.len() > max_chars {
+            break;
+        }
+        used += line.len() + 1;
+        kept_lines.push(line);
+    }
+    kept_lines.reverse();
+    summary.push_str(&kept_lines.join("\n"));
+    summary
+}
+
+fn compacted_history(
+    summary_capsule: Option<String>,
+    recent_messages: Vec<(String, String)>,
+    raw_chars: usize,
+    compacted_turn_count: usize,
+) -> CompactedHistory {
+    let compacted_chars = summary_capsule.as_ref().map_or(0, String::len)
+        + recent_messages.iter().map(|(_, c)| c.len()).sum::<usize>();
+    let saved = raw_chars.saturating_sub(compacted_chars) * 100 / raw_chars.max(1);
     CompactedHistory {
-        summary_capsule: Some(summary),
+        summary_capsule,
         recent_messages,
         raw_chars,
-        compacted_chars: comp_chars,
-        compacted_turn_count: older.len(),
-        saved_pct: saved,
+        compacted_chars,
+        compacted_turn_count,
+        saved_pct: saved.min(95) as u8,
     }
 }
 
-/// Compacts tool results and reasoning traces from older tool rounds (`2+` steps behind the latest
-/// round) so multi-file inspections don't re-prefill tens of kilobytes on every subsequent round.
-fn compact_older_tool_rounds(messages: &mut [Value]) {
-    let len = messages.len();
-    if len <= 6 {
-        return;
+/// The whole chat as one summary, for `/compact`: nothing else of the chat is kept, so the newest
+/// messages are part of the summary too. Without a summary when that would not be shorter.
+pub fn compact_conversation_history(history: &[(String, String)]) -> CompactedHistory {
+    let (cleaned, raw_chars) = clean_history(history);
+    let summary = summarize_messages(&cleaned, FULL_SUMMARY_CHARS, 4);
+    if cleaned.is_empty() || summary.len() >= raw_chars {
+        return compacted_history(None, cleaned, raw_chars, 0);
     }
-    let cutoff = len.saturating_sub(4);
-    for msg in &mut messages[1..cutoff] {
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "assistant" {
+    compacted_history(Some(summary), Vec::new(), raw_chars, cleaned.len())
+}
+
+/// The chat history of a request: word for word up to the upper mark, then a summary of
+/// the oldest part, which stays the same for many turns, and the rest word for word.
+fn history_for_request(history: &[(String, String)], limits: RepeatLimits) -> CompactedHistory {
+    let (mut cleaned, raw_chars) = clean_history(history);
+    let recent = cleaned.split_off(stable_history_cut(&cleaned, limits));
+    let summary =
+        (!cleaned.is_empty()).then(|| summarize_messages(&cleaned, HISTORY_SUMMARY_CHARS, 0));
+    compacted_history(summary, recent, raw_chars, cleaned.len())
+}
+
+fn request_chars(messages: &[Value]) -> usize {
+    messages.iter().map(|m| m.to_string().len()).sum()
+}
+
+/// Shortens the older tool rounds of the current turn (everything from `turn_start`) in one step.
+/// This makes the rest of the conversation cost the full price once, so it is only for a turn
+/// that has become very large. What the model has not answered yet is never touched.
+fn compact_older_tool_rounds(messages: &mut [Value], turn_start: usize, target_chars: usize) {
+    let rounds: Vec<usize> = (turn_start..messages.len())
+        .filter(|&i| messages[i]["role"] == "assistant")
+        .collect();
+    for keep in [2, 1] {
+        let Some(&end) = rounds.len().checked_sub(keep).and_then(|i| rounds.get(i)) else {
+            continue;
+        };
+        for msg in &mut messages[turn_start..end] {
+            let Some(content) = msg.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_result =
+                msg["role"] == "tool" || (msg["role"] == "user" && content.starts_with("[Tool `"));
+            if is_result && content.len() > 2_000 {
+                msg["content"] = Value::from(clip_middle_preserving_ends(content, 1_050, 450));
+            }
+        }
+        if request_chars(messages) <= target_chars {
+            return;
+        }
+        // Some thinking models want their reasoning back, so it goes last.
+        for msg in &mut messages[turn_start..end] {
             if let Some(obj) = msg.as_object_mut() {
                 obj.remove("reasoning_content");
             }
-        } else if role == "tool" {
-            if let Some(content) = msg.get("content").and_then(Value::as_str) {
-                if content.len() > 2_000 {
-                    let slim = clip_middle_preserving_ends(content, 1_050, 450);
-                    msg["content"] = Value::String(slim);
-                }
-            }
-        } else if role == "user" {
-            if let Some(content) = msg.get("content").and_then(Value::as_str) {
-                if content.starts_with("[Tool `") && content.len() > 2_400 {
-                    let slim = clip_middle_preserving_ends(content, 1_200, 500);
-                    msg["content"] = Value::String(slim);
-                }
-            }
         }
+        if request_chars(messages) <= target_chars {
+            return;
+        }
+    }
+}
+
+/// What the requests of one turn used, as reported by Morse. `prompt_tokens` includes
+/// `cached_tokens`, which cost a fraction of the others.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MorseUsage {
+    pub requests: u32,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost: Option<f64>,
+}
+
+impl MorseUsage {
+    fn add_response(&mut self, response: &Value) {
+        self.requests += 1;
+        let Some(usage) = response.get("usage") else {
+            return;
+        };
+        let count = |v: &Value| v.as_u64().unwrap_or(0);
+        self.prompt_tokens += count(&usage["prompt_tokens"]);
+        self.cached_tokens += count(&usage["prompt_tokens_details"]["cached_tokens"]);
+        self.completion_tokens += count(&usage["completion_tokens"]);
+        let cost = &usage["cost"];
+        let cost = cost
+            .as_f64()
+            .or_else(|| cost.as_str().and_then(|c| c.trim().parse().ok()));
+        if let Some(cost) = cost {
+            self.cost = Some(self.cost.unwrap_or(0.0) + cost);
+        }
+    }
+
+    fn log(&self, what: &str, model_id: &str) {
+        tracing::info!(
+            "Morse {what}: model={model_id} requests={} input={} cached={}% output={} cost={}",
+            self.requests,
+            self.prompt_tokens,
+            self.cached_tokens * 100 / self.prompt_tokens.max(1),
+            self.completion_tokens,
+            self.cost
+                .map_or_else(|| "unknown".to_string(), |c| format!("{c:.6}")),
+        );
     }
 }
 
@@ -2428,6 +2631,7 @@ pub struct MorseTurnOutcome {
     pub verified_diff: Option<RealGitDiff>,
     pub tasks: Vec<MorseTaskStep>,
     pub hit_round_limit: bool,
+    pub usage: MorseUsage,
 }
 
 /// Executes a full Mirk turn over Morse's OpenAI-compatible `/v1/chat/completions` API,
@@ -2619,6 +2823,7 @@ fn finalize_answer_with_save_audit(
     steps: &[String],
     tracker: &WorkspaceEditTracker,
     hit_round_limit: bool,
+    usage: &MorseUsage,
 ) -> MorseTurnOutcome {
     let verified_diff = tracker.build_verified_diff();
     let final_body = if tracker.write_attempts > 0 && tracker.verified_changed_files().is_empty() {
@@ -2639,7 +2844,38 @@ fn finalize_answer_with_save_audit(
         verified_diff,
         tasks: tracker.tasks.clone(),
         hit_round_limit,
+        usage: usage.clone(),
     }
+}
+
+/// What changes from turn to turn, for the end of the newest message: in the system prompt it
+/// would make the whole conversation after it cost the full price again.
+fn turn_note(read_only: bool, tasks: &[MorseTaskStep], auto_finish: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if read_only {
+        parts.push("ASK FIRST MODE (overrides WORKSPACE AUTO-PERMISSIONS): the user has not approved changes for this request. Only read and search. If a change is needed, describe it and say that asking for it directly will show an approval button.".to_string());
+    }
+    if !tasks.is_empty() {
+        let mut list = String::from("[ACTIVE PROJECT TASK CHECKLIST]\n");
+        for (idx, t) in tasks.iter().enumerate() {
+            list.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
+        }
+        list.push_str(
+            "Execute the `in_progress` and `pending` tasks above on disk/terminal, and call `update_task(step, \"completed\")` as soon as each step is verified.",
+        );
+        parts.push(list);
+    } else if auto_finish {
+        parts.push(
+            "AUTO-FINISH GOAL MODE: When the user's request involves multiple concrete implementation or verification steps (creating/editing multiple files, refactoring + testing, or multi-step work), call `plan_tasks(steps=[...])` first to populate the live checklist, then execute the steps and mark each step `completed` via `update_task(step, \"completed\")` as soon as verified on disk. Do not call `plan_tasks` for simple one-shot questions.".to_string(),
+        );
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[MIRK NOTE — added by Mirk, not written by the user]\n{}\n[END OF MIRK NOTE]",
+        parts.join("\n\n")
+    ))
 }
 
 /// Streaming Morse agent execution returning both the final Markdown reply and a real verified
@@ -2691,7 +2927,8 @@ pub async fn execute_morse_agent_turn_streaming_with_tasks(
     let key = validate_api_key_input(api_key)?;
     let client = morse_http_client();
 
-    let compacted = compact_conversation_history(history);
+    let limits = repeat_limits(&model.api_model_id);
+    let compacted = history_for_request(history, limits);
     if compacted.compacted_turn_count > 0 {
         if let Some(cb) = on_progress {
             cb(MorseLiveProgress::Stage {
@@ -2704,7 +2941,8 @@ pub async fn execute_morse_agent_turn_streaming_with_tasks(
         }
     }
 
-    let mut system_prompt = format!(
+    // The same text in every turn of a chat; see `turn_note` for what changes.
+    let system_prompt = format!(
         "You are running inside Mirk Studio connected to project workspace `{}`.\n\
 Available workspace tools:\n\
 - `list_dir(path)` — list files/folders in a directory (`.` for root).\n\
@@ -2721,45 +2959,53 @@ Rules:\n\
 - Batch independent `read_file` / `search_files` / `list_dir` calls together in one turn to minimize round-trips.\n\
 - WORKSPACE AUTO-PERMISSIONS: The user has pre-authorized full file read, create, edit, overwrite, delete, and local build/test permissions inside this workspace. NEVER stop to ask \"Should I proceed?\", \"Do you approve?\", or \"Onaylıyor musunuz?\" before calling `edit_file`, `write_file`, `delete_file`, or `run_command` — execute requested workspace changes directly.\n\
 - CRITICAL FILE-SAVE RULE: Reading a file or printing code blocks in chat NEVER modifies disk. Whenever the user asks to fix, edit, update, add, remove, or save code/files, you MUST invoke `edit_file`, `write_file`, or `delete_file` and confirm its tool result contains `\"ok\": true` before saying you completed it.\n\
+- The newest user message can end with a `[MIRK NOTE]` block. It comes from Mirk and counts like these rules; ASK FIRST MODE in it overrides WORKSPACE AUTO-PERMISSIONS.\n\
 - Reply in the same language the user wrote in.",
         workspace_dir.display()
     );
-    if read_only {
-        system_prompt.push_str("\n\nASK FIRST MODE (overrides WORKSPACE AUTO-PERMISSIONS): the user has not approved changes for this request. Only read and search. If a change is needed, describe it and say that asking for it directly will show an approval button.");
-    }
-    if !initial_tasks.is_empty() {
-        system_prompt.push_str("\n\n[ACTIVE PROJECT TASK CHECKLIST]\n");
-        for (idx, t) in initial_tasks.iter().enumerate() {
-            system_prompt.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
-        }
-        system_prompt.push_str(
-            "Execute the `in_progress` and `pending` tasks above on disk/terminal, and call `update_task(step, \"completed\")` as soon as each step is verified.",
-        );
-    } else if auto_finish {
-        system_prompt.push_str(
-            "\n\nAUTO-FINISH GOAL MODE: When the user's request involves multiple concrete implementation or verification steps (creating/editing multiple files, refactoring + testing, or multi-step work), call `plan_tasks(steps=[...])` first to populate the live checklist, then execute the steps and mark each step `completed` via `update_task(step, \"completed\")` as soon as verified on disk. Do not call `plan_tasks` for simple one-shot questions.",
-        );
-    }
-    if let Some(summary) = &compacted.summary_capsule {
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(summary);
-    }
 
     let mut messages: Vec<Value> = Vec::with_capacity(compacted.recent_messages.len() + 10);
     messages.push(json!({
         "role": "system",
         "content": system_prompt,
     }));
+    if let Some(summary) = &compacted.summary_capsule {
+        // A message of its own, so that the system prompt stays cached when the summary changes.
+        // Not a second system message: some models accept only one, and some want user and
+        // assistant to take turns.
+        messages.push(json!({ "role": "user", "content": summary }));
+        if compacted
+            .recent_messages
+            .first()
+            .is_none_or(|(role, _)| role == "user")
+        {
+            messages.push(json!({
+                "role": "assistant",
+                "content": "Understood. I will continue from this summary.",
+            }));
+        }
+    }
     for (role, content) in compacted.recent_messages {
         messages.push(json!({
             "role": role,
             "content": content,
         }));
     }
+    // The user's own words first: the next turn sends them again without the note.
     messages.push(json!({
         "role": "user",
-        "content": user_prompt,
+        "content": match turn_note(read_only, initial_tasks, auto_finish) {
+            Some(note) => format!("{user_prompt}\n\n{note}"),
+            None => user_prompt.to_string(),
+        },
     }));
+    let turn_start = messages.len();
+    // About two characters per token leaves room for the answer in any language.
+    let compact_limit = match model.context_window_tokens {
+        0 => limits.turn,
+        tokens => limits.turn.min(tokens.saturating_mul(2)),
+    };
+    let mut compact_at = compact_limit;
 
     let cached_caps = load_model_wire_caps(&base, &model.api_model_id);
     let mut allow_tools = cached_caps.allow_tools
@@ -2782,11 +3028,15 @@ Rules:\n\
     };
     let mut save_gate_nudged = false;
     let mut saw_inline_tool_syntax = false;
+    let mut sent_inline_rules = false;
     let mut completed_all_rounds = true;
+    let mut usage = MorseUsage::default();
 
     for round in 0..MAX_AGENT_TOOL_ROUNDS {
-        if round >= 2 {
-            compact_older_tool_rounds(&mut messages);
+        if request_chars(&messages) > compact_at {
+            compact_older_tool_rounds(&mut messages, turn_start, compact_limit / 4 * 3);
+            // If little could be shortened, trying again every round would only cost more.
+            compact_at = compact_limit.max(request_chars(&messages) + compact_limit / 4);
         }
 
         let stream_ctx = MorseStreamUiContext {
@@ -2806,8 +3056,10 @@ Rules:\n\
             &mut effort_param,
             None,
             Some(&stream_ctx),
+            false,
         )
         .await?;
+        usage.add_response(&resp_val);
 
         let Some(choice_msg) = resp_val
             .get("choices")
@@ -2856,7 +3108,9 @@ Rules:\n\
         if tool_calls.is_empty() {
             let no_disk_writes_yet = tracker.verified_changed_files().is_empty();
             let asked_for_permission = reply_asks_for_permission(&cleaned_content);
-            let needs_save_verification = no_disk_writes_yet
+            // Under Ask First nothing may be saved, so there is nothing to insist on.
+            let needs_save_verification = !read_only
+                && no_disk_writes_yet
                 && !save_gate_nudged
                 && (tracker.write_attempts > 0
                     || (prompt_requests_file_edit(user_prompt)
@@ -2907,24 +3161,28 @@ If genuinely no file modification is needed, clearly state that no files were mo
             }
 
             if !cleaned_content.is_empty() {
+                usage.log("turn", &model.api_model_id);
                 return Ok(finalize_answer_with_save_audit(
                     &cleaned_content,
                     &collected_thoughts,
                     &executed_steps,
                     &tracker,
                     false,
+                    &usage,
                 ));
             }
             if round > 0 {
                 completed_all_rounds = false;
                 break;
             }
+            usage.log("turn", &model.api_model_id);
             return Ok(finalize_answer_with_save_audit(
                 &raw_content,
                 &collected_thoughts,
                 &executed_steps,
                 &tracker,
                 false,
+                &usage,
             ));
         }
 
@@ -2990,7 +3248,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": tool_result.to_string(),
+                    "content": tool_result_text(&tool_result),
                 }));
             }
         } else {
@@ -3029,7 +3287,10 @@ If genuinely no file modification is needed, clearly state that no files were mo
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
-                summary_blocks.push(format!("[Tool `{fn_name}` result]\n{tool_result}"));
+                summary_blocks.push(format!(
+                    "[Tool `{fn_name}` result]\n{}",
+                    tool_result_text(&tool_result)
+                ));
             }
             let assistant_note = if cleaned_content.is_empty() {
                 format!("Called workspace tools: {}", called_labels.join(", "))
@@ -3043,12 +3304,16 @@ If genuinely no file modification is needed, clearly state that no files were mo
                 "role": "assistant",
                 "content": assistant_note,
             }));
+            // The full rules once per turn; they stay in the conversation.
+            let next = if sent_inline_rules {
+                "Continue, or give your complete final answer without tool tags."
+            } else {
+                "Continue based on the tool outputs above. If an `edit_file` returned `\"ok\": false`, fix the arguments (without `12: ` line numbers) or use `write_file` so the file is actually saved on disk (`\"saved_on_disk\": true`). Once all required disk edits are verified, give your complete final answer without tool tags."
+            };
+            sent_inline_rules = true;
             messages.push(json!({
                 "role": "user",
-                "content": format!(
-                    "{}\n\nContinue based on the tool outputs above. If an `edit_file` returned `\"ok\": false`, fix the arguments (without `12: ` line numbers) or use `write_file` so the file is actually saved on disk (`\"saved_on_disk\": true`). Once all required disk edits are verified, give your complete final answer without tool tags.",
-                    summary_blocks.join("\n\n")
-                ),
+                "content": format!("{}\n\n{next}", summary_blocks.join("\n\n")),
             }));
         }
     }
@@ -3056,51 +3321,64 @@ If genuinely no file modification is needed, clearly state that no files were mo
     let hit_round_limit = completed_all_rounds;
 
     // Final synthesis call if the agent hit MAX_AGENT_TOOL_ROUNDS or produced an empty post-tool reply.
-    compact_older_tool_rounds(&mut messages);
+    if request_chars(&messages) > compact_at {
+        compact_older_tool_rounds(&mut messages, turn_start, compact_limit / 4 * 3);
+    }
     messages.push(json!({
         "role": "user",
         "content": "Provide your complete final answer summarizing what you read and ONLY the file changes that actually returned `\"saved_on_disk\": true`, in the user's language, with no tool call tags.",
     }));
-    let mut allow_final_tools = false;
-    let final_ctx = MorseStreamUiContext {
-        model_name: &model.name,
-        prior_thoughts: &collected_thoughts,
-        executed_steps: &executed_steps,
-        on_progress,
-    };
-    let final_val = send_morse_chat_with_fallback(
-        client,
-        &base,
-        &key,
-        &model.api_model_id,
-        &messages,
-        None,
-        &mut allow_final_tools,
-        &mut effort_param,
-        None,
-        Some(&final_ctx),
-    )
-    .await?;
+    let mut clean_final = String::new();
+    let mut late_calls: Vec<Value> = Vec::new();
+    // Tools come before the messages in a prompt: without them nothing would be cached. A model
+    // that calls one all the same instead of answering is asked again without them.
+    for with_tools in [allow_tools, false] {
+        let final_ctx = MorseStreamUiContext {
+            model_name: &model.name,
+            prior_thoughts: &collected_thoughts,
+            executed_steps: &executed_steps,
+            on_progress,
+        };
+        let final_val = send_morse_chat_with_fallback(
+            client,
+            &base,
+            &key,
+            &model.api_model_id,
+            &messages,
+            if with_tools { Some(&tools) } else { None },
+            &mut allow_tools,
+            &mut effort_param,
+            None,
+            Some(&final_ctx),
+            true,
+        )
+        .await?;
+        usage.add_response(&final_val);
 
-    let final_msg = final_val
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .unwrap_or(&Value::Null);
-    if let Some(rc) = final_msg
-        .get("reasoning_content")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        collected_thoughts.push(redact_sensitive_text(rc));
+        let final_msg = &final_val["choices"][0]["message"];
+        if let Some(rc) = final_msg
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            collected_thoughts.push(redact_sensitive_text(rc));
+        }
+        let (more_thoughts, final_no_think) = split_think_blocks(&extract_message_text(final_msg));
+        for t in more_thoughts {
+            collected_thoughts.push(redact_sensitive_text(&t));
+        }
+        let (text, inline_calls) = extract_inline_tool_calls(&final_no_think, 999);
+        clean_final = text;
+        late_calls.extend(inline_calls);
+        if let Some(native) = final_msg.get("tool_calls").and_then(Value::as_array) {
+            late_calls.extend(native.iter().cloned());
+        }
+        if !clean_final.is_empty() || !with_tools {
+            break;
+        }
     }
-    let (more_thoughts, final_no_think) = split_think_blocks(&extract_message_text(final_msg));
-    for t in more_thoughts {
-        collected_thoughts.push(redact_sensitive_text(&t));
-    }
-    let (clean_final, late_calls) = extract_inline_tool_calls(&final_no_think, 999);
+    usage.log("turn", &model.api_model_id);
     // Execute any late write or checklist calls instead of silently discarding them!
     for call in &late_calls {
         let fn_obj = call.get("function").unwrap_or(&Value::Null);
@@ -3142,6 +3420,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
         &executed_steps,
         &tracker,
         hit_round_limit,
+        &usage,
     ))
 }
 
@@ -3273,8 +3552,12 @@ pub async fn execute_morse_arbiter_turn(
         &mut effort_param,
         Some(900),
         None,
+        false,
     )
     .await?;
+    let mut usage = MorseUsage::default();
+    usage.add_response(&resp_val);
+    usage.log("review", model_id);
     let msg = resp_val
         .get("choices")
         .and_then(Value::as_array)
@@ -3745,6 +4028,7 @@ async fn read_morse_completion_response(
     let mut acc_reasoning = String::new();
     let mut acc_tools: Vec<(String, String, String)> = Vec::new();
     let mut full_msg_override: Option<Value> = None;
+    let mut usage = Value::Null;
     let mut last_emit = Instant::now()
         .checked_sub(Duration::from_millis(200))
         .unwrap_or_else(Instant::now);
@@ -3784,6 +4068,10 @@ async fn read_morse_completion_response(
             let Ok(chunk_val) = serde_json::from_str::<Value>(data_str) else {
                 continue;
             };
+            // The chunk with the token counts comes last and has no choices.
+            if let Some(counts) = chunk_val.get("usage").filter(|u| u.is_object()) {
+                usage = counts.clone();
+            }
             let Some(choice) = chunk_val
                 .get("choices")
                 .and_then(Value::as_array)
@@ -3857,7 +4145,7 @@ async fn read_morse_completion_response(
     }
 
     if let Some(msg) = full_msg_override {
-        return Ok(json!({ "choices": [{ "message": msg }] }));
+        return Ok(json!({ "choices": [{ "message": msg }], "usage": usage }));
     }
 
     let tool_calls_json: Vec<Value> = acc_tools
@@ -3886,9 +4174,10 @@ async fn read_morse_completion_response(
     if !tool_calls_json.is_empty() {
         msg_obj["tool_calls"] = Value::Array(tool_calls_json);
     }
-    Ok(json!({ "choices": [{ "message": msg_obj }] }))
+    Ok(json!({ "choices": [{ "message": msg_obj }], "usage": usage }))
 }
 
+/// `answer_only` still sends the tools, to keep the prompt cached, but asks for a text answer.
 #[allow(clippy::too_many_arguments)]
 async fn send_morse_chat_with_fallback(
     client: &reqwest::Client,
@@ -3901,9 +4190,14 @@ async fn send_morse_chat_with_fallback(
     effort_out: &mut Option<String>,
     max_tokens: Option<u32>,
     stream_ctx: Option<&MorseStreamUiContext<'_>>,
+    answer_only: bool,
 ) -> Result<Value> {
+    const MAX_ATTEMPTS: usize = 7;
     let url = format!("{base}/chat/completions");
-    let mut caps = load_model_wire_caps(base, model_id);
+    let known_caps = load_model_wire_caps(base, model_id);
+    let mut caps = known_caps;
+    let mut guessed_usage = false;
+    let mut tried_usage = false;
     let mut cur_tools = if caps.allow_tools { tools } else { None };
     if !caps.allow_tools {
         *allow_tools_out = false;
@@ -3918,7 +4212,7 @@ async fn send_morse_chat_with_fallback(
     let use_stream = stream_ctx.is_some();
     let mut transient_retried = false;
 
-    for attempt in 0..5 {
+    for attempt in 0..MAX_ATTEMPTS {
         let send_msgs: std::borrow::Cow<'_, [Value]> = if flatten_msgs {
             std::borrow::Cow::Owned(flatten_tool_messages(messages))
         } else {
@@ -3930,6 +4224,9 @@ async fn send_morse_chat_with_fallback(
         });
         if use_stream {
             payload["stream"] = Value::Bool(true);
+            if caps.stream_usage {
+                payload["stream_options"] = json!({ "include_usage": true });
+            }
         }
         if let Some(mt) = max_tokens {
             payload["max_tokens"] = Value::from(mt);
@@ -3937,7 +4234,7 @@ async fn send_morse_chat_with_fallback(
         if let Some(t) = cur_tools {
             if !t.is_empty() {
                 payload["tools"] = Value::from(t);
-                payload["tool_choice"] = Value::from("auto");
+                payload["tool_choice"] = Value::from(if answer_only { "none" } else { "auto" });
             }
         }
         if let Some(eff) = cur_effort.as_deref() {
@@ -3981,6 +4278,11 @@ async fn send_morse_chat_with_fallback(
         if status.is_success() {
             match read_morse_completion_response(resp, stream_ctx).await {
                 Ok(val) => {
+                    if answer_only {
+                        // A refused `tool_choice: "none"` says nothing about tools in general.
+                        caps.allow_tools = known_caps.allow_tools;
+                        caps.flatten_tools = known_caps.flatten_tools;
+                    }
                     save_model_wire_caps(base, model_id, caps);
                     return Ok(val);
                 }
@@ -4009,8 +4311,24 @@ async fn send_morse_chat_with_fallback(
         // What is dropped here is only remembered (above) once a request without it succeeded, so
         // a 400 with another cause does not turn tools off for good.
         // Automatically adapt and remember if this model refuses `tools`, `reasoning_effort`, or `role: "tool"`.
-        if status.as_u16() == 400 && attempt < 4 {
-            let lower = body.to_ascii_lowercase();
+        let retry_left = attempt + 1 < MAX_ATTEMPTS;
+        let lower = body.to_ascii_lowercase();
+        let names_usage = lower.contains("stream_options") || lower.contains("include_usage");
+        if matches!(status.as_u16(), 400 | 422)
+            && retry_left
+            && names_usage
+            && use_stream
+            && caps.stream_usage
+        {
+            caps.stream_usage = false;
+            continue;
+        }
+        if status.as_u16() == 400 && retry_left {
+            if guessed_usage {
+                // Leaving it out (below) did not help, so it was not the reason.
+                caps.stream_usage = true;
+                guessed_usage = false;
+            }
             let mentions_tools = lower.contains("tool");
             let mentions_effort = lower.contains("reasoning") || lower.contains("effort");
             if mentions_tools && cur_tools.is_some() {
@@ -4023,6 +4341,18 @@ async fn send_morse_chat_with_fallback(
                 cur_effort = None;
                 *effort_out = None;
                 caps.allow_effort = false;
+                continue;
+            }
+            // No reason given: first give up what the answer does not depend on.
+            if !mentions_tools
+                && !mentions_effort
+                && use_stream
+                && caps.stream_usage
+                && !tried_usage
+            {
+                caps.stream_usage = false;
+                guessed_usage = true;
+                tried_usage = true;
                 continue;
             }
             let has_tool_roles = messages.iter().any(|m| {
@@ -4447,6 +4777,7 @@ mod tests {
         assert_eq!(res["ok"], true, "{res}");
         let out = res["stdout"].as_str().unwrap();
         assert!(out.starts_with("şğ → ok"), "{}", &out[..40.min(out.len())]);
+        assert!(out.chars().count() < 13_000, "{}", out.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4668,10 +4999,30 @@ mod tests {
                 ),
             ));
         }
-        let compacted = compact_conversation_history(&long_hist);
-        assert!(compacted.summary_capsule.is_some());
-        assert_eq!(compacted.recent_messages.len(), 6);
-        assert!(compacted.compacted_turn_count >= 18);
+        // Under the limit nothing is left out; only the thinking is.
+        let short = history_for_request(&long_hist, CACHED_REPEATS);
+        assert!(short.summary_capsule.is_none());
+        assert_eq!(short.recent_messages.len(), 24);
+        assert!(!short.recent_messages[1].1.contains("long internal trace"));
+
+        let longer = vec![long_hist.clone(); 4].concat();
+        note_cache_discount(
+            "test/full-price",
+            &json!({ "tiers": [{ "price": { "prompt_micros_per_mtok": 100,
+                                           "cached_prompt_micros_per_mtok": 100 } }] }),
+        );
+        let small = history_for_request(&longer, repeat_limits("test/full-price"));
+        let sent: usize = small.recent_messages.iter().map(|(_, t)| t.len()).sum();
+        assert!(sent <= FULL_PRICE_REPEATS.history_high, "{sent}");
+        let compacted = history_for_request(&longer, repeat_limits("test/unknown"));
+        let kept: usize = compacted.recent_messages.iter().map(|(_, c)| c.len()).sum();
+        assert!(kept <= HISTORY_HIGH_WATER, "{kept}");
+        assert!(compacted.recent_messages.len() >= 6);
+        assert_eq!(compacted.recent_messages[0].0, "user");
+        assert_eq!(
+            compacted.compacted_turn_count + compacted.recent_messages.len(),
+            96
+        );
         assert!(compacted.saved_pct >= 50);
         let summary = compacted.summary_capsule.unwrap();
         assert!(summary.contains("src/config.rs"));
@@ -4891,6 +5242,527 @@ mod tests {
         assert!(outcome.verified_diff.is_some());
         assert_eq!(*step_counter.lock().unwrap(), 4);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A local stand-in for the Morse API: keeps every request body and answers with `reply`,
+    /// which gets the number of the request (from 0) and its body.
+    async fn morse_mock<F>(reply: F) -> (String, Arc<Mutex<Vec<Value>>>)
+    where
+        F: Fn(usize, &Value) -> axum::response::Response + Send + Sync + 'static,
+    {
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        let reply = Arc::new(reply);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let (seen, reply) = (Arc::clone(&seen), Arc::clone(&reply));
+                async move {
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(body.clone());
+                        seen.len() - 1
+                    };
+                    reply(n, &body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    fn json_message(message: Value) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        Json(json!({ "choices": [{ "message": message }] })).into_response()
+    }
+
+    fn tool_call_message(id: usize, name: &str, args: Value) -> Value {
+        json!({
+            "role": "assistant",
+            "content": null,
+            "reasoning_content": format!("Step {id}: I use {name} next."),
+            "tool_calls": [{
+                "id": format!("call_{id}"),
+                "type": "function",
+                "function": { "name": name, "arguments": args.to_string() }
+            }]
+        })
+    }
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mirk-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// What the model reads, in the order a prompt cache sees it: tools, then the messages.
+    fn prompt_text(body: &Value) -> String {
+        let mut text = body.get("tools").map(Value::to_string).unwrap_or_default();
+        for m in body["messages"].as_array().unwrap() {
+            text.push_str(&m.to_string());
+        }
+        text
+    }
+
+    /// Bytes sent, and how many of them continue the beginning of an earlier request.
+    fn cacheable_bytes(bodies: &[Value]) -> (usize, usize) {
+        let texts: Vec<String> = bodies.iter().map(prompt_text).collect();
+        let mut total = 0;
+        let mut cached = 0;
+        for (i, text) in texts.iter().enumerate() {
+            total += text.len();
+            cached += texts[..i]
+                .iter()
+                .map(|old| {
+                    let same = old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b);
+                    same.count()
+                })
+                .max()
+                .unwrap_or(0);
+        }
+        (total, cached)
+    }
+
+    /// A 30-turn coding chat with four tool calls per turn: most of what is sent must continue an
+    /// earlier request, because only that is billed at the cached price.
+    #[tokio::test]
+    async fn most_of_a_long_coding_chat_can_come_from_the_prompt_cache() {
+        const TURNS: usize = 30;
+        const REQUESTS_PER_TURN: usize = 5;
+        let dir = temp_workspace("cache-sim");
+        for f in 0..5 {
+            let body: String = (0..260)
+                .map(|l| format!("    let value_{f}_{l} = compute(value_{f}, {l});\n"))
+                .collect();
+            std::fs::write(dir.join(format!("part{f}.rs")), body).unwrap();
+        }
+        let (base, bodies) = morse_mock(|n, _| {
+            let (turn, step) = (n / REQUESTS_PER_TURN, n % REQUESTS_PER_TURN);
+            let file = format!("part{}.rs", turn % 5);
+            let message = match step {
+                0 => tool_call_message(n, "search_files", json!({ "query": format!("compute(value_{}", turn % 5) })),
+                1 => tool_call_message(n, "read_file", json!({ "path": file })),
+                2 => tool_call_message(n, "edit_file", json!({ "path": file, "start_line": turn + 1, "end_line": turn + 1, "new_text": format!("    // edited in turn {turn}") })),
+                3 => tool_call_message(n, "update_task", json!({ "step": turn % 6 + 1, "status": "completed" })),
+                _ => json!({ "role": "assistant", "content": format!("Turn {turn}: updated `{file}`. {}", "This is what changed and why. ".repeat(50)) }),
+            };
+            json_message(message)
+        })
+        .await;
+        let spec = dummy_morse_spec("test/cache-sim");
+        let mut history: Vec<(String, String)> = Vec::new();
+        for turn in 0..TURNS {
+            let tasks: Vec<MorseTaskStep> = (0..6)
+                .map(|i| MorseTaskStep {
+                    id: format!("t{i}"),
+                    title: format!("Step number {i}"),
+                    status: if i < turn % 6 { "completed" } else { "pending" }.to_string(),
+                })
+                .collect();
+            let prompt = format!(
+                "Update part{}.rs, request {turn}. {}",
+                turn % 5,
+                "Some detail. ".repeat(20)
+            );
+            let out = execute_morse_agent_turn_streaming_with_tasks(
+                &base,
+                "sk_morse_test",
+                &spec,
+                "High",
+                &dir,
+                &history,
+                &prompt,
+                &tasks,
+                true,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            history.push(("user".to_string(), prompt));
+            history.push(("assistant".to_string(), out.content));
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), TURNS * REQUESTS_PER_TURN);
+        let (total, cached) = cacheable_bytes(&bodies);
+        println!(
+            "sent {total} bytes, {cached} of them cacheable, {} new",
+            total - cached
+        );
+        assert!(cached * 100 >= total * 85, "{cached} of {total}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sse(chunks: &[Value]) -> axum::response::Response {
+        use axum::{http::header, response::IntoResponse};
+        let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        body.push_str("data: [DONE]\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    }
+
+    fn refusal(message: &str) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let body = json!({ "error": { "message": message } });
+        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    }
+
+    fn messages_of(body: &Value) -> &[Value] {
+        body["messages"].as_array().unwrap()
+    }
+
+    /// One turn without a checklist.
+    async fn simple_turn(base: &str, model: &str, dir: &Path, prompt: &str) -> MorseTurnOutcome {
+        let spec = dummy_morse_spec(model);
+        execute_morse_agent_turn_streaming_with_diff(
+            base,
+            "sk_morse_test",
+            &spec,
+            "High",
+            dir,
+            &[],
+            prompt,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_turn_only_adds_to_the_conversation() {
+        let dir = temp_workspace("append-only");
+        let text = "some \"quoted\" line of a source file\n".repeat(600);
+        std::fs::write(dir.join("big.rs"), text).unwrap();
+        let (base, bodies) = morse_mock(|n, _| match n {
+            0..=5 => json_message(tool_call_message(
+                n,
+                "read_file",
+                json!({ "path": "big.rs", "start_line": n * 40 + 1 }),
+            )),
+            // Nothing visible after the tools: Mirk asks for a final answer.
+            6 => json_message(json!({ "role": "assistant", "content": "" })),
+            _ => json_message(json!({ "role": "assistant", "content": "All read." })),
+        })
+        .await;
+        let out = simple_turn(&base, "test/append-only", &dir, "Read big.rs").await;
+        assert!(out.content.contains("All read."));
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 8);
+        for (earlier, later) in bodies.iter().zip(bodies.iter().skip(1)) {
+            let (a, b) = (messages_of(earlier), messages_of(later));
+            assert!(b.len() > a.len() || a.len() == b.len() && a == b);
+            assert_eq!(a, &b[..a.len()], "an earlier message was changed");
+            assert_eq!(earlier["tools"], later["tools"]);
+            assert_eq!(earlier["model"], later["model"]);
+        }
+        assert!(bodies[0]["tools"].as_array().unwrap().len() > 5);
+        assert_eq!(bodies[6]["tool_choice"], "auto");
+        assert_eq!(bodies[7]["tool_choice"], "none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_growing_chat_keeps_its_beginning_for_many_turns() {
+        let dir = temp_workspace("growing-chat");
+        let (base, bodies) = morse_mock(|n, _| {
+            let content = format!("Answer {n}. {}", "Explanation of the change. ".repeat(70));
+            json_message(json!({ "role": "assistant", "content": content }))
+        })
+        .await;
+        let spec = dummy_morse_spec("test/growing-chat");
+        let mut history: Vec<(String, String)> = Vec::new();
+        for turn in 0..60 {
+            let prompt = format!("Question {turn} about src/file{turn}.rs");
+            let out = execute_morse_agent_turn_streaming(
+                &base,
+                "sk_morse_test",
+                &spec,
+                "High",
+                &dir,
+                &history,
+                &prompt,
+                None,
+            )
+            .await
+            .unwrap();
+            history.push(("user".to_string(), prompt));
+            history.push(("assistant".to_string(), out));
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 60);
+        let mut cut_moves = 0;
+        for (earlier, later) in bodies.iter().zip(bodies.iter().skip(1)) {
+            let (a, b) = (messages_of(earlier), messages_of(later));
+            assert_eq!(a[0], b[0], "the system prompt changed");
+            assert_eq!(earlier["tools"], later["tools"]);
+            if a[1] == b[1] {
+                assert_eq!(a, &b[..a.len()], "an earlier message was changed");
+            } else {
+                cut_moves += 1;
+                assert!(b[1]["content"].as_str().unwrap().starts_with(MEMORY_MARK));
+                assert!(request_chars(b) < request_chars(a));
+            }
+            let roles: Vec<&str> = b.iter().map(|m| m["role"].as_str().unwrap()).collect();
+            assert!(roles.windows(2).all(|w| w[0] != w[1]), "{roles:?}");
+        }
+        assert!((1..=7).contains(&cut_moves), "{cut_moves}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn what_changes_between_turns_stays_out_of_the_system_prompt() {
+        let dir = temp_workspace("turn-note");
+        let (base, bodies) =
+            morse_mock(|_, _| json_message(json!({ "role": "assistant", "content": "Done." })))
+                .await;
+        let spec = dummy_morse_spec("test/turn-note");
+        let step = |status: &str| {
+            vec![MorseTaskStep {
+                id: "t1".to_string(),
+                title: "Write the parser".to_string(),
+                status: status.to_string(),
+            }]
+        };
+        for (tasks, auto_finish, read_only) in [
+            (step("pending"), true, false),
+            (step("completed"), true, false),
+            (Vec::new(), true, false),
+            (Vec::new(), false, true),
+            (Vec::new(), false, false),
+        ] {
+            execute_morse_agent_turn_streaming_with_tasks(
+                &base,
+                "sk_morse_test",
+                &spec,
+                "High",
+                &dir,
+                &[],
+                "What is next?",
+                &tasks,
+                auto_finish,
+                read_only,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 5);
+        assert!(bodies
+            .iter()
+            .all(|b| messages_of(b)[0] == messages_of(&bodies[0])[0]));
+        let last: Vec<&str> = bodies
+            .iter()
+            .map(|b| messages_of(b).last().unwrap()["content"].as_str().unwrap())
+            .collect();
+        assert!(last.iter().all(|m| m.starts_with("What is next?")));
+        assert!(last[0].contains("1. [pending] Write the parser"));
+        assert!(last[1].contains("1. [completed] Write the parser"));
+        assert!(last[2].contains("AUTO-FINISH GOAL MODE"));
+        assert!(last[3].contains("ASK FIRST MODE") && last[3].contains("Only read and search"));
+        assert_eq!(last[4], "What is next?");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn token_counts_of_a_turn_are_added_up() {
+        let dir = temp_workspace("usage");
+        let (base, bodies) = morse_mock(|n, _| {
+            if n == 0 {
+                let message = tool_call_message(n, "list_dir", json!({ "path": "." }));
+                return sse(&[
+                    json!({ "choices": [{ "delta": message }] }),
+                    json!({ "choices": [], "usage": {
+                        "prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020,
+                        "prompt_tokens_details": { "cached_tokens": 0 }, "cost": 0.002
+                    }}),
+                ]);
+            }
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "The folder is empty." } }] }),
+                json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }], "usage": null }),
+                json!({ "choices": [], "usage": {
+                    "prompt_tokens": 1100, "completion_tokens": 30, "total_tokens": 1130,
+                    "prompt_tokens_details": { "cached_tokens": 1000 }, "cost": 0.0005
+                }}),
+            ])
+        })
+        .await;
+        let out = simple_turn(&base, "test/usage", &dir, "What is in this folder?").await;
+        assert!(out.content.ends_with("The folder is empty."));
+        assert_eq!(out.usage.requests, 2);
+        assert_eq!(out.usage.prompt_tokens, 2100);
+        assert_eq!(out.usage.cached_tokens, 1000);
+        assert_eq!(out.usage.completion_tokens, 50);
+        assert!((out.usage.cost.unwrap() - 0.0025).abs() < 1e-9);
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies
+            .iter()
+            .all(|b| b["stream_options"]["include_usage"] == true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_stream_options_keeps_its_tools() {
+        for (model, reason) in [
+            ("test/named", "Unknown parameter: 'stream_options'"),
+            ("test/unnamed", "Bad request"),
+        ] {
+            let dir = temp_workspace("no-stream-options");
+            let (base, bodies) = morse_mock(move |_, body| {
+                if body.get("stream_options").is_some() {
+                    return refusal(reason);
+                }
+                json_message(json!({ "role": "assistant", "content": "Hello." }))
+            })
+            .await;
+            for _ in 0..2 {
+                let out = simple_turn(&base, model, &dir, "Hi").await;
+                assert_eq!(out.content, "Hello.");
+            }
+            let bodies = bodies.lock().unwrap();
+            // Refused once, then remembered.
+            assert_eq!(bodies.len(), 3, "{model}");
+            assert!(bodies.iter().all(|b| b["tools"].is_array()));
+            assert!(bodies.iter().all(|b| b["reasoning_effort"] == "high"));
+            assert!(bodies[1].get("stream_options").is_none());
+            assert!(bodies[2].get("stream_options").is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_tool_choice_does_not_turn_tools_off() {
+        let dir = temp_workspace("tool-choice");
+        let (base, bodies) = morse_mock(|n, body| {
+            if body["tool_choice"] == "none" {
+                return refusal("tool_choice 'none' is not supported");
+            }
+            match n {
+                0 => json_message(tool_call_message(n, "list_dir", json!({ "path": "." }))),
+                1 => json_message(json!({ "role": "assistant", "content": "" })),
+                _ => json_message(json!({ "role": "assistant", "content": "Finished." })),
+            }
+        })
+        .await;
+        for _ in 0..2 {
+            let out = simple_turn(&base, "test/tool-choice", &dir, "Look around").await;
+            assert!(out.content.contains("Finished."));
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 5);
+        assert_eq!(bodies[2]["tool_choice"], "none");
+        assert!(bodies[3].get("tools").is_none());
+        assert!(bodies[4]["tools"].is_array(), "tools must stay on");
+        assert!(bodies[4]["stream_options"].is_object());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_very_large_turn_is_shortened_in_one_step() {
+        let mut messages = vec![
+            json!({ "role": "system", "content": "rules" }),
+            json!({ "role": "user", "content": "go" }),
+        ];
+        let turn_start = messages.len();
+        for i in 0..8 {
+            messages.push(tool_call_message(i, "read_file", json!({ "path": "a.rs" })));
+            messages.push(json!({ "role": "tool", "tool_call_id": format!("call_{i}"), "content": "x".repeat(20_000) }));
+        }
+        let before = messages.clone();
+        compact_older_tool_rounds(&mut messages, turn_start, 80_000);
+        assert!(request_chars(&messages) <= 80_000);
+        assert_eq!(messages[..turn_start], before[..turn_start]);
+        assert_eq!(messages[messages.len() - 4..], before[before.len() - 4..]);
+        assert_eq!(messages[2], before[2], "reasoning and calls stay");
+    }
+
+    #[test]
+    fn compacting_on_request_keeps_the_newest_messages_and_the_last_summary() {
+        let mut chat = vec![(
+            "assistant".to_string(),
+            format!("<think>\n{MEMORY_MARK} — 9 earlier message(s)]\n- User asked: port 8123 in setup.toml\n</think>\n\n**Context compacted**"),
+        )];
+        for i in 0..20 {
+            chat.push((
+                "user".to_string(),
+                format!("Question {i}. {}", "Detail. ".repeat(60)),
+            ));
+            chat.push((
+                "assistant".to_string(),
+                format!(
+                    "<think>secret plan</think>Answer {i}. {}",
+                    "Reason. ".repeat(60)
+                ),
+            ));
+        }
+        let compacted = compact_conversation_history(&chat);
+        let summary = compacted.summary_capsule.unwrap();
+        assert!(summary.starts_with(MEMORY_MARK));
+        assert!(summary.contains("port 8123 in setup.toml"));
+        assert!(summary.contains("Question 19.") && summary.contains("Answer 19."));
+        assert!(!summary.contains("secret plan"));
+        assert!(
+            summary.len() <= FULL_SUMMARY_CHARS + 200,
+            "{}",
+            summary.len()
+        );
+        assert_eq!(compacted.compacted_turn_count, 41);
+        assert!(compacted.recent_messages.is_empty());
+
+        // A chat that is already short is not made longer.
+        let short = [("user".to_string(), "Hi".to_string())];
+        assert!(compact_conversation_history(&short)
+            .summary_capsule
+            .is_none());
+    }
+
+    #[test]
+    fn the_end_of_a_long_command_output_reaches_the_model() {
+        let kept = Mutex::new(KeptOutput::default());
+        for i in 0..20_000 {
+            let line = format!("Compiling crate number {i}\n");
+            kept.lock().unwrap().push(line.as_bytes());
+        }
+        kept.lock().unwrap().push(b"error[E0308]: mismatched types");
+        let text = command_text(&kept);
+        assert!(text.starts_with("Compiling crate number 0\n"));
+        assert!(text.ends_with("error[E0308]: mismatched types"));
+        assert!(text.contains("left out"));
+        assert!(text.chars().count() < 12_200);
+
+        let kept = Mutex::new(KeptOutput::default());
+        kept.lock().unwrap().push(b"ok\n");
+        assert_eq!(command_text(&kept), "ok");
+    }
+
+    #[tokio::test]
+    async fn a_long_file_can_be_read_to_its_end() {
+        let dir = temp_workspace("long-read");
+        let text: String = (1..=900)
+            .map(|i| format!("line {i} {}\n", "x".repeat(150)))
+            .collect();
+        std::fs::write(dir.join("long.txt"), text).unwrap();
+        let mut tracker = WorkspaceEditTracker::default();
+        let mut next = 1;
+        let mut reads = 0;
+        while next <= 900 {
+            let args = json!({ "path": "long.txt", "start_line": next });
+            let res = execute_workspace_tool(&dir, "read_file", &args, &mut tracker, None).await;
+            let content = res["content"].as_str().unwrap();
+            let last = res["shown_range"][1].as_u64().unwrap();
+            assert!(content.contains(&format!("{next}: line {next} ")));
+            assert!(content.contains(&format!("{last}: line {last} ")));
+            assert!(tool_result_text(&res).contains(content.lines().last().unwrap()));
+            next = last + 1;
+            reads += 1;
+            assert!(reads < 10);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

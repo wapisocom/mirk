@@ -22,7 +22,9 @@ fn port_in_use(addr: &SocketAddr) -> bool {
 fn running_mirk_version(addr: &SocketAddr) -> Option<Option<String>> {
     use std::io::{Read, Write};
     let mut stream = TcpStream::connect_timeout(addr, Duration::from_millis(400)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    // On a busy computer the answer can take a while. Giving up too early would start a second Mirk
+    // on the same data.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
     stream
         .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")

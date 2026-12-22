@@ -21,7 +21,6 @@ mirk-adapters = { path = "../mirk-adapters" }
 mirk-bridge = { path = "../mirk-bridge" }
 mirk-core = { path = "../mirk-core" }
 mirk-store = { path = "../mirk-store" }
-portable-pty = "0.9.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

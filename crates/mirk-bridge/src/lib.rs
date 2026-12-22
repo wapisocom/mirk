@@ -1,5 +1,7 @@
 pub mod auth_detect;
 pub mod claude_export;
+pub mod cloud;
+pub mod cloud_keys;
 pub mod devsly;
 pub mod executor;
 pub mod jules;
@@ -13,11 +15,13 @@ pub mod sdk_bin;
 pub mod session_importer;
 pub mod shell_text;
 pub mod skill_install;
+pub mod tool_install;
 pub mod tunnel;
 pub mod usage;
 
 pub use auth_detect::{AuthReport, AuthSource, AuthState, GeminiAuthKind};
 pub use claude_export::{parse_claude_export_bytes, parse_claude_export_json, CLAUDE_APP_FOLDER};
+pub use cloud::{CancelOutcome, CloudCtx, CloudEngine, CloudError, CloudKeys, CloudPoll, CloudRef};
 pub use devsly::{DevslyHub, DevslyLookup, LookupOutcome, SkillHit};
 pub use executor::{
     discover_installed_clis, execute_bridge_job, execute_bridge_job_with_policy,
@@ -41,7 +45,7 @@ pub use morse_agent::{
     normalize_morse_base_url, parse_morse_sessions_dir, persist_morse_session_jsonl,
     save_provider_api_key, validate_api_key_input, verify_morse_api_key, CompactedHistory,
     MorseKeyVerification, MorseLiveProgress, MorsePersistedTurn, MorseTaskStep, MorseTurnOutcome,
-    StoredApiCredentials, MORSE_DEFAULT_BASE,
+    MorseUsage, StoredApiCredentials, MORSE_DEFAULT_BASE,
 };
 pub use path_norm::{
     is_path_hygienic, normalize_path_between_dialects, normalize_path_for_dialect, quote_shell_arg,
