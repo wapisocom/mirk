@@ -210,8 +210,7 @@ pub fn validate_working_dir(raw: &str, policy: &ExecPolicy) -> Result<PathBuf> {
             "working_dir `{raw}` is not permitted (parent segments or control characters)"
         );
     }
-    let host_dialect = ShellDialect::detect_host_default();
-    let normalized = normalize_path_for_dialect(raw, host_dialect)
+    let normalized = normalize_path_for_dialect(raw, ShellDialect::native_filesystem())
         .with_context(|| format!("Invalid working_dir `{raw}`"))?;
     let canonical = std::fs::canonicalize(&normalized)
         .with_context(|| format!("working_dir `{normalized}` does not exist"))?;
@@ -764,6 +763,50 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// Git Bash sets `MSYSTEM`. The checks run in a child process, because changing the variable
+    /// here would leak into tests running in parallel.
+    #[cfg(windows)]
+    #[test]
+    fn working_dir_validation_works_when_started_from_git_bash() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored"])
+            .arg("executor::tests::git_bash_working_dir_child")
+            .env("MSYSTEM", "MINGW64")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.contains("1 passed"),
+            "the child test did not run: {text}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by working_dir_validation_works_when_started_from_git_bash"]
+    fn git_bash_working_dir_child() {
+        assert!(std::env::var_os("MSYSTEM").is_some());
+        let policy = ExecPolicy::default();
+        let dir = temp_dir("gitbash");
+        let expected = std::fs::canonicalize(&dir).unwrap();
+        let native = dir.to_str().unwrap();
+        // The same folder as Git Bash writes it: `C:\x` -> `/c/x`.
+        let drive = native[..1].to_ascii_lowercase();
+        let msys = format!("/{drive}{}", native[2..].replace('\\', "/"));
+        for raw in [native, msys.as_str()] {
+            assert_eq!(
+                validate_working_dir(raw, &policy).unwrap(),
+                expected,
+                "{raw}"
+            );
+        }
+        assert!(validate_working_dir(&format!("{msys}/missing"), &policy).is_err());
+        assert!(validate_working_dir(&format!("{msys}/../.."), &policy).is_err());
+        assert!(validate_working_dir(&format!("/{drive}"), &policy).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

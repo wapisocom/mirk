@@ -27,6 +27,17 @@ impl ShellDialect {
         }
     }
 
+    /// The dialect that this process's own filesystem calls understand. It differs from
+    /// [`Self::detect_host_default`] under Git Bash: the shell writes `/c/work`, but Win32 only
+    /// opens `C:\work`, so a path must never be rendered for the shell and then opened.
+    pub fn native_filesystem() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::PowerShell
+        } else {
+            Self::detect_host_default()
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PowerShell => "powershell",
