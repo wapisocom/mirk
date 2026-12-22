@@ -556,7 +556,7 @@ fn morse_workspace_tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Run a non-interactive shell command inside the workspace (e.g. tests, build, git status).",
+                "description": "Run a non-interactive shell command inside the workspace (e.g. tests, build, git status). It is stopped after 10 minutes, so never run a server or watcher in the foreground: start it in the background and return.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2713,7 +2713,7 @@ Available workspace tools:\n\
 - `edit_file(path, old_text, new_text)` — modify an existing file on disk. NEVER include `12: ` line-number prefixes from `read_file` in `old_text` or `new_text`.\n\
 - `write_file(path, content)` — create or overwrite a file on disk with complete content.\n\
 - `delete_file(path)` — delete an obsolete or requested file inside the workspace.\n\
-- `run_command(command)` — run a non-interactive shell command inside the workspace.\n\
+- `run_command(command)` — run a non-interactive shell command inside the workspace. It is stopped after 10 minutes: start servers and watchers in the background, never in the foreground.\n\
 - `plan_tasks(steps)` — create/update the structured task checklist in Mirk's Tasks panel.\n\
 - `update_task(step, status)` — mark a 1-based checklist step `in_progress` or `completed`.\n\n\
 Rules:\n\

@@ -1914,12 +1914,16 @@ fn path_requires_auth(path: &str) -> bool {
 /// Per-request wall-clock budget. Chat turns, installers, probes and imports legitimately
 /// run for minutes; everything else must answer quickly.
 fn request_timeout(path: &str) -> Duration {
+    // A chat turn answers when it is finished. The provider limits and Stop end it, not this.
+    if (path.starts_with("/api/v1/threads/") && path.ends_with("/messages"))
+        || path.ends_with("/handoff")
+    {
+        return Duration::from_secs(6 * 60 * 60);
+    }
     let long = path.starts_with("/api/v1/providers")
         || path.starts_with("/api/v1/import/")
         || path.starts_with("/api/v1/external-sessions")
         || path.starts_with("/api/v1/models/sync")
-        || (path.starts_with("/api/v1/threads/") && path.ends_with("/messages"))
-        || path.ends_with("/handoff")
         || path.ends_with("/open-in-claude");
     if long {
         Duration::from_secs(20 * 60)
@@ -4027,7 +4031,7 @@ async fn post_thread_message_handler(
     Json(mut body): Json<PostThreadMessageBody>,
 ) -> axum::response::Response {
     body.handoff = false;
-    submit_chat_message(thread_id, state, body).await
+    submit_chat_message(thread_id, state, body, true).await
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -4318,10 +4322,13 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
         .into_response()
 }
 
+/// Runs a message in its chat. With `wait` the answer comes when the turn is finished; without it
+/// as soon as the turn is started, for clients that do not stay connected for a whole turn.
 async fn submit_chat_message(
     thread_id: String,
     state: AppState,
     body: PostThreadMessageBody,
+    wait: bool,
 ) -> axum::response::Response {
     let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
         return (
@@ -4395,6 +4402,20 @@ async fn submit_chat_message(
     }
 
     let session_id = thread.session_id.clone();
+    if !wait {
+        drop(state.spawn_chat_turn(session_id.clone(), task_id.clone()));
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "started",
+                "task_id": task_id,
+                "thread_id": thread_id,
+                "session_id": session_id,
+                "note": "Sent to the chat. Follow it with `mirk session watch`; if it needs approval, it waits there.",
+            })),
+        )
+            .into_response();
+    }
     match state.spawn_chat_turn(session_id.clone(), task_id).await {
         Ok(response) => response,
         Err(err) if err.is_cancelled() => {
@@ -7323,7 +7344,7 @@ async fn handoff_thread_handler(
     };
     // A handoff is a chat turn. It uses the same FIFO, approval and provider execution
     // path, with a strict target and a compressed copy of the previous agent's context.
-    submit_chat_message(thread_id, state, message).await
+    submit_chat_message(thread_id, state, message, true).await
 }
 
 /// Among eligible models, prefer ones that can apply the requested effort. When none
@@ -7854,7 +7875,7 @@ async fn post_command_handler(
                 .then_some(mirk_core::PermissionMode::Ask),
             handoff: false,
         };
-        return submit_chat_message(thread_id, state, message).await;
+        return submit_chat_message(thread_id, state, message, false).await;
     }
     let task_id = body.task_id.unwrap_or_else(|| new_id("task"));
     let origin = body.origin.unwrap_or(ClientOrigin::Cli);
@@ -8794,6 +8815,10 @@ mod hardening_tests {
 
     #[test]
     fn long_running_routes_get_longer_timeouts() {
+        // Longer than the longest turn, or a healthy turn is reported as failed.
+        for route in ["/api/v1/threads/x/messages", "/api/v1/threads/x/handoff"] {
+            assert!(request_timeout(route) > Duration::from_secs(2 * 60 * 60));
+        }
         assert!(request_timeout("/api/v1/threads/x/messages") > request_timeout("/api/v1/threads"));
         assert!(request_timeout("/api/v1/providers/probe") > Duration::from_secs(300));
         assert!(request_timeout("/ws/client") < Duration::from_secs(60));

@@ -2365,7 +2365,24 @@ impl MirkStore {
             .and_then(|t| t.chat.as_ref().map(|c| (t, c)))
         {
             if thread_exists(&chat.thread_id)? {
-                let text = if machine.state == SessionState::WaitingApproval {
+                // Taken from the queue while Mirk was closing, but not started.
+                let never_started = machine.state == SessionState::Planning && !chat.claimed;
+                let already_in_chat: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE message_id = ?1)",
+                    params![format!("user-{}", task.task_id)],
+                    |r| r.get(0),
+                )?;
+                if never_started && !already_in_chat {
+                    note(
+                        &chat.thread_id,
+                        format!("restart-{}", task.task_id),
+                        "user",
+                        task.prompt.clone(),
+                    )?;
+                }
+                let text = if never_started {
+                    "Mirk was closed before this message was started, so it did not run. Send it again to run it."
+                } else if machine.state == SessionState::WaitingApproval {
                     "Mirk was closed while this request was waiting for your approval, so it did not run. Send it again to run it."
                 } else {
                     "Mirk was closed while this reply was being written. Files may already have been changed. Send the request again to continue."
@@ -3558,6 +3575,40 @@ mod tests {
         // A second start has nothing left to report.
         assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 0);
         assert_eq!(store.list_messages("th-q").unwrap().len(), messages.len());
+    }
+
+    #[test]
+    fn a_restart_keeps_a_message_that_left_the_queue_but_never_ran() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let thread = store.create_thread("th-p", "proj", "Promoted").unwrap();
+        for (task, prompt) in [("t-1", "Başlamadan kapandı"), ("t-2", "Sıradaki")] {
+            store
+                .submit_with_chat(
+                    &thread.session_id,
+                    task,
+                    prompt,
+                    ClientOrigin::DesktopStudio,
+                    false,
+                    Some(mirk_core::state_machine::ChatTurn {
+                        thread_id: "th-p".to_string(),
+                        request: serde_json::json!({ "prompt": prompt }),
+                        approval: Default::default(),
+                        claimed: false,
+                        needs_resubmission: false,
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
+        let messages = store.list_messages("th-p").unwrap();
+        for prompt in ["Başlamadan kapandı", "Sıradaki"] {
+            assert!(messages
+                .iter()
+                .any(|m| m.role == "user" && m.content == prompt));
+        }
+        assert!(!messages
+            .iter()
+            .any(|m| m.content.contains("Files may already have been changed")));
     }
 
     #[test]

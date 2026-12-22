@@ -911,15 +911,32 @@ fn category_scores(prompt: &str, words: &[&str]) -> Vec<(TaskCategory, usize)> {
 }
 
 /// `true` for maths written in symbols instead of words: `∫ x² dx`, `√2`, `x^2 - 5x + 6 = 0`.
-/// A power counts only next to an operator, so `120 m²` or a `^1.2.3` version range do not.
+/// A power counts only in a text with an operator, and never when it is a unit of area or volume:
+/// `120 m², 3+1`, `500 TL/m²` and a `^1.2.3` version range are not maths.
 pub(crate) fn has_math_expression(text: &str) -> bool {
     if text.contains(['∫', '∑', '√', '∂', '∏', '∇', '∞']) {
         return true;
     }
     let chars: Vec<char> = text.chars().collect();
-    let has_power = chars
-        .windows(2)
-        .any(|w| matches!(w[1], '²' | '³') && (w[0].is_ascii_alphabetic() || w[0] == ')'))
+    let superscript_power = |i: usize| {
+        if !matches!(chars[i], '²' | '³') {
+            return false;
+        }
+        let before = &chars[..i];
+        if before.last() == Some(&')') {
+            return true;
+        }
+        let letters = before
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .count();
+        let base: String = before[i - letters..].iter().collect();
+        letters > 0
+            && !["m", "cm", "mm", "km", "dm", "ft", "in", "yd"]
+                .contains(&base.to_ascii_lowercase().as_str())
+    };
+    let has_power = (0..chars.len()).any(superscript_power)
         || chars.windows(3).any(|w| {
             w[1] == '^'
                 && (w[0].is_ascii_alphanumeric() || w[0] == ')')
@@ -2854,6 +2871,8 @@ mod tests {
         }
         for p in [
             "120 m² ev ilanı yaz",
+            "120 m² 3+1 daire ilanı yaz",
+            "500 TL/m² fiyatla ilan yaz",
             "lodash ^4.17.21 kullan",
             "renk kombinasyonu öner",
         ] {

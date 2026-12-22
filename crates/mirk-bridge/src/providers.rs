@@ -1687,6 +1687,9 @@ fn is_safe_session_id(id: &str) -> bool {
 /// finish, so this only ends runs that hang; real coding turns can take well over ten minutes, and
 /// the user can press Stop at any time.
 const CLI_TURN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// How long to go on reading after the CLI itself has ended: a program it left running, such as a
+/// dev server, can hold the output open for as long as it lives.
+const CLI_OUTPUT_GRACE: Duration = Duration::from_secs(5);
 
 /// Model ids come from catalogs / user config and end up as CLI arguments: refuse anything that
 /// could be parsed as a flag or split into several arguments.
@@ -1705,6 +1708,17 @@ fn ensure_safe_model_id(model_id: &str) -> Result<()> {
             model_id.chars().take(40).collect::<String>()
         )
     }
+}
+
+/// Reads `pipe` to its end; what was read so far stays in `buf` when this is given up.
+async fn read_into<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<&mut R>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if let Some(pipe) = pipe {
+        while pipe.read_buf(buf).await? > 0 {}
+    }
+    Ok(())
 }
 
 /// Runs `cmd` to completion with a hard time limit and an optional stdin payload.
@@ -1740,33 +1754,40 @@ async fn run_cli_with_timeout(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let mut tree = ProcessTreeGuard::new(child.id());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let run = async {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let read_out = async {
-            match stdout_pipe.as_mut() {
-                Some(pipe) => pipe.read_to_end(&mut stdout).await,
-                None => Ok(0),
-            }
+        let readers = async {
+            tokio::try_join!(
+                read_into(stdout_pipe.as_mut(), &mut stdout),
+                read_into(stderr_pipe.as_mut(), &mut stderr),
+            )
         };
-        let read_err = async {
-            match stderr_pipe.as_mut() {
-                Some(pipe) => pipe.read_to_end(&mut stderr).await,
-                None => Ok(0),
+        tokio::pin!(readers);
+        tokio::select! {
+            status = child.wait() => {
+                // The id is free for other programs from here on.
+                tree.disarm();
+                if let Ok(read) = tokio::time::timeout(CLI_OUTPUT_GRACE, &mut readers).await {
+                    read?;
+                }
+                status
             }
-        };
-        let (status, out, err) = tokio::join!(child.wait(), read_out, read_err);
-        out?;
-        err?;
-        Ok::<_, std::io::Error>(std::process::Output {
-            status: status?,
-            stdout,
-            stderr,
-        })
+            read = &mut readers => {
+                let status = child.wait().await;
+                tree.disarm();
+                read?;
+                status
+            }
+        }
     };
     match tokio::time::timeout(timeout, run).await {
         Ok(res) => {
-            tree.disarm();
-            res.with_context(|| format!("{what} did not finish"))
+            let status = res.with_context(|| format!("{what} did not finish"))?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
         }
         Err(_) => anyhow::bail!(
             "{what} timed out after {} and was stopped",
@@ -2047,7 +2068,8 @@ type UntrackedStamp = (u64, Option<std::time::SystemTime>);
 /// track yet, so new files are remembered separately by size and time.
 struct WorkingTreeSnapshot {
     tracked: String,
-    untracked: HashMap<String, UntrackedStamp>,
+    /// `None` when they could not be listed; then no file is called new.
+    untracked: Option<HashMap<String, UntrackedStamp>>,
 }
 
 impl WorkingTreeSnapshot {
@@ -2056,7 +2078,7 @@ impl WorkingTreeSnapshot {
             tokio::join!(raw_git_diff(working_dir), untracked_files(working_dir));
         Some(Self {
             tracked: tracked?,
-            untracked: untracked.unwrap_or_default(),
+            untracked,
         })
     }
 
@@ -2064,12 +2086,14 @@ impl WorkingTreeSnapshot {
     async fn changes_since(&self, working_dir: &Path) -> Option<RealGitDiff> {
         let now = Self::take(working_dir).await?;
         let mut raw = diff_changed_since(&self.tracked, &now.tracked);
-        let mut new_files: Vec<&String> = now
-            .untracked
-            .iter()
-            .filter(|(path, stamp)| self.untracked.get(*path) != Some(stamp))
-            .map(|(path, _)| path)
-            .collect();
+        let mut new_files: Vec<&String> = match (&self.untracked, &now.untracked) {
+            (Some(before), Some(after)) => after
+                .iter()
+                .filter(|(path, stamp)| before.get(*path) != Some(stamp))
+                .map(|(path, _)| path)
+                .collect(),
+            _ => Vec::new(),
+        };
         new_files.sort();
         for path in new_files.into_iter().take(MAX_NEW_FILES_SHOWN) {
             if let Some(section) = new_file_section(working_dir, path) {
@@ -2613,17 +2637,18 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .filter_map(|m| m["content"].as_str())
                 .map(|c| c.chars().count())
                 .sum();
-            if let Some(num_ctx) = ollama_context_size(chars, model.context_window_tokens) {
+            let base = ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref());
+            let configured = configured_ollama_context(&client, &base, &model.api_model_id).await;
+            if let Some(num_ctx) =
+                ollama_context_size(chars, model.context_window_tokens, configured)
+            {
                 payload["options"] = serde_json::json!({ "num_ctx": num_ctx });
             }
             if let Some(level) = native_effort {
                 payload["think"] = Value::from(level);
             }
             let resp = client
-                .post(format!(
-                    "{}/api/chat",
-                    ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref())
-                ))
+                .post(format!("{base}/api/chat"))
                 .json(&payload)
                 .send()
                 .await
@@ -2872,10 +2897,12 @@ const ARBITER_REVIEW_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Context to ask Ollama for. Its default is small and it silently drops the start of a longer
 /// conversation; a larger one costs memory, so it is only requested when the text needs it.
-fn ollama_context_size(prompt_chars: usize, model_max: usize) -> Option<usize> {
+/// `configured` is what the user already set; it is never made smaller.
+fn ollama_context_size(prompt_chars: usize, model_max: usize, configured: usize) -> Option<usize> {
     const ROOM_FOR_REPLY: usize = 2_048;
-    let needed = prompt_chars / 3 + ROOM_FOR_REPLY;
-    if needed <= 4_096 {
+    // Turkish text and code need more tokens per character than English.
+    let needed = prompt_chars / 2 + ROOM_FOR_REPLY;
+    if needed <= configured.max(4_096) || (model_max > 0 && configured >= model_max) {
         return None;
     }
     let size = needed.next_power_of_two();
@@ -2883,6 +2910,40 @@ fn ollama_context_size(prompt_chars: usize, model_max: usize) -> Option<usize> {
         size.min(model_max)
     } else {
         size
+    })
+}
+
+/// The context the user set for this model: in the model itself, else in Ollama's environment.
+async fn configured_ollama_context(client: &reqwest::Client, base: &str, model_id: &str) -> usize {
+    let show = client
+        .post(format!("{base}/api/show"))
+        .timeout(Duration::from_secs(5))
+        .json(&serde_json::json!({ "model": model_id }))
+        .send();
+    let from_model = match show.await {
+        Ok(resp) => resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| num_ctx_parameter(v["parameters"].as_str()?)),
+        Err(_) => None,
+    };
+    let from_env = std::env::var("OLLAMA_CONTEXT_LENGTH").ok();
+    effective_ollama_context(from_model, from_env.as_deref())
+}
+
+/// The model's own `num_ctx` wins over the environment, also when it is the smaller one.
+fn effective_ollama_context(from_model: Option<usize>, from_env: Option<&str>) -> usize {
+    from_model
+        .or_else(|| from_env?.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// `num_ctx` from the `parameters` text of `/api/show`, which has one `name value` per line.
+fn num_ctx_parameter(parameters: &str) -> Option<usize> {
+    parameters.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        (parts.next()? == "num_ctx").then(|| parts.next()?.parse().ok())?
     })
 }
 
@@ -4268,6 +4329,13 @@ mod arbiter_review_tests {
         std::fs::write(dir.join("old.txt"), "mine\nand more\n").unwrap();
         let diff = before.changes_since(&dir).await.unwrap();
         assert_eq!(diff.file_path, "old.txt, src/yeni şey.rs");
+
+        // Without a list from before the turn, nobody can say which files are new.
+        let unknown = WorkingTreeSnapshot {
+            tracked: before.tracked,
+            untracked: None,
+        };
+        assert!(unknown.changes_since(&dir).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4302,9 +4370,19 @@ mod arbiter_review_tests {
 
     #[test]
     fn ollama_gets_a_larger_context_only_when_needed() {
-        assert_eq!(ollama_context_size(2_000, 32_768), None);
-        assert_eq!(ollama_context_size(30_000, 131_072), Some(16_384));
-        assert_eq!(ollama_context_size(300_000, 32_768), Some(32_768));
+        assert_eq!(ollama_context_size(2_000, 32_768, 0), None);
+        assert_eq!(ollama_context_size(30_000, 131_072, 0), Some(32_768));
+        assert_eq!(ollama_context_size(300_000, 32_768, 0), Some(32_768));
+        // A context the user set is only ever made larger.
+        assert_eq!(ollama_context_size(30_000, 131_072, 65_536), None);
+        assert_eq!(ollama_context_size(300_000, 32_768, 32_768), None);
+        assert_eq!(ollama_context_size(300_000, 262_144, 65_536), Some(262_144));
+        let shown = "stop    \"<|end|>\"\nnum_ctx    16384\ntemperature 0.7";
+        assert_eq!(num_ctx_parameter(shown), Some(16_384));
+        assert_eq!(num_ctx_parameter("temperature 0.7\n\n"), None);
+        assert_eq!(effective_ollama_context(Some(4_096), Some("32768")), 4_096);
+        assert_eq!(effective_ollama_context(None, Some("32768")), 32_768);
+        assert_eq!(effective_ollama_context(None, Some("auto")), 0);
     }
 
     #[test]
@@ -4317,6 +4395,30 @@ mod arbiter_review_tests {
         .unwrap();
     }
 
+    /// A dev server the agent left running must not hold back the answer, or lose it.
+    #[tokio::test]
+    async fn a_program_left_running_does_not_hold_back_the_answer() {
+        let mut cmd;
+        if cfg!(windows) {
+            cmd = Command::new("cmd");
+            cmd.args(["/d", "/c", "echo answer& start /b ping -n 25 127.0.0.1"]);
+        } else {
+            cmd = Command::new("sh");
+            cmd.args(["-c", "echo answer; sleep 25 &"]);
+        }
+        let started = Instant::now();
+        let out = run_cli_with_timeout(cmd, None, Duration::from_secs(60), "the test CLI")
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("answer"));
+        let took = started.elapsed();
+        assert!(
+            took >= CLI_OUTPUT_GRACE,
+            "the output was not held open: {took:?}"
+        );
+        assert!(took < Duration::from_secs(18), "{took:?}");
+    }
+
     /// Stop must end the real agent, not only the `.cmd` launcher in front of it.
     #[cfg(windows)]
     #[tokio::test]
@@ -4325,10 +4427,10 @@ mod arbiter_review_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("agent.cmd");
         // The launcher waits for one program and then starts a second one, which writes a file
-        // after about eight seconds. Stopping the first must not let the second one through.
+        // after about thirty seconds. Stopping the first must not let the second one through.
         std::fs::write(
             &script,
-            "@echo off\r\necho x > started.txt\r\nping -n 30 127.0.0.1 >nul\r\ncmd /c \"ping -n 9 127.0.0.1 >nul & echo x > survived.txt\"\r\n",
+            "@echo off\r\necho x > started.txt\r\nping -n 30 127.0.0.1 >nul\r\ncmd /c \"ping -n 31 127.0.0.1 >nul & echo x > survived.txt\"\r\n",
         )
         .unwrap();
         let mut cmd = cli_command(&script, &[]).unwrap();
@@ -4349,7 +4451,7 @@ mod arbiter_review_tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         turn.abort();
         let _ = turn.await;
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::sleep(Duration::from_secs(36)).await;
         assert!(!dir.join("survived.txt").exists(), "the agent kept running");
         let _ = std::fs::remove_dir_all(&dir);
     }

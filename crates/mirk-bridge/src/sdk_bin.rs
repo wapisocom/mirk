@@ -749,33 +749,51 @@ fn pids_in_taskkill_output(said: &str, own_pid: u32) -> std::collections::BTreeS
         .collect()
 }
 
+/// Stops, from the outside in, every program that a process in `PARENTS` started after `SINCE`. The
+/// order matters: a shell whose current command is ended first goes on with its next one.
+/// Each round works on one list of all processes, so parents and children are from the same moment.
+/// A program without threads has ended and is only still listed.
+const STOP_LATE_STARTERS: &str = r"
+$since = [DateTimeOffset]::FromUnixTimeMilliseconds(SINCE).LocalDateTime
+$stopped = @{}
+foreach ($id in @(PARENTS)) { $stopped[[int]$id] = $true }
+for ($round = 0; $round -lt 5; $round++) {
+  $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ThreadCount |
+    Where-Object { $_.ThreadCount -gt 0 })
+  $running = @{}
+  foreach ($p in $all) { $running[[int]$p.ProcessId] = $p }
+  $found = @(foreach ($c in $all) {
+    if (-not $stopped[[int]$c.ParentProcessId] -or -not ($c.CreationDate -ge $since)) { continue }
+    $p = $running[[int]$c.ParentProcessId]
+    if ($p -and -not ($p.CreationDate -gt $c.CreationDate)) { continue }
+    $c
+  })
+  if ($found.Count -eq 0) { break }
+  for ($i = 0; $i -lt $found.Count; $i++) {
+    $c = $found[$i]
+    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
+    $stopped[[int]$c.ProcessId] = $true
+    $found += @($all | Where-Object {
+      $_.ParentProcessId -eq $c.ProcessId -and $_.CreationDate -ge $c.CreationDate })
+  }
+}
+";
+
 /// `taskkill /T` ends the innermost program first. A shell that was waiting for it goes on for a
-/// moment and may start its next command, which is not on taskkill's list. This finds such
-/// programs. Windows reuses process ids, so only a program that started after `since` (Unix
+/// moment and may start its next command, which is not on taskkill's list. This finds and stops
+/// such programs. Windows reuses process ids, so only a program that started after `since` (Unix
 /// milliseconds) and whose parent is really gone is stopped. A process that now has the parent's
 /// id but is younger than the program is not its parent.
 fn stop_late_starters(stopped: &std::collections::BTreeSet<u32>, since: u128) {
-    let filter = stopped
-        .iter()
-        .map(|p| format!("ParentProcessId={p}"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let script = format!(
-        "function Test-Parent($c) {{ \
-         $p=Get-Process -Id $c.ParentProcessId -ErrorAction SilentlyContinue; \
-         $p -and -not ($p.StartTime -gt $c.CreationDate) }}; \
-         $t=[DateTimeOffset]::FromUnixTimeMilliseconds({since}).LocalDateTime; \
-         Get-CimInstance Win32_Process -Filter '{filter}' | \
-         Where-Object {{ $_.CreationDate -ge $t -and \
-         -not (Test-Parent $_) }} | \
-         ForEach-Object {{ $_.ProcessId }}"
-    );
+    let parents: Vec<String> = stopped.iter().map(u32::to_string).collect();
+    let script = STOP_LATE_STARTERS
+        .replace("SINCE", &since.to_string())
+        .replace("PARENTS", &parents.join(","));
     let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
-    let limit = Duration::from_secs(20);
-    if let Ok(run) = run_blocking(Path::new("powershell.exe"), &args, limit, None) {
-        for pid in run.stdout.lines().filter_map(|l| l.trim().parse().ok()) {
-            kill_known_tree(pid);
-        }
+    // PowerShell can take long to start on a busy computer; nobody waits for this.
+    let limit = Duration::from_secs(60);
+    if let Err(err) = run_blocking(Path::new("powershell.exe"), &args, limit, None) {
+        tracing::warn!("Looking for programs started during a stop: {err}");
     }
 }
 
@@ -1165,7 +1183,7 @@ mod tests {
         // A launcher that ends at once and leaves a program behind, which writes a file later.
         let leave_behind = |file: &str| {
             let script = dir.join(format!("{file}.cmd"));
-            let line = format!("ping -n 14 127.0.0.1 >nul & echo x > {file}.txt");
+            let line = format!("ping -n 31 127.0.0.1 >nul & echo x > {file}.txt");
             std::fs::write(&script, format!("@start \"\" /b cmd /c \"{line}\"\r\n")).unwrap();
             let mut cmd = std::process::Command::new("cmd.exe");
             cmd.arg("/c").arg(&script).current_dir(&dir);
@@ -1183,9 +1201,20 @@ mod tests {
         let since = now();
         let late = leave_behind("late");
         assert!(before < since);
+        let started = Instant::now();
         stop_late_starters(&[older, late].into(), since);
-        std::thread::sleep(Duration::from_secs(16));
-        assert!(!dir.join("late.txt").exists(), "the late one is stopped");
+        let took = started.elapsed();
+        std::thread::sleep(Duration::from_secs(33).saturating_sub(took));
+        for _ in 0..60 {
+            if dir.join("older.txt").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(
+            !dir.join("late.txt").exists(),
+            "the late one is stopped (the search took {took:?})"
+        );
         assert!(dir.join("older.txt").exists(), "the older one is not ours");
         let _ = std::fs::remove_dir_all(&dir);
     }

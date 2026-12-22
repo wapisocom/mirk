@@ -286,6 +286,32 @@ async fn failed_chat_turns_and_explicit_project_reattachment() {
         moved.canonicalize().unwrap()
     );
 
+    // `mirk session send` to a chat is told at once that the turn started, and the turn still runs.
+    let session = detail["thread"]["session_id"].as_str().unwrap();
+    let sent = studio
+        .post(
+            &format!("sessions/{session}/commands"),
+            json!({"prompt": "Sent from the terminal"}),
+        )
+        .await;
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
+    let sent: Value = sent.json().await.unwrap();
+    assert_eq!(sent["status"], "started", "{sent}");
+    let mut answered = false;
+    for _ in 0..200 {
+        let detail = studio.detail(&separate).await;
+        let messages = detail["messages"].as_array().unwrap();
+        answered = messages
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "Sent from the terminal")
+            && messages.last().unwrap()["content"] == "fixture reply";
+        if answered {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(answered, "the turn started from the terminal finishes");
+
     daemon.abort();
     mock_handle.abort();
     if let Some(host) = previous_host {

@@ -3943,9 +3943,8 @@ function applyThreadPayload(data) {
     state.liveStageModel = null;
     stageSwitchChat(prevThreadId, data.thread.thread_id, data.session?.state || "IDLE");
     const unsent = state.unsentPrompts.get(data.thread.thread_id);
-    if (unsent) {
+    if (unsent && (messageArrived(unsent.prompt, nextMsgs, nextQueue) || restoreComposer(unsent))) {
       state.unsentPrompts.delete(data.thread.thread_id);
-      restoreComposer(unsent);
     }
   }
   state.activeFolder = data.thread.folder;
@@ -5662,11 +5661,11 @@ function restoreComposer(unsent) {
 }
 
 /** Whether the daemon has this message, as the last thing the user said or in the queue. */
-function messageArrived(prompt) {
-  const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
+function messageArrived(prompt, messages = state.messages, queue = state.pendingQueue) {
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
   return (
     lastUser?.content?.trim() === prompt ||
-    state.pendingQueue.some((q) => String(q.prompt || "").trim() === prompt)
+    queue.some((q) => String(q.prompt || "").trim() === prompt)
   );
 }
 
@@ -5768,7 +5767,10 @@ async function sendPrompt(opts = {}) {
       }
     } else {
       const reason = await responseErrorText(res, "The message was not sent");
-      await messageRefused(targetThreadId, unsent, reason);
+      // A turn that ran and failed is in the chat already; only a message that never got there
+      // goes back into the box.
+      const answer = await res.json().catch(() => null);
+      await messageRefused(targetThreadId, unsent, reason, answer?.status === "failed");
     }
     await loadFoldersAndThreads(false);
     // limits may have changed after a real SDK turn
@@ -5802,10 +5804,10 @@ async function sendPrompt(opts = {}) {
 }
 
 /** Shows why a message failed and gives the text back when the daemon never took it. */
-async function messageRefused(threadId, unsent, reason) {
+async function messageRefused(threadId, unsent, reason, recorded = false) {
   showToast(reason.replace(/[*`]+/g, ""), true);
   if (state.activeThreadId !== threadId) {
-    state.unsentPrompts.set(threadId, unsent);
+    if (!recorded) state.unsentPrompts.set(threadId, unsent);
     return;
   }
   state.liveStreamDraft = null;
@@ -5814,7 +5816,9 @@ async function messageRefused(threadId, unsent, reason) {
   if (last?.role === "user" && !last.message_id) state.messages = state.messages.slice(0, -1);
   updateSessionPill("IDLE");
   await openThread(threadId);
-  if (state.activeThreadId === threadId && !messageArrived(unsent.prompt)) restoreComposer(unsent);
+  if (state.activeThreadId === threadId && !recorded && !messageArrived(unsent.prompt)) {
+    restoreComposer(unsent);
+  }
 }
 
 /* ---------- Right drawer: tasks ---------- */
