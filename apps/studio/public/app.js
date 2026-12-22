@@ -27,7 +27,7 @@ const state = {
   benchSearch: "",
   benchlmCatalog: [],
   modelOverride: localStorage.getItem("mirk-model-override") || "auto",
-  effortOverride: "auto",
+  effortOverride: localStorage.getItem("mirk-effort-override") || "auto",
   arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
   autoFinish: localStorage.getItem("mirk-auto-finish") !== "0",
   permissionMode: localStorage.getItem("mirk-permission-mode") || "auto_edit",
@@ -59,11 +59,20 @@ const state = {
   /** `GET /api/v1/cloud/status` (Jules key state, last sync). */
   cloudStatus: null,
   threadsNextCursor: null,
+  /* Next page of the current search; the list itself keeps its own place */
+  searchNextCursor: null,
   threadsLoadingMore: false,
   isBooting: true,
   lastAutoSyncAt: 0,
-  isSending: false,
-  inFlightRequests: 0,
+  /* Requests under way per chat ("" = a chat that is still being created) */
+  inFlight: new Map(),
+  /** Whether a message of the OPEN chat is on its way; other chats keep their own state. */
+  get isSending() {
+    return (this.inFlight.get(this.activeThreadId || "") || 0) > 0;
+  },
+  /* Prompts the daemon refused while another chat was open, put back when that chat is opened */
+  unsentPrompts: new Map(),
+  pausedPin: null,
   usage: [],
   modelStatus: {},
   usageFetchedAt: 0,
@@ -473,6 +482,7 @@ function setHudStatus(stepBadge, caption) {
 }
 
 function clearStageSeq() {
+  stageLive.replaying = false;
   stageEngine.seqTimers.forEach((t) => clearTimeout(t));
   stageEngine.seqTimers = [];
   document.querySelectorAll(".spatial-station").forEach((el) => {
@@ -551,6 +561,7 @@ const stageLive = {
   ticker: null,
   replaying: false,
   renderQueued: false,
+  byChat: new Map(),
 };
 
 function stagePhaseLabel(phase) {
@@ -586,7 +597,6 @@ function stageStartTurn(prompt) {
     model: null,
     phase: "routing",
     detail: "",
-    progress: 4,
     draftChars: 0,
     tools: 0,
     toolsFailed: 0,
@@ -596,9 +606,36 @@ function stageStartTurn(prompt) {
     passed: null,
     events: [],
   };
-  if (state.stageTakeover && !stageLive.replaying) clearStageSeq();
+  if (state.stageTakeover) clearStageSeq();
   stageEnsureTicker();
   return stageLive.turn;
+}
+
+/** The stage shows the open chat: put its own turn on it when another chat is opened. */
+function stageSwitchChat(prevThreadId, nextThreadId, sessionState) {
+  if (prevThreadId) {
+    stageLive.byChat.set(prevThreadId, { turn: stageLive.turn, lastTurn: stageLive.lastTurn });
+    if (stageLive.byChat.size > 30) stageLive.byChat.delete(stageLive.byChat.keys().next().value);
+  } else if (stageLive.turn && !stageLive.turn.endedAt) {
+    return; // The first message of a chat that was only just created.
+  }
+  const saved = stageLive.byChat.get(nextThreadId) || { turn: null, lastTurn: null };
+  stageLive.turn = saved.turn;
+  stageLive.lastTurn = saved.lastTurn;
+  if (state.stageTakeover) clearStageSeq();
+  if (stageLive.turn && !stageLive.turn.endedAt) {
+    if (sessionState === "FAILED" || sessionState === "ROLLED_BACK") {
+      stageFinishTurn("failed", "Ended while another chat was open");
+    } else if (!["PLANNING", "EXECUTING", "VERIFYING", "WAITING_APPROVAL"].includes(sessionState)) {
+      stageFinishTurn("completed", "Finished while another chat was open");
+    } else {
+      stageEnsureTicker();
+    }
+  } else if (state.stageTakeover) {
+    setHudStatus("IDLE", stageIdleCaption());
+  }
+  updateStageReplayButton();
+  stageScheduleRender();
 }
 
 function stageEnsureTurn() {
@@ -708,7 +745,6 @@ function stageOnActivity(msg) {
   turn.model = msg.model_name || turn.model;
   turn.phase = phase;
   turn.detail = detail;
-  if (Number.isFinite(msg.progress_pct)) turn.progress = Math.max(turn.progress, msg.progress_pct);
   if (node) turn.node = node;
   if (samePhase) {
     stageScheduleRender();
@@ -812,17 +848,24 @@ function stageOnTasks(tasks) {
   }
 }
 
-function stageOnArbiter(report) {
-  if (!report) return;
+/**
+ * The Judge's own verdict on the reply. (The daemon also checks its bookkeeping after each turn;
+ * that result says nothing about the answer, so it is not shown as a score.)
+ */
+function stageOnJudge(verdict) {
+  if (!verdict) return;
   const turn = (stageLive.turn && !stageLive.turn.endedAt ? stageLive.turn : null) || stageRecentlyEndedTurn();
   if (!turn) return;
-  const score = Number(report.total_score);
-  turn.score = Number.isFinite(score) ? score : null;
-  turn.passed = Boolean(report.passed);
-  const gate = Number(report.min_required) || 95;
+  if (turn.judged) return;
+  turn.judged = true;
+  const score = Number(verdict.score);
+  turn.score = verdict.judge_unscored || !Number.isFinite(score) ? null : score;
+  turn.passed = verdict.verdict !== "needs_changes";
   stageRecord(
     "verify",
-    `Arbiter ${turn.score === null ? "?" : turn.score.toFixed(0)}/100 · ${turn.passed ? "passed" : `below the ${gate} gate`}`,
+    `Judge ${turn.score === null ? "gave no score" : `${turn.score.toFixed(0)}/100`} · ${
+      { approved: "passed", advisory: "accepted, with remarks" }[verdict.verdict] || "asked for changes"
+    }`,
     {
       packets: [["sat-verify", "core", turn.passed ? STAGE_COLORS.verify : STAGE_COLORS.warn, 600]],
       firing: "sat-verify",
@@ -850,7 +893,6 @@ function stageFinishTurn(outcome, text) {
   const turn = stageLive.turn;
   if (!turn || turn.endedAt) return;
   turn.phase = outcome;
-  turn.progress = 100;
   const ok = outcome === "completed";
   const elapsed = stageFormatDuration(Date.now() - turn.startedAt);
   stageRecord(ok ? "done" : "fail", `${text || (ok ? "Done" : "Failed")} · ${elapsed}`, {
@@ -993,7 +1035,9 @@ function renderStageLivePanel() {
   const checklist = turn.checklist ? `${turn.checklist.done}/${turn.checklist.total}` : "—";
   const score = turn.score === null ? "—" : `${turn.score.toFixed(0)}`;
   const draft = turn.draftChars ? `${turn.draftChars.toLocaleString()}` : "—";
-  const tools = turn.tools ? `${turn.tools}${turn.toolsFailed ? ` · ${turn.toolsFailed} failed` : ""}` : "0";
+  // Only Morse reports each command it runs; for the others a zero would be a guess.
+  const toolsKnown = turn.tools > 0 || turn.providerId === "morse_api";
+  const tools = toolsKnown ? `${turn.tools}${turn.toolsFailed ? ` · ${turn.toolsFailed} failed` : ""}` : "—";
   const events = turn.events.slice(-60);
   const offset = turn.events.length - events.length;
   const rows = events
@@ -1018,12 +1062,12 @@ function renderStageLivePanel() {
       </span>
     </div>
     ${turn.prompt ? `<div class="slp-prompt" title="${escapeHtml(turn.prompt)}">${escapeHtml(stageClip(turn.prompt, 140))}</div>` : ""}
-    <div class="slp-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${turn.progress}"><span style="width:${turn.progress}%"></span></div>
+    ${live ? '<div class="slp-progress is-indeterminate" role="progressbar" aria-label="Working"><span></span></div>' : ""}
     <div class="slp-metrics">
-      <div><span>Draft</span><strong>${draft}</strong><em>chars</em></div>
-      <div><span>Tools</span><strong>${tools}</strong><em>runs</em></div>
-      <div><span>Checklist</span><strong>${checklist}</strong><em>steps</em></div>
-      <div><span>Arbiter</span><strong class="${turn.passed === false ? "is-warn" : ""}">${score}</strong><em>/100</em></div>
+      <div><span>Draft</span><strong>${draft}</strong><em>${turn.draftChars || live ? "chars" : "not streamed"}</em></div>
+      <div><span>Tools</span><strong>${tools}</strong><em>${toolsKnown ? "runs" : "not reported"}</em></div>
+      <div><span>Checklist</span><strong>${checklist}</strong><em>${turn.checklist ? "steps" : "no steps"}</em></div>
+      <div><span>Judge</span><strong class="${turn.passed === false ? "is-warn" : ""}">${score}</strong><em>${turn.score === null ? (turn.judged ? "no score" : live ? "not yet" : "not reviewed") : "/100"}</em></div>
     </div>
     <div class="slp-label">Timeline · ${turn.events.length} event${turn.events.length === 1 ? "" : "s"}</div>
     <ol id="stage-live-timeline" class="slp-timeline">${rows}</ol>`;
@@ -1298,13 +1342,61 @@ async function loadProviders() {
   applyProvidersPayload(data);
 }
 
+function saveEffortChoice() {
+  try {
+    localStorage.setItem("mirk-effort-override", state.effortOverride);
+  } catch (_) {}
+}
+
+/** Keeps what is typed in the fields of a list that is about to be rendered again. */
+function keepTypedFields(container) {
+  const selector = "input[type=password], input[type=text], input:not([type])";
+  const typed = [...(container?.querySelectorAll(selector) || [])].map((el, i) => ({
+    i,
+    value: el.value,
+    label: el.getAttribute("aria-label") || el.placeholder,
+    focused: el === document.activeElement,
+    start: el.selectionStart,
+    end: el.selectionEnd,
+  }));
+  return () => {
+    const fields = [...(container?.querySelectorAll(selector) || [])];
+    typed.forEach((t) => {
+      if (!t.value && !t.focused) return;
+      const el = fields.find((f) => (f.getAttribute("aria-label") || f.placeholder) === t.label);
+      if (!el) return;
+      if (t.value) el.value = t.value;
+      if (t.focused) {
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(t.start, t.end);
+      }
+    });
+  };
+}
+
 function applyUsageSnapshot(usage, modelStatus) {
   if (Array.isArray(usage)) state.usage = usage;
   if (modelStatus && typeof modelStatus === "object") state.modelStatus = modelStatus;
   if (state.modelOverride !== "auto" && state.modelStatus[state.modelOverride]?.exhausted) {
+    // The saved choice stays: the model comes back by itself when its limit resets.
+    state.pausedPin = state.modelOverride;
     state.modelOverride = "auto";
     renderComposerPills();
+    showToast(`${modelNameOf(state.pausedPin)} has reached its limit. Using Auto until it is available again.`);
+  } else if (
+    state.pausedPin &&
+    state.modelOverride === "auto" &&
+    !state.modelStatus[state.pausedPin]?.exhausted
+  ) {
+    state.modelOverride = state.pausedPin;
+    state.pausedPin = null;
+    renderComposerPills();
+    showToast(`${modelNameOf(state.modelOverride)} is available again and selected.`);
   }
+}
+
+function modelNameOf(slug) {
+  return state.activeModels.find((m) => m.slug === slug)?.name || slug;
 }
 
 function applyProvidersPayload(data) {
@@ -1990,7 +2082,9 @@ function renderModelList() {
     )}”.</div>`;
   }
 
+  const restoreTyped = keepTypedFields(list);
   list.innerHTML = html;
+  restoreTyped();
 
   list.querySelectorAll("[data-stop-popover-close]").forEach((bar) => {
     bar.addEventListener("click", (ev) => ev.stopPropagation());
@@ -2065,7 +2159,11 @@ function renderModelList() {
         localStorage.setItem("mirk-model-override", state.modelOverride);
       } catch (_) {}
       const model = state.activeModels.find((m) => m.slug === state.modelOverride);
-      if (model?.supports_effort === false) state.effortOverride = "auto";
+      state.pausedPin = null;
+      if (model?.supports_effort === false) {
+        state.effortOverride = "auto";
+        saveEffortChoice();
+      }
       document.getElementById("model-popover")?.classList.remove("is-open");
       renderComposerPills();
       updateLivePreview();
@@ -2214,6 +2312,8 @@ function renderConnectionsModal() {
   const list = document.getElementById("companies-toggle-list");
 
   if (list) {
+    const restoreTyped = keepTypedFields(list);
+    queueMicrotask(restoreTyped);
     list.innerHTML = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
@@ -2573,7 +2673,12 @@ function renderBenchTable() {
   const combined = state.benchlmCatalog.concat(morseExtras);
   const total = combined.length;
   const q = (state.benchSearch || "").trim().toLowerCase();
-  const indexed = combined.map((m, idx) => ({ m, rank: idx + 1 }));
+  // Equal scores share a rank; a model without a score has none.
+  const scores = combined.map((m) => m.overall_score).filter((s) => s > 0);
+  const rankOf = (m) => (m.overall_score > 0 ? 1 + scores.filter((s) => s > m.overall_score).length : "—");
+  const indexed = combined
+    .map((m) => ({ m, rank: rankOf(m) }))
+    .sort((a, b) => (b.m.overall_score || 0) - (a.m.overall_score || 0));
   const filtered = q
     ? indexed.filter(({ m }) =>
         [m.name, m.creator, m.slug, m.api_model_id]
@@ -2738,8 +2843,15 @@ async function legacyConnectProvider(pid, opts = {}) {
     setConnectFlow(pid, { active: false, error: true, text, cancel: null });
     showSdkBanner(text, true);
   };
-  const step = (phase, text) => {
-    setConnectFlow(pid, { active: true, error: false, phase, text });
+  const step = (phase, text, help = {}) => {
+    setConnectFlow(pid, {
+      active: true,
+      error: false,
+      phase,
+      text,
+      manual: help.manual_command || null,
+      loginUrl: /^https:\/\//.test(help.login_url || "") ? help.login_url : null,
+    });
     showSdkBanner(text);
   };
   connectFlows[pid] = { active: true, error: false, phase: "Starting…", text: "", cancel: null };
@@ -2793,7 +2905,7 @@ async function legacyConnectProvider(pid, opts = {}) {
       const data = await r.res.json();
       applyProvidersPayload(data);
       if (!data.outcome?.ok) return fail(data.outcome?.message || "Sign-in could not start.");
-      if (data.outcome?.message) step("Waiting for sign-in…", data.outcome.message);
+      if (data.outcome?.message) step("Waiting for sign-in…", data.outcome.message, data);
 
       // wait (up to 5 minutes) until the provider reports authenticated
       const deadline = Date.now() + 5 * 60 * 1000;
@@ -2946,7 +3058,9 @@ async function loadFoldersAndThreads(selectFirst = false) {
 
 /* Older chats beyond the first page (keyset cursor from the daemon) */
 async function loadMoreThreads() {
-  const cur = state.threadsNextCursor;
+  const searching = Boolean(state.searchQuery.trim());
+  const query = state.searchQuery.trim();
+  const cur = searching ? state.searchNextCursor : state.threadsNextCursor;
   if (!cur || state.threadsLoadingMore) return;
   state.threadsLoadingMore = true;
   renderFolderTree();
@@ -2956,7 +3070,7 @@ async function loadMoreThreads() {
       before: cur.updated_at,
       before_id: cur.thread_id,
     });
-    if (state.searchQuery.trim()) qs.set("q", state.searchQuery.trim());
+    if (searching) qs.set("q", query);
     const res = await fetch(`/api/v1/threads?${qs.toString()}`);
     if (!res.ok) {
       showToast("Could not load older chats.", true);
@@ -2964,7 +3078,9 @@ async function loadMoreThreads() {
     }
     const data = await res.json();
     mergeThreads(data.threads || []);
-    state.threadsNextCursor = data.has_more ? data.next_cursor : null;
+    const next = data.has_more ? data.next_cursor : null;
+    if (!searching) state.threadsNextCursor = next;
+    else if (query === state.searchQuery.trim()) state.searchNextCursor = next;
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
   } finally {
@@ -3020,6 +3136,7 @@ function mergeThreads(extra) {
 let threadSearchTimer = null;
 function searchThreadsOnServer() {
   clearTimeout(threadSearchTimer);
+  state.searchNextCursor = null;
   const q = state.searchQuery.trim();
   if (!q || state.threads.length >= state.threadsTotal) return;
   threadSearchTimer = setTimeout(async () => {
@@ -3028,6 +3145,7 @@ function searchThreadsOnServer() {
       if (!res.ok || q !== state.searchQuery.trim()) return;
       const data = await res.json();
       mergeThreads(data.threads || []);
+      state.searchNextCursor = data.has_more ? data.next_cursor : null;
       renderFolderTree();
     } catch (_) {}
   }, 300);
@@ -3352,7 +3470,11 @@ async function openCloudSession(agent, action, skipConfirm = false) {
     } catch (_) {
       return;
     }
-    if (msg.type === "started") setCloudTermStatus("running", "Running");
+    if (msg.type === "started") {
+      setCloudTermStatus("running", "Running");
+      const where = document.querySelector("#cloud-term-panel .cloud-term-title");
+      if (where && msg.cwd) where.title = `Runs in ${msg.cwd}`;
+    }
     else if (msg.type === "exit") {
       setCloudTermStatus("ended", msg.code === 0 ? "Ended" : `Ended (code ${msg.code})`);
       term.write(`\r\n\x1b[2m[${agent.name} ended. Press Restart to start again.]\x1b[0m\r\n`);
@@ -3659,10 +3781,10 @@ function renderFolderTree() {
 
   const localLoaded = state.threads.filter((t) => threadOrigin(t) === "local").length;
   const moreHtml =
-    !isCloud && state.threadsNextCursor
+    !isCloud && (q ? state.searchNextCursor : state.threadsNextCursor)
       ? `<button type="button" class="history-more-btn" data-load-more-threads ${
           state.threadsLoadingMore ? "disabled" : ""
-        }>${state.threadsLoadingMore ? "Loading…" : `Show older chats · ${localLoaded} of ${historyTabCounts().local}`}</button>`
+        }>${state.threadsLoadingMore ? "Loading…" : q ? "Show more results" : `Show older chats · ${localLoaded} of ${historyTabCounts().local}`}</button>`
       : "";
   let listHtml = html;
   if (!listHtml) {
@@ -3813,6 +3935,19 @@ function applyThreadPayload(data) {
 
   state.activeThread = data.thread;
   state.activeThreadId = data.thread.thread_id;
+  if (prevThreadId !== data.thread.thread_id) {
+    // What was streaming belongs to the other chat.
+    state.liveStreamDraft = null;
+    state.liveStagePhase = null;
+    state.liveStageDetail = null;
+    state.liveStageModel = null;
+    stageSwitchChat(prevThreadId, data.thread.thread_id, data.session?.state || "IDLE");
+    const unsent = state.unsentPrompts.get(data.thread.thread_id);
+    if (unsent) {
+      state.unsentPrompts.delete(data.thread.thread_id);
+      restoreComposer(unsent);
+    }
+  }
   state.activeFolder = data.thread.folder;
   state.activeSessionId = data.thread.session_id;
   try {
@@ -3880,28 +4015,48 @@ function applyThreadPayload(data) {
   if (prevThreadId !== data.thread.thread_id) {
     syncTerminalForActiveThread();
   }
+  const reply = nextMsgs[nextMsgs.length - 1];
+  const asked = [...nextMsgs].reverse().find((m) => m.role === "user");
+  if (
+    reply?.role === "assistant" &&
+    reply.arbiter &&
+    stageLive.turn?.prompt?.trim() === asked?.content?.trim()
+  ) {
+    stageOnJudge(reply.arbiter);
+  }
   renderTasksDrawer();
   ensureSessionWatchdog();
 }
 
+/** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. */
 async function createNewThread(folder) {
   const targetFolder = folder || state.activeFolder || "workspace";
   const folderRec = state.folders.find((f) => f.folder_name === targetFolder);
-  const res = await fetch("/api/v1/threads", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      folder: targetFolder,
-      working_dir: folderRec?.working_dir || null,
-      title: "New chat",
-    }),
-  });
-  if (!res.ok) return;
+  let res;
+  try {
+    res = await fetch("/api/v1/threads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        folder: targetFolder,
+        working_dir: folderRec?.working_dir || null,
+        title: "New chat",
+      }),
+    });
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+    return null;
+  }
+  if (!res.ok) {
+    showToast(await responseErrorText(res, "Could not start a new chat"), true);
+    return null;
+  }
   const created = await res.json();
   state.collapsedFolders.delete(targetFolder);
   await loadFoldersAndThreads(false);
   await openThread(created.thread_id);
   document.getElementById("composer-input")?.focus();
+  return created.thread_id;
 }
 
 let openThreadSeq = 0;
@@ -3984,7 +4139,7 @@ function judgeFixPrompt(arb) {
   const findings = judgeFindingsOf(arb).sort((a, b) => rank[a.severity] - rank[b.severity]);
   const lines = findings.map((f, i) => `${i + 1}. [${f.severity}] ${f.text}${f.fix ? ` (suggested fix: ${f.fix})` : ""}`);
   return `Please address the Judge's findings on your last reply${
-    arb.judge_model_name ? ` (${arb.judge_model_name}, ${Math.round(Number(arb.score) || 0)}/100)` : ""
+    arb.judge_model_name ? ` (${arb.judge_model_name}${arb.judge_unscored ? "" : `, ${Math.round(Number(arb.score) || 0)}/100`})` : ""
   }:\n${lines.join("\n")}`;
 }
 
@@ -4027,7 +4182,8 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
     statusLabel = "Needs review";
   }
   const minGate = Number.isFinite(Number(arb.min_required)) ? Math.round(Number(arb.min_required)) : 95;
-  const scoreNum = Number.isFinite(Number(arb.score))
+  // The Judge may review without giving a number; Mirk then shows none instead of guessing.
+  const scoreNum = !arb.judge_unscored && Number.isFinite(Number(arb.score))
     ? Math.max(0, Math.min(100, Math.round(Number(arb.score))))
     : null;
 
@@ -4115,6 +4271,8 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
               ? isInternalOnly
                 ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>`
                 : judgeScoreRing(scoreNum, minGate)
+              : arb.judge_unscored
+              ? '<span class="arbiter-score-pill" title="The Judge reviewed this reply but gave no score">No score</span>'
               : ""
           }
         </span>
@@ -4348,13 +4506,6 @@ function renderMessages() {
     btn.addEventListener("click", async () => {
       if (!state.activeSessionId) return;
       const modeAttr = btn.getAttribute("data-approve-inline");
-      if (modeAttr === "full_auto") {
-        state.permissionMode = "full_auto";
-        try {
-          localStorage.setItem("mirk-permission-mode", "full_auto");
-        } catch (_) {}
-        renderComposerPills();
-      }
       btn.disabled = true;
       btn.textContent = "Approving…";
       try {
@@ -4374,6 +4525,13 @@ function renderMessages() {
           const errJson = await evRes.json().catch(() => ({}));
           showToast(errJson.error || "Could not approve action.", true);
         } else {
+          if (modeAttr === "full_auto") {
+            state.permissionMode = "full_auto";
+            try {
+              localStorage.setItem("mirk-permission-mode", "full_auto");
+            } catch (_) {}
+            renderComposerPills();
+          }
           updateSessionPill("EXECUTING");
         }
       } catch (_) {
@@ -4389,7 +4547,7 @@ function renderMessages() {
       if (!state.activeSessionId) return;
       btn.disabled = true;
       try {
-        await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
+        const rejected = await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -4398,7 +4556,10 @@ function renderMessages() {
             origin: "desktop_studio",
           }),
         });
-      } catch (_) {}
+        if (!rejected.ok) showToast(await responseErrorText(rejected, "Could not cancel the request"), true);
+      } catch (_) {
+        showToast("Could not reach the Mirk service.", true);
+      }
       await openThread(state.activeThreadId);
       ensureSessionWatchdog();
     });
@@ -4439,6 +4600,7 @@ async function updateLivePreview() {
 
   const body = {
     prompt,
+    thread_id: state.activeThreadId || null,
     model_override: state.modelOverride === "auto" ? null : state.modelOverride,
     effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
     arbiter_mode: state.arbiterMode,
@@ -5426,23 +5588,30 @@ async function cancelActiveTurn(opts = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         clear_queue: !!opts.clearQueue,
+        queue_only: !!opts.queueOnly,
         queue_id: opts.queueId || null,
       }),
     });
     if (res.ok) {
       const data = await res.json();
-      state.liveStreamDraft = null;
+      if (state.activeThreadId !== threadId) return;
+      const queueEdit = opts.queueId || opts.queueOnly;
+      if (!queueEdit) state.liveStreamDraft = null;
       applyThreadPayload(data);
       ensureSessionWatchdog();
-      if (!opts.queueId) {
+      if (opts.queueOnly) showToast("Queue cleared.");
+      if (!queueEdit) {
         showToast(
           opts.clearQueue
             ? "Stopped turn and cleared queue."
-            : state.pendingQueue.length > 0 || isSessionWorking()
+            : state.pendingQueue.length > 0 ||
+              ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState)
             ? "Running next queued message…"
             : "Turn stopped."
         );
       }
+    } else {
+      showToast(await responseErrorText(res, "Could not stop the turn"), true);
     }
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
@@ -5467,10 +5636,11 @@ async function compactActiveThread() {
       if (data.status === "already_compact") {
         showToast("Conversation context is already compact.");
       } else {
-        showToast(`Context compacted · Saved ~${data.saved_pct || 25}% tokens`);
+        const saved = Math.round(Number(data.saved_pct) || 0);
+        showToast(saved > 0 ? `Context compacted · about ${saved}% shorter` : "Context compacted.");
       }
     } else {
-      showToast("Could not compact conversation.", true);
+      showToast(await responseErrorText(res, "Could not compact the conversation"), true);
     }
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
@@ -5480,15 +5650,48 @@ async function compactActiveThread() {
 }
 
 /* ---------- Send Message ---------- */
+/** Puts a message that was not sent back into the box, unless something new is typed there. */
+function restoreComposer(unsent) {
+  const input = document.getElementById("composer-input");
+  if (!input || input.value.trim()) return false;
+  input.value = unsent.prompt;
+  (unsent.skills || []).forEach((s) => state.attachedSkills.add(s));
+  (unsent.skillMeta || []).forEach(([k, v]) => state.attachedSkillMeta.set(k, v));
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  return true;
+}
+
+/** Whether the daemon has this message, as the last thing the user said or in the queue. */
+function messageArrived(prompt) {
+  const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
+  return (
+    lastUser?.content?.trim() === prompt ||
+    state.pendingQueue.some((q) => String(q.prompt || "").trim() === prompt)
+  );
+}
+
+/**
+ * Sends the message box, or `opts.prompt` from a button: that one leaves what is typed in the
+ * box, and the skills picked for it, alone.
+ */
 async function sendPrompt(opts = {}) {
   const input = document.getElementById("composer-input");
-  const prompt = input?.value.trim();
+  const fromBox = !opts.prompt;
+  const prompt = (opts.prompt || input?.value || "").trim();
   if (!prompt) return;
 
   const alreadyBusy = isSessionWorking();
+  let key = state.activeThreadId || "";
+  // A second Enter while the first message is still creating the chat would create another one.
+  if (!key && state.inFlight.get("")) return;
+  const track = (id, by) => {
+    const n = (state.inFlight.get(id) || 0) + by;
+    if (n > 0) state.inFlight.set(id, n);
+    else state.inFlight.delete(id);
+  };
+  track(key, 1);
+
   stageOnPromptSent(prompt, alreadyBusy);
-  state.inFlightRequests += 1;
-  state.isSending = true;
   if (!alreadyBusy) {
     state.liveStagePhase = null;
     state.liveStageDetail = null;
@@ -5502,47 +5705,54 @@ async function sendPrompt(opts = {}) {
     previewTimer = null;
   }
 
+  const unsent = {
+    prompt,
+    skills: fromBox ? Array.from(state.attachedSkills) : [],
+    skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
+  };
   let requestOk = false;
+  let targetThreadId = state.activeThreadId;
   try {
-    if (!state.activeThreadId) {
-      await createNewThread(state.activeFolder || "workspace");
+    if (!targetThreadId) {
+      targetThreadId = await createNewThread(state.activeFolder || "workspace");
+      if (!targetThreadId) return; // The text is still in the box.
+      track(targetThreadId, 1);
+      track(key, -1);
+      key = targetThreadId;
     }
-    const targetThreadId = state.activeThreadId;
 
-    const pickedSkills =
-      state.attachedSkills.size > 0 ? Array.from(state.attachedSkills) : null;
-
-    input.value = "";
+    if (fromBox) {
+      input.value = "";
+      state.attachedSkills.clear();
+      state.attachedSkillMeta.clear();
+      state.recommendedSkills = [];
+      state.plannedLookups = [];
+      renderBackgroundSkillSuggestions();
+    }
     syncWorkingChrome();
-    if (!alreadyBusy && state.sessionState !== "WAITING_APPROVAL") {
+    if (
+      state.activeThreadId === targetThreadId &&
+      !alreadyBusy &&
+      state.sessionState !== "WAITING_APPROVAL"
+    ) {
       updateSessionPill("EXECUTING");
       state.messages = [...state.messages, { role: "user", content: prompt }];
       renderMessages();
     }
 
-    const payload = {
-      prompt,
-      model_override: state.modelOverride === "auto" ? null : state.modelOverride,
-      effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
-      arbiter_mode: state.arbiterMode,
-      auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
-      permission_mode: state.permissionMode || "auto_edit",
-      attached_skills: pickedSkills,
-    };
-    state.attachedSkills.clear();
-    state.attachedSkillMeta.clear();
-    state.recommendedSkills = [];
-    state.plannedLookups = [];
-    renderBackgroundSkillSuggestions();
-
-    const res = await fetch(
-      `/api/v1/threads/${encodeURIComponent(targetThreadId)}/messages`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }
-    );
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(targetThreadId)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt,
+        model_override: state.modelOverride === "auto" ? null : state.modelOverride,
+        effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
+        arbiter_mode: state.arbiterMode,
+        auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
+        permission_mode: state.permissionMode || "auto_edit",
+        attached_skills: unsent.skills.length > 0 ? unsent.skills : null,
+      }),
+    });
 
     if (res.ok) {
       requestOk = true;
@@ -5556,44 +5766,74 @@ async function sendPrompt(opts = {}) {
           ensureSessionWatchdog();
         }
       }
-      await loadFoldersAndThreads(false);
     } else {
-      if (state.activeThreadId === targetThreadId) {
-        state.liveStreamDraft = null;
-        await openThread(targetThreadId);
-      }
-      await loadFoldersAndThreads(false);
+      const reason = await responseErrorText(res, "The message was not sent");
+      await messageRefused(targetThreadId, unsent, reason);
     }
+    await loadFoldersAndThreads(false);
     // limits may have changed after a real SDK turn
     state.usageFetchedAt = 0;
     loadUsage(false);
   } catch (_) {
-    if (state.inFlightRequests <= 1) {
-      updateSessionPill("IDLE");
+    if (targetThreadId) {
+      await messageRefused(targetThreadId, unsent, "Could not reach the Mirk service.");
     }
-    showToast("Could not reach the Mirk service.", true);
   } finally {
-    state.inFlightRequests = Math.max(0, state.inFlightRequests - 1);
-    state.isSending = state.inFlightRequests > 0;
-    if (!isSessionWorking()) {
-      // The reply is in. If the closing WebSocket event was missed, settle the stage here.
-      if (stageLive.turn && !stageLive.turn.endedAt) {
-        stageFinishTurn(requestOk ? "completed" : "failed", requestOk ? "Reply received" : "Request failed");
+    track(key, -1);
+    // Another chat may be open by now; its turn is none of this request's business.
+    if (!targetThreadId || state.activeThreadId === targetThreadId) {
+      if (!isSessionWorking()) {
+        // The reply is in. If the closing WebSocket event was missed, settle the stage here.
+        if (stageLive.turn && !stageLive.turn.endedAt) {
+          stageFinishTurn(requestOk ? "completed" : "failed", requestOk ? "Reply received" : "Request failed");
+        }
+        state.liveStagePhase = null;
+        state.liveStageDetail = null;
+        state.liveStageModel = null;
+        state.liveStreamDraft = null;
       }
-      state.liveStagePhase = null;
-      state.liveStageDetail = null;
-      state.liveStageModel = null;
-      state.liveStreamDraft = null;
+      renderMessages();
+      renderTasksDrawer();
+      ensureSessionWatchdog();
     }
     syncWorkingChrome();
-    renderMessages();
-    renderTasksDrawer();
-    ensureSessionWatchdog();
     updateLivePreview();
   }
 }
 
+/** Shows why a message failed and gives the text back when the daemon never took it. */
+async function messageRefused(threadId, unsent, reason) {
+  showToast(reason.replace(/[*`]+/g, ""), true);
+  if (state.activeThreadId !== threadId) {
+    state.unsentPrompts.set(threadId, unsent);
+    return;
+  }
+  state.liveStreamDraft = null;
+  // The optimistic bubble goes; what the daemon has is loaded again.
+  const last = state.messages[state.messages.length - 1];
+  if (last?.role === "user" && !last.message_id) state.messages = state.messages.slice(0, -1);
+  updateSessionPill("IDLE");
+  await openThread(threadId);
+  if (state.activeThreadId === threadId && !messageArrived(unsent.prompt)) restoreComposer(unsent);
+}
+
 /* ---------- Right drawer: tasks ---------- */
+/** A change to the step list. Returns the answer, or null after telling the user why it failed. */
+async function taskRequest(path, method, body) {
+  try {
+    const res = await fetch(path, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (res.ok) return res;
+    showToast(await responseErrorText(res, "Could not change the step"), true);
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  }
+  return null;
+}
+
 function renderTasksDrawer() {
   const listEl = document.getElementById("tasks-list-container");
   const progText = document.getElementById("tasks-progress-text");
@@ -5610,7 +5850,7 @@ function renderTasksDrawer() {
     (t) => t.status === "pending" || t.status === "in_progress"
   ).length;
   const clearableCount = state.tasks.filter(
-    (t) => t.status === "completed" || t.status === "failed"
+    (t) => t.status === "completed" || t.status === "failed" || t.status === "cancelled"
   ).length;
   const busy = isSessionWorking();
 
@@ -5666,6 +5906,7 @@ function renderTasksDrawer() {
                 ${isRunning ? '<span class="task-status-badge is-running">Running</span>' : ""}
               </div>
               ${t.status === "failed" ? '<span class="subtle-meta-pill">Failed</span>' : ""}
+              ${t.status === "cancelled" ? '<span class="subtle-meta-pill">Not run</span>' : ""}
               ${
                 meta.length
                   ? `<div class="task-submeta">${t.model_name ? brand.svg : ""}<span>${meta.join(" · ")}</span></div>`
@@ -5685,10 +5926,8 @@ function renderTasksDrawer() {
         ev.stopPropagation();
         const tid = delBtn.getAttribute("data-task-delete");
         if (!tid) return;
-        const res = await fetch(`/api/v1/tasks/${encodeURIComponent(tid)}`, {
-          method: "DELETE",
-        });
-        if (res.ok) {
+        const res = await taskRequest(`/api/v1/tasks/${encodeURIComponent(tid)}`, "DELETE");
+        if (res) {
           const data = await res.json();
           state.tasks = data.tasks || state.tasks.filter((x) => x.task_id !== tid);
           renderTasksDrawer();
@@ -5702,11 +5941,8 @@ function renderTasksDrawer() {
         const tid = row.getAttribute("data-task-toggle");
         const cur = row.getAttribute("data-cur-status");
         const next = cur === "completed" ? "pending" : "completed";
-        await fetch(`/api/v1/tasks/${encodeURIComponent(tid)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: next }),
-        });
+        const saved = await taskRequest(`/api/v1/tasks/${encodeURIComponent(tid)}`, "PATCH", { status: next });
+        if (!saved) return;
         const found = state.tasks.find((x) => x.task_id === tid);
         if (found) found.status = next;
         renderTasksDrawer();
@@ -5745,7 +5981,7 @@ function renderTasksDrawer() {
         cancelActiveTurn({ clearQueue: false });
       });
       qBox.querySelector("[data-drawer-queue-clear]")?.addEventListener("click", () => {
-        cancelActiveTurn({ clearQueue: true });
+        cancelActiveTurn({ queueOnly: true });
       });
       qBox.querySelectorAll("[data-drawer-queue-rm]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -5824,10 +6060,15 @@ async function openFolderModal(threadId = null) {
   openModal(modal);
   list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Scanning projects on this computer...</div>`;
 
-  const res = await fetch("/api/v1/fs/discover-projects");
-  if (!res.ok) return;
-  const data = await res.json();
-  const projects = data.projects || [];
+  let projects;
+  try {
+    const res = await fetch("/api/v1/fs/discover-projects");
+    if (!res.ok) throw new Error(await responseErrorText(res, "The scan failed"));
+    projects = (await res.json()).projects || [];
+  } catch (_) {
+    list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Could not scan for projects. Paste a full folder path in the box above.</div>`;
+    return;
+  }
   if (projects.length === 0) {
     list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">No git projects found in the usual folders; paste a full folder path in the box above.</div>`;
     return;
@@ -5960,6 +6201,9 @@ function connectWebSocket() {
     if (state.activeSessionId) {
       subscribeWebSocketSession(state.activeSessionId);
     }
+    // Whatever happened while the connection was down is only in the daemon.
+    if (connectWebSocket._wasOpen) resyncAfterLostEvents();
+    connectWebSocket._wasOpen = true;
   });
 
   ws.addEventListener("message", (ev) => {
@@ -5995,9 +6239,6 @@ function connectWebSocket() {
           if (isSessionWorking()) updateLivePendingDom();
           stageOnDraft(msg.line);
         }
-      }
-      if (msg.session_id === state.activeSessionId && msg.event === "arbiter_evaluated") {
-        stageOnArbiter(msg.report);
       }
       if (msg.event === "terminal_event" && msg.thread_id === state.activeThreadId) {
         handleTerminalWsEvent(msg);
@@ -6379,7 +6620,7 @@ function bindChatCopyControls() {
       const composerEl = document.getElementById("composer-input");
       if (arb && composerEl) {
         // The request goes into the message box for the user to review and send.
-        composerEl.value = judgeFixPrompt(arb);
+        composerEl.value = [composerEl.value.trim(), judgeFixPrompt(arb)].filter(Boolean).join("\n\n");
         composerEl.dispatchEvent(new Event("input", { bubbles: true }));
         composerEl.focus();
         composerEl.setSelectionRange(composerEl.value.length, composerEl.value.length);
@@ -6590,9 +6831,17 @@ function bindEvents() {
     }
   });
 
+  const saveDrawerState = () => {
+    try {
+      localStorage.setItem("mirk-drawer", ideRoot.classList.contains("right-collapsed") ? "closed" : "open");
+    } catch (_) {}
+  };
+  const savedDrawer = localStorage.getItem("mirk-drawer");
+  if (savedDrawer) ideRoot.classList.toggle("right-collapsed", savedDrawer === "closed");
   document.getElementById("toggle-right-btn")?.addEventListener("click", () => {
     if (state.stageTakeover) toggleImmersiveStage(false);
     ideRoot.classList.toggle("right-collapsed");
+    saveDrawerState();
   });
 
   window.addEventListener("keydown", (ev) => {
@@ -6640,6 +6889,7 @@ function bindEvents() {
       ev.preventDefault();
       if (state.stageTakeover) toggleImmersiveStage(false);
         ideRoot.classList.toggle("right-collapsed");
+        saveDrawerState();
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "n") {
       ev.preventDefault();
@@ -6695,7 +6945,7 @@ function bindEvents() {
   document.getElementById("sync-status-line")?.addEventListener("click", () => toggleSourcesPanel());
   renderSyncStatus();
   const triggerQuietAutoSync = (minIntervalMs = 60000) => {
-    if (state.isBooting || document.hidden || state.isSending || historySyncInFlight) return;
+    if (state.isBooting || document.hidden || state.inFlight.size > 0 || historySyncInFlight) return;
     if (Date.now() - state.lastAutoSyncAt < minIntervalMs) return;
     performExternalHistorySync({ quiet: true, duringBoot: false });
   };
@@ -6791,9 +7041,24 @@ function bindEvents() {
       if (state.activeThreadId === id) {
         state.activeThreadId = null;
         state.activeThread = null;
+        state.activeSessionId = null;
         state.messages = [];
         state.tasks = [];
+        state.pendingQueue = [];
+        state.liveStreamDraft = null;
+        stageLive.turn = null;
+        stageLive.lastTurn = null;
+        if (state.stageTakeover) clearStageSeq();
+        updateStageReplayButton();
+        stageScheduleRender();
+        updateSessionPill("IDLE");
+        const resumePill = document.getElementById("cli-resume-pill");
+        if (resumePill) resumePill.style.display = "none";
+        const openClaude = document.getElementById("open-in-claude-btn");
+        if (openClaude) openClaude.style.display = "none";
       }
+      stageLive.byChat.delete(id);
+      state.unsentPrompts.delete(id);
       await loadFoldersAndThreads(true);
       return;
     }
@@ -6957,6 +7222,7 @@ function bindEvents() {
   effortPop?.querySelectorAll("[data-effort]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.effortOverride = btn.getAttribute("data-effort");
+      saveEffortChoice();
       effortPop.classList.remove("is-open");
       updateLivePreview();
       composer?.focus({ preventScroll: true });
@@ -7026,19 +7292,19 @@ function bindEvents() {
     const title = inp?.value.trim();
     if (!title) return;
     if (!state.activeThreadId) {
-      await createNewThread(state.activeFolder || "workspace");
+      if (!(await createNewThread(state.activeFolder || "workspace"))) return;
     }
-    inp.value = "";
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/tasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const res = await taskRequest(
+      `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/tasks`,
+      "POST",
+      {
         title,
         model_name: state.livePreviewRouting?.selected_model_name || "Auto",
         effort: state.livePreviewRouting?.selected_effort || "Auto",
-      }),
-    });
-    if (res.ok) {
+      }
+    );
+    if (res) {
+      inp.value = "";
       const data = await res.json();
       state.tasks = data.tasks || [];
       renderTasksDrawer();
@@ -7055,24 +7321,20 @@ function bindEvents() {
     );
     if (pendingItems.length === 0) return;
     const summaryList = pendingItems.map((t, i) => `${i + 1}. ${t.title}`).join("\n");
-    const composerEl = document.getElementById("composer-input");
-    if (composerEl && !composerEl.value.trim()) {
-      composerEl.value = `Execute and complete all pending tasks in the project checklist one by one, saving and verifying every change on disk:\n${summaryList}`;
-    }
-    await sendPrompt({ forceAutoFinish: true });
+    await sendPrompt({
+      forceAutoFinish: true,
+      prompt: `Execute and complete all pending tasks in the project checklist one by one, saving and verifying every change on disk:\n${summaryList}`,
+    });
   });
 
   document.getElementById("clear-done-tasks-btn")?.addEventListener("click", async () => {
     if (!state.activeThreadId) return;
-    const res = await fetch(
+    const res = await taskRequest(
       `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/tasks/clear`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: false }),
-      }
+      "POST",
+      { all: false }
     );
-    if (res.ok) {
+    if (res) {
       const data = await res.json();
       state.tasks = data.tasks || [];
       renderTasksDrawer();
@@ -7085,10 +7347,11 @@ function bindEvents() {
       return;
     }
     const target = state.activeFolder || "the project";
-    document.getElementById("composer-input").value =
-      `Analyze ${target}, plan the concrete task checklist, finish every step on disk, and verify the build/tests`;
-    await sendPrompt({ forceAutoFinish: true });
     document.getElementById("drawer-tab-tasks")?.click();
+    await sendPrompt({
+      forceAutoFinish: true,
+      prompt: `Analyze ${target}, plan the concrete task checklist, finish every step on disk, and verify the build/tests`,
+    });
   });
 
   document.getElementById("open-connections-btn")?.addEventListener("click", () => openBrainModal("companies"));
@@ -7117,6 +7380,10 @@ function bindEvents() {
     try {
       const res = await fetch("/api/v1/models/sync", { method: "POST" });
       ok = res.ok;
+      if (ok && (await res.json()).status === "offline") {
+        ok = false;
+        showToast("BenchLM could not be reached. The saved scores stay in use.", true);
+      }
       await loadProviders();
       renderModelList();
     } catch (_) {}
@@ -7186,11 +7453,33 @@ function bindEvents() {
     }
     const rec = new SpeechRec();
     rec.lang = navigator.language || "en-US";
+    const micBtn = document.getElementById("voice-mic-btn");
+    const done = () => micBtn?.classList.remove("is-busy");
     rec.onresult = (e) => {
-      if (composer) composer.value = e.results[0][0].transcript;
-      updateLivePreview();
+      if (!composer) return;
+      // Spoken text is added to what is already typed.
+      composer.value = [composer.value.trim(), e.results[0][0].transcript].filter(Boolean).join(" ");
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
     };
-    rec.start();
+    rec.onerror = (e) => {
+      done();
+      const why = {
+        "not-allowed": "Microphone access is blocked. Allow it in the Windows privacy settings.",
+        "service-not-allowed": "Voice input is not available in this window.",
+        "audio-capture": "No microphone was found.",
+        "no-speech": "No speech was heard. Try again.",
+        network: "Voice input needs an internet connection.",
+      }[e.error];
+      if (e.error !== "aborted") showToast(why || "Voice input did not work.", true);
+    };
+    rec.onend = done;
+    try {
+      rec.start();
+      micBtn?.classList.add("is-busy");
+      showToast("Listening…");
+    } catch (_) {
+      showToast("Voice input could not start.", true);
+    }
   });
 }
 
@@ -7630,11 +7919,9 @@ async function fixTerminalFailureWithAi(cmdId) {
     ? termState.entries.find((e) => e.cmd_id === cmdId)
     : latestFailedTerminalEntry();
   if (!entry) return;
-  const composer = document.getElementById("composer-input");
-  if (!composer) return;
-  composer.value = `Fix the error caused by \`${entry.command}\` (exit code ${entry.exit_code}) in the workspace files and save the fix to disk.`;
-  updateLivePreview();
-  await sendPrompt();
+  await sendPrompt({
+    prompt: `Fix the error caused by \`${entry.command}\` (exit code ${entry.exit_code}) in the workspace files and save the fix to disk.`,
+  });
 }
 
 function bindTerminalDockEvents() {

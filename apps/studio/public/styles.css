@@ -666,6 +666,10 @@ body.is-desktop-app .app-titlebar {
 .sync-dot.is-ok { background-color: var(--status-ok); }
 .sync-dot.is-warn { background-color: var(--status-warn); }
 .sync-dot.is-err { background-color: var(--status-err); }
+#voice-mic-btn.is-busy {
+  color: var(--danger, #e5484d);
+}
+
 .sync-dot.is-busy {
   background-color: var(--status-warn);
   animation: syncPulse 1s ease-in-out infinite;
@@ -5431,6 +5435,17 @@ html.theme-anim *::after {
   transition: width 420ms var(--ease-apple);
 }
 
+/* The length of a turn is unknown, so the bar shows activity and never a made-up percentage. */
+.slp-progress.is-indeterminate > span {
+  width: 34%;
+  animation: slp-slide 1.5s ease-in-out infinite;
+}
+
+@keyframes slp-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+
 .slp-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -5607,6 +5622,7 @@ html.theme-anim *::after {
 @media (prefers-reduced-motion: reduce) {
   .slp-phase.is-live .slp-phase-dot { animation: none; }
   .slp-progress > span { transition: none; }
+  .slp-progress.is-indeterminate > span { width: 100%; opacity: 0.4; animation: none; }
 }
 
 /* ---------- Left sidebar: refined (search field, quiet sync line, selection, sticky folders) ---------- */
