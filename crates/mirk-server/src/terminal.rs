@@ -1075,6 +1075,7 @@ mod tests {
         let hub = WorkspaceTerminalHub::new();
         let (tx, mut rx) = broadcast::channel(64);
         let root = std::env::temp_dir();
+        let started = std::time::Instant::now();
         hub.record_ai_progress("t", "s", &root, &ai_line("c", "started", None), &tx);
         for i in 0..2_000 {
             let line = format!("tried wallet {i}\n");
@@ -1092,9 +1093,11 @@ mod tests {
         // event behind it) would have been dropped
         let (events, text, exited) = sent_output(&mut rx);
         assert!(exited, "the exit event must arrive");
+        // One event per interval, however long a busy computer needs for the lines.
+        let intervals = started.elapsed().as_millis() / STREAM_FLUSH_EVERY.as_millis();
         assert!(
-            events < 20,
-            "2000 lines in a burst must not become {events} events"
+            (events as u128) < intervals + 5,
+            "2000 lines in {intervals} intervals must not become {events} events"
         );
         // a burst larger than the cap keeps its end, like the history does
         assert!(text.ends_with("tried wallet 1999\ndone\n"));
