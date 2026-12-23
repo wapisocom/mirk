@@ -32,6 +32,24 @@ impl AgentSessions {
     }
 }
 
+/// Notes in their chats that these sessions, as (tool, id), were opened for another device.
+pub(crate) fn mark_remote(store: &MirkStore, sessions: &[(String, String)]) {
+    if let Err(err) = store.mark_remote_sessions(sessions) {
+        warn!("marking remote sessions failed: {err}");
+    }
+}
+
+/// The tool whose sessions a history source holds, when they can be remote.
+pub(crate) fn tool_of_source(source: ExternalAgentSource) -> Option<&'static str> {
+    let kind = match source {
+        ExternalAgentSource::ClaudeCode | ExternalAgentSource::ClaudeApp => AgentKind::Claude,
+        ExternalAgentSource::CodexCli => AgentKind::Codex,
+        ExternalAgentSource::Antigravity => AgentKind::Antigravity,
+        _ => return None,
+    };
+    Some(agent_turns::tool_name(kind))
+}
+
 /// The program of every tool that is installed and switched on.
 async fn usable_tools(state: &AppState) -> HashMap<AgentKind, Option<PathBuf>> {
     let list = match state.known_provider_list() {
@@ -48,7 +66,31 @@ async fn usable_tools(state: &AppState) -> HashMap<AgentKind, Option<PathBuf>> {
         .collect()
 }
 
+/// What a tool answered to the question for its sessions.
+type Listed = Result<Vec<SessionInfo>, String>;
+
 impl AppState {
+    /// Finds the remote ones among the sessions of a tool, and marks the chats that have them.
+    async fn find_remote_sessions(
+        &self,
+        kind: AgentKind,
+        answer: Listed,
+    ) -> (Listed, HashSet<String>) {
+        let state = self.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let listed = answer.as_deref().unwrap_or_default();
+            let remote = agents::remote_sessions(kind, &state.discovery.home(), listed);
+            let tool = agent_turns::tool_name(kind);
+            let sessions: Vec<_> = remote.iter().map(|id| (tool.into(), id.clone())).collect();
+            mark_remote(&state.store, &sessions);
+            (answer, remote)
+        });
+        work.await.unwrap_or_else(|_| {
+            let why = format!("The sessions of {} cannot be read right now.", kind.name());
+            (Err(why), HashSet::new())
+        })
+    }
+
     fn check_agent_sessions(&self, kind: AgentKind, program: Option<PathBuf>) {
         {
             let mut tools = self.agent_sessions.tools();
@@ -67,6 +109,7 @@ impl AppState {
                 Ok(Ok(answer)) => answer.map_err(|err| err.to_string()),
                 _ => Err(format!("{} does not answer right now.", kind.name())),
             };
+            let (answer, remote) = state.find_remote_sessions(kind, answer).await;
             let mut newer = Vec::new();
             let changed = {
                 let mut tools = state.agent_sessions.tools();
@@ -75,7 +118,14 @@ impl AppState {
                 known.running = false;
                 known.checked_at = Some(Utc::now().to_rfc3339());
                 let (sessions, error) = match answer {
-                    Ok(sessions) => (sessions, None),
+                    Ok(mut sessions) => {
+                        // Once remote, a session stays so, also when it is not open that way now.
+                        let was = |id: &str| known.sessions.iter().any(|s| s.remote && s.id == id);
+                        for session in &mut sessions {
+                            session.remote |= remote.contains(&session.id) || was(&session.id);
+                        }
+                        (sessions, None)
+                    }
                     // The last list is still the best guess.
                     Err(why) => (known.sessions.clone(), Some(why)),
                 };
@@ -125,9 +175,16 @@ pub(crate) async fn list_handler(State(state): State<AppState>) -> axum::respons
     let sessions: Vec<_> = sessions
         .into_iter()
         .map(|session| {
-            let thread = state.store.thread_of_agent_session(&session.id);
+            let store = &state.store;
+            let thread = store.thread_of_agent_session(&session.id);
+            // Its transcript may have told more than the tool does.
+            let marked = store.is_remote_session(agent_turns::tool_name(session.kind), &session.id);
+            // Its chat was deleted in Mirk. The session itself is still there and can be opened.
+            let deleted = store.is_external_session_tombstoned(&session.id);
             let mut row = serde_json::json!(session);
             row["thread_id"] = serde_json::json!(thread.ok().flatten());
+            row["remote"] = (session.remote || marked.unwrap_or(false)).into();
+            row["deleted"] = deleted.unwrap_or(false).into();
             row
         })
         .collect();
@@ -155,21 +212,33 @@ pub(crate) async fn open_handler(
     let found = || state.store.thread_of_agent_session(&body.id);
     let answer =
         |thread_id: &str| Json(serde_json::json!({ "thread_id": thread_id })).into_response();
-    match found() {
-        Ok(Some(thread_id)) => return answer(&thread_id),
-        Ok(None) => {}
-        Err(err) => return internal_error("Looking for the chat", &err),
-    }
     let session = state.agent_sessions.tools().get(&body.kind).and_then(|k| {
         let mut sessions = k.sessions.iter();
         sessions.find(|s| s.id == body.id).cloned()
     });
+    let is_remote = session.as_ref().is_some_and(|session| session.remote);
+    // Its chat may be a new one, which then belongs in the list of remote chats too.
+    let mark = || {
+        if is_remote {
+            let tool = agent_turns::tool_name(body.kind).to_string();
+            mark_remote(&state.store, &[(tool, body.id.clone())]);
+        }
+    };
+    match found() {
+        Ok(Some(thread_id)) => {
+            mark();
+            return answer(&thread_id);
+        }
+        Ok(None) => {}
+        Err(err) => return internal_error("Looking for the chat", &err),
+    }
     let Some(session) = session else {
         return json_error(StatusCode::NOT_FOUND, "This session no longer exists.");
     };
     let (reader, kind, id) = (state.clone(), body.kind, body.id.clone());
     let import = move || reader.import_opened_session(kind, &id);
     if let Ok(Some(thread_id)) = tokio::task::spawn_blocking(import).await {
+        mark();
         return answer(&thread_id);
     }
     let Some(cwd) = session.cwd.as_deref() else {
@@ -200,7 +269,10 @@ pub(crate) async fn open_handler(
             store.append_message(&earlier_messages_note(&id, body.kind))
         });
     match made {
-        Ok(()) => answer(&id),
+        Ok(()) => {
+            mark();
+            answer(&id)
+        }
         Err(err) => internal_error("Opening the session", &err),
     }
 }

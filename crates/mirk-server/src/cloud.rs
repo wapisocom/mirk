@@ -223,8 +223,7 @@ pub(crate) async fn run_codex_message(
             with_note(&done.reply, "This task was stopped in the cloud.")
         }
         Ok(done) if done.reply.trim().is_empty() => {
-            "Codex finished without a written answer. Open the Codex page under Remote to see what \
-             it did."
+            "Codex finished without a written answer. Open chatgpt.com/codex to see what it did."
                 .to_string()
         }
         Ok(done) => done.reply,

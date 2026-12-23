@@ -494,7 +494,7 @@ async fn main() -> Result<()> {
             }
             if let Some(ref arb) = decomp.recommended_arbiter {
                 println!(
-                    "Judge / Arbiter: {} [{}] ({}) — {}",
+                    "Judge          : {} [{}] ({}) — {}",
                     arb.name,
                     arb.slug,
                     arb.engine_family.display_name(),

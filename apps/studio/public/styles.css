@@ -1121,9 +1121,8 @@ body.is-desktop-app .app-titlebar {
 .calm-workspace-pane {
   flex: 1;
   min-height: 0;
-  /* Chat, message box, terminal. A vendor's page lies over the first two (see .remote-view). */
-  display: grid;
-  grid-template: minmax(0, 1fr) auto auto / minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   transition: opacity 240ms var(--ease-apple), transform 260ms var(--ease-apple);
 }
 
@@ -6522,26 +6521,13 @@ html.theme-switching *::after {
   opacity: 0.9;
 }
 
-.quiet-btn:disabled {
+.quiet-btn:is(:disabled, [aria-disabled="true"]) {
   opacity: 0.5;
   cursor: default;
 }
 
 /* ---------- Remote tab ---------- */
-/* What the sync says is about the history on this computer. */
-.folder-tree.is-remote > .sync-status-line,
-.folder-tree.is-remote > .history-sources-panel {
-  display: none;
-}
-
-.folder-tree.is-remote > .history-tabs {
-  margin-bottom: 10px;
-}
-
 .remote-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
   margin-bottom: 12px;
 }
 
@@ -6549,66 +6535,59 @@ html.theme-switching *::after {
 .running-now[hidden],
 .readonly-banner[hidden],
 .composer-box[hidden],
-.remote-form[hidden],
-.remote-view[hidden] {
+.remote-form[hidden] {
   display: none;
 }
 
-.remote-card {
+/* A tool that needs something first: quieter than a chat, and it leads to Providers. */
+.remote-setup-row {
+  appearance: none;
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.remote-setup-row .thread-icon {
+  margin-top: 1px;
+  opacity: 0.7;
+}
+
+.remote-setup-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 8px;
+}
+
+.remote-setup-go {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.remote-setup-row:hover {
   background-color: var(--bg-hover);
 }
 
-.remote-card.is-current {
-  border-color: var(--border-strong);
-  background-color: var(--bg-active);
-}
-
-.remote-card-logo {
-  flex-shrink: 0;
-  align-self: flex-start;
-  width: 26px;
-  height: 26px;
-  display: grid;
-  place-items: center;
-  border-radius: 7px;
-  background-color: var(--bg-elevated);
-}
-
-.remote-card-text {
-  flex: 1;
-  min-width: 0;
-}
-
-.remote-card-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 18px;
+.remote-setup-row:hover .remote-setup-go {
   color: var(--text-primary);
 }
 
-.remote-card-sub {
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--text-muted);
-}
-
-.remote-card .quiet-btn {
-  min-height: 26px;
-  padding: 0 10px;
-  font-size: 11.5px;
-}
-
-.remote-new {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  margin-top: 6px;
+.remote-setup-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .remote-new-btn {
@@ -6616,30 +6595,27 @@ html.theme-switching *::after {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   min-height: 30px;
   padding: 0 8px;
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 12px;
   text-align: left;
   cursor: pointer;
 }
 
-.remote-new-btn:hover:not(:disabled),
+.remote-new-btn:hover,
 .remote-new-btn[aria-expanded="true"] {
   background-color: var(--bg-hover);
   color: var(--text-primary);
 }
 
-.remote-new-btn:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
 .remote-new-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
 
@@ -6682,199 +6658,16 @@ html.theme-switching *::after {
   color: var(--text-muted);
 }
 
-.remote-new > .remote-hint {
-  padding: 4px 8px;
-}
-
 .remote-hint.remote-error {
   color: var(--status-err);
 }
 
+.remote-error:empty {
+  display: none;
+}
+
 .remote-empty {
   padding: 2px 8px;
-}
-
-/* ---------- A vendor's page in the main area ---------- */
-/* Explicit places: the page shares the first two rows with the chat instead of getting its own. */
-.calm-workspace-pane > .chat-scroller,
-.calm-workspace-pane > .composer-zone,
-.calm-workspace-pane > .terminal-dock {
-  grid-column: 1;
-  min-width: 0;
-}
-
-.calm-workspace-pane > .chat-scroller {
-  grid-row: 1;
-}
-
-.calm-workspace-pane > .composer-zone {
-  grid-row: 2;
-}
-
-.calm-workspace-pane > .terminal-dock {
-  grid-row: 3;
-}
-
-.remote-view {
-  grid-row: 1 / span 2;
-  grid-column: 1;
-  z-index: 5;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--bg-canvas);
-}
-
-.remote-toolbar {
-  position: relative;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  height: 42px;
-  padding: 0 8px 0 14px;
-  border-bottom: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
-}
-
-.remote-icon {
-  display: inline-flex;
-  flex-shrink: 0;
-}
-
-.remote-heading {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.remote-heading strong {
-  flex-shrink: 0;
-  font-weight: 600;
-}
-
-.remote-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-/* Whose page this is matters most when a password is typed, so it is never cut at the end. */
-.remote-host {
-  flex-shrink: 0;
-  max-width: 45%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  direction: rtl;
-  unicode-bidi: plaintext;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.remote-actions {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.remote-actions .tb-icon-btn:disabled {
-  opacity: 0.35;
-  cursor: default;
-  background-color: transparent;
-}
-
-.remote-loading {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  overflow: hidden;
-}
-
-.remote-loading::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: 32%;
-  border-radius: 2px;
-  background-color: var(--focus-ring);
-  animation: remoteLoading 1.25s ease-in-out infinite;
-}
-
-@keyframes remoteLoading {
-  from { transform: translateX(-100%); }
-  to { transform: translateX(320%); }
-}
-
-.remote-area {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-}
-
-.remote-note {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  max-width: 380px;
-  padding: 24px;
-  text-align: center;
-}
-
-.remote-note strong {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.remote-note p {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
-
-.remote-note-icon svg {
-  width: 30px;
-  height: 30px;
-}
-
-.remote-note-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-body.is-remote-view #open-in-claude-btn,
-body.is-remote-view #cli-resume-pill {
-  display: none !important;
-}
-
-/* Beside the page there is room for a message; over it, it could not be seen. */
-@media (min-width: 761px) {
-  body.is-remote-view .ide-shell:not(.left-collapsed):not(.stage-takeover) ~ .mirk-toast {
-    left: 12px;
-    bottom: 74px;
-    width: max-content;
-    max-width: 216px;
-    transform: translateY(8px);
-  }
-  body.is-remote-view .ide-shell:not(.left-collapsed):not(.stage-takeover) ~ .mirk-toast.is-visible {
-    transform: none;
-  }
 }
 
 /* ---------- Chats that work, wait for the person, or are open elsewhere ---------- */
@@ -6966,7 +6759,7 @@ body.is-remote-view #cli-resume-pill {
   color: var(--text-muted);
 }
 
-.running-now .thread-select-btn[aria-busy="true"] {
+.thread-select-btn[aria-busy="true"] {
   opacity: 0.6;
   cursor: progress;
 }
@@ -7271,19 +7064,11 @@ label.approval-option:hover {
   .ide-shell.left-collapsed .sidebar-mini-rail {
     display: none;
   }
-  .remote-title {
-    display: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .remote-loading::before,
   .thread-row[data-state="working"] .thread-state::before {
     animation: none;
-  }
-  .remote-loading::before {
-    width: 100%;
-    opacity: 0.6;
   }
   .sidebar-left {
     transition: none;
@@ -7329,6 +7114,38 @@ label.approval-option:hover {
 
 .sdk-facts .is-aside {
   color: var(--text-muted);
+}
+
+/* Where the Remote tab points to: the card that has the focus shows it. */
+.company-sdk-card:focus,
+.company-sdk-card.is-ready:focus {
+  outline: none;
+  border-color: var(--focus-ring);
+}
+
+.sdk-remote {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.sdk-remote-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sdk-remote-line strong {
+  font-weight: 600;
+}
+
+.sdk-remote .remote-form {
+  align-self: stretch;
+  padding: 4px 0 0;
 }
 
 /* Providers list while the first check of this computer still runs */

@@ -507,7 +507,7 @@ impl SessionMachine {
                             SessionState::WaitingApproval,
                             "CircuitBreakerEscalated",
                             format!(
-                                "Arbiter score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1} for {} consecutive attempts; circuit breaker tripped, awaiting user decision",
+                                "Review score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1} for {} consecutive attempts; circuit breaker tripped, awaiting user decision",
                                 self.verification_attempts
                             ),
                         )
@@ -516,7 +516,7 @@ impl SessionMachine {
                             SessionState::Executing,
                             "ArbiterRejectedBelow95",
                             format!(
-                                "Arbiter score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1}; returning to EXECUTING for remediation (attempt {}/{})",
+                                "Review score {arbiter_score:.2}/100 < mandatory {MIN_ARBITER_SCORE:.1}; returning to EXECUTING for remediation (attempt {}/{})",
                                 self.verification_attempts, MAX_ARBITER_RETRIES
                             ),
                         )
@@ -534,14 +534,14 @@ impl SessionMachine {
                             SessionState::WaitingApproval,
                             "VerificationPassedNeedsApproval",
                             format!(
-                                "Arbiter {arbiter_score:.2}/100 passed ({summary}); awaiting human approval gate"
+                                "Review score {arbiter_score:.2}/100 passed ({summary}); awaiting human approval gate"
                             ),
                         )
                     } else {
                         (
                             SessionState::Completed,
                             "VerificationPassed",
-                            format!("Arbiter {arbiter_score:.2}/100 passed: {summary}"),
+                            format!("Review score {arbiter_score:.2}/100 passed: {summary}"),
                         )
                     }
                 }

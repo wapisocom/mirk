@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod auth_detect;
 pub mod claude_export;
+mod claude_rows;
 pub mod cloud;
 pub mod devsly;
 pub mod executor;
@@ -20,6 +21,7 @@ pub mod usage;
 
 pub use auth_detect::{AuthReport, AuthSource, AuthState, GeminiAuthKind};
 pub use claude_export::{parse_claude_export_bytes, parse_claude_export_json, CLAUDE_APP_FOLDER};
+pub use claude_rows::TooLarge;
 pub use devsly::{DevslyHub, DevslyLookup, LookupOutcome, SkillHit};
 pub use executor::{
     discover_installed_clis, execute_bridge_job, execute_bridge_job_with_policy,
@@ -74,9 +76,9 @@ pub use session_importer::{
     normalize_timestamp, parse_claude_code_jsonl_file, parse_cursor_vscdb_readonly,
     parse_gemini_cli_jsonl_file, parse_generic_agent_jsonl_file, parse_ide_global_cursor_disk_kv,
     parse_ide_vscdb_sessions, parse_ollama_desktop_sqlite, parse_raw_transcript_payload,
-    parse_raw_transcript_payload_all, redact_sensitive_text, scan_external_transcript_directory,
-    scan_external_transcript_directory_with_report, ExternalAgentSource, HandoffCapsule,
-    ImportedAgentSession, ImportedTurn, ScanReport,
+    parse_raw_transcript_payload_all, read_claude_code_jsonl_file, redact_sensitive_text,
+    scan_external_transcript_directory, scan_external_transcript_directory_with_report,
+    ExternalAgentSource, HandoffCapsule, ImportedAgentSession, ImportedTurn, ScanReport,
 };
 pub use tunnel::{
     agent_token_from_env, build_tunnel_request, default_agent_id, run_bridge_connection_once,

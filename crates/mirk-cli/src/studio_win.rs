@@ -7,10 +7,6 @@ mod child_programs;
 #[cfg(target_os = "windows")]
 mod desktop_tray;
 #[cfg(target_os = "windows")]
-mod remote_pages;
-#[cfg(target_os = "windows")]
-mod remote_rules;
-#[cfg(target_os = "windows")]
 mod single_instance;
 
 use anyhow::Result;
@@ -302,35 +298,21 @@ enum DesktopCmd {
     Resize(tao::window::ResizeDirection),
     /// The Mirk page changed its title, e.g. because a chat needs the person.
     PageTitle(String),
-    /// The Mirk page got (`true`) or lost the keyboard.
-    PageFocus(bool),
-    /// The Mirk page asks for something about a remote page.
-    RemoteRequest(remote_rules::RemoteRequest),
-    /// Something happened in a remote page.
-    Remote(remote_pages::RemoteEvent),
     Open,
     NewChat,
     KeepRunningChanged,
     Quit,
     ExitNow,
-    /// Only to look at the timers again.
-    Wake,
 }
 
 #[cfg(target_os = "windows")]
 fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
     use tao::window::ResizeDirection;
-    let raw = raw.trim();
-    if raw.starts_with("remote:") {
-        return remote_rules::parse_request(raw).map(DesktopCmd::RemoteRequest);
-    }
-    match raw {
+    match raw.trim() {
         "win:drag" => Some(DesktopCmd::Drag),
         "win:minimize" => Some(DesktopCmd::Minimize),
         "win:toggle_maximize" => Some(DesktopCmd::ToggleMaximize),
         "win:close" => Some(DesktopCmd::Close),
-        "win:focus" => Some(DesktopCmd::PageFocus(true)),
-        "win:blur" => Some(DesktopCmd::PageFocus(false)),
         "win:resize:n" => Some(DesktopCmd::Resize(ResizeDirection::North)),
         "win:resize:s" => Some(DesktopCmd::Resize(ResizeDirection::South)),
         "win:resize:e" => Some(DesktopCmd::Resize(ResizeDirection::East)),
@@ -343,7 +325,7 @@ fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
     }
 }
 
-/// Injected into the Mirk page (never into a remote page) before its own scripts run. Owns all window chrome
+/// Injected into the page before its own scripts run. Owns all window chrome
 /// behaviour so the window can always be moved, resized, minimized and closed —
 /// independent of the page's own JS, overlays or UI version.
 #[cfg(target_os = "windows")]
@@ -353,12 +335,8 @@ const DESKTOP_CHROME_SCRIPT: &str = r#"
   window.__MIRK_CHROME_INIT__ = true;
   window.__MIRK_DESKTOP__ = true;
   window.__MIRK_NATIVE_CHROME__ = true;
-  // The page may show the vendors' own pages, see remote_rules.rs.
-  window.__MIRK_REMOTE_PAGES__ = true;
 
   const send = (cmd) => { try { window.ipc.postMessage(cmd); } catch (_) {} };
-  window.addEventListener('focus', () => send('win:focus'));
-  window.addEventListener('blur', () => send('win:blur'));
   const INTERACTIVE = 'button, a, input, textarea, select, option, label, summary, [role="button"], [contenteditable=""], [contenteditable="true"], [data-no-drag]';
   const CTRL_SEL = '#win-min-btn, #win-max-btn, #win-close-btn, [data-win-cmd]';
 
@@ -574,14 +552,14 @@ fn set_window_icons(window: &tao::window::Window) {
     window.set_taskbar_icon(app_icon(256));
 }
 
-/// `%LOCALAPPDATA%\MirkStudio\{name}`: where a WebView2 keeps its profile.
+/// `%LOCALAPPDATA%\MirkStudio\WebView2`: where the window keeps its browser profile.
 #[cfg(target_os = "windows")]
-fn webview_profile_dir(name: &str) -> PathBuf {
+fn webview_profile_dir() -> PathBuf {
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MirkStudio")
-        .join(name);
+        .join("WebView2");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -647,9 +625,8 @@ fn run_native_frameless_window(
         .with_inner_size(LogicalSize::new(1420.0, 880.0))
         .with_min_inner_size(LogicalSize::new(900.0, 580.0))
         .build(&event_loop)?;
-    let window = std::rc::Rc::new(window);
 
-    let mut web_context = wry::WebContext::new(Some(webview_profile_dir("WebView2")));
+    let mut web_context = wry::WebContext::new(Some(webview_profile_dir()));
     let app_origin = url.clone();
     let nav_origin = app_origin.clone();
     let popup_origin = app_origin.clone();
@@ -688,7 +665,7 @@ fn run_native_frameless_window(
                 let _ = page_proxy.send_event(cmd);
             }
         })
-        .build(&*window);
+        .build(&window);
 
     let webview = match webview_res {
         Ok(wv) => wv,
@@ -711,12 +688,6 @@ fn run_native_frameless_window(
         }
     };
 
-    let mut remote = remote_pages::RemotePages::new(
-        window.clone(),
-        (*event_loop).clone(),
-        proxy.clone(),
-        webview_profile_dir("RemotePages"),
-    );
     let mut webview = Some(webview);
     let mut tray: Option<desktop_tray::Tray> = None;
     let mut keep_running = desktop_tray::load_keep_running(&data_dir);
@@ -727,6 +698,7 @@ fn run_native_frameless_window(
     *link.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
 
     event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
                 // Explorer asks for the icons once more now that the button exists.
@@ -739,21 +711,13 @@ fn run_native_frameless_window(
                     }
                 }
             }
-            Event::WindowEvent {
-                window_id, event, ..
-            } if window_id != window.id() => remote.popup_window_event(window_id, &event),
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     let _ = proxy.send_event(DesktopCmd::Close);
                 }
-                WindowEvent::Resized(_) => remote.window_resized(),
-                WindowEvent::Moved(_) => remote.window_moved(),
-                WindowEvent::Focused(true) => {
-                    if in_tray && window.is_visible() {
-                        // Another program showed the window, see `single_instance`.
-                        let _ = proxy.send_event(DesktopCmd::Open);
-                    }
-                    remote.window_focused();
+                // Another program showed the window, see `single_instance`.
+                WindowEvent::Focused(true) if in_tray && window.is_visible() => {
+                    let _ = proxy.send_event(DesktopCmd::Open);
                 }
                 _ => {}
             },
@@ -783,27 +747,21 @@ fn run_native_frameless_window(
                         title
                     });
                 }
-                DesktopCmd::PageFocus(focused) => remote.mirk_page_focused(focused),
-                DesktopCmd::RemoteRequest(request) => remote.request(request),
-                DesktopCmd::Remote(event) => remote.handle(event),
                 DesktopCmd::Close if keep_running && tray.is_some() => {
                     in_tray = true;
                     window.set_visible(false);
-                    remote.set_window_hidden(true);
                 }
                 DesktopCmd::Open | DesktopCmd::NewChat => {
                     if in_tray {
                         in_tray = false;
                         window.set_visible(true);
                         set_window_icons(&window);
-                        remote.set_window_hidden(false);
                     }
                     if window.is_minimized() {
                         window.set_minimized(false);
                     }
                     window.set_focus();
                     if matches!(cmd, DesktopCmd::NewChat) {
-                        remote.uncover();
                         if let Some(page) = &webview {
                             let _ = page.evaluate_script(NEW_CHAT_SCRIPT);
                         }
@@ -821,7 +779,6 @@ fn run_native_frameless_window(
                     if let Some(instance) = &instance {
                         instance.withdraw();
                     }
-                    remote.close_all();
                     window.set_visible(false);
                     tray = None;
                     let (own, proxy) = (own_service.take(), proxy.clone());
@@ -835,22 +792,10 @@ fn run_native_frameless_window(
                 DesktopCmd::ExitNow => {
                     webview = None;
                     *control_flow = ControlFlow::Exit;
-                    return;
                 }
-                DesktopCmd::Wake => {}
             },
             _ => {}
         }
-
-        remote.tick(std::time::Instant::now());
-        if let Some(page) = &webview {
-            for script in remote.take_states().iter().filter_map(|s| s.script()) {
-                let _ = page.evaluate_script(&script);
-            }
-        }
-        *control_flow = remote
-            .next_tick()
-            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
     });
 }
 
@@ -993,15 +938,7 @@ mod desktop_tests {
             parse_page_message("win:close"),
             Some(DesktopCmd::Close)
         ));
-        assert!(matches!(
-            parse_page_message("win:blur"),
-            Some(DesktopCmd::PageFocus(false))
-        ));
-        assert!(matches!(
-            parse_page_message(r#"remote:{"action":"hide"}"#),
-            Some(DesktopCmd::RemoteRequest(remote_rules::RemoteRequest::Hide))
-        ));
-        for unknown in ["", "win:", "win:quit", "quit", "remote:hide"] {
+        for unknown in ["", "win:", "win:quit", "quit"] {
             assert!(parse_page_message(unknown).is_none(), "{unknown}");
         }
     }

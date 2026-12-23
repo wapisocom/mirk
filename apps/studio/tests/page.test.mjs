@@ -25,7 +25,9 @@ class ClassList extends Set {
 
 function fakeElement() {
   const inside = new Map();
+  const listeners = new Map();
   return {
+    attributes: [],
     dataset: {},
     style: { setProperty() {} },
     classList: new ClassList(),
@@ -41,6 +43,7 @@ function fakeElement() {
       this.append(item);
       return item;
     },
+    prepend() {},
     replaceChildren(...items) {
       this.children = [];
       this.append(...items);
@@ -56,12 +59,100 @@ function fakeElement() {
     setAttribute() {},
     getAttribute: () => null,
     removeAttribute() {},
-    addEventListener() {},
+    addEventListener(type, listener) {
+      listeners.set(type, [...(listeners.get(type) || []), listener]);
+    },
+    /** Runs the listeners as the browser does for an event on `target`, and waits for them. */
+    async fire(type, target = this) {
+      const event = { type, target, currentTarget: this, preventDefault() {}, stopPropagation() {} };
+      for (const listener of listeners.get(type) || []) await listener(event);
+    },
     dispatchEvent() {},
     scrollTo() {},
     focus() {},
     remove() {},
   };
+}
+
+/** Whether the element fits one of the selectors, which may name tags, classes and attributes. */
+function fits(el, selectors) {
+  const one = (at, part) => {
+    const [tag, ...classes] = part.replace(/\[[^\]]*\]/g, "").split(".");
+    return (
+      (!tag || tag === at.tag) &&
+      classes.every((name) => at.classList.contains(name)) &&
+      [...part.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)].every(([, name, value]) => {
+        const has = at.getAttribute(name);
+        return has !== null && (value === undefined || value === has);
+      })
+    );
+  };
+  return selectors.split(",").some((selector) => {
+    const parts = selector.trim().split(/\s+/);
+    if (!one(el, parts.pop())) return false;
+    for (let up = el.parent; up && parts.length; up = up.parent) if (one(up, parts.at(-1))) parts.pop();
+    return parts.length === 0;
+  });
+}
+
+const dataName = (name) => name.startsWith("data-") && name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase());
+
+/** Gives a stand-in real contents: what is written to its `innerHTML` can be found, clicked and
+    focused, and is gone with the next write. */
+function withContents(box, document) {
+  let html = "";
+  let all = [];
+  const isInside = (el) => all.includes(el);
+  const parse = () => {
+    all = [];
+    const open = [];
+    for (const [, end, tag, attributes, closed] of html.matchAll(/<(\/?)([a-z]\w*)((?:[^>"]|"[^"]*")*?)(\/?)>/g)) {
+      if (end) {
+        while (open.length && open.pop().tag !== tag);
+        continue;
+      }
+      const el = Object.assign(fakeElement(), { tag, parent: open.at(-1) || null });
+      for (const [, name, value = ""] of attributes.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
+        el.attributes.push({ name, value });
+        if (name === "class") value.split(/\s+/).forEach((one) => one && el.classList.add(one));
+        if (dataName(name)) el.dataset[dataName(name)] = value;
+      }
+      const find = (name) => el.attributes.find((a) => a.name === name);
+      const within = (other) => {
+        for (let up = other.parent; up; up = up.parent) if (up === el) return true;
+        return false;
+      };
+      Object.assign(el, {
+        getAttribute: (name) => (dataName(name) ? el.dataset[dataName(name)] : find(name)?.value) ?? null,
+        setAttribute: (name, value) => (find(name) ? (find(name).value = value) : el.attributes.push({ name, value })),
+        removeAttribute: (name) => (el.attributes = el.attributes.filter((a) => a.name !== name)),
+        closest: (selectors) => {
+          for (let up = el; up; up = up.parent) if (fits(up, selectors)) return up;
+          return null;
+        },
+        querySelectorAll: (selectors) => all.filter((other) => within(other) && fits(other, selectors)),
+        querySelector: (selectors) => el.querySelectorAll(selectors)[0] || null,
+        focus: () => (document.activeElement = el),
+      });
+      all.push(el);
+      if (!closed && !["input", "br", "img"].includes(tag)) open.push(el);
+    }
+  };
+  Object.defineProperties(box, {
+    innerHTML: {
+      get: () => html,
+      set(value) {
+        if (isInside(document.activeElement)) document.activeElement = document.body;
+        html = value;
+        parse();
+      },
+    },
+    childElementCount: { get: () => all.filter((el) => !el.parent).length },
+  });
+  box.contains = isInside;
+  box.querySelectorAll = (selectors) => all.filter((el) => fits(el, selectors));
+  box.querySelector = (selectors) => box.querySelectorAll(selectors)[0] || null;
+  return box;
 }
 
 /**
@@ -86,8 +177,6 @@ function openPage(answer) {
     createElement: fakeElement,
   });
   const requests = [];
-  const sent = [];
-  const listeners = new Map();
   const fetch = async (path, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : undefined;
     requests.push({ path, body });
@@ -105,6 +194,8 @@ function openPage(answer) {
     Response,
     AbortController,
     URL,
+    URLSearchParams,
+    queueMicrotask,
     location: { protocol: "http:", host: "localhost" },
     localStorage: {
       getItem: (key) => stored.get(key) ?? null,
@@ -118,14 +209,7 @@ function openPage(answer) {
       },
       addEventListener() {},
     }),
-    addEventListener: (type, listener) => listeners.set(type, [...(listeners.get(type) || []), listener]),
-    fire: (type) => (listeners.get(type) || []).forEach((listener) => listener({ type })),
-    // The desktop window.
-    __MIRK_REMOTE_PAGES__: true,
-    ipc: { postMessage: (message) => sent.push(JSON.parse(message.replace("remote:", ""))) },
-    ResizeObserver: class {
-      observe() {}
-    },
+    addEventListener() {},
     MutationObserver: class {
       observe() {}
     },
@@ -149,7 +233,7 @@ function openPage(answer) {
   run(`state.isBooting = false; state.threads = ${JSON.stringify(THREADS)}`);
   const show = (id) => run(`applyThreadPayload(${JSON.stringify(chat(id, "IDLE"))})`);
   show("a");
-  return { window, document, element, run, show, requests, sent };
+  return { window, document, element, run, show, requests };
 }
 
 const chat = (id, sessionState, status) => ({
@@ -277,35 +361,428 @@ test("news about sessions during a request leads to one more request", async () 
   assert.equal(page.requests.filter((r) => r.path === "/api/v1/agent-sessions").length, 2);
 });
 
-test("a vendor page gets the keyboard back only while nobody uses Mirk", () => {
-  const page = openPage();
-  page.run('initRemoteView(); openRemotePage("claude")');
-  // The timer that avoids flashing is called at once.
-  page.window.setTimeout = (callback) => void callback();
-  const cover = (on) => {
-    page.run(`state.stageTakeover = ${on}; syncRemotePage()`);
-    return page.sent.at(-1);
-  };
-  assert.equal(cover(true).action, "hide");
-  assert.deepEqual(cover(false), { action: "show", keyboard: true });
-  cover(true);
-  page.window.fire("keydown");
-  assert.deepEqual(cover(false), { action: "show", keyboard: false });
+/** What the Remote tab lists: a chat of a session opened as remote, a cloud chat and a local one. */
+const REMOTE_THREADS = [
+  { thread_id: "r", title: "From the phone", folder: "demo", source_agent: "claude_code", origin: "local", remote: true, updated_at: "2026-12-20T10:00:00Z" },
+  { thread_id: "c", title: "In the cloud", folder: "demo", source_agent: "codex_cloud", origin: "cloud", remote: false, updated_at: "2026-12-21T10:00:00Z" },
+  { thread_id: "l", title: "Only here", folder: "demo", source_agent: "claude_code", origin: "local", remote: false, updated_at: "2026-12-22T10:00:00Z" },
+];
+const remoteSession = (id, more) => ({
+  kind: "claude", id, title: `Session ${id}`, cwd: "C:\\work\\other", updated_at_ms: Date.parse("2026-12-22T09:00:00Z"),
+  state: "working", open_elsewhere: false, remote: true, deleted: false, thread_id: null, ...more,
+});
+const provider = (id, name, more) => ({
+  provider_id: id, company_name: name, sdk_label: name, auth_detail: "", installed: true, authenticated: true,
+  enabled: true, ready: true, models: [], ...more,
 });
 
-test("a vendor page that was closed in the background comes back with the window", () => {
-  const page = openPage();
-  page.run('initRemoteView(); openRemotePage("claude")');
-  const closed = { vendor: "claude", open: false, visible: false, loading: false, title: "", host: "", error: null };
-  page.window.__mirkRemote(closed);
-  assert.match(page.element("remote-note").innerHTML, /Load again/);
-  page.sent.length = 0;
-  page.window.fire("focus");
-  assert.equal(page.sent.length, 0, "never at once, should a page end by itself");
-  page.run("remoteView.openedAt -= 30 * 60000");
-  page.window.fire("focus");
-  assert.deepEqual(page.sent.map((m) => m.action), ["open"]);
-  assert.match(page.element("remote-note").innerHTML, /Opening Claude/);
+/** The page with the chats above; `tree(tab)` is the HTML of the list in that tab. */
+function openRemotePage(answer) {
+  const page = openPage(answer);
+  page.run(`state.threads = ${JSON.stringify(REMOTE_THREADS)}; state.folders = [{ folder_name: "demo", working_dir: "C:\\\\work\\\\demo" }];
+    state.threadsTotal = 3; state.cloudTotal = 1; state.remoteTotal = 2`);
+  page.tree = (tab) => {
+    page.run(`state.historyTab = "${tab}"; renderFolderTree()`);
+    return page.element("folder-tree-container").innerHTML;
+  };
+  page.sessions = (list) => page.run(`toolSessions.list = ${JSON.stringify(list)}; matchToolSessions()`);
+  return page;
+}
+
+/** The same with a list that can be clicked. */
+function openLivePage(answer) {
+  const page = openRemotePage(answer);
+  const list = withContents(page.element("folder-tree-container"), page.document);
+  const { querySelectorAll } = page.document;
+  page.document.querySelectorAll = (selector) =>
+    selector.startsWith("#folder-tree-container ")
+      ? list.querySelectorAll(selector.slice("#folder-tree-container ".length))
+      : querySelectorAll(selector);
+  page.run("bindEvents()");
+  page.list = list;
+  page.click = (selector) => list.fire("click", list.querySelector(selector));
+  return page;
+}
+const rowOf = (html, id) => html.split(/(?=<div class="thread-row)/).find((part) => part.includes(`data-thread-id="${id}"`));
+
+test("a chat opened as remote has the same row in both tabs, a cloud chat only in Remote", () => {
+  const page = openRemotePage();
+  const local = page.tree("local");
+  const remote = page.tree("remote");
+  const end = "</button>\n    </div>";
+  const only = (row) => row.slice(0, row.lastIndexOf(end) + end.length);
+  assert.ok(rowOf(local, "r"));
+  assert.equal(only(rowOf(local, "r")), only(rowOf(remote, "r")));
+  assert.ok(rowOf(remote, "c"));
+  assert.equal(rowOf(local, "c"), undefined);
+  assert.equal(rowOf(remote, "l"), undefined);
+  assert.ok(remote.indexOf('data-thread-id="c"') < remote.indexOf('data-thread-id="r"'), "the newest first");
+  assert.match(remote, /data-folder-group="demo"/);
+  assert.deepEqual({ ...page.run("historyTabCounts()") }, { local: 2, remote: 2 });
+});
+
+test("a remote session without a chat is a row that opens the session", () => {
+  const page = openRemotePage();
+  page.sessions([
+    remoteSession("s1"),
+    remoteSession("gone", { deleted: true }),
+    remoteSession("plain", { remote: false }),
+    remoteSession("s2", { cwd: "C:/work/demo/" }),
+    remoteSession("s3", { thread_id: "l" }),
+  ]);
+  const remote = page.tree("remote");
+  assert.match(remote, /data-run-id="s1" data-run-kind="claude"/);
+  assert.doesNotMatch(remote, /gone|plain/);
+  const [, demo, other] = remote.split("data-folder-group=");
+  assert.match(demo, /data-run-id="s2"/, "in the project with its folder");
+  assert.match(other, /^"other"[^]*data-run-id="s1"/);
+  assert.ok(rowOf(remote, "l"), "a chat whose session is remote right now");
+  assert.doesNotMatch(remote, /data-del-thread="undefined"/);
+  assert.equal(page.run("historyTabCounts().remote"), 5);
+  assert.doesNotMatch(page.tree("local"), /data-run-id|data-folder-group="other"/);
+});
+
+test("opening such a session makes its chat and shows it", async () => {
+  const page = openRemotePage((_, path) => {
+    if (path === "/api/v1/agent-sessions/open") return { thread_id: "r" };
+    if (path === "/api/v1/threads/r") return chat("r", "IDLE");
+  });
+  page.sessions([remoteSession("s1")]);
+  const row = Object.assign(fakeElement(), { dataset: { runKind: "claude", runId: "s1" } });
+  await page.run("openToolSession").call(null, row);
+  const opened = page.requests.find(({ path }) => path === "/api/v1/agent-sessions/open");
+  assert.deepEqual(opened.body, { kind: "claude", id: "s1" });
+  assert.equal(page.run("state.activeThreadId"), "r");
+});
+
+test("the state is no part of the list, so it never draws the rows again", () => {
+  const page = openRemotePage();
+  page.sessions([remoteSession("s1")]);
+  const before = page.tree("remote");
+  page.sessions([remoteSession("s1", { state: "needs_approval" })]);
+  assert.equal(page.tree("remote"), before);
+  assert.equal(page.run("sessionState(toolSessions.list[0])"), "needs");
+});
+
+test("search works in Remote and asks the daemon only for remote chats", async () => {
+  const page = openRemotePage((_, path) => path.includes("q=phone") && { threads: [] });
+  let search;
+  page.window.setTimeout = (callback) => ((search = callback), 1);
+  page.run('state.historyTab = "remote"; state.threadsTotal = 900; state.searchQuery = "phone"; searchThreadsOnServer()');
+  await search();
+  assert.ok(page.requests.some(({ path }) => path === "/api/v1/threads?limit=200&q=phone&origin=remote"));
+  const found = page.tree("remote");
+  assert.ok(rowOf(found, "r"));
+  assert.equal(rowOf(found, "c"), undefined);
+  assert.equal(page.element("remote-panel").hidden, true);
+});
+
+test("the list asks for remote chats on their own and goes on after the first page", async () => {
+  const next = { updated_at: "2026-12-01T00:00:00Z", thread_id: "r" };
+  const page = openRemotePage((_, path) => {
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.includes("before=")) return { threads: [{ ...REMOTE_THREADS[0], thread_id: "old" }] };
+    if (path.includes("origin=remote")) return { threads: [REMOTE_THREADS[0]], has_more: true, next_cursor: next };
+    if (path.startsWith("/api/v1/threads?")) return { threads: [REMOTE_THREADS[2]], total: 300, cloud_total: 4, remote_total: 201 };
+  });
+  page.run('state.historyTab = "remote"');
+  await page.run("loadFoldersAndThreads(false)");
+  assert.deepEqual({ ...page.run("historyTabCounts()") }, { local: 296, remote: 201 });
+  assert.match(page.tree("remote"), /Show older chats · 1 of 201/);
+  page.requests.length = 0;
+  await page.run("loadMoreThreads()");
+  assert.match(page.requests[0].path, /before_id=r&origin=remote$/);
+  assert.ok(rowOf(page.tree("remote"), "old"));
+  assert.equal(page.run("nextPageCursor()"), null);
+});
+
+test("a session that became remote without a new message brings the list up to date", async () => {
+  let total = 2;
+  const page = openRemotePage((method, path) => {
+    if (method === "POST" && path.endsWith("/scan")) return { remote_total: total, scan: { sources: [] } };
+    if (path.startsWith("/api/v1/threads?")) return { threads: REMOTE_THREADS, total: 3, cloud_total: 1, remote_total: total };
+  });
+  const loads = async () => {
+    page.requests.length = 0;
+    await page.run("performExternalHistorySync({ quiet: true })");
+    return page.requests.filter(({ path }) => path.startsWith("/api/v1/threads?")).length;
+  };
+  assert.equal(await loads(), 0);
+  total = 3;
+  assert.equal(await loads(), 2);
+  assert.equal(await loads(), 0);
+});
+
+test("an empty list says that the first scan is still running", async () => {
+  const page = openRemotePage((method, path) => {
+    if (method === "POST" && path.endsWith("/scan")) return { remote_total: 0, scan: { sources: [] } };
+    if (path.startsWith("/api/v1/threads?")) return { threads: [], total: 0, cloud_total: 0, remote_total: 0 };
+  });
+  page.run("state.threads = []; state.folders = []; toolSessions.list = []");
+  assert.match(page.tree("remote"), /Looking for sessions/);
+  assert.match(page.tree("local"), /Looking for your chats/);
+  await page.run("performExternalHistorySync({ quiet: true })");
+  assert.match(page.element("folder-tree-container").innerHTML, /No chats yet/);
+  assert.match(page.tree("remote"), /appear here/);
+});
+
+test("the tools are asked about their sessions in both tabs", async () => {
+  const page = openRemotePage((_, path) => path === "/api/v1/agent-sessions" && { sessions: [remoteSession("s1")] });
+  page.run('state.historyTab = "remote"');
+  await page.run("loadToolSessions()");
+  assert.match(page.element("folder-tree-container").innerHTML, /data-run-id="s1"/);
+  assert.equal(page.element("running-now").innerHTML, "", "never twice");
+});
+
+test("Remote holds no sign-in, only a way to the tools that need one", () => {
+  const page = openRemotePage();
+  const setup = () => {
+    page.run("renderRemotePanel()");
+    return page.element("remote-setup").innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  };
+  assert.equal(setup(), "", "nothing is claimed before the tools are known");
+  page.run(`state.providers = ${JSON.stringify([
+    provider("claude_code", "Claude"),
+    provider("open_ai_codex", "OpenAI", { enabled: false, ready: false }),
+    provider("antigravity", "Antigravity", { installed: false, authenticated: false, ready: false }),
+    provider("google_gemini", "Gemini", { authenticated: false, ready: false }),
+  ])}`);
+  page.requests.length = 0;
+  assert.equal(setup(), "Codex is switched off Set up in Providers Antigravity is not connected Set up in Providers");
+  assert.equal(page.requests.length, 0);
+  const html = page.tree("remote") + page.element("remote-setup").innerHTML;
+  assert.doesNotMatch(html, /remote-card|data-sdk-connect|<a |link or ID/i);
+  assert.equal(page.element("remote-new").hidden, true);
+  page.run("codexCloud = { available: true }; renderRemotePanel()");
+  assert.equal(page.element("remote-new").hidden, false);
+});
+
+test("a tool in Remote leads to its card in Providers", async () => {
+  const page = openRemotePage();
+  const setup = withContents(page.element("remote-setup"), page.document);
+  page.run(`state.providers = ${JSON.stringify([provider("open_ai_codex", "OpenAI", { authenticated: false, ready: false })])}`);
+  const card = page.document.querySelector('#companies-toggle-list [data-pid="open_ai_codex"]');
+  const seen = [];
+  card.scrollIntoView = () => seen.push("scroll");
+  card.focus = () => seen.push("focus");
+  page.element('[data-mtab="companies"]').classList.add("is-active");
+  page.document.querySelector = ((find) => (selector) =>
+    selector.includes("#brain-modal") ? null : find(selector))(page.document.querySelector);
+  page.run("initRemotePanel()");
+  await setup.fire("click", setup.querySelector(".remote-setup-go"));
+  assert.deepEqual(seen, ["scroll", "focus"]);
+  assert.ok(page.element("brain-modal-backdrop").classList.contains("is-open"));
+  assert.match(page.element("companies-toggle-list").innerHTML, /data-pid="open_ai_codex" role="group" aria-label="OpenAI \(Codex\)" tabindex="-1"/);
+  assert.match(page.element("companies-toggle-list").innerHTML, /<strong[^>]*>OpenAI \(Codex\)<\/strong>/);
+});
+
+test("the cards in Providers say what Remote lists", () => {
+  const page = openRemotePage();
+  page.sessions([remoteSession("s1")]);
+  const info = (p) => page.run(`remoteInfoHtml(${JSON.stringify(p)})`);
+  const claude = info(provider("claude_code", "Claude"));
+  assert.match(claude, /Remote sessions<\/strong> <span class="history-tab-count">2</);
+  assert.match(claude, /Sessions opened with Remote Control on this computer\./);
+  assert.doesNotMatch(claude, /cloud/i);
+  const codex = provider("open_ai_codex", "OpenAI");
+  assert.match(info(codex), /count">1<[^]*Add cloud chat by link or ID/);
+  assert.doesNotMatch(info({ ...codex, ready: false }), /Add cloud chat/);
+  page.run('codexCloud = { available: false, reason: "Not with an <API key>." }');
+  assert.match(info(codex), /Not with an &lt;API key&gt;\./);
+  assert.doesNotMatch(info(codex), /Add cloud chat/);
+  assert.match(info(provider("antigravity", "Antigravity")), /count">0<[^]*Chats used through Remote Control/);
+  assert.equal(info(provider("ollama_local", "Ollama")), "");
+});
+
+test("a Codex cloud chat is added on the card and then shown in Remote", async () => {
+  let refuse = true;
+  const page = openRemotePage((method, path, body) => {
+    if (path !== "/api/v1/remote/codex/threads") return path === "/api/v1/threads/c" && chat("c", "IDLE");
+    assert.deepEqual(body, { session_id: "chatgpt.com/codex/x" });
+    return refuse ? [400, { error: "No such chat" }] : { thread_id: "c" };
+  });
+  page.run('state.historyTab = "local"; cloudAdd.open = true');
+  await page.run('submitCloudAdd("chatgpt.com/codex/x")');
+  assert.match(page.run("cloudAddHtml()"), /role="alert">No such chat</);
+  assert.equal(page.run("state.historyTab"), "local");
+  refuse = false;
+  await page.run('submitCloudAdd("chatgpt.com/codex/x")');
+  assert.equal(page.run("state.historyTab"), "remote");
+  assert.equal(page.run("state.activeThreadId"), "c");
+  assert.doesNotMatch(page.run("cloudAddHtml()"), /<form/);
+});
+
+test("a click on a session in Remote opens it, and the focus goes along to its chat", async () => {
+  const opened = { ...REMOTE_THREADS[0], thread_id: "new", external_session_id: "s1" };
+  let made = false;
+  const page = openLivePage((_, path) => {
+    if (path === "/api/v1/agent-sessions/open") return (made = true) && { thread_id: "new" };
+    if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: made ? [opened, ...REMOTE_THREADS] : REMOTE_THREADS };
+  });
+  page.sessions([remoteSession("s1")]);
+  page.tree("remote");
+  page.list.querySelector('[data-run-id="s1"]').focus();
+  await page.click('[data-run-id="s1"] .thread-title-text');
+  assert.deepEqual(page.requests.find(({ path }) => path.endsWith("/open")).body, { kind: "claude", id: "s1" });
+  assert.equal(page.run("state.activeThreadId"), "new");
+  assert.equal(page.document.activeElement.dataset.openThread, "new");
+});
+
+test("a refresh of the list keeps the focus on the same row", () => {
+  const page = openLivePage();
+  page.sessions([remoteSession("s1")]);
+  page.tree("remote");
+  const before = page.list.querySelector('[data-run-id="s1"]');
+  before.focus();
+  page.sessions([remoteSession("s1"), remoteSession("s2")]);
+  page.tree("remote");
+  assert.notEqual(page.document.activeElement, before);
+  assert.equal(page.document.activeElement.dataset.runId, "s1");
+});
+
+test("the rows of sessions and chats show what their session does", () => {
+  const page = openLivePage();
+  const stateOf = (selector) => page.list.querySelector(selector).dataset.state || "";
+  page.sessions([remoteSession("s1"), remoteSession("s2", { thread_id: "r", state: "idle", open_elsewhere: true })]);
+  page.tree("remote");
+  assert.equal(stateOf('[data-session="claude:s1"]'), "working");
+  assert.equal(stateOf('[data-thread-id="r"]'), "elsewhere");
+  page.sessions([remoteSession("s1", { state: "needs_approval" })]);
+  page.tree("remote");
+  assert.equal(stateOf('[data-session="claude:s1"]'), "needs");
+  assert.equal(page.list.querySelector('[data-session="claude:s1"]').querySelector(".thread-state").textContent, "Needs you");
+  assert.ok(page.list.querySelector('[data-folder-group="other"]').classList.contains("has-waiting"));
+  assert.equal(stateOf('[data-thread-id="r"]'), "");
+});
+
+test("a deleted chat does not come back as a session", async () => {
+  let threads = REMOTE_THREADS;
+  const page = openLivePage((method, path) => {
+    if (method === "DELETE") threads = threads.filter((t) => t.thread_id !== "r");
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.startsWith("/api/v1/threads?")) return { threads };
+  });
+  page.sessions([remoteSession("s1", { thread_id: "r" })]);
+  page.tree("remote");
+  await page.click('[data-del-thread="r"]');
+  assert.ok(page.list.querySelector('[data-thread-id="r"]'), "the first click only asks");
+  await page.click('[data-del-thread="r"]');
+  assert.ok(page.list.querySelector('[data-thread-id="c"]'));
+  assert.doesNotMatch(page.list.innerHTML, /"r"|data-run-id/);
+});
+
+test("folding a group that is no project leaves the project of the next new chat", async () => {
+  const page = openLivePage();
+  page.sessions([remoteSession("s1")]);
+  page.run('state.activeFolder = "demo"');
+  page.tree("remote");
+  await page.click('[data-fold="other"]');
+  assert.ok(page.list.querySelector('[data-folder-group="other"]').classList.contains("is-collapsed"));
+  await page.run("createNewThread(state.activeFolder)");
+  const { body } = page.requests.find((r) => r.body?.title === "New chat");
+  assert.deepEqual(body, { folder: "demo", working_dir: "C:\\work\\demo", title: "New chat" });
+  page.run('state.folders.push({ folder_name: "third" }); state.threads.push({ thread_id: "t", title: "T", folder: "third" })');
+  page.tree("local");
+  await page.click('[data-fold="third"]');
+  assert.equal(page.run("state.activeFolder"), "third", "a real project is chosen by the click");
+});
+
+test("a session that a scan imported is listed once", async () => {
+  const imported = { ...REMOTE_THREADS[0], thread_id: "imp", external_session_id: "s1" };
+  let threads = REMOTE_THREADS;
+  const page = openLivePage((method, path) => {
+    if (method === "POST" && path.endsWith("/scan")) {
+      threads = [imported, ...REMOTE_THREADS];
+      return { imported_count: 1, remote_total: 3, scan: { sources: [] } };
+    }
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.startsWith("/api/v1/threads?")) return { threads, total: threads.length, cloud_total: 1, remote_total: threads.length - 1 };
+    // Asked before the scan, so it does not know the chat.
+    if (path === "/api/v1/agent-sessions") return { sessions: [remoteSession("s1")] };
+  });
+  page.sessions([remoteSession("s1")]);
+  page.tree("remote");
+  const listed = () => [
+    page.list.querySelectorAll('[data-run-id="s1"]').length,
+    page.list.querySelectorAll('[data-open-thread="imp"]').length,
+    page.run("historyTabCounts().remote"),
+  ];
+  assert.deepEqual(listed(), [1, 0, 3]);
+  await page.run("performExternalHistorySync({ quiet: true })");
+  assert.deepEqual(listed(), [0, 1, 3]);
+  await page.run("loadToolSessions()");
+  assert.deepEqual(listed(), [0, 1, 3], "also after an older answer about the sessions");
+  assert.equal(page.list.querySelector('[data-thread-id="imp"]').dataset.state, "working");
+});
+
+test("a chat stays in Remote when its session ends", async () => {
+  let sessions = [remoteSession("s1", { thread_id: "l" })];
+  const page = openLivePage((_, path) => path === "/api/v1/agent-sessions" && { sessions });
+  page.tree("remote");
+  assert.equal(page.list.querySelector('[data-thread-id="l"]'), null);
+  await page.run("loadToolSessions()");
+  assert.ok(page.list.querySelector('[data-thread-id="l"]'));
+  sessions = [];
+  await page.run("loadToolSessions()");
+  assert.ok(page.list.querySelector('[data-thread-id="l"]'));
+});
+
+test("both tabs show the newest chat first, whatever was loaded first", () => {
+  const page = openLivePage();
+  const local = (id, month) => ({ ...REMOTE_THREADS[0], thread_id: id, updated_at: `2026-${month}-01T00:00:00Z` });
+  page.run(`state.threads = ${JSON.stringify([local("dec", "12"), local("jan", "01")])};
+    mergeThreads(${JSON.stringify([local("nov", "11")])})`);
+  for (const tab of ["local", "remote"]) {
+    page.tree(tab);
+    const order = [...page.list.querySelectorAll("[data-open-thread]")].map((row) => row.dataset.openThread);
+    assert.deepEqual(order, ["dec", "nov", "jan"], tab);
+  }
+});
+
+test("a remote chat that began in Mirk belongs to the tool it runs in", () => {
+  const page = openRemotePage();
+  const mirk = (id, more) => ({ ...REMOTE_THREADS[0], thread_id: id, source_agent: "mirk", ...more });
+  page.run(`state.threads = ${JSON.stringify([
+    mirk("byCommand", { resume_cmd: "claude --resume x" }),
+    mirk("codex", { resume_cmd: "codex resume y" }),
+    mirk("bySession"),
+    mirk("unknown"),
+    mirk("gemini", { source_agent: "gemini_cli", resume_cmd: "gemini --resume z" }),
+  ])}`);
+  page.sessions([remoteSession("s1", { kind: "antigravity", thread_id: "bySession" })]);
+  const remote = page.tree("remote");
+  const logo = (html, id) => /class="thread-icon" aria-label="([^"]*)"/.exec(rowOf(html, id))[1];
+  const logos = ["byCommand", "codex", "bySession", "unknown", "gemini"].map((id) => logo(remote, id));
+  assert.deepEqual(logos, ["Claude Code", "Codex", "Antigravity", "Mirk", "Gemini CLI"]);
+  assert.equal(logo(page.tree("local"), "byCommand"), "Mirk");
+  const count = (id) => /count">(\d+)</.exec(page.run(`remoteInfoHtml({ provider_id: "${id}" })`))[1];
+  assert.deepEqual(["claude_code", "open_ai_codex", "antigravity"].map(count), ["1", "1", "1"]);
+});
+
+test("the focus stays on Add while a cloud chat is added, also when that fails", async () => {
+  let during;
+  const page = openRemotePage((_, path) => {
+    if (path !== "/api/v1/remote/codex/threads") return;
+    during = page.document.activeElement;
+    return [400, { error: "No such chat" }];
+  });
+  const cards = withContents(page.element("companies-toggle-list"), page.document);
+  page.element('[data-mtab="companies"]').classList.add("is-active");
+  page.document.querySelector = ((find) => (selector) =>
+    selector.includes("#brain-modal") ? null : find(selector))(page.document.querySelector);
+  page.run(`state.providers = ${JSON.stringify([provider("open_ai_codex", "OpenAI")])}; openBrainModal()`);
+  await cards.querySelector("[data-cloud-add]").fire("click");
+  assert.ok("cloudAddInput" in page.document.activeElement.dataset);
+  cards.querySelector("[data-cloud-add-input]").value = "chatgpt.com/codex/x";
+  cards.querySelector("[data-cloud-add-send]").focus();
+  await cards.querySelector("[data-cloud-add-form]").fire("submit");
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(during.getAttribute("aria-disabled"), "true");
+  assert.ok("cloudAddSend" in page.document.activeElement.dataset);
+  assert.equal(page.document.activeElement.getAttribute("aria-disabled"), null);
+  assert.match(cards.innerHTML, /role="alert">No such chat</);
 });
 
 test("what is written in a terminal shows in the open chat", async () => {

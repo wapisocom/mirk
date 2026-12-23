@@ -10,7 +10,7 @@ use super::{
     TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use crate::morse_agent::MorseUsage;
-use crate::session_importer::redact_sensitive_text;
+use crate::session_importer::{is_remote_codex_originator, redact_sensitive_text};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -129,6 +129,9 @@ fn session_info(thread: &Value) -> Option<SessionInfo> {
         state,
         // Codex tells only when somebody tries to continue the session.
         open_elsewhere: false,
+        remote: thread["originator"]
+            .as_str()
+            .is_some_and(is_remote_codex_originator),
     })
 }
 
@@ -1530,6 +1533,25 @@ mod tests {
             ("Named", "First line")
         );
         assert_eq!(sessions[0].updated_at_ms, Some(1_797_979_012_000));
+    }
+
+    #[test]
+    fn a_session_that_a_phone_began_is_remote() {
+        let is_remote = |originator: Value| {
+            let thread = json!({"id": "a", "source": "vscode", "originator": originator});
+            session_info(&thread).unwrap().remote
+        };
+        assert!(is_remote(json!("codex_work_mobile")));
+        assert!(is_remote(json!("codex_chatgpt_ios_remote")));
+        assert!(is_remote(json!("codex_chatgpt_android_remote")));
+        for other in [
+            json!("codex_work_desktop"),
+            json!("mirk"),
+            json!(7),
+            Value::Null,
+        ] {
+            assert!(!is_remote(other));
+        }
     }
 
     #[test]

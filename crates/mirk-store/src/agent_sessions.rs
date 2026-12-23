@@ -98,6 +98,36 @@ pub(crate) fn agent_session_in(
         }))
 }
 
+fn thread_of_session_in(conn: &Connection, session_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT thread_id FROM (
+                SELECT thread_id, 0 AS place FROM linked_external_sessions
+                 WHERE external_session_id = ?1
+                UNION ALL
+                SELECT thread_id, 1 FROM chat_threads WHERE external_session_id = ?1
+             ) ORDER BY place LIMIT 1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn remote_key(tool: &str, session_id: &str) -> String {
+    format!("remote:{}", key(tool, session_id))
+}
+
+/// The chat that this session has marked as remote.
+fn remote_mark_in(conn: &Connection, tool: &str, session_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT thread_id FROM imported_sources WHERE external_session_id = ?1",
+            params![remote_key(tool, session_id)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 impl MirkStore {
     /// Mirk's turn runs in this session, so the history import must not make a chat of it. With
     /// `resume_cmd` it becomes the session in which the chat goes on; an empty command means that
@@ -199,19 +229,40 @@ impl MirkStore {
 
     /// The chat that holds a session of a tool, whether Mirk runs it or imported it.
     pub fn thread_of_agent_session(&self, session_id: &str) -> Result<Option<String>> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT thread_id FROM (
-                    SELECT thread_id, 0 AS place FROM linked_external_sessions
-                     WHERE external_session_id = ?1
-                    UNION ALL
-                    SELECT thread_id, 1 FROM chat_threads WHERE external_session_id = ?1
-                 ) ORDER BY place LIMIT 1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .optional()?)
+        thread_of_session_in(&self.lock(), session_id)
+    }
+
+    /// Notes that these sessions, as (tool, id), were opened for another device. The mark belongs to
+    /// the chat, stays when the chat goes on in another session, and goes away with it. It is a row
+    /// in `imported_sources`, so older versions can still open the database. Sessions without a chat
+    /// are left out. Nothing else of the chat changes. Returns how many marks are new.
+    pub fn mark_remote_sessions(&self, sessions: &[(String, String)]) -> Result<usize> {
+        let mut new = 0;
+        // A scan names the same sessions each time, so this mostly only reads. One lock per
+        // session lets others in between.
+        for (tool, id) in sessions {
+            let conn = self.lock();
+            let Some(thread_id) = thread_of_session_in(&conn, id)? else {
+                continue;
+            };
+            if remote_mark_in(&conn, tool, id)?.as_ref() == Some(&thread_id) {
+                continue;
+            }
+            // The chat may be deleted by another program at this moment.
+            new += conn.execute(
+                "INSERT INTO imported_sources
+                    (external_session_id, thread_id, source_agent, imported_title, last_imported_at)
+                 SELECT ?1, thread_id, 'mirk_remote', '', ?3 FROM chat_threads WHERE thread_id = ?2
+                 ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
+                params![remote_key(tool, id), thread_id, Utc::now().to_rfc3339()],
+            )?;
+        }
+        Ok(new)
+    }
+
+    /// Whether [`Self::mark_remote_sessions`] has marked this session.
+    pub fn is_remote_session(&self, tool: &str, session_id: &str) -> Result<bool> {
+        Ok(remote_mark_in(&self.lock(), tool, session_id)?.is_some())
     }
 }
 
@@ -242,6 +293,70 @@ pub(crate) mod tests {
             touched_files: Vec::new(),
             force: false,
         }
+    }
+
+    #[test]
+    fn a_remote_session_marks_its_chat() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .upsert_imported_session(&imported("a", "claude --resume a"))
+            .unwrap();
+        store.create_thread("t1", "proj", "Own").unwrap();
+        store
+            .link_agent_session("t1", "codex", "b", Some("codex resume b"), true)
+            .unwrap();
+        store.create_thread("t2", "proj", "Plain").unwrap();
+        store
+            .create_thread_with_source("t3", "proj", "Cloud", "codex_cloud", None, None, 0)
+            .unwrap();
+        let before = store.list_threads().unwrap();
+        let mark = |tool: &str, id: &str| {
+            let session = (tool.to_string(), id.to_string());
+            store.mark_remote_sessions(&[session]).unwrap()
+        };
+        assert_eq!(mark("claude", "a") + mark("codex", "b"), 2);
+        assert_eq!(mark("claude", "a") + mark("codex", "b"), 0);
+        assert_eq!(mark("claude", "unknown"), 0);
+        assert!(store.is_remote_session("claude", "a").unwrap());
+        assert!(!store.is_remote_session("codex", "a").unwrap());
+
+        let page = |origin| {
+            let page = store
+                .list_threads_page_by_origin(50, None, None, origin)
+                .unwrap();
+            let mut ids: Vec<_> = page.threads.into_iter().map(|t| t.thread_id).collect();
+            ids.sort();
+            assert_eq!(ids.len(), page.total);
+            assert_eq!((page.cloud_total, page.remote_total), (1, 3));
+            ids
+        };
+        assert_eq!(page(Some("remote")), ["imp-a", "t1", "t3"]);
+        assert_eq!(page(Some("local")), ["imp-a", "t1", "t2"]);
+        assert_eq!(page(Some("cloud")), ["t3"]);
+        let searched = store
+            .list_threads_page_by_origin(50, None, Some("Own"), Some("remote"))
+            .unwrap();
+        assert_eq!((searched.total, searched.remote_total), (1, 1));
+
+        // Nothing else changes, above all not the time by which the chats are sorted.
+        let mut after = store.list_threads().unwrap();
+        let of = |id: &str| store.get_thread(id).unwrap().unwrap();
+        for thread in &mut after {
+            assert_eq!(thread.remote, of(&thread.thread_id).remote);
+            assert_eq!(thread.remote, ["imp-a", "t1"].contains(&&*thread.thread_id));
+            thread.remote = false;
+        }
+        assert_eq!(serde_json::json!(after), serde_json::json!(before));
+
+        // The chat goes on in a copy and stays remote.
+        store
+            .link_agent_session("t1", "codex", "copy", Some("codex resume copy"), true)
+            .unwrap();
+        assert!(of("t1").remote);
+        store.delete_thread("t1").unwrap();
+        assert!(!store.is_remote_session("codex", "b").unwrap());
+        assert_eq!(mark("codex", "b"), 0);
+        assert_eq!(store.schema_version().unwrap(), 9);
     }
 
     #[test]

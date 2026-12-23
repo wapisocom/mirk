@@ -7,10 +7,13 @@
 
 use super::*;
 use crate::agent_turns::tool_name;
+use anyhow::Context;
 use chrono::DateTime;
+use mirk_bridge::agents::is_remote_antigravity_transcript;
 use mirk_bridge::session_importer::MAX_TRANSCRIPT_BYTES;
 use mirk_bridge::{
-    parse_claude_code_jsonl_file, parse_generic_agent_jsonl_file, parse_raw_transcript_payload,
+    parse_generic_agent_jsonl_file, parse_raw_transcript_payload, read_claude_code_jsonl_file,
+    TooLarge,
 };
 use mirk_store::{Covered, LinkedSession, OwnTurn};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +28,8 @@ pub(crate) struct SessionSync {
     last_number: AtomicU64,
     /// Transcripts by session, with their state when nothing in them was left to add.
     files: Mutex<HashMap<String, (PathBuf, Option<Stamp>)>>,
+    /// Sessions with more conversation than Mirk reads, with the state of their transcript then.
+    too_large: Mutex<HashMap<String, Stamp>>,
 }
 
 type Stamp = (SystemTime, u64);
@@ -40,6 +45,7 @@ impl Default for SessionSync {
             mirk: new_id("run"),
             last_number: AtomicU64::new(0),
             files: Mutex::default(),
+            too_large: Mutex::default(),
         }
     }
 }
@@ -67,6 +73,29 @@ impl SessionSync {
             .and_modify(|(at, _)| at.clone_from(&path))
             .or_insert_with(|| (path.clone(), None));
         Some(path)
+    }
+
+    /// The session in this transcript. One that is too large is not read again until it changes: it
+    /// is read almost to its end before that is known.
+    fn read(
+        &self,
+        kind: AgentKind,
+        id: &str,
+        path: &Path,
+        stamp: Option<Stamp>,
+    ) -> Option<ImportedAgentSession> {
+        let too_large = || self.too_large.lock().unwrap_or_else(|e| e.into_inner());
+        if stamp.is_some() && too_large().get(id).copied() == stamp {
+            return None;
+        }
+        let read = read_transcript(kind, path);
+        match (&read, stamp) {
+            (Err(err), Some(stamp)) if err.is::<TooLarge>() => {
+                too_large().insert(id.to_string(), stamp)
+            }
+            _ => too_large().remove(id),
+        };
+        read.ok()
     }
 }
 
@@ -149,32 +178,37 @@ fn find_transcript(kind: AgentKind, home: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// The importer leaves out sessions that begin with a message of Mirk. Behind this line they do not.
-fn first_line(kind: AgentKind) -> String {
-    let id = FIRST_LINE_ID;
-    match kind {
-        AgentKind::Claude => serde_json::json!({"type": "user", "uuid": id,
-            "message": {"role": "user", "content": "-"}}),
-        _ => serde_json::json!({"id": id, "role": "user", "content": "-"}),
-    }
-    .to_string()
+fn first_line() -> String {
+    serde_json::json!({"id": FIRST_LINE_ID, "role": "user", "content": "-"}).to_string()
 }
 
 const FIRST_LINE_ID: &str = "mirk-first-line";
 
-fn read_transcript(kind: AgentKind, path: &Path) -> Option<ImportedAgentSession> {
-    let source = source_of(kind);
+fn read_transcript(kind: AgentKind, path: &Path) -> Result<ImportedAgentSession> {
+    let other = || read_other_transcript(kind, path).context("no conversation in the transcript");
     let mut read = match kind {
-        AgentKind::Claude => parse_claude_code_jsonl_file(path),
-        _ => parse_generic_agent_jsonl_file(path, source, source.as_str()),
-    }
-    .ok()
-    .flatten();
+        AgentKind::Claude => read_claude_code_jsonl_file(path)?,
+        AgentKind::Codex => other()?,
+        AgentKind::Antigravity => {
+            let mut read = other()?;
+            read.remote = is_remote_antigravity_transcript(path);
+            read
+        }
+    };
+    read.assign_missing_keys();
+    Ok(read)
+}
+
+fn read_other_transcript(kind: AgentKind, path: &Path) -> Option<ImportedAgentSession> {
+    let source = source_of(kind);
+    let read = parse_generic_agent_jsonl_file(path, source, source.as_str());
+    let mut read = read.ok().flatten();
     if read.is_none() {
         if std::fs::metadata(path).ok()?.len() > MAX_TRANSCRIPT_BYTES as u64 {
             return None;
         }
         let text = std::fs::read(path).ok()?;
-        let text = format!("{}\n{}", first_line(kind), String::from_utf8_lossy(&text));
+        let text = format!("{}\n{}", first_line(), String::from_utf8_lossy(&text));
         let name = path.file_name()?.to_str()?;
         read = parse_raw_transcript_payload(name, &text, None, Some(source));
         if let Some(session) = &mut read {
@@ -184,9 +218,7 @@ fn read_transcript(kind: AgentKind, path: &Path) -> Option<ImportedAgentSession>
                 .retain(|t| !t.key.as_ref().is_some_and(is_ours));
         }
     }
-    let mut read = read?;
-    read.assign_missing_keys();
-    Some(read)
+    read
 }
 
 /// One message of a transcript.
@@ -376,7 +408,11 @@ impl AppState {
         let path = self.session_sync.find(kind, &self.discovery.home(), id)?;
         // Before reading: a file that grows meanwhile is read again.
         let stamp = stamp(&path);
-        let session = read_transcript(kind, &path)?;
+        let session = self.session_sync.read(kind, id, &path, stamp)?;
+        if session.remote {
+            let tool = tool_name(kind).to_string();
+            agent_sessions::mark_remote(&self.store, &[(tool, id.to_string())]);
+        }
         Some((path, stamp, session))
     }
 
@@ -693,6 +729,40 @@ mod tests {
         assert_eq!(texts(&rows).last(), Some(&"In the terminal"));
         assert_eq!(rows.last().unwrap().message.key, "cc:b");
         assert!(rows.iter().all(|row| row.message.content != "-"));
+    }
+
+    #[test]
+    fn a_session_that_is_too_large_is_read_once_until_it_changes() {
+        let home = std::env::temp_dir().join(new_id("mirk-transcript"));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join(format!("{ID}.jsonl"));
+        let sync = SessionSync::default();
+        let read = || sync.read(AgentKind::Claude, ID, &path, stamp(&path));
+        let line = serde_json::json!({"type": "user", "uuid": "a", "sessionId": ID,
+            "message": {"role": "user", "content": "In the terminal"}});
+        let line = format!("{line}\n");
+
+        // One endless line.
+        let size = MAX_TRANSCRIPT_BYTES + 1;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(size as u64).unwrap();
+        drop(file);
+        let before = stamp(&path).unwrap();
+        assert!(read().is_none());
+
+        // Now it could be read, but nothing shows that it is another file.
+        let half = " ".repeat((size - line.len()) / 2);
+        let rest = " ".repeat(size - line.len() - half.len() - 1);
+        std::fs::write(&path, format!("{line}{half}\n{rest}")).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(before.0).unwrap();
+        drop(file);
+        assert_eq!(stamp(&path), Some(before));
+        assert!(read().is_none());
+
+        std::fs::write(&path, &line).unwrap();
+        assert_eq!(read().unwrap().turns.len(), 1);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

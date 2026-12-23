@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 
 /// Also sent as the last activity of a stopped turn. Ending the program here only ends listening.
 pub const STOPPED_NOTE: &str = "Mirk stopped listening, but the task may still be running in the \
-                                cloud. Open the Codex page under Remote to check or stop it.";
+                                cloud. Open chatgpt.com/codex to check or stop it.";
 
 /// The program ends by itself right after its last line.
 const END_LIMIT: Duration = Duration::from_secs(10);
@@ -246,7 +246,7 @@ fn ended_early(
         // The message has arrived, so this must not lead to sending it again.
         AgentError::MaybeSent(
             "Codex waits for your approval or an answer in the cloud. Mirk cannot give it: open \
-             the Codex page under Remote and answer there."
+             chatgpt.com/codex and answer there."
                 .to_string(),
         )
     } else if has("already has an active turn") {
@@ -271,7 +271,7 @@ fn ended_early(
     } else if opened {
         let text = format!(
             "Mirk lost the connection to this cloud task. Your message may have arrived, so Mirk \
-             does not send it again. Open the Codex page under Remote to see how it went. {said}"
+             does not send it again. Open chatgpt.com/codex to see how it went. {said}"
         );
         AgentError::MaybeSent(text.trim_end().to_string())
     } else if said.is_empty() {
@@ -477,7 +477,7 @@ mod tests {
         );
         let error = end(true, &waits, 1).await.unwrap_err();
         assert!(
-            matches!(&error, AgentError::MaybeSent(why) if why.contains("under Remote")),
+            matches!(&error, AgentError::MaybeSent(why) if why.contains("chatgpt.com/codex")),
             "{error:?}"
         );
         let unsure = format!("Error: Check Cloud thread {CHAT} before retrying submission\n");

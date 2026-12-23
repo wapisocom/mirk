@@ -702,15 +702,191 @@ impl Transcript {
 
     /// Written `ago` milliseconds before now.
     fn write(&self, ago: i64, role: &str, text: &str) {
-        use std::io::Write;
         let time = chrono::Utc::now() - chrono::Duration::milliseconds(ago);
         let line = json!({"type": role, "sessionId": self.session, "uuid": new_id(),
             "cwd": self.cwd, "timestamp": time.to_rfc3339(),
             "message": {"role": role, "content": text}});
+        self.add(&line);
+    }
+
+    fn add(&self, line: &Value) {
+        use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
         let mut file = options.create(true).append(true).open(&self.path).unwrap();
         writeln!(file, "{line}").unwrap();
     }
+}
+
+async fn remote_total(app: &App) -> Value {
+    app.get("/threads?origin=remote").await["remote_total"].clone()
+}
+
+#[tokio::test]
+async fn sessions_opened_for_another_device_are_marked() {
+    let (imported, listed) = (new_id(), new_id());
+    let windows = json!([{"pid": 7, "kind": "interactive", "cwd": std::env::current_dir().unwrap(),
+        "startedAt": 5, "sessionId": listed, "name": "On the phone", "status": "idle"}]);
+    let tool = claude(&[says(&["agents"], &windows.to_string())]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let note = |session: &str| json!({"type": "bridge-session", "sessionId": session, "bridgeSessionId": "cse_secret"});
+
+    // One that only Claude Code has, and one in which a chat of Mirk goes on.
+    let file = Transcript::of(&app, &imported);
+    file.write(9_000, "user", "Fix the shop");
+    file.add(&note(&imported));
+    let linked = new_id();
+    let own = chat_with_session(&app, &linked).await;
+    let theirs = Transcript::of(&app, &linked);
+    theirs.write(60_000, "user", "[Sent from Mirk]\nThe word is pelican");
+    theirs.add(&note(&linked));
+    let copy = new_id();
+    let file = Transcript::of(&app, &copy);
+    file.write(9_000, "user", "Fix the door");
+    file.add(&note(&imported));
+    let chat_of = |id: &str| app.store.thread_of_agent_session(id).unwrap();
+    scan(&app).await;
+    let first = chat_of(&imported).unwrap();
+    let plain = chat_of(&copy).unwrap();
+    let thread = |id: &str| app.store.get_thread(id).unwrap().unwrap();
+    assert!(thread(&first).remote && thread(&own).remote);
+    assert!(!thread(&plain).remote);
+    let time = thread(&first).updated_at;
+
+    let answer = app
+        .call(Method::POST, "/external-sessions/scan", json!({}))
+        .await
+        .1;
+    assert_eq!(answer["remote_total"], 2);
+    assert_eq!(answer["cloud_total"], 0);
+    assert_eq!(answer["updated_count"], 0);
+    assert_eq!(thread(&first).updated_at, time);
+    let ids = |page: Value| -> Vec<String> {
+        let threads = page["threads"].as_array().unwrap().iter();
+        let mut ids: Vec<String> = threads
+            .map(|t| t["thread_id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+    let page = app.get("/threads?origin=remote").await;
+    assert!(page["threads"][0]["remote"] == true && page["threads"][0]["origin"] == "local");
+    assert!(!page.to_string().contains("cse_secret"));
+    assert_eq!(ids(page), sorted(vec![first.clone(), own.clone()]));
+    let page = app.get("/threads?origin=local").await;
+    assert_eq!(ids(page), sorted(vec![first.clone(), own, plain]));
+
+    // One that runs says it in Claude's record of its program, also before Mirk has a chat for it.
+    let records = app.root.join("home/.claude/sessions");
+    std::fs::create_dir_all(&records).unwrap();
+    let record = json!({"pid": 7, "sessionId": listed, "bridgeSessionId": "session_secret"});
+    std::fs::write(records.join("7.json"), record.to_string()).unwrap();
+    std::fs::write(records.join("8.json"), "half").unwrap();
+    let mut list = app.get("/agent-sessions").await;
+    while list["sessions"] == json!([]) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        list = app.get("/agent-sessions").await;
+    }
+    let row = &list["sessions"][0];
+    assert_eq!(
+        (&row["remote"], &row["deleted"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(row["thread_id"], Value::Null);
+    assert!(!list.to_string().contains("session_secret"));
+    let open = json!({"kind": "claude", "id": listed});
+    let (status, body) = app.call(Method::POST, "/agent-sessions/open", open).await;
+    assert_eq!(status, 200, "{body}");
+    let opened = body["thread_id"].as_str().unwrap();
+    assert!(thread(opened).remote);
+    assert_eq!(remote_total(&app).await, 3);
+
+    let path = format!("/threads/{opened}");
+    assert_eq!(app.call(Method::DELETE, &path, json!({})).await.0, 200);
+    let list = app.get("/agent-sessions").await;
+    assert_eq!(list["sessions"][0]["deleted"], true);
+    assert_eq!(list["sessions"][0]["remote"], true);
+    assert_eq!(remote_total(&app).await, 2);
+}
+
+#[tokio::test]
+async fn a_known_chat_is_marked_without_changing_its_time() {
+    let app = App::start(claude(&[]), codex(&[]), CLAUDE).await;
+    let session = new_id();
+    let file = Transcript::of(&app, &session);
+    file.write(9_000, "user", "Fix the shop");
+    scan(&app).await;
+    let chat = app.chats().await.pop().unwrap();
+    let before = app.store.get_thread(&chat).unwrap().unwrap();
+    assert!(!before.remote);
+    // The messages are the same as before, so only the mark is new.
+    file.add(&json!({"type": "bridge-session", "sessionId": session, "bridgeSessionId": "cse_1"}));
+    scan(&app).await;
+    let after = app.store.get_thread(&chat).unwrap().unwrap();
+    assert!(after.remote);
+    assert_eq!(after.updated_at, before.updated_at);
+}
+
+#[tokio::test]
+async fn an_unchanged_session_marks_the_chat_that_took_it_over() {
+    let app = App::start(claude(&[]), codex(&[]), CLAUDE).await;
+    let session = new_id();
+    let file = Transcript::of(&app, &session);
+    file.write(9_000, "user", "Fix the shop");
+    file.add(&json!({"type": "bridge-session", "sessionId": session, "bridgeSessionId": "cse_1"}));
+    scan(&app).await;
+    let chat = app.chat().await;
+    // The imported chat goes, and its mark with it. The session sync does not follow a session in
+    // which the chat does not go on, so only the scan can mark the other chat.
+    app.store
+        .link_agent_session(&chat, "claude", &session, None, true)
+        .unwrap();
+    assert_eq!(app.chats().await, std::slice::from_ref(&chat));
+    let is_marked = || app.store.get_thread(&chat).unwrap().unwrap().remote;
+    assert!(!is_marked());
+    scan(&app).await;
+    assert!(is_marked());
+}
+
+#[tokio::test]
+async fn a_transcript_takes_the_place_of_the_prompt_history() {
+    let app = App::start(claude(&[]), codex(&[]), CLAUDE).await;
+    let session = new_id();
+    let file = Transcript::of(&app, &session);
+    let now = chrono::Utc::now().timestamp_millis();
+    let history: String = [(9_000, "First question"), (7_000, "Second question")]
+        .iter()
+        .map(|(ago, text)| {
+            let prompt = json!({"display": text, "project": file.cwd, "sessionId": session,
+                "timestamp": now - ago});
+            format!("{prompt}\n")
+        })
+        .collect();
+    std::fs::write(app.root.join("home/.claude/history.jsonl"), history).unwrap();
+    scan(&app).await;
+    let chat = app.chats().await.pop().unwrap();
+    assert_eq!(texts(&app, &chat), ["First question", "Second question"]);
+
+    file.write(9_000, "user", "First question");
+    file.write(8_000, "assistant", "First answer");
+    file.write(7_000, "user", "Second question");
+    file.write(6_000, "assistant", "Second answer");
+    let whole = [
+        "First question",
+        "First answer",
+        "Second question",
+        "Second answer",
+    ];
+    scan(&app).await;
+    assert_eq!(texts(&app, &chat), whole);
+    // Claude deletes old transcripts, but not its history.
+    std::fs::remove_file(&file.path).unwrap();
+    scan(&app).await;
+    assert_eq!(texts(&app, &chat), whole);
+    assert_eq!(app.chats().await, [chat]);
 }
 
 async fn scan(app: &App) {

@@ -1505,6 +1505,7 @@ fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> 
         scan,
         ..Default::default()
     };
+    let mut remote = Vec::new();
     for found in sessions {
         let src = found.source.as_str();
         if let Some(pid) = only {
@@ -1520,6 +1521,9 @@ fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> 
             // Its transcript did not change, so there are no messages here to store.
             let id = &found.external_session_id;
             if let Ok(Some(same)) = store.unchanged_import(src, id, found.stored_mark()) {
+                // Its chat may be newer than what is known of the file.
+                let tool = agent_sessions::tool_of_source(found.source).filter(|_| found.remote);
+                remote.extend(tool.map(|tool| (tool.to_string(), id.clone())));
                 tally.record(Some(same));
                 continue;
             }
@@ -1535,6 +1539,7 @@ fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> 
         // One database connection serves everybody: let a waiting request go first.
         std::thread::sleep(Duration::from_millis(1));
     }
+    agent_sessions::mark_remote(store, &remote);
     tally
 }
 
@@ -3658,7 +3663,7 @@ struct ListThreadsQuery {
     before_id: Option<String>,
     /// Case-insensitive title / folder search.
     q: Option<String>,
-    /// `cloud` or `local` chats only.
+    /// `cloud` or `local` chats only, or `remote`: cloud chats and those opened for another device.
     origin: Option<String>,
 }
 
@@ -3684,6 +3689,7 @@ async fn list_threads_handler(
                 "threads": page.threads,
                 "total": page.total,
                 "cloud_total": page.cloud_total,
+                "remote_total": page.remote_total,
                 "has_more": page.next_cursor.is_some(),
                 "next_cursor": page.next_cursor,
             })),
@@ -6370,10 +6376,10 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                                 model_name: judge_spec.name.clone(),
                                 phase: "verifying".to_string(),
                                 detail: format!(
-                                    "Arbiter {} reviewing {} output (target ≥ 95/100)...",
+                                    "Judge {} reviewing {} output (target ≥ 95/100)...",
                                     judge_spec.name, worker_attribution
                                 ),
-                                subagent_label: Some("Mirk Arbiter (Read-Only)".to_string()),
+                                subagent_label: Some("Mirk Judge (Read-Only)".to_string()),
                                 progress_pct: 86,
                             });
 
@@ -7193,7 +7199,15 @@ fn persist_imported_session(
         touched_files: sess.touched_files,
         force,
     };
-    match store.upsert_imported_session(&input) {
+    let stored = store.upsert_imported_session(&input);
+    // Also when the import left the session out because a chat of Mirk goes on in it.
+    if let Some(tool) = agent_sessions::tool_of_source(sess.source).filter(|_| sess.remote) {
+        agent_sessions::mark_remote(
+            store,
+            &[(tool.to_string(), input.external_session_id.clone())],
+        );
+    }
+    match stored {
         Ok(o) => Some(o),
         Err(err) => {
             warn!(session = %sess.external_session_id, error = %err, "importing a session failed");
@@ -7264,9 +7278,15 @@ async fn scan_external_sessions_handler(
         .store
         .list_threads_page(THREAD_PAGE_DEFAULT, None, None)
         .ok();
-    let (threads, total, next_cursor, cloud_total) = match page {
-        Some(p) => (p.threads, p.total, p.next_cursor, p.cloud_total),
-        None => (Vec::new(), 0, None, 0),
+    let (threads, total, next_cursor, cloud_total, remote_total) = match page {
+        Some(p) => (
+            p.threads,
+            p.total,
+            p.next_cursor,
+            p.cloud_total,
+            p.remote_total,
+        ),
+        None => (Vec::new(), 0, None, 0, 0),
     };
     (
         StatusCode::OK,
@@ -7283,6 +7303,7 @@ async fn scan_external_sessions_handler(
             "threads": threads,
             "total_threads": total,
             "cloud_total": cloud_total,
+            "remote_total": remote_total,
             "next_cursor": next_cursor,
         })),
     )
@@ -9049,6 +9070,7 @@ mod history_import_tests {
             turns,
             transcript_path: String::new(),
             bad_lines: 0,
+            remote: false,
         }
     }
 

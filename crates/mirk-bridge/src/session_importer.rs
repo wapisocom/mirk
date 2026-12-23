@@ -1,3 +1,5 @@
+use crate::agents::is_remote_antigravity_transcript;
+use crate::claude_rows::{self, Rows, TooLarge};
 use anyhow::{Context, Result};
 use mirk_core::estimate_tokens;
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,9 @@ pub struct ImportedAgentSession {
     /// Malformed lines skipped while parsing the transcript.
     #[serde(default)]
     pub bad_lines: usize,
+    /// The session was open to another device at some time. It still runs on this computer.
+    #[serde(default)]
+    pub remote: bool,
 }
 
 /// Compact cross-agent handoff state capsule compiled when transferring an interrupted or
@@ -714,9 +719,26 @@ struct ClaudeItem {
 /// Parses a Claude Code `~/.claude/projects/<project-slug>/<session-uuid>.jsonl` transcript file
 /// and inspects optional sibling `<session-uuid>/subagents/agent-*.jsonl` files.
 pub fn parse_claude_code_jsonl_file(path: &Path) -> Result<Option<ImportedAgentSession>> {
-    let raw = read_transcript_lossy(path)
-        .with_context(|| format!("Failed reading Claude Code transcript {:?}", path))?;
-    parse_claude_code_jsonl_str(path, &raw, true)
+    Ok(Some(read_claude_code_jsonl_file(path)?).filter(is_new_conversation))
+}
+
+/// Whether a Claude Code session has messages that no chat of Mirk has.
+fn is_new_conversation(session: &ImportedAgentSession) -> bool {
+    // A chat's own Claude session is linked to it; only runs outside of one are left out here.
+    let first = session.turns.iter().find(|t| t.role == "user");
+    let is_run = first
+        .is_some_and(|t| is_mirk_run(&t.content) && !t.content.starts_with(MIRK_CONTEXT_PREFIX));
+    !session.turns.is_empty() && !is_run
+}
+
+/// Like [`parse_claude_code_jsonl_file`], but also returns a session that Mirk began and one without
+/// messages. Only a file that cannot be read is an error.
+pub fn read_claude_code_jsonl_file(path: &Path) -> Result<ImportedAgentSession> {
+    let failed = || format!("Failed reading Claude Code transcript {path:?}");
+    let file = std::fs::File::open(path).with_context(failed)?;
+    let file = std::io::BufReader::with_capacity(1 << 20, file);
+    let rows = claude_rows::read(file, MAX_TRANSCRIPT_BYTES).with_context(failed)?;
+    Ok(claude_code_session(path, rows, true))
 }
 
 /// Number of JSONL files in the sibling `<session-uuid>/subagents/` directory, if present.
@@ -732,20 +754,27 @@ fn claude_subagent_files(path: &Path) -> usize {
     })
 }
 
-/// Parses Claude Code JSONL `raw` content. `path` only provides naming metadata; the filesystem
-/// is touched (sibling `subagents/` directory, parent folder name) only when `from_disk` is set,
-/// so uploaded payloads can be parsed without ever being written to a temp file.
+/// Parses Claude Code JSONL `raw` content. No file is touched: `path` only provides the name, so
+/// uploaded payloads can be parsed without ever being written to a temp file.
+fn parse_claude_code_jsonl_str(path: &Path, raw: &str) -> Result<Option<ImportedAgentSession>> {
+    let rows = claude_rows::read(raw.as_bytes(), MAX_TRANSCRIPT_BYTES)?;
+    Ok(Some(claude_code_session(path, rows, false)).filter(is_new_conversation))
+}
+
+/// The session in the rows of a Claude Code transcript. `path` provides naming metadata; the
+/// filesystem is touched (sibling `subagents/` directory, parent folder name) only when `from_disk`
+/// is set.
 ///
 /// Real Claude Code transcripts contain far more than the conversation: `isMeta` rows
 /// (injected reminders), `isSidechain` rows (sub-agent chatter), slash-command plumbing,
 /// compaction summaries, `tool_result` echoes, and one assistant API response spread over
 /// several rows sharing a `message.id`. Only the visible conversation is imported; abandoned
 /// branches of the `parentUuid` tree (rewound / edited prompts) are dropped.
-fn parse_claude_code_jsonl_str(
+fn claude_code_session(
     path: &Path,
-    raw: &str,
+    Rows { rows, bad_lines }: Rows,
     from_disk: bool,
-) -> Result<Option<ImportedAgentSession>> {
+) -> ImportedAgentSession {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -765,15 +794,6 @@ fn parse_claude_code_jsonl_str(
         .and_then(|s| s.to_str())
         .map(decode_claude_project_slug)
         .unwrap_or_else(|| "claude-project".to_string());
-
-    let mut bad_lines = 0usize;
-    let mut rows: Vec<Value> = Vec::new();
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        match serde_json::from_str::<Value>(line) {
-            Ok(v) => rows.push(v),
-            Err(_) => bad_lines += 1,
-        }
-    }
 
     // parentUuid tree: find the active branch (leaf -> root) and drop rows that hang off it on
     // an abandoned side branch. Rows whose ancestry is disconnected from the active branch
@@ -840,6 +860,7 @@ fn parse_claude_code_jsonl_str(
     let mut working_dir: Option<String> = None;
     let mut ai_title: Option<String> = None;
     let mut summary_title: Option<String> = None;
+    let mut remote = false;
     let mut touched_files = BTreeSet::new();
     let mut items: Vec<ClaudeItem> = Vec::new();
     let mut by_message_id: HashMap<String, usize> = HashMap::new();
@@ -888,15 +909,19 @@ fn parse_claude_code_jsonl_str(
                 }
                 continue;
             }
+            // Claude's own note about its remote access. In a copied session the rows of the
+            // original are there too, and an empty id means that the access ended.
+            "bridge-session" => {
+                let text = |k: &str| val.get(k).and_then(Value::as_str);
+                remote |= text("sessionId") == Some(stem.as_str())
+                    && text("bridgeSessionId").is_some_and(|id| !id.is_empty());
+                continue;
+            }
             "user" | "assistant" => {}
             _ => continue,
         }
-        let flag = |k: &str| val.get(k).and_then(Value::as_bool) == Some(true);
-        if flag("isSidechain")
-            || flag("isMeta")
-            || flag("isCompactSummary")
-            || flag("isVisibleInTranscriptOnly")
-        {
+        let flag = |k: &&str| val.get(*k).and_then(Value::as_bool) == Some(true);
+        if claude_rows::HIDDEN.iter().any(flag) {
             continue;
         }
         let uuid = val.get("uuid").and_then(Value::as_str);
@@ -1050,18 +1075,6 @@ fn parse_claude_code_jsonl_str(
     }
     flush(&mut turns, &mut pending_tools, &mut pending_meta);
 
-    if turns.is_empty() {
-        return Ok(None);
-    }
-    // A chat's own Claude session is linked to it; only runs outside of one are left out here.
-    if turns
-        .iter()
-        .find(|t| t.role == "user")
-        .is_some_and(|t| is_mirk_run(&t.content) && !t.content.starts_with(MIRK_CONTEXT_PREFIX))
-    {
-        return Ok(None);
-    }
-
     // The file name is the session id `claude --resume` wants; `sessionId` values inside a file
     // can belong to the session it was resumed/forked from.
     let session_id = if from_disk && looks_like_uuid(&stem) {
@@ -1080,7 +1093,7 @@ fn parse_claude_code_jsonl_str(
         })
         .unwrap_or_else(|| "Claude Code session".to_string());
 
-    Ok(Some(ImportedAgentSession {
+    ImportedAgentSession {
         source: ExternalAgentSource::ClaudeCode,
         resume_cmd: is_safe_resume_id(&session_id).then(|| format!("claude --resume {session_id}")),
         external_session_id: session_id,
@@ -1092,7 +1105,8 @@ fn parse_claude_code_jsonl_str(
         turns,
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines,
-    }))
+        remote,
+    }
 }
 
 /// Mirk's own `codex exec` / `gemini -p` runs (with prior turns) start with this preamble; the
@@ -1190,6 +1204,15 @@ fn extract_tool_paths_from_json(val: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Whether another device began a Codex session, by the name that Codex notes for the program
+/// which did.
+pub(crate) fn is_remote_codex_originator(name: &str) -> bool {
+    matches!(
+        name,
+        "codex_work_mobile" | "codex_chatgpt_ios_remote" | "codex_chatgpt_android_remote"
+    )
+}
+
 fn parse_generic_agent_jsonl_str(
     path: &Path,
     raw: &str,
@@ -1223,6 +1246,7 @@ fn parse_generic_agent_jsonl_str(
     let mut subagent_count = 0usize;
     let mut bad_lines = 0usize;
     let mut meta_id_seen = false;
+    let mut remote = None;
     let mut session_start: Option<String> = None;
 
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
@@ -1235,6 +1259,14 @@ fn parse_generic_agent_jsonl_str(
         let inner = val.get("payload").unwrap_or(&val);
 
         if outer_type == "session_meta" {
+            // The session's own entry comes first; a copy also has that of the original.
+            remote.get_or_insert_with(|| {
+                source == ExternalAgentSource::CodexCli
+                    && inner
+                        .get("originator")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_remote_codex_originator)
+            });
             if let Some(sid) = inner
                 .get("id")
                 .or_else(|| val.get("sessionId"))
@@ -1535,6 +1567,7 @@ fn parse_generic_agent_jsonl_str(
         turns,
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines,
+        remote: remote == Some(true),
     }))
 }
 
@@ -1868,6 +1901,7 @@ fn parse_gemini_cli_jsonl_str(
         turns,
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines,
+        remote: false,
     }))
 }
 
@@ -1937,6 +1971,7 @@ fn parse_gemini_cli_json_file_with_map(
         turns,
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines: 0,
+        remote: false,
     })
 }
 
@@ -2198,6 +2233,7 @@ impl TranscriptFile {
                     turns,
                     transcript_path: path.to_string_lossy().to_string(),
                     bad_lines: 0,
+                    remote: false,
                 })
             }
         };
@@ -2212,6 +2248,20 @@ impl TranscriptFile {
             sess.fill_missing_timestamps(self.fallback_time.as_deref());
             sess
         }))
+    }
+}
+
+impl TranscriptFile {
+    /// For a scan: a conversation that was read almost to its end and is too large counts as none,
+    /// because the next scan would do all that work again.
+    fn read_once(
+        &self,
+        gemini_projects: Option<&HashMap<String, String>>,
+    ) -> Result<Option<ImportedAgentSession>> {
+        match self.read(gemini_projects) {
+            Err(err) if err.is::<TooLarge>() => Ok(None),
+            read => read,
+        }
     }
 }
 
@@ -2325,6 +2375,7 @@ impl FoundSession {
             let full = file.as_ref()?.read(None).ok().flatten()?;
             session.turns = full.turns;
             session.touched_files = full.touched_files;
+            session.remote |= full.remote;
         }
         let receipt = file.and_then(|f| {
             Some(ImportReceipt {
@@ -2388,6 +2439,7 @@ fn remember_transcript(file: &TranscriptFile, session: Option<&ImportedAgentSess
         turns: Vec::new(),
         transcript_path: s.transcript_path.clone(),
         bad_lines: s.bad_lines,
+        remote: s.remote,
     });
     known_transcripts().insert(
         file.path.clone(),
@@ -2401,6 +2453,20 @@ fn remember_transcript(file: &TranscriptFile, session: Option<&ImportedAgentSess
 
 /// The conversation in a JSONL transcript; with `incremental`, an unchanged file is not read.
 fn find_in_transcript(
+    path: PathBuf,
+    source: ExternalAgentSource,
+    gemini_projects: Option<&HashMap<String, String>>,
+    incremental: bool,
+) -> Option<FoundSession> {
+    // Antigravity notes this in another file, which changes on its own.
+    let remote =
+        source == ExternalAgentSource::Antigravity && is_remote_antigravity_transcript(&path);
+    let mut found = find_in_file(path, source, gemini_projects, incremental)?;
+    found.remote |= remote;
+    Some(found)
+}
+
+fn find_in_file(
     path: PathBuf,
     source: ExternalAgentSource,
     gemini_projects: Option<&HashMap<String, String>>,
@@ -2424,7 +2490,7 @@ fn find_in_transcript(
         }
     }
     // A file that could not be read (in use, too large) is not remembered as empty.
-    let parsed = file.read(gemini_projects).ok()?;
+    let parsed = file.read_once(gemini_projects).ok()?;
     if incremental {
         remember_transcript(&file, parsed.as_ref());
     }
@@ -2706,7 +2772,7 @@ fn collect_claude_desktop_manifests(
 /// Parses a Claude Desktop Cowork `audit.jsonl` fallback log when `.claude/projects/*.jsonl` is absent.
 fn parse_claude_cowork_audit_jsonl(path: &Path) -> Option<Vec<ImportedTurn>> {
     let raw = read_transcript_lossy(path).ok()?;
-    if let Ok(Some(sess)) = parse_claude_code_jsonl_str(path, &raw, false) {
+    if let Ok(Some(sess)) = parse_claude_code_jsonl_str(path, &raw) {
         if !sess.turns.is_empty() {
             return Some(sess.turns);
         }
@@ -2914,7 +2980,7 @@ fn scan_claude_desktop(
                         return known;
                     }
                 }
-                let parsed = file.read(None).ok()?;
+                let parsed = file.read_once(None).ok()?;
                 if incremental && parsed.is_none() {
                     remember_transcript(&file, None);
                 }
@@ -3091,6 +3157,7 @@ fn parse_claude_history_jsonl_fallback(
                 turns,
                 transcript_path: history_file.to_string_lossy().to_string(),
                 bad_lines: 0,
+                remote: false,
             }
         })
         .collect()
@@ -3298,6 +3365,7 @@ fn discover_codex_sqlite_and_history_fallback(
                     turns,
                     transcript_path: hist.to_string_lossy().to_string(),
                     bad_lines: 0,
+                    remote: false,
                 };
                 discovered.push(sess.into());
                 report.note_source(ExternalAgentSource::CodexCli, &hist, true, 1);
@@ -3402,6 +3470,7 @@ fn parse_gemini_logs_json_fallback(
                 turns,
                 transcript_path: logs_file.to_string_lossy().to_string(),
                 bad_lines: 0,
+                remote: false,
             });
         }
     }
@@ -3792,6 +3861,7 @@ pub fn parse_ide_global_cursor_disk_kv(
             turns,
             transcript_path: global_vscdb_path.to_string_lossy().to_string(),
             bad_lines: 0,
+            remote: false,
         });
     }
 
@@ -3967,6 +4037,7 @@ pub fn parse_ollama_desktop_sqlite(db_path: &Path, max_chats: usize) -> Vec<Impo
             turns,
             transcript_path: db_path.to_string_lossy().to_string(),
             bad_lines: 0,
+            remote: false,
         });
     }
 
@@ -4480,6 +4551,7 @@ pub fn parse_ide_vscdb_sessions(
             turns,
             transcript_path: vscdb_path.to_string_lossy().to_string(),
             bad_lines: 0,
+            remote: false,
         }
     };
 
@@ -4698,6 +4770,7 @@ fn raw_conversation_to_session(
         turns,
         transcript_path: filename.to_string(),
         bad_lines: 0,
+        remote: false,
     })
 }
 
@@ -4776,9 +4849,7 @@ pub fn parse_raw_transcript_payload_all(
         .unwrap_or_else(|| PathBuf::from("upload.jsonl"));
     let mut parsed =
         if inferred_source == ExternalAgentSource::ClaudeCode && content.contains("\"message\"") {
-            parse_claude_code_jsonl_str(&hint, content, false)
-                .ok()
-                .flatten()
+            parse_claude_code_jsonl_str(&hint, content).ok().flatten()
         } else {
             parse_generic_agent_jsonl_str(&hint, content, inferred_source, &target_folder)
                 .ok()
@@ -5120,6 +5191,131 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_session_is_remote_by_its_own_note() {
+        let root = tmp_dir("remote");
+        let session = |n: u8, notes: &[(&str, Value)]| {
+            let id = format!("aaaaaaaa-0000-4000-8000-00000000000{n}");
+            let mut text = claude_line("u1", "first");
+            for (of, bridge) in notes {
+                let of = of.replace("own", &id);
+                let note = serde_json::json!({"type": "bridge-session", "sessionId": of,
+                    "bridgeSessionId": bridge, "lastSequenceNum": 1});
+                text += &format!("{note}\n{}", claude_line("u2", "more"));
+            }
+            let path = root.join(format!("{id}.jsonl"));
+            std::fs::write(&path, text).unwrap();
+            set_mtime(&path, 1_000 - u64::from(n));
+            path
+        };
+        let set = Value::from("cse_secret");
+        // Ended later: it was remote once.
+        let remote = session(1, &[("own", set.clone()), ("own", "".into())]);
+        // A copy holds the notes of the original.
+        session(2, &[("another", set.clone()), ("another", "".into())]);
+        session(3, &[("own", "".into())]);
+        session(4, &[("own", Value::Null), ("own", 7.into())]);
+        let grows = session(5, &[]);
+        let scan = || {
+            let (found, _) =
+                scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true);
+            found
+        };
+        let marks = |found: &[FoundSession]| found.iter().map(|f| f.remote).collect::<Vec<_>>();
+        let first = scan();
+        assert_eq!(marks(&first), [true, false, false, false, false]);
+        assert!(!serde_json::to_string(&*first[0]).unwrap().contains("cse_"));
+        let second = scan();
+        assert!(second.iter().all(FoundSession::is_unread));
+        assert_eq!(marks(&second), marks(&first), "known without reading again");
+
+        append(
+            &grows,
+            "{\"type\":\"bridge-session\",\"bridgeSessionId\":\"cse_x\"}\n",
+        );
+        set_mtime(&grows, 995);
+        assert!(!scan()[4].remote, "nobody knows whose note this is");
+        let uploaded = std::fs::read_to_string(&remote).unwrap();
+        let name = remote.file_name().unwrap().to_str().unwrap();
+        let uploaded = parse_raw_transcript_payload(name, &uploaded, None, None).unwrap();
+        assert!(uploaded.remote);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_codex_session_is_remote_when_a_phone_began_it() {
+        let parse = |originators: &[&str], source| {
+            let metas = originators.iter().map(|originator| {
+                serde_json::json!({"type": "session_meta",
+                    "payload": {"id": "a", "originator": originator}})
+            });
+            let mut lines: Vec<String> = metas.map(|meta| meta.to_string()).collect();
+            lines.push(r#"{"role":"user","content":"one"}"#.into());
+            let path = Path::new("rollout-1-a.jsonl");
+            let session = parse_generic_agent_jsonl_str(path, &lines.join("\n"), source, "w");
+            session.unwrap().unwrap().remote
+        };
+        let codex = ExternalAgentSource::CodexCli;
+        assert!(parse(&["codex_work_mobile"], codex));
+        assert!(parse(&["codex_chatgpt_ios_remote"], codex));
+        assert!(parse(&["codex_chatgpt_android_remote"], codex));
+        assert!(!parse(&["codex_work_desktop"], codex));
+        assert!(!parse(&["codex_work_mobile_2"], codex));
+        assert!(!parse(&[], codex));
+        // The second entry is that of the session it was copied from.
+        assert!(!parse(&["codex-tui", "codex_work_mobile"], codex));
+        assert!(!parse(
+            &["codex_work_mobile"],
+            ExternalAgentSource::GeminiCli
+        ));
+    }
+
+    #[test]
+    fn a_huge_claude_session_is_read_without_what_tools_printed() {
+        let root = tmp_dir("huge");
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let path = root.join(format!("{id}.jsonl"));
+        {
+            use std::io::Write;
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            file.write_all(claude_line("u1", "first").as_bytes())
+                .unwrap();
+            let printed = "x".repeat(4 << 20);
+            for _ in 0..=MAX_TRANSCRIPT_BYTES / printed.len() {
+                write!(
+                    file,
+                    r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","content":"{printed}"}}]}}}}"#
+                )
+                .unwrap();
+                file.write_all(b"\n").unwrap();
+            }
+            write!(
+                file,
+                r#"{{"type":"bridge-session","sessionId":"{id}","bridgeSessionId":"cse_x"}}"#
+            )
+            .unwrap();
+            file.write_all(b"\n").unwrap();
+            file.write_all(claude_line("u2", "last").as_bytes())
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_TRANSCRIPT_BYTES as u64);
+        let session = parse_claude_code_jsonl_file(&path).unwrap().unwrap();
+        let texts: Vec<_> = session.turns.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(texts, ["first", "last"]);
+        assert!(session.remote);
+
+        // What is too large even so is read once, not by every scan.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_TRANSCRIPT_BYTES as u64 + 1)
+            .unwrap();
+        let (found, report) =
+            scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true);
+        assert_eq!((found.len(), report.unreadable_or_empty_files), (0, 1));
+        assert!(known_transcripts()[&path].session.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_session_is_skipped_only_after_that_version_was_stored() {
         let root = tmp_dir("receipt");
         let file = root.join("rollout-1.jsonl");
@@ -5330,7 +5526,7 @@ mod tests {
             r#"{"type":"user","uuid":"u3","parentUuid":"a4","sessionId":"s-r2","message":{"role":"user","content":"trunc"#,
         ]
         .join("\n");
-        let s = parse_claude_code_jsonl_str(Path::new("s-r2.jsonl"), &jsonl, false)
+        let s = parse_claude_code_jsonl_str(Path::new("s-r2.jsonl"), &jsonl)
             .unwrap()
             .unwrap();
         let shown: Vec<(String, String)> = s
@@ -5361,7 +5557,7 @@ mod tests {
             r#"{"type":"user","uuid":"u1","message":{"content":"Add rate limiting"}}"#,
         ]
         .join("\n");
-        let s = parse_claude_code_jsonl_str(Path::new("x.jsonl"), &jsonl, false)
+        let s = parse_claude_code_jsonl_str(Path::new("x.jsonl"), &jsonl)
             .unwrap()
             .unwrap();
         assert_eq!(s.title, "Add rate limiting");
@@ -5415,7 +5611,7 @@ mod tests {
             r#"{"type":"assistant","uuid":"a2b","parentUuid":"u2b","message":{"id":"m3","content":[{"type":"text","text":"new answer"}]}}"#,
         ]
         .join("\n");
-        let s = parse_claude_code_jsonl_str(Path::new("b.jsonl"), &jsonl, false)
+        let s = parse_claude_code_jsonl_str(Path::new("b.jsonl"), &jsonl)
             .unwrap()
             .unwrap();
         let texts: Vec<&str> = s.turns.iter().map(|t| t.content.as_str()).collect();
@@ -5435,7 +5631,7 @@ mod tests {
             r#"{"type":"user","uuid":"u2","parentUuid":null,"message":{"content":"after compaction"}}"#,
         ]
         .join("\n");
-        let s = parse_claude_code_jsonl_str(Path::new("c.jsonl"), &jsonl, false)
+        let s = parse_claude_code_jsonl_str(Path::new("c.jsonl"), &jsonl)
             .unwrap()
             .unwrap();
         assert_eq!(s.turns.len(), 3);
@@ -5533,6 +5729,7 @@ mod tests {
             turns: vec![],
             transcript_path: String::new(),
             bad_lines: 0,
+            remote: false,
         };
         let a = mk("rollout-2025-05-07T10-11-22-aaaa");
         let b = mk("rollout-2025-05-07T17-33-44-bbbb");
@@ -6012,7 +6209,8 @@ mod tests {
         std::fs::write(&ok, &bytes).unwrap();
         assert!(read_transcript_lossy(&ok).unwrap().contains("caf"));
 
-        // Sparse file just over the cap: rejected from metadata alone, nothing is read.
+        // Sparse file just over the cap: rejected from metadata alone, nothing is read. Of a Claude
+        // transcript only what is kept counts, but no line may be that long.
         let big = dir.join("big.jsonl");
         let f = std::fs::File::create(&big).unwrap();
         f.set_len(MAX_TRANSCRIPT_BYTES as u64 + 1).unwrap();

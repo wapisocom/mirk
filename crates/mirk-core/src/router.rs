@@ -158,7 +158,7 @@ pub enum ModelArchetype {
 impl ModelArchetype {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ArbiterJudge => "Judge / Arbiter",
+            Self::ArbiterJudge => "Judge",
             Self::FrontierReasoning => "Deep Reasoning & Security",
             Self::VisualMultimodal => "Graphics & Visual",
             Self::BalancedCoder => "Everyday Coding",
@@ -2094,11 +2094,7 @@ impl SmartRouter {
             .filter(|(m, a)| m.slug != worker_slug && *a == ModelArchetype::ArbiterJudge)
             .max_by(|(ma, aa), (mb, ab)| cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab)))
         {
-            return Some(build(
-                m,
-                *a,
-                "Dedicated Arbiter (reserved from code writing)",
-            ));
+            return Some(build(m, *a, "Dedicated Judge (reserved from code writing)"));
         }
 
         // 2. Independent Frontier Reasoning Judge (data-driven or lexical frontier tier)
@@ -2113,7 +2109,7 @@ impl SmartRouter {
                     .then_with(|| cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab)))
             })
         {
-            return Some(build(m, *a, "Frontier fallback Arbiter"));
+            return Some(build(m, *a, "Frontier fallback Judge"));
         }
 
         // 3. Stronger tier model when worker was everyday/lightweight
@@ -2135,7 +2131,7 @@ impl SmartRouter {
                     cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab))
                 })
             {
-                return Some(build(m, *a, "Higher-tier fallback Arbiter"));
+                return Some(build(m, *a, "Higher-tier fallback Judge"));
             }
         }
 
@@ -2148,7 +2144,7 @@ impl SmartRouter {
                     cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab))
                 })
             {
-                return Some(build(m, *a, "Peer review Arbiter"));
+                return Some(build(m, *a, "Peer review Judge"));
             }
             // A second opinion from a model of about the same strength beats a model that
             // reviews its own work.
@@ -2162,14 +2158,10 @@ impl SmartRouter {
                     cmp_max_score(judge_score(ma, *aa), judge_score(mb, *ab))
                 })
             {
-                return Some(build(m, *a, "Peer review Arbiter"));
+                return Some(build(m, *a, "Peer review Judge"));
             }
             if let Some((m, a)) = pool.iter().find(|(m, _)| m.slug == worker_slug) {
-                return Some(build(
-                    m,
-                    *a,
-                    "Self-review Arbiter (no other suitable model)",
-                ));
+                return Some(build(m, *a, "Self-review Judge (no other suitable model)"));
             }
         }
 
@@ -2480,7 +2472,7 @@ impl SmartRouter {
                     .unwrap_or_default();
                 let rationale = if !best_in_family.feasible {
                     if arch == ModelArchetype::ArbiterJudge && non_arbiter_feasible_exists {
-                        "Reserved as read-only Arbiter (Judge)".to_string()
+                        "Reserved as read-only Judge".to_string()
                     } else {
                         "Excluded: local bridge or context window requirement unmet".to_string()
                     }
@@ -2562,9 +2554,9 @@ impl SmartRouter {
         );
         if let Some(ref judge) = recommended_arbiter {
             if judge.will_invoke_on_prompt {
-                selection_reason.push_str(&format!(" Arbiter: {}.", judge.name));
+                selection_reason.push_str(&format!(" Judge: {}.", judge.name));
             } else {
-                selection_reason.push_str(&format!(" Arbiter on standby: {}.", judge.name));
+                selection_reason.push_str(&format!(" Judge on standby: {}.", judge.name));
             }
         }
         if top_model.evidence == EvidenceConfidence::Unrated {

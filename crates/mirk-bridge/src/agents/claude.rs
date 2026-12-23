@@ -908,5 +908,6 @@ fn session_info(entry: &Value) -> Option<SessionInfo> {
         updated_at_ms: entry["startedAt"].as_i64(),
         state,
         open_elsewhere: open,
+        remote: false,
     })
 }

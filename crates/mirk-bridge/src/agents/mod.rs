@@ -13,7 +13,10 @@ mod codex;
 mod codex_approvals;
 pub mod codex_cloud;
 mod codex_server;
+mod remote;
 pub mod rpc;
+
+pub use remote::{is_remote_antigravity_transcript, remote_sessions};
 
 use crate::morse_agent::MorseUsage;
 use crate::providers::ProviderId;
@@ -216,6 +219,9 @@ pub struct SessionInfo {
     pub updated_at_ms: Option<i64>,
     pub state: SessionState,
     pub open_elsewhere: bool,
+    /// It was opened for another device at some time. Only Codex says so in its list; for the
+    /// others see [`remote_sessions`].
+    pub remote: bool,
 }
 
 /// Steers a running turn. Cheap to clone.

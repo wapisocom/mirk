@@ -122,6 +122,7 @@ pub(super) async fn live_sessions(
                 SessionState::Idle
             },
             open_elsewhere: false,
+            remote: false,
         })
     };
     Ok(sessions.iter().filter_map(info).collect())

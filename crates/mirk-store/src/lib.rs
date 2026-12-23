@@ -113,6 +113,10 @@ pub struct ChatThreadSummary {
     /// `"cloud"` for chats of a cloud service, else `"local"`.
     #[serde(default = "local_origin")]
     pub origin: String,
+    /// One of its sessions was opened for another device at some time; see
+    /// [`MirkStore::mark_remote_sessions`].
+    #[serde(default)]
+    pub remote: bool,
 }
 
 fn local_origin() -> String {
@@ -123,6 +127,10 @@ fn local_origin() -> String {
 const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('codex_cloud', 'jules_cloud', 'antigravity_cloud', 'claude_cloud')
     OR COALESCE(external_session_id, '') LIKE 'codex-cloud-%'
     OR COALESCE(external_session_id, '') LIKE 'conv\_%' ESCAPE '\')";
+
+/// SQL condition matching the chats that [`MirkStore::mark_remote_sessions`] has marked.
+const REMOTE_THREAD_SQL: &str = "(thread_id IN
+    (SELECT thread_id FROM imported_sources WHERE external_session_id GLOB 'remote:*'))";
 
 /// `"cloud"` for chats that live in a cloud service, else `"local"`.
 pub fn thread_origin(source_agent: &str, external_session_id: Option<&str>) -> &'static str {
@@ -155,6 +163,9 @@ pub struct ThreadPage {
     /// Cloud chats matching the search, whatever the origin filter (for the sidebar tabs).
     #[serde(default)]
     pub cloud_total: usize,
+    /// The same for cloud chats together with those that were opened for another device.
+    #[serde(default)]
+    pub remote_total: usize,
 }
 
 /// Keyset cursor for [`MirkStore::list_threads_page`].
@@ -229,6 +240,15 @@ impl ImportedThreadInput {
         }
         h.finish()
     }
+}
+
+/// Whether these are the prompts that Claude Code notes in its history. The importer uses them for
+/// a session whose transcript is gone or cannot be read.
+fn is_claude_history(input: &ImportedThreadInput) -> bool {
+    let is_prompt = |m: &ImportedMessageInput| m.role == "user" && m.key.starts_with("h:");
+    input.source_agent == "claude_code"
+        && !input.messages.is_empty()
+        && input.messages.iter().all(is_prompt)
 }
 
 /// What this process last stored for an imported session, and how its chat looked then.
@@ -1138,6 +1158,7 @@ impl MirkStore {
     }
 
     /// [`Self::list_threads_page`] limited to `"cloud"` or `"local"` chats (`None` = all).
+    /// `"remote"` are the cloud chats and those marked as remote, which are local ones too.
     pub fn list_threads_page_by_origin(
         &self,
         limit: usize,
@@ -1149,6 +1170,7 @@ impl MirkStore {
         let origin_sql = match origin {
             Some("cloud") => format!("AND {CLOUD_THREAD_SQL}"),
             Some("local") => format!("AND NOT {CLOUD_THREAD_SQL}"),
+            Some("remote") => format!("AND ({CLOUD_THREAD_SQL} OR {REMOTE_THREAD_SQL})"),
             _ => String::new(),
         };
         let pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| {
@@ -1161,23 +1183,25 @@ impl MirkStore {
         let guard = self.lock();
         const SEARCH_SQL: &str =
             "(?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\')";
-        let total: i64 = guard.query_row(
-            &format!("SELECT COUNT(*) FROM chat_threads WHERE {SEARCH_SQL} {origin_sql}"),
-            params![pattern],
-            |r| r.get(0),
-        )?;
-        let cloud_total: i64 = guard.query_row(
-            &format!("SELECT COUNT(*) FROM chat_threads WHERE {SEARCH_SQL} AND {CLOUD_THREAD_SQL}"),
-            params![pattern],
-            |r| r.get(0),
-        )?;
+        let count = |condition: &str| -> rusqlite::Result<usize> {
+            let count: i64 = guard.query_row(
+                &format!("SELECT COUNT(*) FROM chat_threads WHERE {SEARCH_SQL} {condition}"),
+                params![pattern],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        };
+        let total = count(&origin_sql)?;
+        let cloud_total = count(&format!("AND {CLOUD_THREAD_SQL}"))?;
+        let remote_total = count(&format!("AND ({CLOUD_THREAD_SQL} OR {REMOTE_THREAD_SQL})"))?;
         let (cur_updated, cur_id) = match after {
             Some(c) => (Some(c.updated_at.clone()), Some(c.thread_id.clone())),
             None => (None, None),
         };
         let mut stmt = guard.prepare(&format!(
             "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
-                    resume_cmd, subagent_count, handoff_from, created_at, updated_at
+                    resume_cmd, subagent_count, handoff_from, created_at, updated_at,
+                    {REMOTE_THREAD_SQL}
              FROM chat_threads
              WHERE {SEARCH_SQL}
                AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND thread_id < ?3))
@@ -1202,6 +1226,7 @@ impl MirkStore {
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
                     origin: String::new(),
+                    remote: row.get(12)?,
                 }))
             },
         )?;
@@ -1220,9 +1245,10 @@ impl MirkStore {
         };
         Ok(ThreadPage {
             threads,
-            total: total.max(0) as usize,
+            total,
             next_cursor,
-            cloud_total: cloud_total.max(0) as usize,
+            cloud_total,
+            remote_total,
         })
     }
 
@@ -1332,9 +1358,12 @@ impl MirkStore {
 
     fn get_thread_in(conn: &Connection, thread_id: &str) -> Result<Option<ChatThreadSummary>> {
         conn.query_row(
-            "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
-                    resume_cmd, subagent_count, handoff_from, created_at, updated_at
-             FROM chat_threads WHERE thread_id = ?1",
+            &format!(
+                "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
+                        resume_cmd, subagent_count, handoff_from, created_at, updated_at,
+                        {REMOTE_THREAD_SQL}
+                 FROM chat_threads WHERE thread_id = ?1"
+            ),
             params![thread_id],
             |row| {
                 Ok(with_origin(ChatThreadSummary {
@@ -1351,6 +1380,7 @@ impl MirkStore {
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
                     origin: String::new(),
+                    remote: row.get(12)?,
                 }))
             },
         )
@@ -1578,6 +1608,12 @@ impl MirkStore {
             .optional()?;
         let Some(cur) = cur else { return Ok(None) };
         let tid = cur.tid;
+        if is_claude_history(input) && Self::has_claude_transcript(conn, &tid)? {
+            return Ok(Some(ImportOutcome {
+                thread_id: Some(tid),
+                ..Default::default()
+            }));
+        }
 
         // Same source title as last time: a renamed chat keeps its name, any other has this one.
         if cur.imported_title.as_ref() != Some(&input.title)
@@ -1657,14 +1693,55 @@ impl MirkStore {
         }))
     }
 
-    /// Every message of `input` is stored with the same text, and no "Tools run" placeholder is
-    /// left that an import would drop (see [`Self::upsert_imported_session`]).
+    fn has_claude_transcript(conn: &Connection, thread_id: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key GLOB 'cc:*')",
+            params![thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The prompts that the chat got from Claude Code's prompt history while the transcript could not
+    /// be read. `input` is that transcript, so it has them all, with their answers and other keys.
+    fn replaced_history_in(
+        conn: &Connection,
+        thread_id: &str,
+        input: &ImportedThreadInput,
+    ) -> Result<Vec<String>> {
+        if !input.messages.iter().any(|m| m.key.starts_with("cc:")) {
+            return Ok(Vec::new());
+        }
+        // The history has no answers. With one, these are the messages of an uploaded file.
+        let mut stmt = conn.prepare(
+            "SELECT message_id, external_message_key FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key GLOB 'h:*'
+                AND selection_reason LIKE 'Imported from %'
+                AND NOT EXISTS (SELECT 1 FROM chat_messages
+                                 WHERE thread_id = ?1 AND external_message_key GLOB 'h:*'
+                                   AND role <> 'user')",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut stored = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // A transcript can have messages without a key of their own too.
+        stored.retain(|(_, key)| !input.messages.iter().any(|m| m.key == *key));
+        Ok(stored.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Every message of `input` is stored with the same text, and nothing is left that an import
+    /// would drop: "Tools run" placeholders and prompts from Claude Code's history (see
+    /// [`Self::upsert_imported_session`]).
     fn has_same_messages(
         conn: &Connection,
         thread_id: &str,
         input: &ImportedThreadInput,
         oldest: Option<&str>,
     ) -> Result<bool> {
+        if !Self::replaced_history_in(conn, thread_id, input)?.is_empty() {
+            return Ok(false);
+        }
         let mut wanted: HashMap<&str, &str> = HashMap::new();
         for m in &input.messages {
             if wanted
@@ -1705,6 +1782,8 @@ impl MirkStore {
     /// * `updated_at` follows the session's real last message time, not the import time.
     /// * Threads imported by an older build (no keys) are rebuilt when they hold only imported
     ///   messages, otherwise their identical turns are matched by role and content.
+    /// * A Claude Code transcript takes the place of prompts that came from Claude's prompt history,
+    ///   and that history adds nothing to a chat that has the transcript.
     /// * Deleted (tombstoned) and Mirk-linked sessions are skipped unless `force` is set.
     /// * An unchanged session is only read: no write lock, no write.
     pub fn upsert_imported_session(&self, input: &ImportedThreadInput) -> Result<ImportOutcome> {
@@ -1836,6 +1915,13 @@ impl MirkStore {
                     params![tid],
                 )?;
                 legacy_rebuilt = true;
+            }
+            // Before the new messages get their places, so that the conversation is in order.
+            for mid in Self::replaced_history_in(&tx, &tid, input)? {
+                outcome.updated += tx.execute(
+                    "DELETE FROM chat_messages WHERE message_id = ?1",
+                    params![mid],
+                )?;
             }
         }
 
@@ -3278,6 +3364,74 @@ mod tests {
                 .collect(),
             force: false,
         }
+    }
+
+    #[test]
+    fn a_claude_transcript_replaces_the_prompts_from_the_history() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let t = |s: u8| format!("2024-01-01T10:00:0{s}+00:00");
+        let (t0, t1, t2, t3) = (t(0), t(1), t(2), t(3));
+        let history = imp_input(
+            "th",
+            "sess",
+            &[
+                ("h:1:0", "user", "one", Some(&t0)),
+                // The history shortens a pasted text.
+                ("h:2:0", "user", "[Pasted text #1]", Some(&t2)),
+            ],
+        );
+        let transcript = imp_input(
+            "th",
+            "sess",
+            &[
+                ("cc:u1", "user", "one", Some(&t0)),
+                ("cc:a1", "assistant", "first answer", Some(&t1)),
+                ("cc:u2", "user", "a long text", Some(&t2)),
+                ("h:3:0", "user", "no key of its own", Some(&t3)),
+            ],
+        );
+        let texts = || -> Vec<String> {
+            let messages = store.list_messages("th").unwrap();
+            messages.into_iter().map(|m| m.content).collect()
+        };
+        let whole = ["one", "first answer", "a long text", "no key of its own"];
+        store.upsert_imported_session(&history).unwrap();
+        assert_eq!(texts(), ["one", "[Pasted text #1]"]);
+        store.upsert_imported_session(&transcript).unwrap();
+        assert_eq!(texts(), whole);
+
+        // Both are found when Claude has two folders. Neither changes the chat again.
+        for input in [&history, &transcript, &history] {
+            let again = store.upsert_imported_session(input).unwrap();
+            assert_eq!((again.appended, again.updated), (0, 0));
+        }
+        assert_eq!(texts(), whole);
+
+        // A chat that has everything twice from before is put right.
+        let twice = ImportedThreadInput {
+            force: true,
+            ..history
+        };
+        assert_eq!(store.upsert_imported_session(&twice).unwrap().appended, 2);
+        assert_eq!(
+            store.upsert_imported_session(&transcript).unwrap().updated,
+            2
+        );
+        assert_eq!(texts(), whole);
+    }
+
+    #[test]
+    fn an_uploaded_conversation_without_keys_is_not_taken_for_the_history() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let uploaded = [
+            ("h:1:0", "user", "one", None),
+            ("h:2:0", "assistant", "an answer", None),
+        ];
+        let upload = imp_input("th", "sess", &uploaded);
+        store.upsert_imported_session(&upload).unwrap();
+        let transcript = imp_input("th", "sess", &[("cc:u2", "user", "two", None)]);
+        store.upsert_imported_session(&transcript).unwrap();
+        assert_eq!(store.list_messages("th").unwrap().len(), 3);
     }
 
     #[test]
