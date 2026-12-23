@@ -1484,7 +1484,9 @@ mod tests {
         if !gui_available(Platform::current()) {
             let fake = login(&[]);
             let done = start(&fake, 0).0.await.unwrap();
-            assert!(done.manual_command.unwrap().contains("login --no-browser"));
+            // Each part may be quoted for the terminal.
+            let manual = done.manual_command.unwrap().replace('\'', "");
+            assert!(manual.ends_with("login --no-browser"), "{manual}");
             return;
         }
 

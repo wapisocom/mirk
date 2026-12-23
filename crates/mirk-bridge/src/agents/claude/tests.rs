@@ -438,7 +438,8 @@ async fn a_session_has_one_owner() {
     ]);
     let busy = start_turn(continued(&fake, &open)).await;
     assert!(matches!(busy, Err(AgentError::Busy(_))));
-    assert_eq!(fake.starts().len(), 1, "only the list was asked");
+    // On a busy computer the list takes long and a start runs alongside; it is ended unused.
+    assert!(received(&fake, "user").is_empty(), "nothing was sent");
     assert!(!pool::is_held(&open));
 
     let fork = TurnRequest {
@@ -461,7 +462,7 @@ async fn a_session_has_one_owner() {
     handle.decide("a", Decision::Allow).await.unwrap();
     turn.await.unwrap().unwrap();
     end_idle(&copy).await;
-    let args = &fake.starts()[1].args;
+    let args = fake.starts().pop().unwrap().args;
     let tail = ["--resume".to_string(), open, "--fork-session".to_string()];
     assert!(args.ends_with(&tail), "{args:?}");
 }

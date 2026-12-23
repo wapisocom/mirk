@@ -4107,6 +4107,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Leaves out the CLI: one installed on the machine running the tests would answer with its
+    /// own models, or not in time.
+    struct WithoutCli(OpenAiDiscovery);
+
+    impl ModelDiscovery for WithoutCli {
+        fn provider(&self) -> ProviderId {
+            self.0.provider()
+        }
+        fn offline_models(&self, home: &Path) -> Vec<DiscoveredModel> {
+            self.0.offline_models(home)
+        }
+        fn discover_live<'a>(
+            &'a self,
+            http: &'a reqwest::Client,
+        ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, DiscoveryError>> {
+            self.0.discover_live(http)
+        }
+    }
+
     #[tokio::test]
     async fn live_list_merges_with_cli_entries_and_marks_both() {
         let home = tmp_home("merge");
@@ -4119,11 +4138,11 @@ mod tests {
             json_ok(serde_json::json!({"data": [{"id": "gpt-5.4"}, {"id": "gpt-api-only"}]}))
         })
         .await;
-        let d = OpenAiDiscovery {
+        let d = WithoutCli(OpenAiDiscovery {
             base: format!("{base}/v1"),
             api_key: Some(SECRET.to_string()),
             first_party: true,
-        };
+        });
         let o = discover_provider(&d, &client(), &home, None).await;
         let by = |id: &str| o.models.iter().find(|m| m.api_model_id == id).unwrap();
         assert_eq!(by("gpt-5.4").runnable_via, RunnableVia::Both);
