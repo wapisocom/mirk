@@ -5,6 +5,7 @@
 
 use super::*;
 use mirk_bridge::agents::{self, AgentKind, SessionInfo};
+use mirk_store::RemoteMark;
 
 /// A tool is asked at most this often, and only when a page wants the list.
 const PAUSE: Duration = Duration::from_secs(20);
@@ -32,10 +33,15 @@ impl AgentSessions {
     }
 }
 
-/// Notes in their chats that these sessions, as (tool, id), were opened for another device.
-pub(crate) fn mark_remote(store: &MirkStore, sessions: &[(String, String)]) {
-    if let Err(err) = store.mark_remote_sessions(sessions) {
-        warn!("marking remote sessions failed: {err}");
+/// Notes in their chats that these sessions were opened for another device. Returns whether that is
+/// news.
+pub(crate) fn mark_remote(store: &MirkStore, sessions: &[RemoteMark]) -> bool {
+    match store.mark_remote_sessions(sessions) {
+        Ok(new) => new > 0,
+        Err(err) => {
+            warn!("marking remote sessions failed: {err}");
+            false
+        }
     }
 }
 
@@ -79,10 +85,23 @@ impl AppState {
         let state = self.clone();
         let work = tokio::task::spawn_blocking(move || {
             let listed = answer.as_deref().unwrap_or_default();
-            let remote = agents::remote_sessions(kind, &state.discovery.home(), listed);
-            let tool = agent_turns::tool_name(kind);
-            let sessions: Vec<_> = remote.iter().map(|id| (tool.into(), id.clone())).collect();
-            mark_remote(&state.store, &sessions);
+            let home = state.discovery.home();
+            let remote = agents::remote_sessions(kind, &home, listed);
+            let mut names = match kind {
+                AgentKind::Claude => agents::running_claude_bridges(&home),
+                _ => HashMap::new(),
+            };
+            let sessions: Vec<_> = remote
+                .iter()
+                .map(|id| RemoteMark {
+                    tool: agent_turns::tool_name(kind).into(),
+                    id: id.clone(),
+                    names: names.remove(id).unwrap_or_default(),
+                })
+                .collect();
+            if mark_remote(&state.store, &sessions) && kind == AgentKind::Claude {
+                state.tell_remote_sessions_changed();
+            }
             (answer, remote)
         });
         work.await.unwrap_or_else(|_| {
@@ -220,8 +239,13 @@ pub(crate) async fn open_handler(
     // Its chat may be a new one, which then belongs in the list of remote chats too.
     let mark = || {
         if is_remote {
-            let tool = agent_turns::tool_name(body.kind).to_string();
-            mark_remote(&state.store, &[(tool, body.id.clone())]);
+            let mark = RemoteMark {
+                tool: agent_turns::tool_name(body.kind).into(),
+                id: body.id.clone(),
+                // The next look at the running sessions adds them.
+                names: Vec::new(),
+            };
+            mark_remote(&state.store, &[mark]);
         }
     };
     match found() {

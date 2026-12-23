@@ -376,6 +376,21 @@ const provider = (id, name, more) => ({
   enabled: true, ready: true, models: [], ...more,
 });
 
+const LIST = "/api/v1/remote/sessions";
+/** A session as Claude's list names it. */
+const cloudSession = (id, more) => ({
+  id, title: `Listed ${id}`, place: "cloud", state: "idle", online: true, repository: "owner/garden", branch: "main", detail: null,
+  last_event_at: "2026-12-22T11:00:00Z", url: `https://claude.ai/code/session_${id}`, thread_id: null, readable: true, ...more,
+});
+/** The answer of the daemon with these sessions of Claude. */
+const listed = (sessions, more) => ({
+  tools: [
+    { kind: "claude", state: "ok", message: null, checked_at: "2026-12-22T12:00:00Z", sessions, ...more },
+    { kind: "codex", state: "ok", message: "No Codex cloud chats are known here.", checked_at: null, sessions: [] },
+    { kind: "antigravity", state: "ok", message: "Only in its own app.", checked_at: null, sessions: [] },
+  ],
+});
+
 /** The page with the chats above; `tree(tab)` is the HTML of the list in that tab. */
 function openRemotePage(answer) {
   const page = openPage(answer);
@@ -405,19 +420,19 @@ function openLivePage(answer) {
 }
 const rowOf = (html, id) => html.split(/(?=<div class="thread-row)/).find((part) => part.includes(`data-thread-id="${id}"`));
 
-test("a chat opened as remote has the same row in both tabs, a cloud chat only in Remote", () => {
+test("a chat opened as remote is in both tabs, a cloud chat only in Remote", () => {
   const page = openRemotePage();
   const local = page.tree("local");
   const remote = page.tree("remote");
-  const end = "</button>\n    </div>";
-  const only = (row) => row.slice(0, row.lastIndexOf(end) + end.length);
   assert.ok(rowOf(local, "r"));
-  assert.equal(only(rowOf(local, "r")), only(rowOf(remote, "r")));
-  assert.ok(rowOf(remote, "c"));
+  assert.doesNotMatch(rowOf(local, "r"), /thread-sub/);
+  assert.match(rowOf(remote, "r"), /class="thread-sub">This computer · demo</);
+  assert.match(rowOf(remote, "c"), /class="thread-sub">Cloud · demo</);
   assert.equal(rowOf(local, "c"), undefined);
   assert.equal(rowOf(remote, "l"), undefined);
   assert.ok(remote.indexOf('data-thread-id="c"') < remote.indexOf('data-thread-id="r"'), "the newest first");
-  assert.match(remote, /data-folder-group="demo"/);
+  assert.match(local, /data-folder-group="demo"/);
+  assert.doesNotMatch(remote, /data-folder-group/);
   assert.deepEqual({ ...page.run("historyTabCounts()") }, { local: 2, remote: 2 });
 });
 
@@ -431,11 +446,9 @@ test("a remote session without a chat is a row that opens the session", () => {
     remoteSession("s3", { thread_id: "l" }),
   ]);
   const remote = page.tree("remote");
-  assert.match(remote, /data-run-id="s1" data-run-kind="claude"/);
+  assert.match(remote, /data-run-id="s1" data-run-kind="claude"[^]*?thread-sub">This computer · other</);
   assert.doesNotMatch(remote, /gone|plain/);
-  const [, demo, other] = remote.split("data-folder-group=");
-  assert.match(demo, /data-run-id="s2"/, "in the project with its folder");
-  assert.match(other, /^"other"[^]*data-run-id="s1"/);
+  assert.match(remote, /data-run-id="s2"[^]*?thread-sub">This computer · demo</, "the project with its folder");
   assert.ok(rowOf(remote, "l"), "a chat whose session is remote right now");
   assert.doesNotMatch(remote, /data-del-thread="undefined"/);
   assert.equal(page.run("historyTabCounts().remote"), 5);
@@ -455,12 +468,12 @@ test("opening such a session makes its chat and shows it", async () => {
   assert.equal(page.run("state.activeThreadId"), "r");
 });
 
-test("the state is no part of the list, so it never draws the rows again", () => {
+test("in Local the state is no part of the list, so it never draws the rows again", () => {
   const page = openRemotePage();
-  page.sessions([remoteSession("s1")]);
-  const before = page.tree("remote");
-  page.sessions([remoteSession("s1", { state: "needs_approval" })]);
-  assert.equal(page.tree("remote"), before);
+  page.sessions([remoteSession("s1", { thread_id: "l" })]);
+  const before = page.tree("local");
+  page.sessions([remoteSession("s1", { thread_id: "l", state: "needs_approval" })]);
+  assert.equal(page.tree("local"), before);
   assert.equal(page.run("sessionState(toolSessions.list[0])"), "needs");
 });
 
@@ -513,17 +526,21 @@ test("a session that became remote without a new message brings the list up to d
   assert.equal(await loads(), 0);
 });
 
-test("an empty list says that the first scan is still running", async () => {
+test("an empty list says what is still going on", async () => {
   const page = openRemotePage((method, path) => {
     if (method === "POST" && path.endsWith("/scan")) return { remote_total: 0, scan: { sources: [] } };
     if (path.startsWith("/api/v1/threads?")) return { threads: [], total: 0, cloud_total: 0, remote_total: 0 };
+    if (path === LIST) return listed([]);
   });
   page.run("state.threads = []; state.folders = []; toolSessions.list = []");
-  assert.match(page.tree("remote"), /Looking for sessions/);
+  assert.equal(page.tree("remote").match(/remote-skeleton-row/g).length, 4);
+  assert.equal(page.tree("remote").match(/Loading remote sessions/g).length, 1);
   assert.match(page.tree("local"), /Looking for your chats/);
   await page.run("performExternalHistorySync({ quiet: true })");
   assert.match(page.element("folder-tree-container").innerHTML, /No chats yet/);
-  assert.match(page.tree("remote"), /appear here/);
+  await page.run("loadRemoteSessions()");
+  assert.equal(page.tree("remote"), "");
+  assert.match(page.element("remote-setup").innerHTML, /Claude has no remote sessions\./);
 });
 
 test("the tools are asked about their sessions in both tabs", async () => {
@@ -582,8 +599,7 @@ test("the cards in Providers say what Remote lists", () => {
   const info = (p) => page.run(`remoteInfoHtml(${JSON.stringify(p)})`);
   const claude = info(provider("claude_code", "Claude"));
   assert.match(claude, /Remote sessions<\/strong> <span class="history-tab-count">2</);
-  assert.match(claude, /Sessions opened with Remote Control on this computer\./);
-  assert.doesNotMatch(claude, /cloud/i);
+  assert.match(claude, /in the cloud, and opened with Remote Control on any of your computers\./);
   const codex = provider("open_ai_codex", "OpenAI");
   assert.match(info(codex), /count">1<[^]*Add cloud chat by link or ID/);
   assert.doesNotMatch(info({ ...codex, ready: false }), /Add cloud chat/);
@@ -642,19 +658,22 @@ test("a refresh of the list keeps the focus on the same row", () => {
   assert.equal(page.document.activeElement.dataset.runId, "s1");
 });
 
-test("the rows of sessions and chats show what their session does", () => {
+test("sessions and chats stand in the group of what their session does", () => {
   const page = openLivePage();
-  const stateOf = (selector) => page.list.querySelector(selector).dataset.state || "";
+  const groupOf = (selector) => page.list.querySelector(selector).closest("[data-remote-group]").dataset.remoteGroup;
   page.sessions([remoteSession("s1"), remoteSession("s2", { thread_id: "r", state: "idle", open_elsewhere: true })]);
   page.tree("remote");
-  assert.equal(stateOf('[data-session="claude:s1"]'), "working");
-  assert.equal(stateOf('[data-thread-id="r"]'), "elsewhere");
+  assert.equal(groupOf('[data-run-id="s1"]'), "working");
+  assert.equal(groupOf('[data-open-thread="r"]'), "idle");
+  page.list.querySelector('[data-run-id="s1"]').focus();
   page.sessions([remoteSession("s1", { state: "needs_approval" })]);
-  page.tree("remote");
-  assert.equal(stateOf('[data-session="claude:s1"]'), "needs");
-  assert.equal(page.list.querySelector('[data-session="claude:s1"]').querySelector(".thread-state").textContent, "Needs you");
-  assert.ok(page.list.querySelector('[data-folder-group="other"]').classList.contains("has-waiting"));
-  assert.equal(stateOf('[data-thread-id="r"]'), "");
+  // Only the marks are painted, as after an event: the row moves nevertheless, and the focus with it.
+  page.run("paintAttention()");
+  assert.equal(groupOf('[data-run-id="s1"]'), "needs_you");
+  assert.equal(page.document.activeElement.dataset.runId, "s1");
+  page.run(`addApproval("r", ${JSON.stringify(question("q1", "r"))})`);
+  assert.equal(groupOf('[data-open-thread="r"]'), "needs_you");
+  assert.equal(page.list.querySelector('[data-thread-id="r"]').dataset.state, "needs");
 });
 
 test("a deleted chat does not come back as a session", async () => {
@@ -673,20 +692,13 @@ test("a deleted chat does not come back as a session", async () => {
   assert.doesNotMatch(page.list.innerHTML, /"r"|data-run-id/);
 });
 
-test("folding a group that is no project leaves the project of the next new chat", async () => {
+test("folding a project chooses it for the next new chat", async () => {
   const page = openLivePage();
-  page.sessions([remoteSession("s1")]);
-  page.run('state.activeFolder = "demo"');
-  page.tree("remote");
-  await page.click('[data-fold="other"]');
-  assert.ok(page.list.querySelector('[data-folder-group="other"]').classList.contains("is-collapsed"));
-  await page.run("createNewThread(state.activeFolder)");
-  const { body } = page.requests.find((r) => r.body?.title === "New chat");
-  assert.deepEqual(body, { folder: "demo", working_dir: "C:\\work\\demo", title: "New chat" });
   page.run('state.folders.push({ folder_name: "third" }); state.threads.push({ thread_id: "t", title: "T", folder: "third" })');
   page.tree("local");
   await page.click('[data-fold="third"]');
-  assert.equal(page.run("state.activeFolder"), "third", "a real project is chosen by the click");
+  assert.equal(page.run("state.activeFolder"), "third");
+  assert.ok(page.list.querySelector('[data-folder-group="third"]').classList.contains("is-collapsed"));
 });
 
 test("a session that a scan imported is listed once", async () => {
@@ -759,6 +771,314 @@ test("a remote chat that began in Mirk belongs to the tool it runs in", () => {
   assert.equal(logo(page.tree("local"), "byCommand"), "Mirk");
   const count = (id) => /count">(\d+)</.exec(page.run(`remoteInfoHtml({ provider_id: "${id}" })`))[1];
   assert.deepEqual(["claude_code", "open_ai_codex", "antigravity"].map(count), ["1", "1", "1"]);
+});
+
+/** The page with the Remote tab open and Claude's list loaded; `sessions` can be changed later. */
+async function openListedPage(sessions, answer) {
+  const list = { sessions, more: {} };
+  const page = openLivePage((method, path, body) => {
+    const own = answer?.(method, path, body);
+    if (own) return own;
+    if (path.startsWith(LIST)) return listed(list.sessions, list.more);
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: REMOTE_THREADS, total: 3, cloud_total: 1, remote_total: 2 };
+  });
+  page.run('state.historyTab = "remote"');
+  page.load = (next = list.sessions, more = {}) => {
+    Object.assign(list, { sessions: next, more });
+    return page.run("loadRemoteSessions()");
+  };
+  page.groups = () =>
+    Object.fromEntries(
+      page.list.querySelectorAll("[data-remote-group]").map((group) => [
+        group.dataset.remoteGroup,
+        group.querySelectorAll(".thread-select-btn").map((b) => b.dataset.remoteId || b.dataset.openThread || b.dataset.runId),
+      ])
+    );
+  await page.load();
+  return page;
+}
+
+test("Claude's sessions stand in groups together with the other remote chats, each only once", async () => {
+  const page = await openListedPage([
+    cloudSession("w", { state: "working", detail: "Running <b>tests</b>" }),
+    cloudSession("n", { state: "needs_you", place: "computer", online: false }),
+    cloudSession("i"),
+    cloudSession("mine", { place: "this_computer", thread_id: "r", repository: null }),
+    cloudSession("old", { state: "archived", online: false, place: "computer" }),
+  ]);
+  assert.deepEqual(page.groups(), { needs_you: ["n"], working: ["w"], idle: ["i", "mine", "c"], archived: [] });
+  const sub = (id) => new RegExp(`data-remote-id="${id}"[^]*?thread-sub">([^<]*)<`).exec(page.list.innerHTML)[1];
+  assert.equal(sub("w"), "Cloud · garden · Running &lt;b&gt;tests&lt;/b&gt;");
+  assert.equal(sub("n"), "Other computer, offline · garden");
+  assert.equal(sub("mine"), "This computer");
+  assert.equal(page.run("historyTabCounts().remote"), 5, "without the archived one");
+  assert.match(page.element("remote-setup").innerHTML, /Only in its own app\./);
+  assert.doesNotMatch(page.element("remote-setup").innerHTML, /No Codex cloud chats/, "Codex has one");
+  page.sessions([remoteSession("s1")]);
+  assert.doesNotMatch(page.tree("remote"), /data-run-id/, "the complete list names this session already");
+});
+
+test("the archive is closed, and grows by 50 rows", async () => {
+  const old = Array.from({ length: 120 }, (_, i) => cloudSession(`z${i}`, { state: "archived" }));
+  const page = await openListedPage([cloudSession("i"), ...old]);
+  const archived = () => page.groups().archived.length;
+  assert.equal(archived(), 0);
+  assert.match(page.list.innerHTML, /aria-expanded="false">Archived <span class="folder-count">120</);
+  await page.click("[data-remote-fold]");
+  assert.equal(archived(), 50);
+  await page.click("[data-remote-more]");
+  assert.equal(archived(), 100);
+  assert.equal(page.document.activeElement.dataset.remoteId, "z50", "the first new row");
+  assert.match(page.list.innerHTML, /Show 20 more/);
+  await page.click("[data-remote-more]");
+  assert.equal(archived(), 120);
+  assert.equal(page.list.querySelector("[data-remote-more]"), null);
+  await page.click("[data-remote-fold]");
+  assert.equal(archived(), 0);
+});
+
+test("a search looks at every session, also in the archive", async () => {
+  const page = await openListedPage([
+    cloudSession("a1", { state: "archived", title: "Water the roses" }),
+    cloudSession("b1", { repository: "owner/roses" }),
+    cloudSession("c1"),
+  ]);
+  page.run('state.searchQuery = " ROSES "; renderFolderTree()');
+  assert.deepEqual(page.groups(), { idle: ["b1"], archived: ["a1"] });
+  page.run('state.searchQuery = "<none>"; renderFolderTree()');
+  assert.match(page.list.innerHTML, /No session matches “&lt;none&gt;”/);
+});
+
+test("the focus follows a session into another group, also into the closed archive", async () => {
+  const page = await openListedPage([cloudSession("x")]);
+  page.list.querySelector('[data-remote-id="x"]').focus();
+  await page.load([cloudSession("x", { state: "working" })]);
+  assert.deepEqual(page.groups().working, ["x"]);
+  assert.equal(page.document.activeElement.dataset.remoteId, "x");
+  await page.load([cloudSession("x", { state: "archived" })]);
+  assert.equal(page.document.activeElement.dataset.remoteFold, "archived");
+});
+
+test("a session without a chat gets one on the click, only once, and only an older list is corrected", async () => {
+  let during;
+  let olderList = null;
+  const page = await openListedPage([cloudSession("x")], (method, path, body) => {
+    if (path === LIST) return olderList?.promise;
+    if (path === "/api/v1/remote/claude/open") {
+      assert.deepEqual(body, { id: "x" });
+      const row = page.list.querySelector('[data-remote-id="x"]');
+      during = [row.getAttribute("aria-busy"), /thread-sub">Opening…</.test(page.list.innerHTML)];
+      page.run('openRemoteSession("x")');
+      return { thread_id: "new" };
+    }
+    if (path === "/api/v1/threads/new") return { ...chat("new", "IDLE"), thread: { ...chat("new").thread, source_agent: "claude_remote" } };
+  });
+  const opened = () => page.requests.filter(({ path }) => path.endsWith("/open")).length;
+  olderList = Promise.withResolvers();
+  const asked = page.load();
+  await page.click('[data-remote-id="x"] .thread-title-text');
+  assert.deepEqual(during, ["true", true]);
+  assert.equal(opened(), 1);
+  assert.equal(page.run("state.activeThreadId"), "new");
+  assert.equal(page.list.querySelector('[data-remote-id="x"]').getAttribute("aria-busy"), null);
+  olderList.resolve(listed([cloudSession("x")]));
+  await asked;
+  await page.click('[data-remote-id="x"]');
+  assert.equal(opened(), 1);
+  assert.equal(page.requests.some(({ path }) => path.endsWith("/new/refresh")), false, "its messages have just come");
+  // The copy was removed in another window: the newer list is right.
+  olderList = null;
+  await page.load();
+  await page.click('[data-remote-id="x"]');
+  assert.equal(opened(), 2);
+});
+
+test("whoever opens another chat meanwhile stays there", async () => {
+  const page = await openListedPage([cloudSession("x")], (_, path) => {
+    if (path === "/api/v1/threads/b") return chat("b", "IDLE");
+    if (path !== "/api/v1/remote/claude/open") return;
+    return page.run('openThread("b")').then(() => ({ thread_id: "new" }));
+  });
+  await page.click('[data-remote-id="x"]');
+  assert.equal(page.run("state.activeThreadId"), "b");
+  assert.equal(page.run("allRemoteSessions()[0].thread_id"), "new");
+});
+
+test("only the copy of a session can be removed, and the session stays", async () => {
+  const copy = { ...REMOTE_THREADS[0], thread_id: "copy", source_agent: "claude_remote", origin: "cloud" };
+  let threads = [copy, ...REMOTE_THREADS];
+  const page = await openListedPage(
+    [cloudSession("x", { thread_id: "copy" }), cloudSession("mine", { place: "this_computer", thread_id: "r" })],
+    (method, path) => {
+      if (method === "DELETE") return (threads = threads.slice(1)) && {};
+      if (path.startsWith("/api/v1/threads?")) return { threads };
+    }
+  );
+  await page.run("loadFoldersAndThreads(false)");
+  assert.equal(page.list.querySelector('[data-del-thread="r"]'), null);
+  assert.equal(page.list.querySelector('[data-del-thread="copy"]').dataset.verb, "Remove");
+  await page.click('[data-del-thread="copy"]');
+  await page.click('[data-del-thread="copy"]');
+  assert.ok(page.list.querySelector('[data-remote-id="x"]'));
+  assert.equal(page.run('allRemoteSessions().find((s) => s.id === "x").thread_id'), null);
+  assert.equal(page.list.querySelector('[data-del-thread="copy"]'), null);
+});
+
+test("an error keeps the rows, says why and can be tried again", async () => {
+  const page = await openListedPage([cloudSession("x")]);
+  await page.load(undefined, { state: "error", message: "Claude did not <answer>." });
+  assert.match(page.list.innerHTML, /Claude did not &lt;answer&gt;\.[^]*>Try again</);
+  assert.ok(page.groups().idle.includes("x"));
+  page.list.querySelector("[data-remote-retry]").focus();
+  await page.click("[data-remote-retry]");
+  assert.equal(page.requests.at(-1).path, `${LIST}?refresh=1`);
+  assert.equal(page.list.querySelector("[data-remote-retry]").getAttribute("aria-disabled"), "true");
+  assert.ok("remoteRetry" in page.document.activeElement.dataset);
+  await new Promise((done) => setTimeout(done, 20));
+  await page.load();
+  assert.equal(page.document.activeElement.dataset.remoteId, "x", "the button is gone: the first row has the focus");
+  const tab = page.element("history-tab-remote");
+  tab.focus = () => (page.document.activeElement = tab);
+  page.run("state.threads = []");
+  await page.load([]);
+  assert.equal(page.document.activeElement, tab, "nothing is left in the list");
+});
+
+test("no answer of the service is an error too, not an endless wait", async () => {
+  const page = openLivePage((_, path) => path.startsWith(LIST) && [404, { error: "x" }]);
+  page.run('state.historyTab = "remote"; renderFolderTree()');
+  assert.match(page.list.innerHTML, /remote-skeleton/);
+  await page.run("loadRemoteSessions()");
+  assert.match(page.list.innerHTML, /Could not load the remote sessions\.[^]*Try again/);
+  assert.doesNotMatch(page.list.innerHTML, /remote-skeleton/);
+  assert.ok(page.list.querySelector('[data-open-thread="c"]'), "the chats Mirk knows are there");
+});
+
+test("a tool that is not set up leads to Providers, with the reason of its list", async () => {
+  const page = await openListedPage([], undefined);
+  page.run(`state.providers = ${JSON.stringify([provider("claude_code", "Claude")])}`);
+  await page.load([], { state: "setup", message: "Sign in to <Claude> first." });
+  assert.match(page.element("remote-setup").innerHTML, /data-setup-provider="claude_code"[^]*Sign in to &lt;Claude&gt; first\.[^]*Set up in Providers/);
+});
+
+test("the sessions of a tool leave with its sign-in, in both tabs, and come back with it", async () => {
+  const page = await openListedPage([cloudSession("x")]);
+  const tools = (ready) =>
+    page.run(`applyProvidersPayload(${JSON.stringify({
+      providers: [
+        provider("claude_code", "Claude", { ready, authenticated: ready }),
+        provider("open_ai_codex", "OpenAI"),
+        provider("antigravity", "Antigravity"),
+      ],
+    })})`);
+  const settled = () => new Promise((done) => setTimeout(done, 20));
+  const asked = () => page.requests.filter(({ path }) => path.startsWith(LIST)).length;
+  tools(true);
+  await settled();
+  const before = asked();
+  tools(true);
+  await settled();
+  assert.equal(asked(), before, "no news, no question");
+  page.run('state.historyTab = "local"');
+  // The daemon knows of the sign-out, the page still has the list from before.
+  await page.load([], { state: "setup", message: "Sign in to Claude first." });
+  page.run(`remoteList.tools = ${JSON.stringify(listed([cloudSession("x")]).tools)}`);
+  tools(false);
+  await settled();
+  assert.equal(asked(), before + 2);
+  assert.equal(page.run("allRemoteSessions().length"), 0);
+  tools(true);
+  await settled();
+  assert.equal(asked(), before + 3);
+});
+
+test("one drawing makes the rows of Remote only once", async () => {
+  const page = await openListedPage([cloudSession("x"), cloudSession("y", { thread_id: "r" })]);
+  page.run(`state.providers = ${JSON.stringify([provider("claude_code", "Claude"), provider("open_ai_codex", "OpenAI")])};
+    isBrainTabOpen = (tab) => tab === "companies";
+    made = 0; makeRows = remoteRows; remoteRows = () => (made++, makeRows())`);
+  page.list.querySelector('[data-remote-id="x"]').focus();
+  page.run("remoteList.tools[0].sessions[0].detail = 'New'; showRemoteSessions()");
+  assert.match(page.list.innerHTML, /New/);
+  assert.equal(page.document.activeElement.dataset.remoteId, "x");
+  assert.equal(page.run("made"), 1);
+});
+
+test("news about the list during a request leads to one more request", async () => {
+  const page = await openListedPage([]);
+  page.requests.length = 0;
+  const first = page.run("loadRemoteSessions(1)");
+  page.run("loadRemoteSessions(); loadRemoteSessions(); loadRemoteSessions(60000)");
+  await first;
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(page.requests.filter(({ path }) => path === LIST).length, 2);
+  page.document.hidden = true;
+  await page.run("loadRemoteSessions()");
+  assert.equal(page.requests.filter(({ path }) => path === LIST).length, 2, "nobody looks");
+});
+
+/** The open chat is the copy of a session. */
+const showCopy = (page, messages = []) =>
+  page.run(`applyThreadPayload(${JSON.stringify({
+    ...chat("copy", "IDLE"),
+    messages,
+    thread: { ...chat("copy").thread, title: "Weekly <report>", source_agent: "claude_remote" },
+  })})`);
+
+test("a session on another computer shows a card instead of an empty chat", async () => {
+  const session = (more) => cloudSession("x", { place: "computer", state: "working", detail: "Reads <files>", thread_id: "copy", ...more });
+  const page = await openListedPage([session()]);
+  const column = withContents(page.element("chat-messages-column"), page.document);
+  showCopy(page);
+  assert.match(column.innerHTML, /Weekly &lt;report&gt;[^]*Working[^]*Reads &lt;files&gt;[^]*The messages stay on that computer\./);
+  assert.match(column.innerHTML, /href="https:\/\/claude\.ai\/code\/session_x" target="_blank" rel="noopener noreferrer">Open on claude\.ai</);
+  const input = page.element("composer-input");
+  assert.equal(input.placeholder, "Message Claude on the other computer…");
+  assert.equal(page.document.querySelector(".composer-box").hidden, false);
+  await page.load([session({ url: "javascript:alert(1)" })]);
+  assert.doesNotMatch(page.run("remoteCardHtml()"), /<a /, "no link to anywhere else");
+  await page.load([session({ state: "archived" })]);
+  assert.equal(page.document.querySelector(".composer-box").hidden, true);
+  assert.match(page.element("readonly-banner").innerHTML, /This session is archived/);
+});
+
+test("the title bar names an opened session as the list does, and only there", async () => {
+  const page = await openListedPage([cloudSession("x", { title: "SHOP", place: "this_computer", thread_id: "own" })]);
+  page.run(`state.activeThread = { thread_id: "own", title: "Can you run this", source_agent: "claude_code" }; syncCrumb()`);
+  const title = page.element("crumb-thread-text");
+  assert.equal(title.textContent, "SHOP");
+  assert.equal(page.element("sync-status-line").hidden, true, "it counts the chats of this computer");
+  page.run(`setHistoryTab("local"); syncCrumb()`);
+  assert.equal(title.textContent, "Can you run this");
+  assert.equal(page.element("sync-status-line").hidden, false);
+});
+
+test("the open session is looked at often while it works, and never when nobody sees it", async () => {
+  let news = { added: 0, state: "working" };
+  const page = await openListedPage([cloudSession("x", { state: "working", thread_id: "copy" })], (_, path) => {
+    if (path.endsWith("/copy/refresh")) return news;
+    if (path === "/api/v1/threads/copy") return chat("copy", "IDLE");
+  });
+  const looks = async (secondsLater) => {
+    page.requests.length = 0;
+    page.run(`remoteChat.at -= ${secondsLater * 1000}`);
+    await page.run("refreshRemoteChat()");
+    return page.requests.map(({ path }) => path.split("/").slice(-2).join("/"));
+  };
+  showCopy(page);
+  await new Promise((done) => setTimeout(done, 20));
+  assert.deepEqual(await looks(3), []);
+  page.document.hidden = true;
+  assert.deepEqual(await looks(60), []);
+  page.document.hidden = false;
+  news = { added: 0, state: "idle" };
+  assert.deepEqual(await looks(5), ["copy/refresh"]);
+  assert.deepEqual(page.groups().working, undefined);
+  assert.ok(page.groups().idle.includes("x"), "the row moves at once");
+  assert.deepEqual(await looks(10), []);
+  news = { added: 2, state: "idle" };
+  assert.deepEqual(await looks(25), ["copy/refresh", "threads/copy"], "new messages are shown");
 });
 
 test("the focus stays on Add while a cloud chat is added, also when that fails", async () => {

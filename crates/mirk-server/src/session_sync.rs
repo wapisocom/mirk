@@ -410,8 +410,12 @@ impl AppState {
         let stamp = stamp(&path);
         let session = self.session_sync.read(kind, id, &path, stamp)?;
         if session.remote {
-            let tool = tool_name(kind).to_string();
-            agent_sessions::mark_remote(&self.store, &[(tool, id.to_string())]);
+            let mark = mirk_store::RemoteMark {
+                tool: tool_name(kind).into(),
+                id: id.to_string(),
+                names: session.remote_ids.clone(),
+            };
+            agent_sessions::mark_remote(&self.store, &[mark]);
         }
         Some((path, stamp, session))
     }
@@ -729,6 +733,44 @@ mod tests {
         assert_eq!(texts(&rows).last(), Some(&"In the terminal"));
         assert_eq!(rows.last().unwrap().message.key, "cc:b");
         assert!(rows.iter().all(|row| row.message.content != "-"));
+    }
+
+    #[test]
+    fn only_what_was_written_in_antigravity_itself_is_new() {
+        let step = |n: u32, time: &str, source: &str, kind: &str, text: &str| {
+            serde_json::json!({"step_index": n, "source": source, "type": kind,
+                "status": "DONE", "created_at": time, "content": text})
+        };
+        let asks = |n, time, text: &str| {
+            let text = format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>");
+            step(n, time, "USER_EXPLICIT", "USER_INPUT", &text)
+        };
+        let says = |n, time, text| step(n, time, "MODEL", "PLANNER_RESPONSE", text);
+        // Whoever began the session.
+        for first in [OURS, "By hand"] {
+            let rows = rows(
+                AgentKind::Antigravity,
+                &format!(
+                    ".gemini/antigravity-cli/brain/{ID}/.system_generated/logs/transcript.jsonl"
+                ),
+                &[
+                    asks(0, "2026-12-20T10:00:01Z", first),
+                    step(1, "2026-12-20T10:00:02Z", "MODEL", "GENERIC", "output"),
+                    says(2, "2026-12-20T10:00:05Z", "Done."),
+                    asks(3, "2026-12-20T11:00:00Z", "In the terminal"),
+                    says(4, "2026-12-20T11:00:09Z", "There too."),
+                ],
+            );
+            let expected = [first, "Done.", "In the terminal", "There too."];
+            assert_eq!(texts(&rows), expected);
+            let covered = Covered {
+                until: utc_time("2026-12-20T10:30:00Z"),
+                keys: keys_without_time(&rows).collect(),
+                turn: None,
+            };
+            let new: Vec<_> = rows.iter().map(|row| row.is_new(&covered)).collect();
+            assert_eq!(new, [false, false, true, true]);
+        }
     }
 
     #[test]

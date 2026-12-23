@@ -117,15 +117,57 @@ fn remote_key(tool: &str, session_id: &str) -> String {
     format!("remote:{}", key(tool, session_id))
 }
 
-/// The chat that this session has marked as remote.
-fn remote_mark_in(conn: &Connection, tool: &str, session_id: &str) -> Result<Option<String>> {
+/// A session that was opened for another device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMark {
+    pub tool: String,
+    pub id: String,
+    /// What the vendor's list of remote sessions calls it, as far as this is known. It gets a new
+    /// name whenever it is opened to another device.
+    pub names: Vec<String>,
+}
+
+/// Others would not survive being kept in one line.
+fn is_plain(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The chat that this session has marked as remote, and the session's names in the vendor's list.
+fn remote_mark_in(
+    conn: &Connection,
+    tool: &str,
+    session_id: &str,
+) -> Result<Option<(String, String)>> {
     Ok(conn
         .query_row(
-            "SELECT thread_id FROM imported_sources WHERE external_session_id = ?1",
+            "SELECT thread_id, imported_title FROM imported_sources WHERE external_session_id = ?1",
             params![remote_key(tool, session_id)],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+/// Before the chat is deleted, and its marks with it: the vendor's list still names its sessions,
+/// which must not look like those of another computer. Each name becomes a row of the deleted
+/// sessions, `remote:<tool>:<session id>:<name>`, which means nothing to older versions.
+pub(crate) fn keep_remote_names(conn: &Connection, thread_id: &str, now: &str) -> Result<()> {
+    let marks: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT external_session_id, imported_title FROM imported_sources
+              WHERE thread_id = ?1 AND external_session_id GLOB 'remote:*'",
+        )?
+        .query_map(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (mark, names) in marks {
+        for name in names.split(',').filter(|name| !name.is_empty()) {
+            conn.execute(
+                "INSERT OR IGNORE INTO deleted_external_sessions (external_session_id, deleted_at)
+                 VALUES (?1, ?2)",
+                params![format!("{mark}:{name}"), now],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 impl MirkStore {
@@ -232,29 +274,49 @@ impl MirkStore {
         thread_of_session_in(&self.lock(), session_id)
     }
 
-    /// Notes that these sessions, as (tool, id), were opened for another device. The mark belongs to
+    /// Notes that these sessions were opened for another device. The mark belongs to
     /// the chat, stays when the chat goes on in another session, and goes away with it. It is a row
-    /// in `imported_sources`, so older versions can still open the database. Sessions without a chat
-    /// are left out. Nothing else of the chat changes. Returns how many marks are new.
-    pub fn mark_remote_sessions(&self, sessions: &[(String, String)]) -> Result<usize> {
+    /// in `imported_sources`, so older versions can still open the database. Its `imported_title`
+    /// holds the names that the vendor's list gives the session, separated by commas. Sessions
+    /// without a chat are left out. Nothing else of the chat changes. Returns how many marks are
+    /// new or got another name.
+    pub fn mark_remote_sessions(&self, sessions: &[RemoteMark]) -> Result<usize> {
         let mut new = 0;
         // A scan names the same sessions each time, so this mostly only reads. One lock per
         // session lets others in between.
-        for (tool, id) in sessions {
+        for RemoteMark { tool, id, names } in sessions {
             let conn = self.lock();
             let Some(thread_id) = thread_of_session_in(&conn, id)? else {
                 continue;
             };
-            if remote_mark_in(&conn, tool, id)?.as_ref() == Some(&thread_id) {
+            let known = remote_mark_in(&conn, tool, id)?;
+            let old = known.as_ref().map_or("", |(_, names)| names.as_str());
+            let mut all: Vec<&str> = old.split(',').filter(|name| !name.is_empty()).collect();
+            for name in names.iter().filter(|name| is_plain(name)) {
+                if !all.contains(&name.as_str()) {
+                    all.push(name);
+                }
+            }
+            let all = all.join(",");
+            if known
+                .as_ref()
+                .is_some_and(|(of, names)| *of == thread_id && *names == all)
+            {
                 continue;
             }
             // The chat may be deleted by another program at this moment.
             new += conn.execute(
                 "INSERT INTO imported_sources
                     (external_session_id, thread_id, source_agent, imported_title, last_imported_at)
-                 SELECT ?1, thread_id, 'mirk_remote', '', ?3 FROM chat_threads WHERE thread_id = ?2
-                 ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
-                params![remote_key(tool, id), thread_id, Utc::now().to_rfc3339()],
+                 SELECT ?1, thread_id, 'mirk_remote', ?4, ?3 FROM chat_threads WHERE thread_id = ?2
+                 ON CONFLICT(external_session_id) DO UPDATE SET
+                    thread_id = excluded.thread_id, imported_title = excluded.imported_title",
+                params![
+                    remote_key(tool, id),
+                    thread_id,
+                    Utc::now().to_rfc3339(),
+                    all
+                ],
             )?;
         }
         Ok(new)
@@ -263,6 +325,45 @@ impl MirkStore {
     /// Whether [`Self::mark_remote_sessions`] has marked this session.
     pub fn is_remote_session(&self, tool: &str, session_id: &str) -> Result<bool> {
         Ok(remote_mark_in(&self.lock(), tool, session_id)?.is_some())
+    }
+
+    /// The sessions of this computer whose chats were deleted, by the names that the vendor's list
+    /// gives them.
+    pub fn deleted_remote_names(&self, tool: &str) -> Result<HashMap<String, String>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare_cached(
+            "SELECT substr(external_session_id, length(?1) + 1) FROM deleted_external_sessions
+              WHERE substr(external_session_id, 1, length(?1)) = ?1",
+        )?;
+        let rows = stmt.query_map(params![remote_key(tool, "")], |r| r.get::<_, String>(0))?;
+        let mut sessions = HashMap::new();
+        for row in rows {
+            if let Some((id, name)) = row?.rsplit_once(':') {
+                sessions.insert(name.to_string(), id.to_string());
+            }
+        }
+        Ok(sessions)
+    }
+
+    /// The chats of this computer's sessions by the names that the vendor's list gives them.
+    pub fn threads_by_remote_name(&self, tool: &str) -> Result<HashMap<String, String>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare_cached(
+            "SELECT thread_id, imported_title FROM imported_sources
+              WHERE substr(external_session_id, 1, length(?1)) = ?1 AND imported_title <> ''
+              ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![remote_key(tool, "")], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut threads = HashMap::new();
+        for row in rows {
+            let (thread_id, names) = row?;
+            for name in names.split(',').filter(|name| !name.is_empty()) {
+                threads.insert(name.to_string(), thread_id.clone());
+            }
+        }
+        Ok(threads)
     }
 }
 
@@ -311,7 +412,11 @@ pub(crate) mod tests {
             .unwrap();
         let before = store.list_threads().unwrap();
         let mark = |tool: &str, id: &str| {
-            let session = (tool.to_string(), id.to_string());
+            let session = RemoteMark {
+                tool: tool.to_string(),
+                id: id.to_string(),
+                names: Vec::new(),
+            };
             store.mark_remote_sessions(&[session]).unwrap()
         };
         assert_eq!(mark("claude", "a") + mark("codex", "b"), 2);
@@ -357,6 +462,52 @@ pub(crate) mod tests {
         assert!(!store.is_remote_session("codex", "b").unwrap());
         assert_eq!(mark("codex", "b"), 0);
         assert_eq!(store.schema_version().unwrap(), 9);
+    }
+
+    #[test]
+    fn a_mark_collects_the_names_of_its_session() {
+        let store = MirkStore::open_in_memory().unwrap();
+        for id in ["a", "b"] {
+            let input = imported(id, &format!("claude --resume {id}"));
+            store.upsert_imported_session(&input).unwrap();
+        }
+        let before = serde_json::json!(store.get_thread("imp-a").unwrap());
+        let mark = |id: &str, names: &[&str]| {
+            let mark = RemoteMark {
+                tool: "claude".into(),
+                id: id.into(),
+                names: names.iter().map(|name| name.to_string()).collect(),
+            };
+            store.mark_remote_sessions(&[mark]).unwrap()
+        };
+        let threads = || store.threads_by_remote_name("claude").unwrap();
+        // From an older version, without a name. The next scan adds it.
+        assert_eq!(mark("a", &[]), 1);
+        assert!(threads().is_empty());
+        assert_eq!(mark("a", &["01A"]), 1);
+        assert_eq!(mark("a", &["01A"]), 0);
+        assert_eq!(
+            mark("a", &[]),
+            0,
+            "a scan that knows no name takes none away"
+        );
+        assert_eq!(mark("a", &["01B", "x,y", ""]), 1);
+        assert_eq!(mark("b", &["01C"]), 1);
+        let expected = [("01A", "imp-a"), ("01B", "imp-a"), ("01C", "imp-b")];
+        let expected = expected.map(|(name, chat)| (name.to_string(), chat.to_string()));
+        assert_eq!(threads(), HashMap::from(expected));
+        assert!(store.threads_by_remote_name("codex").unwrap().is_empty());
+        let mut after = serde_json::json!(store.get_thread("imp-a").unwrap());
+        after["remote"] = false.into();
+        assert_eq!(after, before);
+
+        let deleted = || store.deleted_remote_names("claude").unwrap();
+        assert!(deleted().is_empty());
+        store.delete_thread("imp-a").unwrap();
+        assert_eq!(threads().len(), 1);
+        let expected = ["01A", "01B"].map(|name| (name.to_string(), "a".to_string()));
+        assert_eq!(deleted(), HashMap::from(expected), "they are still ours");
+        assert!(store.deleted_remote_names("codex").unwrap().is_empty());
     }
 
     #[test]

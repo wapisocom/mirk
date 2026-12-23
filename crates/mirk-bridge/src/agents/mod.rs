@@ -9,6 +9,7 @@
 mod antigravity;
 pub mod child;
 mod claude;
+pub mod claude_cloud;
 mod codex;
 mod codex_approvals;
 pub mod codex_cloud;
@@ -16,7 +17,8 @@ mod codex_server;
 mod remote;
 pub mod rpc;
 
-pub use remote::{is_remote_antigravity_transcript, remote_sessions};
+pub(crate) use remote::{add_claude_bridges, antigravity_chat_of};
+pub use remote::{is_remote_antigravity_transcript, remote_sessions, running_claude_bridges};
 
 use crate::morse_agent::MorseUsage;
 use crate::providers::ProviderId;
@@ -311,7 +313,9 @@ pub async fn live_sessions(
 /// for the next message ends now, what works ends after its turn, and the next chat starts afresh.
 pub async fn restart(kind: AgentKind, program: &Path) {
     match kind {
-        AgentKind::Claude => claude::restart(program).await,
+        AgentKind::Claude => {
+            tokio::join!(claude::restart(program), claude_cloud::restart(program));
+        }
         AgentKind::Codex => codex::restart(program).await,
         AgentKind::Antigravity => antigravity::restart(program).await,
     }

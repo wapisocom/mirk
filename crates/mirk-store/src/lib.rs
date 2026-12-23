@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod agent_sessions;
 mod cloud;
+mod remote_chats;
 mod session_sync;
-pub use agent_sessions::AgentSession;
+pub use agent_sessions::{AgentSession, RemoteMark};
 pub use cloud::CloudThread;
+pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
@@ -124,7 +126,7 @@ fn local_origin() -> String {
 }
 
 /// SQL condition matching cloud chats; keep in step with [`thread_origin`].
-const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('codex_cloud', 'jules_cloud', 'antigravity_cloud', 'claude_cloud')
+const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('codex_cloud', 'jules_cloud', 'antigravity_cloud', 'claude_cloud', 'claude_remote')
     OR COALESCE(external_session_id, '') LIKE 'codex-cloud-%'
     OR COALESCE(external_session_id, '') LIKE 'conv\_%' ESCAPE '\')";
 
@@ -137,7 +139,7 @@ pub fn thread_origin(source_agent: &str, external_session_id: Option<&str>) -> &
     let ext = external_session_id.unwrap_or("");
     let own = matches!(
         source_agent,
-        "codex_cloud" | "jules_cloud" | "antigravity_cloud" | "claude_cloud"
+        "codex_cloud" | "jules_cloud" | "antigravity_cloud" | "claude_cloud" | CLAUDE_REMOTE
     );
     if own || ext.starts_with("codex-cloud-") || ext.starts_with("conv_") {
         "cloud"
@@ -2206,6 +2208,7 @@ impl MirkStore {
                  SELECT external_session_id, ?2 FROM linked_external_sessions WHERE thread_id = ?1",
                 params![thread_id, now],
             )?;
+            agent_sessions::keep_remote_names(tx, thread_id, &now)?;
         }
         let session_id: Option<String> = tx
             .query_row(
@@ -2305,6 +2308,20 @@ impl MirkStore {
         event: SessionEvent,
         evaluate: impl FnOnce(&SessionMachine) -> ArbiterReport,
     ) -> Result<ChatStepCommit> {
+        self.commit_chat_step_with_key(session_id, task, msg, None, event, evaluate)
+    }
+
+    /// Like [`Self::commit_chat_step`], for an answer that is also read from the source of the
+    /// chat. `key` is its name there: when the chat has it already, no second one is written.
+    pub fn commit_chat_step_with_key(
+        &self,
+        session_id: &str,
+        task: &ThreadTaskItem,
+        msg: &ChatMessageRecord,
+        key: Option<&str>,
+        event: SessionEvent,
+        evaluate: impl FnOnce(&SessionMachine) -> ArbiterReport,
+    ) -> Result<ChatStepCommit> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let machine = Self::load_or_init_in_tx(&tx, session_id)?;
@@ -2319,7 +2336,13 @@ impl MirkStore {
             "This chat turn is no longer the active task"
         );
 
-        Self::insert_message(&tx, msg)?;
+        if !Self::has_message_with_key(&tx, &msg.thread_id, key)? {
+            Self::insert_message(&tx, msg)?;
+            tx.execute(
+                "UPDATE chat_messages SET external_message_key = ?2 WHERE message_id = ?1",
+                params![msg.message_id, key],
+            )?;
+        }
         Self::write_chat_task(&tx, task)?;
         let needs_verification = matches!(event, SessionEvent::ExecutionFinished { .. });
         let transition = Self::apply_and_settle_in_tx(&tx, machine, event)?;
@@ -2765,12 +2788,16 @@ impl MirkStore {
                     )
                     .optional()?
                     .filter(|_| !handoff);
+                let is_remote = Self::get_thread_in(tx, &chat.thread_id)?
+                    .is_some_and(|thread| thread.source_agent == CLAUDE_REMOTE);
                 let text = if never_started {
                     "Mirk was closed before this message was started, so it did not run. Send it again to run it."
                 } else if machine.state == SessionState::WaitingApproval {
                     "Mirk was closed while this request was waiting for your approval, so it did not run. Send it again to run it."
                 } else if cloud_has_it == Some(false) {
                     "Mirk was closed before this message reached the cloud agent. Send it again to run it."
+                } else if cloud_has_it == Some(true) && is_remote {
+                    "Mirk was closed before the answer came. Claude has probably received this message and goes on without Mirk, so do not send it again. The answer of a cloud session appears here as soon as it is written."
                 } else if cloud_has_it == Some(true) {
                     "Mirk was closed before the cloud agent had answered. The task may still be running there, so do not send the message again. Check it on the agent's own page."
                 } else {

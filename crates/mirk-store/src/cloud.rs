@@ -5,7 +5,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudThread {
     pub thread_id: String,
-    /// `codex`, or `jules`, `antigravity` and `claude` in chats of older versions.
+    /// `codex`, `claude_remote`, or `jules`, `antigravity` and `claude` in chats of older versions.
     pub engine: String,
     /// `owner/repo` the first message started with (older versions only).
     pub repo: Option<String>,
@@ -32,6 +32,18 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudThread> {
 }
 
 const COLUMNS: &str = "thread_id, engine, repo, reference, run_id, url, task_id";
+
+pub(crate) fn records(
+    conn: &Connection,
+    condition: &str,
+    values: impl rusqlite::Params,
+) -> Result<Vec<CloudThread>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM cloud_threads WHERE {condition}"
+    ))?;
+    let rows = stmt.query_map(values, from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 impl MirkStore {
     pub fn get_cloud_thread(&self, thread_id: &str) -> Result<Option<CloudThread>> {
@@ -112,12 +124,7 @@ impl MirkStore {
 
     /// Chats whose answer was still awaited when Mirk last ran.
     pub fn awaited_cloud_threads(&self) -> Result<Vec<CloudThread>> {
-        let guard = self.lock();
-        let mut stmt = guard.prepare(&format!(
-            "SELECT {COLUMNS} FROM cloud_threads WHERE run_id IS NOT NULL"
-        ))?;
-        let rows = stmt.query_map([], from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        records(&self.lock(), "run_id IS NOT NULL", [])
     }
 
     /// The chat of a session, if it is a cloud chat.

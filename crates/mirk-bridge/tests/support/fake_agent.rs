@@ -147,6 +147,11 @@ impl FakeAgent {
         self.strings("off_script")
     }
 
+    /// How often it ended because its stdin was closed, as a tool does that is no longer needed.
+    pub fn hung_up(&self) -> usize {
+        self.log("hung_up").len()
+    }
+
     fn strings(&self, what: &str) -> Vec<String> {
         let entries = self.log(what);
         entries

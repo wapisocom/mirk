@@ -871,7 +871,15 @@ async fn ask_for_sessions(program: &Path) -> Result<Vec<SessionInfo>, AgentError
         ));
     };
     match serde_json::from_str::<Vec<Value>>(&said.stdout) {
-        Ok(entries) => Ok(entries.iter().filter_map(session_info).collect()),
+        Ok(entries) => {
+            // Claude Code counts the helper that lists the remote sessions as a session too.
+            let is_helper = |entry: &&Value| {
+                let id = entry["pid"].as_u64();
+                id.is_some_and(super::claude_cloud::is_own_process)
+            };
+            let entries = entries.iter().filter(|entry| !is_helper(entry));
+            Ok(entries.filter_map(session_info).collect())
+        }
         // Versions without this list take the words for something else.
         Err(_) if said.ok || said.stderr.contains("unknown option") => Err(AgentError::TooOld(
             "This version of Claude Code cannot list its sessions. Update Claude Code.".to_string(),

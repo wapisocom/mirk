@@ -262,6 +262,7 @@ fn conversation_to_session(conv: ExportConversation) -> Option<ImportedAgentSess
         transcript_path: "claude-export:conversations.json".to_string(),
         bad_lines: 0,
         remote: false,
+        remote_ids: Vec::new(),
     })
 }
 

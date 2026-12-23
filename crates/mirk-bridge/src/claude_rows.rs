@@ -82,6 +82,12 @@ fn slim(line: &[u8]) -> serde_json::Result<Value> {
     Ok(row)
 }
 
+/// The same for a row that did not come from a file. `None` when it is no row at all.
+pub(crate) fn slim_row(row: Value) -> Option<Value> {
+    let row = Place::Row.deserialize(row).ok()?;
+    row.is_object().then_some(row)
+}
+
 /// Rows that are not shown still hold the tree of the conversation together.
 fn is_shown(row: &Map<String, Value>) -> bool {
     let is_message = matches!(
@@ -256,6 +262,19 @@ mod tests {
         ];
         assert_eq!(read.rows, expected);
         assert_eq!(read.bad_lines, 1);
+    }
+
+    #[test]
+    fn a_row_from_elsewhere_is_kept_the_same_way() {
+        let row = json!({"type": "user", "uuid": "a", "sentAtMs": 5, "toolUseResult": "x",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "Hi"}, {"type": "tool_result", "content": "x"}, 7]}});
+        let kept = json!({"type": "user", "uuid": "a",
+            "message": {"content": [{"type": "text", "text": "Hi"}]}});
+        assert_eq!(slim_row(row), Some(kept));
+        for none in [json!("text"), json!(7), json!([]), Value::Null] {
+            assert_eq!(slim_row(none), None);
+        }
     }
 
     #[test]

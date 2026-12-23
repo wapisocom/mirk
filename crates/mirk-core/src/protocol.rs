@@ -103,6 +103,8 @@ pub enum ServerWsEvent {
     },
     /// The list of the tools' own sessions changed (`GET /api/v1/agent-sessions`).
     AgentSessionsUpdated,
+    /// The list of remote sessions changed (`GET /api/v1/remote/sessions`).
+    RemoteSessionsChanged,
     /// A chat got messages outside of a turn: written in a terminal, or kept after a Stop.
     ChatChanged {
         session_id: String,

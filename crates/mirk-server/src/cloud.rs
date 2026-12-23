@@ -9,11 +9,20 @@ use super::*;
 use crate::agent_turns::LiveTurn;
 use mirk_bridge::agents::{codex_cloud, Access, AgentError, AgentEvent, TurnRequest, TurnStatus};
 use mirk_bridge::ProviderProbeDetail;
-use mirk_store::{ChatThreadSummary, CloudThread};
+use mirk_store::{ChatThreadSummary, CloudThread, CLAUDE_REMOTE};
 
 const CODEX: &str = "codex";
 const CODEX_SOURCE: &str = "codex_cloud";
-const NAME: &str = "Codex · Cloud";
+const CODEX_AGENT: Agent = Agent {
+    source: CODEX_SOURCE,
+    name: "Codex · Cloud",
+};
+
+/// Who answers in a chat with an agent that works elsewhere.
+pub(crate) struct Agent {
+    pub(crate) source: &'static str,
+    pub(crate) name: &'static str,
+}
 
 /// Where a Codex chat stands, stored as [`CloudThread::reference`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,7 +80,12 @@ pub(crate) fn refuse_read_only(why: &str) -> axum::response::Response {
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
-fn reply_message(thread_id: &str, message_id: String, text: String) -> ChatMessageRecord {
+pub(crate) fn reply_message(
+    thread_id: &str,
+    message_id: String,
+    agent: &Agent,
+    text: String,
+) -> ChatMessageRecord {
     ChatMessageRecord {
         message_id,
         thread_id: thread_id.into(),
@@ -79,7 +93,7 @@ fn reply_message(thread_id: &str, message_id: String, text: String) -> ChatMessa
         role: "assistant".into(),
         content: text,
         model_slug: None,
-        model_name: Some(NAME.into()),
+        model_name: Some(agent.name.into()),
         effort: None,
         selection_reason: None,
         saved_tokens_pct: None,
@@ -101,11 +115,17 @@ fn with_note(text: &str, note: &str) -> String {
     }
 }
 
-fn show(state: &AppState, thread: &ChatThreadSummary, phase: &str, detail: &str) {
+pub(crate) fn show(
+    state: &AppState,
+    thread: &ChatThreadSummary,
+    agent: &Agent,
+    phase: &str,
+    detail: &str,
+) {
     let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
         session_id: thread.session_id.clone(),
-        agent_source: CODEX_SOURCE.into(),
-        model_name: NAME.into(),
+        agent_source: agent.source.into(),
+        model_name: agent.name.into(),
         phase: phase.into(),
         detail: detail.into(),
         subagent_label: None,
@@ -113,14 +133,81 @@ fn show(state: &AppState, thread: &ChatThreadSummary, phase: &str, detail: &str)
     });
 }
 
-fn show_draft(state: &AppState, thread: &ChatThreadSummary, task_id: &str, text: &str) {
-    show(state, thread, "writing", "Writing the answer");
+pub(crate) fn show_draft(
+    state: &AppState,
+    thread: &ChatThreadSummary,
+    agent: &Agent,
+    task_id: &str,
+    text: &str,
+) {
+    show(state, thread, agent, "writing", "Writing the answer");
     let _ = state.events_tx.send(ServerWsEvent::AgentStreamChunk {
         session_id: thread.session_id.clone(),
         job_id: task_id.into(),
         stream: mirk_core::protocol::StreamChannel::AssistantDraft,
         line: redact_sensitive_text(text),
     });
+}
+
+/// The work happens elsewhere, so nothing here waits for an approval.
+pub(crate) fn begin(
+    state: &AppState,
+    thread: &ChatThreadSummary,
+    task_id: &str,
+    engine: EngineId,
+) -> Result<()> {
+    let session_id = &thread.session_id;
+    state.store.drop_final_approval(session_id, task_id)?;
+    let event = SessionEvent::PlanReady {
+        selected_engine: engine,
+        recommended_skills: Vec::new(),
+        skills_need_confirm: false,
+    };
+    state.handle_apply_event(session_id, event)?;
+    Ok(())
+}
+
+/// Ends the turn with an answer. `key` is its name at the source, when it is read from there too.
+pub(crate) fn finish(
+    state: &AppState,
+    thread: &ChatThreadSummary,
+    task_id: String,
+    prompt: &str,
+    agent: &Agent,
+    text: String,
+    key: Option<String>,
+) -> axum::response::Response {
+    let id = &thread.thread_id;
+    let message = reply_message(id, new_id("m"), agent, text);
+    let task = ThreadTaskItem {
+        task_id,
+        thread_id: id.clone(),
+        step_index: 0,
+        title: prompt.chars().take(72).collect(),
+        status: "completed".into(),
+        model_name: agent.name.into(),
+        effort: String::new(),
+    };
+    let digest = Sha256::digest(message.content.as_bytes());
+    let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let event = SessionEvent::ExecutionFinished {
+        exit_code: 0,
+        output_digest: format!("sha256:{digest}"),
+        touched_files: Vec::new(),
+    };
+    let key = key.as_deref();
+    let saved = state.record_keyed_chat_step(&thread.session_id, &task, &message, key, event);
+    if let Err(err) = saved {
+        return internal_error("Recording the cloud reply", &err);
+    }
+    Json(serde_json::json!({
+        "status": "completed",
+        "thread": state.store.get_thread(id).ok().flatten(),
+        "messages": state.store.list_messages(id).unwrap_or_default(),
+        "tasks": state.store.list_thread_tasks(id).unwrap_or_default(),
+        "session": state.store.get_or_create_session(&thread.session_id).ok(),
+    }))
+    .into_response()
 }
 
 /// One turn of a Codex cloud chat. The prompt is already saved.
@@ -155,23 +242,12 @@ pub(crate) async fn run_codex_message(
         Ok(program) => program,
         Err(why) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &why),
     };
-    // The task works on a copy in the cloud, so nothing here waits for an approval.
-    let session_id = &thread.session_id;
-    let ready = state
-        .store
-        .drop_final_approval(session_id, &task_id)
-        .and_then(|()| {
-            let event = SessionEvent::PlanReady {
-                selected_engine: EngineId::Codex,
-                recommended_skills: Vec::new(),
-                skills_need_confirm: false,
-            };
-            state.handle_apply_event(session_id, event)
-        });
-    if let Err(err) = ready {
+    if let Err(err) = begin(&state, &thread, &task_id, EngineId::Codex) {
         return internal_error("Starting Codex in the cloud", &err);
     }
-    show(&state, &thread, "thinking", "Sending to Codex in the cloud");
+    let agent = &CODEX_AGENT;
+    let detail = "Sending to Codex in the cloud";
+    show(&state, &thread, agent, "thinking", detail);
     if let Err(err) = state.wait_for_free_chat(&thread.thread_id).await {
         return refuse(StatusCode::CONFLICT, &err.to_string());
     }
@@ -208,8 +284,8 @@ pub(crate) async fn run_codex_message(
     while let Some(event) = live.events.recv().await {
         live.note(&event);
         match event {
-            AgentEvent::Text(text) => show_draft(&state, &thread, &task_id, &text),
-            AgentEvent::Activity(line) => show(&state, &thread, "working", &line),
+            AgentEvent::Text(text) => show_draft(&state, &thread, agent, &task_id, &text),
+            AgentEvent::Activity(line) => show(&state, &thread, agent, "working", &line),
             _ => {}
         }
     }
@@ -238,35 +314,7 @@ pub(crate) async fn run_codex_message(
         }
     };
     let text = redact_sensitive_text(&text);
-    let message = reply_message(&thread.thread_id, new_id("m"), text);
-    let task = ThreadTaskItem {
-        task_id,
-        thread_id: thread.thread_id.clone(),
-        step_index: 0,
-        title: prompt.chars().take(72).collect(),
-        status: "completed".into(),
-        model_name: NAME.into(),
-        effort: String::new(),
-    };
-    let digest = Sha256::digest(message.content.as_bytes());
-    let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let event = SessionEvent::ExecutionFinished {
-        exit_code: 0,
-        output_digest: format!("sha256:{digest}"),
-        touched_files: Vec::new(),
-    };
-    if let Err(err) = state.record_chat_step(&thread.session_id, &task, &message, event) {
-        return internal_error("Recording the cloud reply", &err);
-    }
-    let id = &thread.thread_id;
-    Json(serde_json::json!({
-        "status": "completed",
-        "thread": state.store.get_thread(id).ok().flatten(),
-        "messages": state.store.list_messages(id).unwrap_or_default(),
-        "tasks": state.store.list_thread_tasks(id).unwrap_or_default(),
-        "session": state.store.get_or_create_session(&thread.session_id).ok(),
-    }))
-    .into_response()
+    finish(&state, &thread, task_id, &prompt, agent, text, None)
 }
 
 impl AppState {
@@ -301,7 +349,7 @@ impl AppState {
         ended.unwrap_or(false).then_some(progress)
     }
 
-    fn cloud_records(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn cloud_records(&self) -> std::sync::MutexGuard<'_, ()> {
         self.cloud_records.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -311,6 +359,9 @@ impl AppState {
         let Ok(Some(record)) = self.store.cloud_thread_of_session(session_id) else {
             return;
         };
+        if record.engine == CLAUDE_REMOTE {
+            return remote_sessions::stop(self, &record, chat_goes_away);
+        }
         let Some(run_id) = &record.run_id else { return };
         let Some(progress) = self.end_cloud_run(&record.thread_id, run_id) else {
             return;
@@ -320,7 +371,7 @@ impl AppState {
         }
         let text = redact_sensitive_text(&progress.draft);
         let text = with_note(&text, codex_cloud::STOPPED_NOTE);
-        let note = reply_message(&record.thread_id, new_id("m"), text);
+        let note = reply_message(&record.thread_id, new_id("m"), &CODEX_AGENT, text);
         if let Err(err) = self.store.append_message(&note) {
             warn!("saving a note in a cloud chat failed: {err}");
         }
@@ -337,6 +388,10 @@ impl AppState {
             }
         };
         for record in records {
+            if record.engine == CLAUDE_REMOTE {
+                remote_sessions::settle(self, &record);
+                continue;
+            }
             let Some(run_id) = &record.run_id else {
                 continue;
             };
@@ -362,7 +417,8 @@ impl AppState {
                     )
                 }
             };
-            let message = reply_message(&record.thread_id, format!("cloud-{run_id}"), text);
+            let id = format!("cloud-{run_id}");
+            let message = reply_message(&record.thread_id, id, &CODEX_AGENT, text);
             let saved = self.store.insert_message_before(&message, &recovery_note);
             if let Err(err) = saved {
                 warn!("saving a late cloud reply failed: {err}");

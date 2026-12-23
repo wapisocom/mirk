@@ -8,6 +8,7 @@ mod known_providers;
 pub mod measure;
 pub mod paths;
 mod provider_jobs;
+mod remote_sessions;
 mod session_sync;
 pub mod terminal;
 mod tool_setup;
@@ -61,8 +62,8 @@ use mirk_core::{
 };
 use mirk_store::{
     ArbiterVerdictData, ChatMessageRecord, CodeDiffSnippet, HandoffCardData, ImportOutcome,
-    ImportedMessageInput, ImportedThreadInput, MirkStore, PipelineStepSummary, ThreadCursor,
-    ThreadTaskItem,
+    ImportedMessageInput, ImportedThreadInput, MirkStore, PipelineStepSummary, RemoteMark,
+    ThreadCursor, ThreadTaskItem,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -236,6 +237,7 @@ pub struct AppState {
     /// Turns that run through the tools' own protocols, and what they ask.
     agent_turns: Arc<agent_turns::AgentTurns>,
     agent_sessions: Arc<agent_sessions::AgentSessions>,
+    remote_sessions: Arc<remote_sessions::RemoteSessions>,
     /// What the running answers have shown so far.
     drafts: Arc<drafts::Drafts>,
     session_sync: Arc<session_sync::SessionSync>,
@@ -343,6 +345,7 @@ impl AppState {
             desktop_hook: None,
             agent_turns: Arc::default(),
             agent_sessions: Arc::default(),
+            remote_sessions: Arc::default(),
             drafts: Arc::default(),
             session_sync: Arc::default(),
         }
@@ -913,7 +916,20 @@ impl AppState {
         msg: &ChatMessageRecord,
         event: SessionEvent,
     ) -> Result<()> {
-        self.record_chat_step_with_inputs(session_id, task, msg, event, MeasuredInputs::default())
+        self.record_keyed_chat_step(session_id, task, msg, None, event)
+    }
+
+    /// `key`: see [`MirkStore::commit_chat_step_with_key`].
+    fn record_keyed_chat_step(
+        &self,
+        session_id: &str,
+        task: &ThreadTaskItem,
+        msg: &ChatMessageRecord,
+        key: Option<&str>,
+        event: SessionEvent,
+    ) -> Result<()> {
+        let extra = MeasuredInputs::default();
+        self.record_chat_step_with_inputs(session_id, task, msg, key, event, extra)
     }
 
     fn record_chat_step_with_inputs(
@@ -921,15 +937,17 @@ impl AppState {
         session_id: &str,
         task: &ThreadTaskItem,
         msg: &ChatMessageRecord,
+        key: Option<&str>,
         event: SessionEvent,
         mut extra: MeasuredInputs,
     ) -> Result<()> {
-        let committed =
-            self.store
-                .commit_chat_step(session_id, task, msg, event, move |machine| {
-                    extra.state_invariants_intact = Some(machine.state == SessionState::Verifying);
-                    evaluate_measured(&extra).report
-                })?;
+        let evaluate = move |machine: &mirk_core::SessionMachine| {
+            extra.state_invariants_intact = Some(machine.state == SessionState::Verifying);
+            evaluate_measured(&extra).report
+        };
+        let committed = self
+            .store
+            .commit_chat_step_with_key(session_id, task, msg, key, event, evaluate)?;
         self.publish_transition(session_id, committed.transition);
         if let Some((report, verified)) = committed.verification {
             let _ = self.events_tx.send(ServerWsEvent::ArbiterEvaluated {
@@ -1523,7 +1541,11 @@ fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> 
             if let Ok(Some(same)) = store.unchanged_import(src, id, found.stored_mark()) {
                 // Its chat may be newer than what is known of the file.
                 let tool = agent_sessions::tool_of_source(found.source).filter(|_| found.remote);
-                remote.extend(tool.map(|tool| (tool.to_string(), id.clone())));
+                remote.extend(tool.map(|tool| RemoteMark {
+                    tool: tool.into(),
+                    id: id.clone(),
+                    names: found.remote_ids.clone(),
+                }));
                 tally.record(Some(same));
                 continue;
             }
@@ -1651,11 +1673,11 @@ fn spawn_boot_history_import(state: &AppState) {
         return;
     }
     let stop = state.shutdown_tx.subscribe();
-    tokio::spawn(boot_history_import(
-        state.store.clone(),
-        BOOT_IMPORT_DELAY,
-        stop,
-    ));
+    let state = state.clone();
+    tokio::spawn(async move {
+        let import = boot_history_import(state.store.clone(), BOOT_IMPORT_DELAY, stop);
+        state.noting_remote_names(import).await;
+    });
 }
 
 async fn boot_history_import(store: MirkStore, delay: Duration, mut stop: watch::Receiver<bool>) {
@@ -1777,6 +1799,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/remote/codex/threads",
             post(cloud::create_codex_thread_handler),
+        )
+        .route(
+            "/api/v1/remote/sessions",
+            get(remote_sessions::list_handler),
+        )
+        .route(
+            "/api/v1/remote/claude/open",
+            post(remote_sessions::open_handler),
+        )
+        .route(
+            "/api/v1/remote/claude/threads/:thread_id/refresh",
+            post(remote_sessions::refresh_handler),
         )
         .route("/api/v1/devsly/lookup", post(devsly_lookup_handler))
         .route("/api/v1/devsly/skills", get(devsly_skills_handler))
@@ -1969,6 +2003,7 @@ fn request_timeout(path: &str) -> Duration {
         || path.starts_with("/api/v1/external-sessions")
         || path.starts_with("/api/v1/models/sync")
         || path == "/api/v1/agent-sessions/open"
+        || path.starts_with("/api/v1/remote/claude/")
         || path.ends_with("/open-in-claude");
     if long {
         Duration::from_secs(20 * 60)
@@ -3830,11 +3865,15 @@ async fn delete_thread_handler(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     // A turn that is still running would keep changing files for a chat that no longer exists.
-    if let Ok(Some(thread)) = state.store.get_thread(&thread_id) {
+    let thread = state.store.get_thread(&thread_id).ok().flatten();
+    if let Some(thread) = &thread {
         state.stop_running_turn(&thread.session_id, true);
     }
     if let Err(err) = state.store.delete_thread(&thread_id) {
         return internal_error("Deleting the thread", &err);
+    }
+    if thread.is_some_and(|t| t.remote || remote_sessions::is_claude(&t)) {
+        state.tell_remote_sessions_changed();
     }
     state.terminals.remove_thread(&thread_id);
     delete_morse_session_jsonl(&state.discovery.home(), &thread_id);
@@ -4315,6 +4354,12 @@ async fn submit_chat_message(
                 "Codex keeps its own memory in the cloud, so this chat cannot be compacted.",
             );
         }
+        if remote_sessions::is_claude(&thread) {
+            return json_error(
+                StatusCode::CONFLICT,
+                "This session runs elsewhere and keeps its own memory, so it cannot be compacted.",
+            );
+        }
         state.heal_stranded_chat_session(&thread.session_id);
         return compact_thread_conversation(state, thread_id);
     }
@@ -4746,7 +4791,11 @@ async fn run_chat_message(
     let gate_id = format!("gate-{task_id}");
     let saved = prior_messages.iter().any(|m| m.message_id == user_id);
     prior_messages.retain(|m| m.message_id != user_id && m.message_id != gate_id);
-    if prior_messages.is_empty() || (thread.title == "New chat" || thread.title == "Yeni Sohbet") {
+    // The title of a remote session comes from claude.ai.
+    if !remote_sessions::is_claude(&thread)
+        && (prior_messages.is_empty()
+            || (thread.title == "New chat" || thread.title == "Yeni Sohbet"))
+    {
         let short_title: String = body.prompt.chars().take(42).collect();
         let _ = state
             .store
@@ -4780,6 +4829,9 @@ async fn run_chat_message(
     if !body.handoff {
         if cloud::is_codex(&thread) {
             return cloud::run_codex_message(state, thread, task_id, body.prompt).await;
+        }
+        if remote_sessions::is_claude(&thread) {
+            return remote_sessions::run_message(state, thread, task_id, body.prompt).await;
         }
         // Still in the queue from an earlier version.
         if let Some(why) = cloud::read_only(&state, &thread) {
@@ -6917,6 +6969,7 @@ Produce the complete, corrected deliverable addressing every finding above while
         &thread.session_id,
         &task,
         &assistant_msg,
+        None,
         event,
         measured_turn_inputs,
     ) {
@@ -7202,10 +7255,12 @@ fn persist_imported_session(
     let stored = store.upsert_imported_session(&input);
     // Also when the import left the session out because a chat of Mirk goes on in it.
     if let Some(tool) = agent_sessions::tool_of_source(sess.source).filter(|_| sess.remote) {
-        agent_sessions::mark_remote(
-            store,
-            &[(tool.to_string(), input.external_session_id.clone())],
-        );
+        let mark = RemoteMark {
+            tool: tool.into(),
+            id: input.external_session_id.clone(),
+            names: sess.remote_ids,
+        };
+        agent_sessions::mark_remote(store, &[mark]);
     }
     match stored {
         Ok(o) => Some(o),
@@ -7266,7 +7321,8 @@ async fn scan_external_sessions_handler(
             only: None,
             reread: body.cloud,
         };
-        let tally = import_local_sessions(store.clone(), scope).await;
+        let import = import_local_sessions(store.clone(), scope);
+        let tally = state.noting_remote_names(import).await;
         state.sync_all_threads().await;
         Ok(tally)
     };
@@ -7546,7 +7602,7 @@ fn handoff_source(
             "cursor_ide" => "Cursor",
             "morse_api" => "Morse",
             "codex_cloud" => "Codex",
-            "claude_cloud" => "Claude",
+            "claude_cloud" | "claude_remote" => "Claude",
             "antigravity_cloud" => "Antigravity",
             "jules_cloud" => "Jules",
             _ => "Previous agent",
@@ -9071,6 +9127,7 @@ mod history_import_tests {
             transcript_path: String::new(),
             bad_lines: 0,
             remote: false,
+            remote_ids: Vec::new(),
         }
     }
 

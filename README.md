@@ -116,19 +116,23 @@ imported from a small sample Claude Code transcript.
   chat* and *Deny*. The sidebar and the window title show which chats wait for you.
 - **Sessions that run elsewhere.** The *Local* tab marks chats that are working, need you, or are open in
   another program on this computer, and lists running sessions that are not in Mirk yet.
-- **Remote.** The *Remote* tab lists sessions that were opened for use from another device, by project like the
-  *Local* tab. They run on this computer, so they stay in *Local* too.
+- **Remote.** The *Remote* tab lists the sessions of your account that you can use from another device, in the
+  groups *Needs you*, *Working*, *Recent* and *Archived*. Each row says where the session runs and what it does.
 
   | | What the tab lists |
   | --- | --- |
-  | Claude | Sessions opened with Remote Control on this computer |
+  | Claude | All sessions of your account: in the cloud, on this computer, and on your other computers |
   | Codex | Chats started from the ChatGPT phone app on this computer, and Codex cloud chats started or added in Mirk |
   | Antigravity | Chats used through Remote Control on this computer |
 
-  Mirk finds them by marks that the tools keep in their own files. A chat that the phone starts through the
-  ChatGPT desktop app can look like any other chat there, and is then only in *Local*. Cloud sessions that were
-  started elsewhere are not listed, because no vendor gives other apps a list of them. Signing in happens in
-  *Providers*.
+  - A Claude session in the cloud opens in Mirk with its messages, and you can answer there.
+  - A session on this computer opens as the local chat that it is.
+  - Claude gives out no messages of a session on another computer. Mirk shows its state and what it does, and
+    links to its page on claude.ai.
+
+  Mirk asks the installed Claude Code for the list, which uses its own sign-in. The requests for the list and
+  the messages are not documented, so an update of Claude Code can break them; the tab then says so. Codex and
+  Antigravity give other apps no list. Signing in happens in *Providers*.
 - **Codex cloud chats.** Start one in the *Remote* tab, or add one by its link or ID on the *OpenAI (Codex)*
   card in *Providers*, and continue it as a normal chat.
   This uses the Codex CLI and your ChatGPT sign-in, and works on the project's GitHub repository. Mirk cannot

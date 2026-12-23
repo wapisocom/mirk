@@ -173,6 +173,8 @@ function sourceAgentMeta(source = "mirk") {
       return { label: "Antigravity Cloud", badge: "AGY", brand: providerBrand("antigravity") };
     case "claude_cloud":
       return { label: "Claude Cloud", badge: "Claude", brand: providerBrand("claude") };
+    case "claude_remote":
+      return { label: "Claude Remote", badge: "Claude", brand: providerBrand("claude") };
     case "jules_cloud":
       return { label: "Jules", badge: "Jules", brand: providerBrand("gemini") };
     default:
@@ -1327,7 +1329,7 @@ function applyLeftRailState(collapsed) {
   localStorage.setItem("mirk-rail-collapsed", collapsed ? "1" : "0");
   document.getElementById("ide-root")?.classList.toggle("left-collapsed", collapsed);
   renderMiniRail();
-  loadToolSessions(5000);
+  lookAtSessions();
 }
 
 /* A narrow window has no room for the sidebar: it comes over the chat and goes again. */
@@ -1340,7 +1342,7 @@ function sidebarIsOpen() {
 
 function setNavOpen(open) {
   document.getElementById("ide-root").classList.toggle("nav-open", open && narrowWindow.matches);
-  if (open) loadToolSessions(5000);
+  if (open) lookAtSessions();
 }
 
 function toggleSidebar() {
@@ -1598,8 +1600,11 @@ function applyProvidersPayload(data) {
   if (data.tool_setup && typeof data.tool_setup === "object") state.toolSetup = data.tool_setup;
   // The very first check still runs: an empty list then does not mean that nothing is installed.
   if (data.checking) return;
+  let toolsChanged = false;
   if (Array.isArray(data.providers)) {
     state.providers = data.providers;
+    // Before the overlay: what the person wants is not what the daemon answers with yet.
+    toolsChanged = noteRemoteTools();
     overlayProviderWants();
   }
   if (Array.isArray(data.active_models)) state.activeModels = data.active_models;
@@ -1632,6 +1637,8 @@ function applyProvidersPayload(data) {
 
   renderConnectedDock();
   renderRemotePanel();
+  // The sessions of a tool go with its sign-in, and come back with it.
+  if (toolsChanged) loadRemoteSessions();
   renderMiniRail();
   renderModelPopover();
   renderConnectionsModal();
@@ -2540,7 +2547,7 @@ const PROVIDERS_LOADING_HTML = `
   <p class="sdk-loading-note" role="status">Looking for Claude Code, Codex, Antigravity, Gemini and Ollama on this computer…</p>
   ${'<div class="sdk-loading-card" aria-hidden="true"><i></i><span></span></div>'.repeat(4)}`;
 
-function renderConnectionsModal() {
+function renderConnectionsModal(remote) {
   if (isBrainTabOpen("bench")) renderBenchTable();
   if (!isBrainTabOpen("companies")) return;
   const list = document.getElementById("companies-toggle-list");
@@ -2548,6 +2555,7 @@ function renderConnectionsModal() {
   if (list && state.providers.length === 0) {
     if (lastConnectionsHtml !== PROVIDERS_LOADING_HTML) list.innerHTML = lastConnectionsHtml = PROVIDERS_LOADING_HTML;
   } else if (list) {
+    const rows = remote || remoteRows();
     const html = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
@@ -2761,7 +2769,7 @@ function renderConnectionsModal() {
                 : ""
             }
             ${modelsPreview}
-            ${remoteInfoHtml(p)}
+            ${remoteInfoHtml(p, rows)}
             ${historyHtml ? `<div style="margin-top:6px;">${historyHtml}</div>` : ""}
           </div>`;
       })
@@ -3401,7 +3409,10 @@ function syncCrumb() {
   const thread = state.activeThread;
   if (!folder || !title || !origin) return;
   folder.textContent = thread?.folder || state.activeFolder || "Workspace";
-  title.textContent = thread?.title || "New chat";
+  // A chat of this computer can have another name here than in the list that it was opened from.
+  const isListed = (s) => s.thread_id && s.thread_id === thread?.thread_id;
+  const listed = state.historyTab === "remote" ? allRemoteSessions().find(isListed)?.title : "";
+  title.textContent = listed || thread?.title || "New chat";
   const named = thread?.source_agent && thread.source_agent !== "mirk";
   origin.style.display = named ? "inline-block" : "none";
   if (named) origin.textContent = sourceAgentMeta(thread.source_agent).label;
@@ -3433,7 +3444,7 @@ function relTime(iso) {
 
 /* ---------- Local / Remote history tabs ---------- */
 function threadOrigin(t) {
-  return t?.origin === "cloud" ? "cloud" : "local";
+  return t?.origin === "cloud" || t?.source_agent === "claude_remote" ? "cloud" : "local";
 }
 
 /** A chat of the Remote tab. A session that was opened as remote runs on this computer, so its chat
@@ -3444,28 +3455,31 @@ function isRemoteChat(t) {
 
 /** Remote sessions of the tools whose chat is not in the list, because Mirk has none yet or because
     it was not loaded. */
-function remoteSessionsWithoutRow() {
-  const listed = new Set(state.threads.map((t) => t.thread_id));
-  return toolSessions.list.filter((s) => s.remote === true && !s.deleted && !listed.has(s.thread_id));
+function remoteSessionsWithoutRow(threads) {
+  return toolSessions.list.filter((s) => s.remote === true && !s.deleted && !threads.has(s.thread_id));
 }
 
-function historyTabCounts() {
+function localChatCount() {
   const all = Math.max(Number(state.threadsTotal) || 0, state.threads.length);
   const cloud = Math.max(
     Number(state.cloudTotal) || 0,
     state.threads.filter((t) => threadOrigin(t) === "cloud").length
   );
-  const sessions = remoteSessionsWithoutRow();
-  const newSessions = sessions.filter((s) => !s.thread_id).length;
-  const shown = state.threads.filter(isRemoteChat).length + sessions.length - newSessions;
+  return Math.max(0, all - cloud);
+}
+
+function historyTabCounts(rows = remoteRows()) {
+  const older = state.remoteNextCursor
+    ? Math.max(0, state.remoteTotal - state.threads.filter(isRemoteChat).length)
+    : 0;
   return {
-    local: Math.max(0, all - cloud),
-    remote: Math.max(Number(state.remoteTotal) || 0, shown) + newSessions,
+    local: localChatCount(),
+    remote: rows.filter((row) => row.group !== "archived").length + older,
   };
 }
 
-function renderHistoryTabs() {
-  const counts = historyTabCounts();
+function renderHistoryTabs(rows) {
+  const counts = historyTabCounts(rows);
   document.querySelectorAll("[data-history-tab]").forEach((btn) => {
     const tab = btn.dataset.historyTab;
     const active = tab === state.historyTab;
@@ -3475,10 +3489,17 @@ function renderHistoryTabs() {
     const n = counts[tab] || 0;
     const countEl = btn.querySelector(".history-tab-count");
     if (countEl) countEl.textContent = n ? String(n) : "";
-    btn.setAttribute("aria-label", `${tab === "remote" ? "Remote" : "Local"}, ${n} chat${n === 1 ? "" : "s"}`);
+    btn.setAttribute(
+      "aria-label",
+      `${tab === "remote" ? "Remote" : "Local"}, ${n} ${tab === "remote" ? "session" : "chat"}${n === 1 ? "" : "s"}`
+    );
   });
   const isRemote = state.historyTab === "remote";
+  document.getElementById("history-label").textContent = isRemote ? "Sessions" : "Projects";
   // A search is about the chats, so the rest of the tab makes way.
+  // It counts the chats of this computer, which says nothing about the list of Remote.
+  document.getElementById("sync-status-line").hidden = isRemote;
+  if (isRemote) toggleSourcesPanel(false);
   document.getElementById("remote-panel").hidden = !isRemote || Boolean(state.searchQuery.trim());
   document
     .getElementById("history-panel")
@@ -3495,7 +3516,7 @@ function setHistoryTab(tab) {
   // The daemon looks in one tab at a time.
   if (state.searchQuery.trim()) searchThreadsOnServer();
   renderFolderTree();
-  loadToolSessions(5000);
+  lookAtSessions();
   if (next === "remote") loadRemoteStatus();
 }
 
@@ -3815,6 +3836,12 @@ function toolSessionsInView() {
   return !document.hidden && !state.isBooting && sidebarIsOpen();
 }
 
+/** The list has come into view: what is shown must not be old. */
+function lookAtSessions() {
+  loadToolSessions(5000);
+  loadRemoteSessions(REMOTE_POLL_MS - 5000);
+}
+
 /** Brings the sessions and the loaded chats together, whichever of the two came last. The list of
     sessions can be older than a chat that a scan or a click has made since. */
 function matchToolSessions() {
@@ -3909,8 +3936,10 @@ const CHAT_STATE_TIPS = {
   elsewhere: "Open in another program on this computer",
 };
 
-/** Puts the state on the rows that are there; the list itself is not drawn again. */
-function paintAttention() {
+/** Puts the state on the rows that are there; the list itself is not drawn again. In Remote the state
+    is the group a row stands in, so there the row moves. */
+function paintAttention(remote) {
+  if (state.historyTab === "remote") drawRemoteList(remote);
   const waiting = [];
   const folders = new Set();
   const states = new Map();
@@ -3921,10 +3950,9 @@ function paintAttention() {
     waiting.push(t);
     folders.add(t.folder);
   });
-  const sessions = new Map(toolSessions.list.map((s) => [sessionKey(s), s]));
-  document.querySelectorAll("#folder-tree-container .thread-row").forEach((row) => {
-    const { threadId, session } = row.dataset;
-    const s = (threadId ? states.get(threadId) : sessionState(sessions.get(session))) || "";
+  document.querySelectorAll("#folder-tree-container .folder-group .thread-row").forEach((row) => {
+    const { threadId } = row.dataset;
+    const s = states.get(threadId) || "";
     if ((row.dataset.state || "") === s) return;
     row.dataset.state = s;
     const mark = row.querySelector(".thread-state");
@@ -3946,8 +3974,6 @@ function paintAttention() {
   if (document.title !== title) document.title = title;
 }
 
-const sessionKey = (session) => `${session.kind}:${session.id}`;
-
 /** What the Remote tab lists of a tool, and how its card in Providers explains that. */
 const REMOTE_TOOLS = [
   {
@@ -3955,8 +3981,8 @@ const REMOTE_TOOLS = [
     kind: "claude",
     name: "Claude",
     source: "claude_code",
-    sources: ["claude_code", "claude_app", "claude_cloud"],
-    about: "Sessions opened with Remote Control on this computer.",
+    sources: ["claude_code", "claude_app", "claude_cloud", "claude_remote"],
+    about: "Sessions of your Claude account: in the cloud, and opened with Remote Control on any of your computers.",
   },
   {
     provider: "openai_codex",
@@ -3976,6 +4002,18 @@ const REMOTE_TOOLS = [
   },
 ];
 
+let lastRemoteTools = "";
+
+/** Remembers which tools of the Remote tab are ready; whether that is news. */
+function noteRemoteTools() {
+  const ready = REMOTE_TOOLS.filter((tool) => providerById(tool.provider)?.ready)
+    .map((tool) => tool.kind)
+    .join();
+  const isNews = ready !== lastRemoteTools;
+  lastRemoteTools = ready;
+  return isNews;
+}
+
 /** The tool of a remote chat. A chat that began in Mirk or in another tool has it from its session,
     or from the command that continues the session in a terminal. */
 function remoteToolOf(t) {
@@ -3991,13 +4029,6 @@ function rowOfThread(t) {
   return { threadId: t.thread_id, title: t.title, source: t.source_agent, updatedAt: t.updated_at || t.created_at };
 }
 
-/** The same in Remote, where the logo is the one of the tool the chat runs in. */
-function rowOfRemoteThread(t) {
-  const tool = remoteToolOf(t);
-  const row = rowOfThread(t);
-  return !tool || tool.sources.includes(t.source_agent) ? row : { ...row, source: tool.source };
-}
-
 /** The same for a session of a tool, which opens as a chat on a click. */
 function rowOfSession(s) {
   const source = REMOTE_TOOLS.find((tool) => tool.kind === s.kind)?.source;
@@ -4010,31 +4041,40 @@ function rowOfSession(s) {
   };
 }
 
-/** One chat in the sidebar. The state is painted later, so that it alone never draws the list again. */
-function chatRowHtml({ threadId, session, title, source, updatedAt, cwd, where = "", mark = "" }) {
+/** One chat in the sidebar. The state is painted later, so that it alone never draws the list again.
+    Rows of the Remote tab have a second line, `sub`, and an id of the session, `remoteId`. */
+function chatRowHtml(row) {
+  const { threadId, session, remoteId, title, source, updatedAt, where = "", sub = "", mark = "", busy = false } = row;
   const src = sourceAgentMeta(source);
   const when = relTime(updatedAt);
-  const tip = [title, src.label, cwd, when && new Date(updatedAt).toLocaleString()].filter(Boolean).join(" · ");
-  const target = threadId
-    ? `data-open-thread="${escapeHtml(threadId)}"`
-    : `data-run-id="${escapeHtml(session.id)}" data-run-kind="${escapeHtml(session.kind)}"`;
+  const tip = [title, src.label, ...(row.facts || [row.cwd]), when && new Date(updatedAt).toLocaleString()];
+  const target = remoteId
+    ? `data-remote-id="${escapeHtml(remoteId)}"`
+    : threadId
+      ? `data-open-thread="${escapeHtml(threadId)}"`
+      : `data-run-id="${escapeHtml(session.id)}" data-run-kind="${escapeHtml(session.kind)}"`;
+  const name = `<span class="thread-title-text">${escapeHtml(title)}${
+    where ? ` <span class="running-where">${escapeHtml(where)}</span>` : ""
+  }</span>`;
+  // A session of the list stays there; only the copy of its messages can go.
+  const removes = remoteId ? "Remove from Mirk" : "Delete chat";
   return `
-    <div class="thread-row${threadId && threadId === state.activeThreadId ? " is-active" : ""}" ${
-      threadId ? `data-thread-id="${escapeHtml(threadId)}"` : `data-session="${escapeHtml(sessionKey(session))}"`
+    <div class="thread-row${sub ? " has-sub" : ""}${threadId && threadId === state.activeThreadId ? " is-active" : ""}"${
+      threadId ? ` data-thread-id="${escapeHtml(threadId)}"` : ""
     }${mark ? ` data-state="${mark}"` : ""}>
-      <button type="button" class="thread-select-btn" ${target} title="${escapeHtml(tip)}">
+      <button type="button" class="thread-select-btn" ${target} title="${escapeHtml(tip.filter(Boolean).join(" · "))}"${
+        busy ? ' aria-busy="true"' : ""
+      }>
         <span class="thread-icon" aria-label="${escapeHtml(src.label)}">${src.brand.svg}</span>
-        <span class="thread-title-text">${escapeHtml(title)}${
-          where ? ` <span class="running-where">${escapeHtml(where)}</span>` : ""
-        }</span>
+        ${name}${sub ? `<span class="thread-sub">${escapeHtml(sub)}</span>` : ""}
         <span class="thread-state"${mark ? ` title="${CHAT_STATE_TIPS[mark]}"` : ""}>${mark ? CHAT_STATE_LABELS[mark] : ""}</span>
         ${when ? `<span class="thread-time">${escapeHtml(when)}</span>` : ""}
       </button>
       ${
-        threadId
-          ? `<button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(threadId)}" aria-label="Delete chat ${escapeHtml(
-              title
-            )}" title="Delete chat">
+        threadId && !row.keep
+          ? `<button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(threadId)}" data-verb="${
+              remoteId ? "Remove" : "Delete"
+            }" aria-label="${removes}: ${escapeHtml(title)}" title="${removes}${remoteId ? ". The session stays on claude.ai." : ""}">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
       </button>`
           : ""
@@ -4121,14 +4161,22 @@ function initAttention() {
     if (btn) openToolSession(btn);
   });
   setInterval(() => loadToolSessions(SESSION_POLL_MS - 1000), SESSION_POLL_MS);
+  setInterval(() => {
+    if (state.historyTab === "remote" || isRemoteCopy(state.activeThread)) loadRemoteSessions(REMOTE_POLL_MS - 1000);
+  }, REMOTE_POLL_MS);
+  setInterval(refreshRemoteChat, WORKING_REFRESH_MS);
   // Also while the window is in the background: its title in the taskbar calls the person.
   setInterval(checkOpenApprovals, 5000);
-  document.addEventListener("visibilitychange", () => loadToolSessions(5000));
+  document.addEventListener("visibilitychange", () => {
+    lookAtSessions();
+    refreshRemoteChat();
+  });
 }
 
-/* ---------- Remote: sessions opened as remote, and Codex cloud chats ---------- */
+/* ---------- Remote: sessions in the cloud, on other computers, or opened as remote here ---------- */
 const CLOUD_CHATS = {
   codex_cloud: { name: "Codex", brand: "openai" },
+  claude_remote: { name: "Claude", brand: "claude" },
   // Earlier versions of Mirk reached these with an API key. They can be read and handed over.
   claude_cloud: { name: "Claude", brand: "claude", readOnly: true },
   antigravity_cloud: { name: "Antigravity", brand: "antigravity", readOnly: true },
@@ -4159,21 +4207,475 @@ async function loadRemoteStatus() {
   }
 }
 
+/** `GET /api/v1/remote/sessions`: what the tools list of the person's account. `tools` is null until
+    the first answer. */
+const remoteList = { tools: null, problem: "", askedAt: 0, asking: false, again: null, trying: false, timer: 0 };
+const REMOTE_POLL_MS = 60000;
+/** Session id -> chat made since the list was last asked for: only that answer does not know it yet. */
+const openedRemote = new Map();
+/** Sessions whose chat is being made. */
+const openingRemote = new Set();
+
+const ARCHIVE_PAGE = 50;
+const remoteArchive = { open: false, shown: ARCHIVE_PAGE };
+
+const REMOTE_GROUPS = [
+  { id: "needs_you", name: "Needs you", mark: "needs" },
+  { id: "working", name: "Working", mark: "working" },
+  { id: "idle", name: "Recent", mark: "" },
+  { id: "archived", name: "Archived", mark: "" },
+];
+
+const REMOTE_PLACES = { cloud: "Cloud", this_computer: "This computer", computer: "Other computer" };
+
+/** A chat with the messages of a session that runs elsewhere. */
+const isRemoteCopy = (thread) => thread?.source_agent === "claude_remote";
+
+const allRemoteSessions = () => (remoteList.tools || []).flatMap((tool) => tool.sessions);
+
+/** The session behind the open chat; undefined for other chats and while the list is not there. */
+function openRemoteSessionOfChat() {
+  if (!isRemoteCopy(state.activeThread)) return undefined;
+  return allRemoteSessions().find((s) => s.thread_id === state.activeThreadId);
+}
+
+/** The page of a session, only if it leads where it should. */
+const claudePageOf = (session) => (/^https:\/\/claude\.ai\//.test(session?.url || "") ? session.url : "");
+
+function claudePageLink(url, look) {
+  return `<a class="${look}" data-remote-page href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open on claude.ai</a>`;
+}
+
+/** Whether somebody can see what the list is for. */
+function remoteListInView() {
+  return toolSessionsInView() || (!document.hidden && !state.isBooting && isRemoteCopy(state.activeThread));
+}
+
+/** Asks for the list if the last answer is older than `maxAgeMs`. `refresh` makes the daemon ask the
+    tools again instead of answering from its memory. */
+async function loadRemoteSessions(maxAgeMs = 0, { refresh = false } = {}) {
+  if (remoteList.asking) {
+    // News: the answer that is on its way may be older.
+    if (!maxAgeMs || refresh) remoteList.again = { refresh: refresh || Boolean(remoteList.again?.refresh) };
+    return;
+  }
+  if (!remoteListInView()) {
+    if (!maxAgeMs) remoteList.askedAt = 0;
+    return;
+  }
+  if (Date.now() - remoteList.askedAt < maxAgeMs) return;
+  remoteList.asking = true;
+  remoteList.askedAt = Date.now();
+  openedRemote.clear();
+  if (refresh) {
+    remoteList.trying = true;
+    showRemoteSessions();
+  }
+  const problems = () => [remoteList.problem, ...(remoteList.tools || []).map((t) => t.state === "error" && t.message)];
+  const known = problems();
+  try {
+    const res = await fetch(`/api/v1/remote/sessions${refresh ? "?refresh=1" : ""}`);
+    const tools = res.ok ? (await res.json()).tools : null;
+    if (Array.isArray(tools)) {
+      remoteList.problem = "";
+      remoteList.tools = tools.map((tool) => ({
+        ...tool,
+        sessions: (Array.isArray(tool.sessions) ? tool.sessions : []).map((s) => ({
+          ...s,
+          thread_id: s.thread_id || openedRemote.get(s.id) || null,
+        })),
+      }));
+    } else remoteList.problem = "Could not load the remote sessions.";
+  } catch (_) {
+    remoteList.problem = "Could not reach the Mirk service.";
+  }
+  remoteList.asking = false;
+  const unfinished = remoteList.trying || remoteList.tools?.some((tool) => tool.state === "loading");
+  if (remoteList.problem) remoteList.trying = false;
+  showRemoteSessions();
+  const news = problems().find((text) => text && !known.includes(text));
+  if (news && state.historyTab === "remote") announce(news);
+  if (remoteList.again) {
+    const next = remoteList.again;
+    remoteList.again = null;
+    loadRemoteSessions(0, next);
+  } else if (unfinished) {
+    // An event tells the end of it; this is for a lost one, and for a list that did not change.
+    clearTimeout(remoteList.timer);
+    remoteList.timer = setTimeout(() => {
+      remoteList.trying = false;
+      showRemoteSessions();
+      loadRemoteSessions(3500);
+    }, 4000);
+  }
+}
+
+/** Brings everything that shows the list up to date. */
+function showRemoteSessions() {
+  const rows = remoteRows();
+  if (state.historyTab === "remote") renderFolderTree(rows);
+  else renderHistoryTabs(rows);
+  showOpenRemoteSession();
+  renderConnectionsModal(rows);
+}
+
+function showOpenRemoteSession() {
+  if (!isRemoteCopy(state.activeThread)) return;
+  syncCloudComposer();
+  renderRemoteCard();
+}
+
+/** What a row says under its title. */
+const joined = (...parts) => parts.filter(Boolean).join(" · ");
+
+function rowOfListedSession(session, tool, threads) {
+  const { thread_id: threadId, repository, branch, detail } = session;
+  const place = REMOTE_PLACES[session.place] || "Remote";
+  // An archived session is never connected, so that says nothing there.
+  const where = session.online === false && session.state !== "archived" ? `${place}, offline` : place;
+  const busy = openingRemote.has(session.id);
+  return {
+    remoteId: session.id,
+    threadId,
+    kind: tool.kind,
+    title: tidyThreadTitle(session.title),
+    source: REMOTE_TOOLS.find((t) => t.kind === tool.kind)?.source,
+    updatedAt: session.last_event_at,
+    sub: busy ? "Opening…" : joined(where, String(repository || "").split("/").pop(), detail),
+    facts: [where, repository, branch, detail],
+    state: session.state,
+    busy,
+    // The list is Claude's: only a copy of the messages is Mirk's to remove.
+    keep: !isRemoteCopy(threads.get(threadId)),
+  };
+}
+
+/** A remote chat that no list names, with the logo of the tool it runs in. */
+function rowOfRemoteThread(t) {
+  const tool = remoteToolOf(t);
+  const place = isRemoteCopy(t) ? "Saved copy" : threadOrigin(t) === "cloud" ? "Cloud" : "This computer";
+  return {
+    ...rowOfThread(t),
+    ...(tool && !tool.sources.includes(t.source_agent) ? { source: tool.source } : {}),
+    kind: tool?.kind,
+    sub: joined(place, t.folder),
+    facts: [place, t.folder],
+  };
+}
+
+/** Every row of the Remote tab with its group. There can be thousands: one drawing makes them once and
+    hands them to all its parts. */
+function remoteRows() {
+  const tools = remoteList.tools || [];
+  const threads = new Map(state.threads.map((t) => [t.thread_id, t]));
+  const listed = tools.flatMap((tool) => tool.sessions.map((s) => rowOfListedSession(s, tool, threads)));
+  const named = new Set(listed.map((row) => row.threadId).filter(Boolean));
+  // Claude's list is complete, but it cannot tell which of its sessions has no chat here yet.
+  const complete = new Set(tools.filter((t) => t.kind === "claude" && t.state === "ok").map((t) => t.kind));
+  const rows = [
+    ...listed,
+    ...state.threads.filter((t) => isRemoteChat(t) && !named.has(t.thread_id)).map(rowOfRemoteThread),
+    ...remoteSessionsWithoutRow(threads)
+      .filter((s) => (s.thread_id ? !named.has(s.thread_id) : !complete.has(s.kind)))
+      .map((s) => {
+        const folder = folderOfSession(s);
+        return { ...rowOfSession(s), kind: s.kind, sub: joined("This computer", folder), facts: ["This computer", folder, s.cwd] };
+      }),
+  ];
+  return rows.map((row) => {
+    // What happens on this computer is known here first.
+    const here = row.threadId ? chatState(row.threadId) : sessionState(row.session);
+    const group =
+      REMOTE_GROUPS.find((g) => g.mark && g.mark === here) || REMOTE_GROUPS.find((g) => g.id === row.state) || REMOTE_GROUPS[2];
+    return { ...row, group: group.id, mark: group.mark };
+  });
+}
+
+function remoteNoteHtml(message, tool) {
+  return `
+    <div class="remote-note is-problem">
+      ${tool ? `<span class="thread-icon" aria-hidden="true">${providerBrand(tool.provider).svg}</span>` : ""}
+      <span class="remote-note-text">${escapeHtml(message)}
+        <button type="button" class="remote-retry" data-remote-retry${
+          remoteList.trying ? ' aria-disabled="true">Trying…' : ">Try again"
+        }</button></span>
+    </div>`;
+}
+
+/** Rows without words while the first list is on its way, as high as the real ones. */
+const remoteSkeletonHtml = (rows) => `
+  <div class="remote-skeleton">
+    <span class="sr-only">Loading remote sessions…</span>
+    ${'<div class="remote-skeleton-row" aria-hidden="true"><i></i><span><b></b><b></b></span></div>'.repeat(rows)}
+  </div>`;
+
+function remoteGroupHtml({ id, name }, rows, searching) {
+  const archive = id === "archived";
+  if (!rows.length) return "";
+  const open = !archive || searching || remoteArchive.open;
+  const shown = !open ? [] : archive ? rows.slice(0, remoteArchive.shown) : rows;
+  const label = `${name} <span class="folder-count">${rows.length}</span>`;
+  const left = rows.length - shown.length;
+  return `
+    <div class="remote-group" role="group" aria-labelledby="remote-group-${id}" data-remote-group="${id}">
+      <h2 id="remote-group-${id}" class="remote-group-title">${
+        archive && !searching
+          ? `<button type="button" class="remote-fold" data-remote-fold="${id}" aria-expanded="${open}">${label}
+        <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>`
+          : label
+      }</h2>
+      ${shown.map(chatRowHtml).join("")}
+      ${
+        open && left
+          ? `<button type="button" class="running-more" data-remote-more="${id}">Show ${Math.min(left, ARCHIVE_PAGE)} more</button>`
+          : ""
+      }
+    </div>`;
+}
+
+function remoteListHtml(all) {
+  const q = state.searchQuery.trim().toLowerCase();
+  const rows = all
+    .filter(
+      (row) =>
+        !q ||
+        [row.title, sourceAgentMeta(row.source).label, ...row.facts].some((text) => String(text || "").toLowerCase().includes(q))
+    )
+    .sort((x, y) => (Date.parse(y.updatedAt) || 0) - (Date.parse(x.updatedAt) || 0));
+  const tools = remoteList.tools || [];
+  const loading = remoteList.tools
+    ? tools.some((tool) => tool.state === "loading" && !tool.sessions.length)
+    : !remoteList.problem;
+  const notes = [
+    remoteList.problem && remoteNoteHtml(remoteList.problem),
+    ...tools
+      .filter((tool) => tool.state === "error")
+      .map((tool) => {
+        const known = REMOTE_TOOLS.find((t) => t.kind === tool.kind);
+        return remoteNoteHtml(tool.message || `Could not load the sessions of ${known?.name || "this tool"}.`, known);
+      }),
+  ];
+  const groups = REMOTE_GROUPS.map((group) => remoteGroupHtml(group, rows.filter((row) => row.group === group.id), Boolean(q)));
+  const skeleton = loading ? remoteSkeletonHtml(rows.length ? 2 : 4) : "";
+  const nothing =
+    q && !rows.length && !loading ? `<p class="remote-note">No session matches “${escapeHtml(state.searchQuery.trim())}”.</p>` : "";
+  const older = moreChatsHtml(state.threads.filter(isRemoteChat).length, "remote");
+  return notes.filter(Boolean).join("") + groups.join("") + nothing + skeleton + older;
+}
+
+/** Draws the list of the Remote tab when something in it changed. The focus follows its session, also
+    into another group, and what is being read stays where it is. */
+function drawRemoteList(rows = remoteRows()) {
+  const container = document.getElementById("folder-tree-container");
+  if (!container) return;
+  const html = remoteListHtml(rows);
+  if (html === lastFolderTreeHtml && container.childElementCount) return;
+  lastFolderTreeHtml = html;
+  const hadFocus = container.contains(document.activeElement);
+  const restoreFocus = keepFocus(container, ({ dataset }) => {
+    if ("remoteRetry" in dataset) return ".remote-group button";
+    const thread =
+      dataset.openThread ||
+      allRemoteSessions().find((s) => s.id === dataset.remoteId)?.thread_id ||
+      toolSessions.list.find((s) => s.id === dataset.runId)?.thread_id;
+    const now = rows.find((row) => (thread && row.threadId === thread) || (dataset.remoteId && row.remoteId === dataset.remoteId));
+    if (!now) return null;
+    const row = now.remoteId
+      ? `[data-remote-id="${CSS.escape(now.remoteId)}"]`
+      : `[data-open-thread="${CSS.escape(now.threadId)}"]`;
+    return container.querySelector(row) ? row : "[data-remote-fold]";
+  });
+  const restorePlace = keepPlace(container);
+  container.innerHTML = html;
+  restorePlace();
+  restoreFocus();
+  // What had the focus is gone: it stays near, not at the top of the page.
+  if (hadFocus && !container.contains(document.activeElement)) {
+    document.getElementById("history-tab-remote").focus({ preventScroll: true });
+  }
+}
+
+/** Keeps the first row in view where it is when rows above it come or go. */
+function keepPlace(container) {
+  const scroller = container.closest(".folder-tree");
+  if (!scroller?.scrollTop) return () => {};
+  const top = scroller.getBoundingClientRect().top;
+  const places = () =>
+    [...container.querySelectorAll(".remote-group .thread-row")].map((row) => {
+      const { remoteId, openThread, runId } = row.querySelector(".thread-select-btn").dataset;
+      return {
+        key: [row.closest(".remote-group").dataset.remoteGroup, remoteId || openThread || runId].join(),
+        y: row.getBoundingClientRect().top,
+      };
+    });
+  const before = places().filter((place) => place.y >= top);
+  return () => {
+    const after = new Map(places().map((place) => [place.key, place.y]));
+    const anchor = before.find((place) => after.has(place.key));
+    if (anchor) scroller.scrollTop += after.get(anchor.key) - anchor.y;
+  };
+}
+
+function showMoreArchived() {
+  const archived = () =>
+    document.getElementById("folder-tree-container").querySelectorAll('[data-remote-group="archived"] .thread-select-btn');
+  const before = archived().length;
+  remoteArchive.shown += ARCHIVE_PAGE;
+  drawRemoteList();
+  archived()[before]?.focus({ preventScroll: true });
+}
+
+/** Opens a session of the list. The first time Mirk makes a chat for it and fetches the messages. */
+async function openRemoteSession(id) {
+  const session = allRemoteSessions().find((s) => s.id === id);
+  if (!session || openingRemote.has(id)) return;
+  if (session.thread_id) return showThread(session.thread_id);
+  const navigation = openThreadSeq;
+  openingRemote.add(id);
+  drawRemoteList();
+  announce("Opening the session.");
+  try {
+    const res = await fetch("/api/v1/remote/claude/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (!res.ok) {
+      showToast(await responseErrorText(res, "Could not open this session"), true);
+      loadRemoteSessions();
+      return;
+    }
+    const { thread_id: threadId } = await res.json();
+    openedRemote.set(id, threadId);
+    allRemoteSessions()
+      .filter((s) => s.id === id)
+      .forEach((s) => (s.thread_id = threadId));
+    remoteChat.threadId = threadId;
+    remoteChat.at = Date.now();
+    await loadFoldersAndThreads(false);
+    // Whoever opened another chat meanwhile stays there.
+    if (navigation === openThreadSeq) await showThread(threadId);
+  } catch (_) {
+    showToast("Could not reach the Mirk service.", true);
+  } finally {
+    openingRemote.delete(id);
+    if (state.historyTab === "remote") drawRemoteList();
+  }
+}
+
+/** The chat was deleted: its session, if a list still names it, has none now. */
+function forgetRemoteCopy(threadId) {
+  openedRemote.forEach((chat, id) => chat === threadId && openedRemote.delete(id));
+  allRemoteSessions().forEach((s) => {
+    if (s.thread_id === threadId) s.thread_id = null;
+  });
+  if (remoteList.asking) remoteList.again ||= { refresh: false };
+}
+
+const WORKING_REFRESH_MS = 5000;
+const IDLE_REFRESH_MS = 30000;
+/** The last look at the messages of the open session. */
+const remoteChat = { threadId: null, at: 0, asking: false, failed: false };
+
+/** Fetches new messages of the open session, often while it works. */
+async function refreshRemoteChat() {
+  const threadId = state.activeThreadId;
+  // While Mirk waits for an answer in this chat, the daemon looks itself.
+  if (!isRemoteCopy(state.activeThread) || document.hidden || state.isBooting || remoteChat.asking || isSessionWorking()) return;
+  if (remoteChat.threadId === threadId) {
+    const now = openRemoteSessionOfChat()?.state;
+    if (now === "archived") return;
+    const pause = now === "working" && !remoteChat.failed ? WORKING_REFRESH_MS : IDLE_REFRESH_MS;
+    // A timer can come a little early.
+    if (Date.now() - remoteChat.at < pause - 500) return;
+  }
+  Object.assign(remoteChat, { threadId, asking: true, failed: true });
+  try {
+    const res = await fetch(`/api/v1/remote/claude/threads/${encodeURIComponent(threadId)}/refresh`, { method: "POST" });
+    if (!res.ok) return;
+    const news = await res.json();
+    remoteChat.failed = false;
+    if (threadId !== state.activeThreadId) return;
+    const session = openRemoteSessionOfChat();
+    if (session && news.state && news.state !== session.state) {
+      session.state = news.state;
+      showRemoteSessions();
+    }
+    if (news.added > 0) await refreshActiveChat(state.activeSessionId);
+  } catch (_) {
+    /* the next look tries again */
+  } finally {
+    remoteChat.asking = false;
+    if (remoteChat.threadId === state.activeThreadId) remoteChat.at = Date.now();
+    else refreshRemoteChat();
+  }
+}
+
+/** What stands in the place of the messages when Mirk has none of a session. */
+function remoteCardHtml() {
+  const session = openRemoteSessionOfChat();
+  const title = `<h2 class="welcome-title">${escapeHtml(tidyThreadTitle(state.activeThread.title))}</h2>`;
+  const icon = `<span class="remote-card-icon" aria-hidden="true">${providerBrand("claude").svg}</span>`;
+  if (!session) {
+    const looking = !remoteList.tools && !remoteList.problem;
+    return `${icon}${title}<p class="welcome-sub">${
+      looking ? "Looking for this session…" : "Mirk has no messages of this session."
+    }</p>`;
+  }
+  const group = REMOTE_GROUPS.find((g) => g.id === session.state) || REMOTE_GROUPS[2];
+  const does = joined(group.id === "idle" ? "Idle" : group.name, session.online === false && "Offline");
+  const page = claudePageOf(session);
+  return `${icon}${title}
+    <p class="remote-card-state" data-state="${group.mark}"><span class="thread-state" aria-hidden="true"></span>${escapeHtml(does)}</p>
+    ${session.detail ? `<p class="remote-card-detail">${escapeHtml(session.detail)}</p>` : ""}
+    <p class="welcome-sub">${
+      session.place === "cloud" ? "There are no messages yet." : "The messages stay on that computer."
+    }</p>
+    ${page ? claudePageLink(page, "quiet-btn") : ""}`;
+}
+
+let lastRemoteCardHtml = "";
+function renderRemoteCard() {
+  if (!isRemoteCopy(state.activeThread) || state.messages.length || state.pendingQueue.length) return;
+  const col = document.getElementById("chat-messages-column");
+  const html = remoteCardHtml();
+  const card = col.querySelector(".remote-card");
+  if (card && html === lastRemoteCardHtml) return;
+  lastRemoteCardHtml = html;
+  if (!card) {
+    col.innerHTML = `<div class="remote-card">${html}</div>`;
+    return;
+  }
+  const restoreFocus = keepFocus(card);
+  card.innerHTML = html;
+  restoreFocus();
+}
+
 let lastRemoteSetupHtml = "";
 
-/** What stands below the list of the Remote tab: tools that need something first, and the way to a
-    new Codex cloud chat. */
-function renderRemotePanel() {
+/** What stands below the list of the Remote tab: tools that need something first, tools that list
+    nothing, and the way to a new Codex cloud chat. */
+function renderRemotePanel(rows = remoteRows()) {
+  const kinds = new Set(rows.map((row) => row.kind));
   const html = REMOTE_TOOLS.map((tool) => {
     const p = providerById(tool.provider);
-    if (!p || p.ready) return "";
-    const off = p.installed && p.authenticated && !p.enabled;
-    return `
+    const list = remoteList.tools?.find((t) => t.kind === tool.kind);
+    const icon = `<span class="thread-icon" aria-hidden="true">${providerBrand(tool.provider).svg}</span>`;
+    if ((p && !p.ready) || list?.state === "setup") {
+      const off = p?.installed && p.authenticated && !p.enabled;
+      const why = (p?.ready && list.message) || `${tool.name} ${off ? "is switched off" : "is not connected"}`;
+      return `
       <button type="button" class="remote-setup-row" data-setup-provider="${tool.provider}">
-        <span class="thread-icon" aria-hidden="true">${providerBrand(tool.provider).svg}</span>
-        <span class="remote-setup-text"><span>${tool.name} ${off ? "is switched off" : "is not connected"}</span>
+        ${icon}
+        <span class="remote-setup-text"><span>${escapeHtml(why)}</span>
         <span class="remote-setup-go">Set up in Providers</span></span>
       </button>`;
+    }
+    if (list?.state !== "ok" || kinds.has(tool.kind)) return "";
+    return `
+      <p class="remote-note">${icon}<span class="remote-note-text">${escapeHtml(
+        list.message || `${tool.name} has no remote sessions.`
+      )}</span></p>`;
   }).join("");
   const box = document.getElementById("remote-setup");
   if (html !== lastRemoteSetupHtml) {
@@ -4274,12 +4776,10 @@ async function submitNewCloudChat(form) {
 const cloudAdd = { open: false, busy: false, problem: "" };
 
 /** What the Remote tab lists of this provider; empty for the ones that have no remote sessions. */
-function remoteInfoHtml(p) {
+function remoteInfoHtml(p, rows = remoteRows()) {
   const tool = REMOTE_TOOLS.find((t) => t.provider === providerKey(p.provider_id));
   if (!tool) return "";
-  const listed =
-    state.threads.filter((t) => isRemoteChat(t) && remoteToolOf(t) === tool).length +
-    remoteSessionsWithoutRow().filter((s) => s.kind === tool.kind).length;
+  const listed = rows.filter((row) => row.kind === tool.kind && row.group !== "archived").length;
   return `
     <div class="sdk-remote">
       <p class="sdk-remote-line"><strong>Remote sessions</strong> <span class="history-tab-count">${listed}${
@@ -4344,31 +4844,65 @@ async function submitCloudAdd(link) {
   document.getElementById("composer-input")?.focus();
 }
 
-/** A cloud agent chooses its own model, so the local controls make way for its name. A chat of a
-    cloud connection Mirk no longer has shows how to go on instead of a message box. */
+/** The agent of the open cloud chat and where it works. */
+function cloudLabel(agent) {
+  if (!isRemoteCopy(state.activeThread)) return `${agent.name} · Cloud`;
+  return joined(agent.name, REMOTE_PLACES[openRemoteSessionOfChat()?.place] || "Remote");
+}
+
+/** A chat that takes no message from here: why, and what to do instead. */
+function readOnlyReason(agent) {
+  if (agent?.readOnly) {
+    return {
+      title: `This ${agent.name} cloud chat is read-only`,
+      text: "Mirk no longer uses API keys for cloud chats. A model on this computer can take over from here.",
+      action: '<button type="button" class="quiet-btn is-solid" data-hand-over>Continue on this computer</button>',
+    };
+  }
+  const session = agent && openRemoteSessionOfChat();
+  if (session?.state !== "archived") return null;
+  // Without messages the card in their place has the link.
+  const page = state.messages.length ? claudePageOf(session) : "";
+  return {
+    title: "This session is archived",
+    text: "Claude takes no more messages for it.",
+    action: page ? claudePageLink(page, "quiet-btn") : "",
+  };
+}
+
+let lastReadOnlyHtml = "";
+
+/** A cloud agent chooses its own model, so the local controls make way for its name. A chat that takes
+    no message from here says why instead of showing a message box. */
 function syncCloudComposer() {
   const agent = cloudAgentOf(state.activeThread);
   const box = document.querySelector(".composer-box");
   const input = document.getElementById("composer-input");
   const banner = document.getElementById("readonly-banner");
   if (!box || !input || !banner) return;
-  const readOnly = Boolean(agent?.readOnly);
+  const readOnly = readOnlyReason(agent);
   box.classList.toggle("is-cloud", Boolean(agent));
-  box.hidden = readOnly;
+  box.hidden = Boolean(readOnly);
   banner.hidden = !readOnly;
-  if (readOnly && banner.dataset.agent !== agent.name) {
-    banner.dataset.agent = agent.name;
-    banner.innerHTML = `
-      <div class="readonly-text"><strong>This ${escapeHtml(agent.name)} cloud chat is read-only</strong>
-      <span>Mirk no longer uses API keys for cloud chats. A model on this computer can take over from here.</span></div>
-      <button type="button" class="quiet-btn is-solid" data-hand-over>Continue on this computer</button>`;
+  const html = readOnly
+    ? `
+      <div class="readonly-text"><strong>${escapeHtml(readOnly.title)}</strong>
+      <span>${escapeHtml(readOnly.text)}</span></div>
+      ${readOnly.action}`
+    : "";
+  if (html && html !== lastReadOnlyHtml) {
+    lastReadOnlyHtml = html;
+    banner.innerHTML = html;
   }
+  const session = openRemoteSessionOfChat();
   const takingOver = handedOver.has(state.activeThreadId) && !state.activeThread?.handoff_from;
   input.placeholder = takingOver
     ? "What should happen next? The model gets a summary of this chat."
-    : agent
-      ? `Message ${agent.name} in the cloud…`
-      : "Ask Mirk to build, fix or explain something…";
+    : !agent
+      ? "Ask Mirk to build, fix or explain something…"
+      : isRemoteCopy(state.activeThread) && session?.place !== "cloud"
+        ? `Message ${agent.name}${session ? " on the other computer" : ""}…`
+        : `Message ${agent.name} in the cloud…`;
   let tag = document.getElementById("cloud-chat-tag");
   if (!agent) {
     tag?.remove();
@@ -4380,7 +4914,13 @@ function syncCloudComposer() {
     tag.className = "cloud-chat-tag";
     box.querySelector(".composer-pills-left")?.prepend(tag);
   }
-  tag.innerHTML = `${providerBrand(agent.brand).svg}<span>${escapeHtml(agent.name)} · Cloud</span>`;
+  const page = state.messages.length ? claudePageOf(session) : "";
+  const tagHtml = `${providerBrand(agent.brand).svg}<span>${escapeHtml(cloudLabel(agent))}</span>${
+    page ? claudePageLink(page, "cloud-chat-page") : ""
+  }`;
+  if (tag._shows === tagHtml) return;
+  tag._shows = tagHtml;
+  tag.innerHTML = tagHtml;
 }
 
 function handOverChat() {
@@ -4402,22 +4942,26 @@ function folderOfSession(s) {
 
 let lastFolderTreeHtml = null;
 
-function renderFolderTree() {
+function renderFolderTree(remote = remoteRows()) {
   const container = document.getElementById("folder-tree-container");
   if (!container) return;
   const q = state.searchQuery.toLowerCase();
-  const isRemote = state.historyTab === "remote";
-  renderHistoryTabs();
-  renderRemotePanel();
+  renderHistoryTabs(remote);
+  renderRemotePanel(remote);
   renderRunningNow();
   const countEl = document.getElementById("history-count");
   if (countEl) {
     const total = state.threadsTotal || state.threads.length;
     countEl.textContent = total ? String(total) : "";
-    countEl.hidden = !total;
+    countEl.hidden = !total || state.historyTab === "remote";
   }
 
-  if (!isRemote && state.folders.length === 0 && state.threads.length === 0) {
+  if (state.historyTab === "remote") {
+    paintAttention(remote);
+    return;
+  }
+
+  if (state.folders.length === 0 && state.threads.length === 0) {
     lastFolderTreeHtml = null;
     if (!firstScanOver) {
       container.innerHTML = `
@@ -4439,25 +4983,13 @@ function renderFolderTree() {
     return;
   }
 
-  const tabThreads = state.threads.filter(isRemote ? isRemoteChat : (t) => threadOrigin(t) === "local");
-  const sessions = isRemote ? remoteSessionsWithoutRow() : [];
-  // A folder that only has such sessions is no project of Mirk yet.
-  const projects = [...state.folders];
-  sessions.forEach((s) => {
-    const name = folderOfSession(s);
-    if (!projects.some((f) => f.folder_name === name)) projects.push({ folder_name: name, working_dir: s.cwd });
-  });
-  const html = projects
+  const tabThreads = state.threads.filter((t) => threadOrigin(t) === "local");
+  const html = state.folders
     .map((fObj) => {
       const folder = fObj.folder_name;
-      const allInFolder = [
-        ...tabThreads.filter((t) => t.folder === folder).map(isRemote ? rowOfRemoteThread : rowOfThread),
-        ...sessions.filter((s) => folderOfSession(s) === folder).map(rowOfSession),
-      ];
-      if (allInFolder.length === 0) {
-        // A project shows in the tab that holds its chats; an empty one is a local project.
-        if (isRemote || state.threads.some((t) => t.folder === folder)) return "";
-      }
+      const allInFolder = tabThreads.filter((t) => t.folder === folder).map(rowOfThread);
+      // The folder of cloud chats is no project; one without any chat is.
+      if (allInFolder.length === 0 && state.threads.some((t) => t.folder === folder)) return "";
       // Remote chats that are older than the first page are loaded before the pages between.
       allInFolder.sort((x, y) => (Date.parse(y.updatedAt) || 0) - (Date.parse(x.updatedAt) || 0));
       const shown = allInFolder.filter(
@@ -4486,15 +5018,11 @@ function renderFolderTree() {
               <span class="folder-name">${escapeHtml(folder)}</span>
               ${allInFolder.length ? `<span class="folder-count">${allInFolder.length}</span>` : ""}
             </div>
-            ${
-              isRemote
-                ? ""
-                : `<button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
-                    folder
-                  )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
+            <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
+              folder
+            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </button>`
-            }
+            </button>
             ${
               allInFolder.length === 0
                 ? `<button type="button" class="folder-add-btn folder-remove-btn" data-remove-folder="${escapeHtml(
@@ -4512,22 +5040,11 @@ function renderFolderTree() {
     })
     .join("");
 
-  const moreHtml =
-    nextPageCursor()
-      ? `<button type="button" class="history-more-btn" data-load-more-threads ${
-          state.threadsLoadingMore ? "disabled" : ""
-        }>${state.threadsLoadingMore ? "Loading…" : q ? "Show more results" : `Show older chats · ${tabThreads.length} of ${historyTabCounts()[isRemote ? "remote" : "local"]}`}</button>`
-      : "";
   let listHtml = html;
-  if (!listHtml) {
-    listHtml = q
-      ? `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`
-      : isRemote
-        ? `<p class="remote-empty">${
-            firstScanOver ? "Sessions you open with Remote Control appear here." : "Looking for sessions on this computer…"
-          }</p>`
-        : "";
+  if (!listHtml && q) {
+    listHtml = `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`;
   }
+  const moreHtml = moreChatsHtml(tabThreads.length, "local");
   const nextHtml = listHtml + moreHtml;
   // Most refreshes change nothing in the list: keep its rows (and the pointer's place) then.
   if (lastFolderTreeHtml === nextHtml && container.childElementCount) {
@@ -4535,17 +5052,24 @@ function renderFolderTree() {
     return;
   }
   lastFolderTreeHtml = nextHtml;
-  // A session that was just opened has become a chat: the focus goes along.
-  const restoreFocus = keepFocus(container, (el) => {
-    const chat = el.dataset.runId && toolSessions.list.find((s) => s.id === el.dataset.runId)?.thread_id;
-    return chat && `[data-open-thread="${CSS.escape(chat)}"]`;
-  });
+  const restoreFocus = keepFocus(container);
   container.innerHTML = nextHtml;
   restoreFocus();
   paintAttention();
-  container
-    .querySelector("[data-load-more-threads]")
-    ?.addEventListener("click", () => loadMoreThreads());
+}
+
+/** The button for the next page of the open tab, if there is one. */
+function moreChatsHtml(loaded, tab) {
+  if (!nextPageCursor()) return "";
+  const total = tab === "remote" ? state.remoteTotal : localChatCount();
+  const label = state.threadsLoadingMore
+    ? "Loading…"
+    : state.searchQuery.trim()
+      ? "Show more results"
+      : `Show older chats · ${loaded} of ${total}`;
+  return `<button type="button" class="history-more-btn" data-load-more-threads ${
+    state.threadsLoadingMore ? "disabled" : ""
+  }>${label}</button>`;
 }
 
 /* ---------- History sync status + sources panel ---------- */
@@ -4679,7 +5203,6 @@ function applyThreadPayload(data) {
 
   state.activeThread = data.thread;
   state.activeThreadId = data.thread.thread_id;
-  syncCloudComposer();
   if (prevThreadId !== data.thread.thread_id) {
     // What was streaming belongs to the other chat.
     state.liveStreamDraft = null;
@@ -4709,6 +5232,7 @@ function applyThreadPayload(data) {
   } else {
     state.messages = nextMsgs;
   }
+  syncCloudComposer();
   state.tasks = data.tasks || [];
   state.sessionState = data.session?.state || "IDLE";
   state.pendingQueue = nextQueue;
@@ -4763,6 +5287,7 @@ function applyThreadPayload(data) {
   }
   renderTasksDrawer();
   ensureSessionWatchdog();
+  refreshRemoteChat();
 }
 
 /** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. */
@@ -5058,6 +5583,10 @@ function renderMessages() {
   if (state.messages.length === 0 && state.pendingQueue.length === 0) {
     renderMessages._prev = { key: `${state.activeThreadId || ""}`, count: 0 };
     renderMessages._dom = null;
+    if (isRemoteCopy(state.activeThread)) {
+      renderRemoteCard();
+      return;
+    }
     const ready = state.providers.filter((p) => p.ready);
     const snap = loadSyncSnapshot();
     const synced = !!snap?.at && !snap.error;
@@ -5155,7 +5684,7 @@ function renderMessages() {
         (prevMsg.model_name || "") === (m.model_name || "") &&
         !m.effort;
 
-      const brand = providerBrand(m.model_slug || m.model_name || "");
+      const brand = providerBrand(m.model_slug || m.model_name || (isRemoteCopy(state.activeThread) ? "claude" : ""));
       const formattedText = cachedMessageMarkdown(m.content);
       const needSdkBtn =
         m.model_name === "Mirk SDK Manager"
@@ -6152,6 +6681,7 @@ const TOOL_NAMES = {
   claude_code: "Claude",
   openai_codex: "Codex",
   codex_cloud: "Codex",
+  claude_remote: "Claude",
   antigravity: "Antigravity",
 };
 
@@ -6276,7 +6806,7 @@ function buildPendingHeaderMeta() {
   const cloud = cloudAgentOf(state.activeThread);
   if (cloud) {
     return {
-      chipLabel: `${cloud.name} · Cloud`,
+      chipLabel: cloudLabel(cloud),
       svg: providerBrand(cloud.brand).svg,
       step: currentStep("Thinking…"),
     };
@@ -6557,9 +7087,11 @@ async function cancelActiveTurn(opts = {}) {
         showToast(
           data.thread?.source_agent === "codex_cloud"
             ? "Stopped here. The task may still run in the cloud."
-            : opts.clearQueue
-              ? "Stopped turn and cleared queue."
-              : "Turn stopped."
+            : isRemoteCopy(data.thread)
+              ? "Stopped waiting. The session itself goes on."
+              : opts.clearQueue
+                ? "Stopped turn and cleared queue."
+                : "Turn stopped."
         );
       }
     } else {
@@ -7199,6 +7731,7 @@ function resyncAfterLostEvents() {
     if (state.activeSessionId) refreshActiveChat(state.activeSessionId);
     loadOpenApprovals();
     loadToolSessions();
+    loadRemoteSessions();
     if (termState.open) syncTerminalForActiveThread();
   }, 400);
 }
@@ -7269,8 +7802,9 @@ function connectWebSocket() {
       }
       if (msg.event === "providers_updated") {
         loadProviders({ knownOnly: true }).catch(() => {});
-        // Codex may have been installed, signed in or switched on.
+        // A tool may have been installed, signed in or switched on.
         if (codexCloud || state.historyTab === "remote") loadRemoteStatus();
+        if (remoteList.tools?.some((tool) => tool.state === "setup")) loadRemoteSessions(5000, { refresh: true });
         return;
       }
       if (msg.event === "agent_approval") {
@@ -7290,6 +7824,11 @@ function connectWebSocket() {
       }
       if (msg.event === "agent_sessions_updated") {
         loadToolSessions();
+        return;
+      }
+      if (msg.event === "remote_sessions_changed") {
+        remoteList.trying = false;
+        loadRemoteSessions();
         return;
       }
       if (msg.event === "tool_setup_updated") {
@@ -8084,6 +8623,7 @@ function bindEvents() {
     if (!btn || btn.disabled) return;
     const quiet = btn.dataset.quiet === "1";
     delete btn.dataset.quiet;
+    if (!quiet) loadRemoteSessions(0, { refresh: true });
     await performExternalHistorySync({ quiet, duringBoot: false });
   });
 
@@ -8143,7 +8683,7 @@ function bindEvents() {
     const delBtn = ev.target.closest("[data-del-thread]");
     if (delBtn) {
       ev.stopPropagation();
-      if (!armDestructive(delBtn, "Delete")) return;
+      if (!armDestructive(delBtn, delBtn.dataset.verb)) return;
       const id = delBtn.getAttribute("data-del-thread");
       const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
         () => null
@@ -8179,6 +8719,7 @@ function bindEvents() {
       // Known here before the next look at the tools: its session must not come back as a row.
       const session = toolSessions.byThread.get(id);
       if (session) session.deleted = true;
+      forgetRemoteCopy(id);
       await loadFoldersAndThreads(true);
       return;
     }
@@ -8187,6 +8728,34 @@ function bindEvents() {
     if (newInFolderBtn) {
       ev.stopPropagation();
       await createNewThread(newInFolderBtn.getAttribute("data-new-in-folder"));
+      return;
+    }
+
+    if (ev.target.closest("[data-load-more-threads]")) {
+      loadMoreThreads();
+      return;
+    }
+
+    if (ev.target.closest("[data-remote-retry]")) {
+      loadRemoteSessions(0, { refresh: true });
+      return;
+    }
+
+    if (ev.target.closest("[data-remote-fold]")) {
+      remoteArchive.open = !remoteArchive.open;
+      remoteArchive.shown = ARCHIVE_PAGE;
+      drawRemoteList();
+      return;
+    }
+
+    if (ev.target.closest("[data-remote-more]")) {
+      showMoreArchived();
+      return;
+    }
+
+    const remote = ev.target.closest("[data-remote-id]");
+    if (remote) {
+      await openRemoteSession(remote.dataset.remoteId);
       return;
     }
 
@@ -8208,9 +8777,7 @@ function bindEvents() {
     const folderHdr = ev.target.closest("[data-toggle-folder]");
     if (folderHdr) {
       const f = folderHdr.getAttribute("data-toggle-folder");
-      // In Remote a group can stand for a folder that is no project yet. A new chat there would run in
-      // the daemon's own folder.
-      if (state.folders.some((project) => project.folder_name === f)) state.activeFolder = f;
+      state.activeFolder = f;
       if (state.collapsedFolders.has(f)) state.collapsedFolders.delete(f);
       else state.collapsedFolders.add(f);
       renderFolderTree();
@@ -9195,6 +9762,8 @@ async function continueBootInBackground(providersReady) {
   Promise.resolve(loadUsage(true)).catch(() => {});
   if (state.historyTab === "remote") loadRemoteStatus();
   loadToolSessions();
+  // Also for the number on the tab.
+  loadRemoteSessions();
   await providersReady;
   catchUpWithDiscovery();
   if (state.benchlmCatalog.length < 100) {

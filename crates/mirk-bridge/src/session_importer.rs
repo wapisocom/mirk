@@ -1,4 +1,4 @@
-use crate::agents::is_remote_antigravity_transcript;
+use crate::agents::{add_claude_bridges, antigravity_chat_of, claude_cloud::bare_id};
 use crate::claude_rows::{self, Rows, TooLarge};
 use anyhow::{Context, Result};
 use mirk_core::estimate_tokens;
@@ -90,6 +90,10 @@ pub struct ImportedAgentSession {
     /// The session was open to another device at some time. It still runs on this computer.
     #[serde(default)]
     pub remote: bool,
+    /// The names of this session in Claude's list of remote sessions, without their prefix. It gets
+    /// a new one whenever it is opened to another device.
+    #[serde(default)]
+    pub remote_ids: Vec<String>,
 }
 
 /// Compact cross-agent handoff state capsule compiled when transferring an interrupted or
@@ -566,7 +570,7 @@ fn redact_token_literals(input: &str) -> String {
 /// Converts a VS Code `file://` workspace URI into a local path: percent-escapes are decoded
 /// (as UTF-8), the leading `/` of POSIX paths is kept, and `file:///C:/x` becomes `C:/x`.
 /// Non-file schemes (`vscode-remote://...`) are returned undecoded-as-is minus the scheme.
-fn file_uri_to_path(uri: &str) -> String {
+pub(crate) fn file_uri_to_path(uri: &str) -> String {
     let Some(rest) = uri.strip_prefix("file://") else {
         return percent_decode(uri);
     };
@@ -657,11 +661,24 @@ const TITLE_BOILERPLATE_LINES: &[&str] = &[
 const MIRK_CONTEXT_PREFIX: &str = "Below are the previous conversation turns in this project.";
 const MIRK_NEW_REQUEST_MARKER: &str = "[New request]:";
 
+/// Antigravity writes an attached file as `@[C:\full\path]`. Without those at the start, so that a
+/// title begins with words; a message of nothing else is named after its last file.
+fn without_mentions(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some((path, after)) = rest.strip_prefix("@[").and_then(|r| r.split_once(']')) {
+        if after.trim().is_empty() {
+            return path.rsplit(['/', '\\']).next().unwrap_or(path);
+        }
+        rest = after.trim_start();
+    }
+    rest
+}
+
 /// A short, human title for a chat from its first user message: wrapper blocks such as
 /// `<session_context>…</session_context>` and Mirk's own replayed context are skipped so the
 /// sidebar shows what the person actually asked.
 pub(crate) fn title_from_text(text: &str) -> String {
-    let mut body = text.trim_start();
+    let mut body = without_mentions(text);
     if body.starts_with(MIRK_CONTEXT_PREFIX) {
         if let Some(i) = body.rfind(MIRK_NEW_REQUEST_MARKER) {
             body = &body[i + MIRK_NEW_REQUEST_MARKER.len()..];
@@ -704,6 +721,14 @@ pub(crate) fn dedup_keep_order(items: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|i| seen.insert(i.clone()))
         .collect()
+}
+
+fn add_remote_ids(known: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    for id in more {
+        if !known.contains(&id) {
+            known.push(id);
+        }
+    }
 }
 
 /// One Claude Code transcript row that survived filtering, before API-response merging.
@@ -861,6 +886,7 @@ fn claude_code_session(
     let mut ai_title: Option<String> = None;
     let mut summary_title: Option<String> = None;
     let mut remote = false;
+    let mut remote_ids: Vec<String> = Vec::new();
     let mut touched_files = BTreeSet::new();
     let mut items: Vec<ClaudeItem> = Vec::new();
     let mut by_message_id: HashMap<String, usize> = HashMap::new();
@@ -913,8 +939,11 @@ fn claude_code_session(
             // original are there too, and an empty id means that the access ended.
             "bridge-session" => {
                 let text = |k: &str| val.get(k).and_then(Value::as_str);
-                remote |= text("sessionId") == Some(stem.as_str())
-                    && text("bridgeSessionId").is_some_and(|id| !id.is_empty());
+                let own = text("sessionId") == Some(stem.as_str());
+                if let Some(id) = text("bridgeSessionId").filter(|id| own && !id.is_empty()) {
+                    remote = true;
+                    add_remote_ids(&mut remote_ids, bare_id(id).map(ToString::to_string));
+                }
                 continue;
             }
             "user" | "assistant" => {}
@@ -1106,6 +1135,7 @@ fn claude_code_session(
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines,
         remote,
+        remote_ids,
     }
 }
 
@@ -1147,6 +1177,7 @@ fn is_codex_boilerplate(text: &str) -> bool {
 }
 
 /// Parses an Antigravity or Codex / Gemini JSONL transcript file into a unified `ImportedAgentSession`.
+/// `Ok(None)`: it holds no conversation of a person.
 pub fn parse_generic_agent_jsonl_file(
     path: &Path,
     source: ExternalAgentSource,
@@ -1154,8 +1185,20 @@ pub fn parse_generic_agent_jsonl_file(
 ) -> Result<Option<ImportedAgentSession>> {
     let raw = read_transcript_lossy(path)
         .with_context(|| format!("Failed reading {:?} transcript {:?}", source, path))?;
-    parse_generic_agent_jsonl_str(path, &raw, source, default_folder)
+    match parse_generic_agent_jsonl_from(path, &raw, source, default_folder, true) {
+        Ok(Some(mut session)) if source == ExternalAgentSource::Antigravity => {
+            session.use_folder(antigravity_chat_of(path).folder);
+            Ok(Some(session))
+        }
+        Err(err) if err.is::<SubagentTranscript>() => Ok(None),
+        read => read,
+    }
 }
+
+/// The transcript is that of a helper that an agent started, no conversation with a person.
+#[derive(Debug, thiserror::Error)]
+#[error("this transcript belongs to a subagent")]
+struct SubagentTranscript;
 
 fn extract_patch_file_paths(text: &str, out: &mut BTreeSet<String>) {
     for line in text.lines() {
@@ -1213,26 +1256,272 @@ pub(crate) fn is_remote_codex_originator(name: &str) -> bool {
     )
 }
 
+/// Like [`parse_generic_agent_jsonl_from`], for text that is not from a file: `path` only names it.
 fn parse_generic_agent_jsonl_str(
     path: &Path,
     raw: &str,
     source: ExternalAgentSource,
     default_folder: &str,
 ) -> Result<Option<ImportedAgentSession>> {
+    parse_generic_agent_jsonl_from(path, raw, source, default_folder, false)
+}
+
+/// What Antigravity calls a chat: the folder around `.system_generated/logs/transcript.jsonl`.
+fn antigravity_chat_id(path: &Path) -> Option<&str> {
+    path.ancestors().nth(3)?.file_name()?.to_str()
+}
+
+/// Reads the transcripts that Antigravity writes since its version 1.6: one row for every step.
+/// `None`: the text has another form.
+///
+/// Only what the person asked and what the model answered are messages. The other rows are the
+/// output of tools, errors, and notes of the program to the model.
+fn antigravity_session(
+    path: &Path,
+    raw: &str,
+    default_folder: &str,
+    from_disk: bool,
+) -> Option<Result<Option<ImportedAgentSession>>> {
+    let mut bad_lines = 0usize;
+    let mut rows: Vec<Value> = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(row) => rows.push(row),
+            Err(_) => bad_lines += 1,
+        }
+    }
+    fn text<'a>(row: &'a Value, field: &str) -> &'a str {
+        row.get(field).and_then(Value::as_str).unwrap_or("")
+    }
+    let step = |row: &Value| row.get("step_index").and_then(Value::as_u64);
+    let is = |row: &Value, kind: &str| step(row).is_some() && text(row, "type") == kind;
+    let is_step = |row: &Value| step(row).is_some() && !text(row, "type").is_empty();
+    if !rows.iter().any(is_step) {
+        return None;
+    }
+    let Some(first_input) = rows.iter().find(|row| is(row, "USER_INPUT")) else {
+        // A damaged line may have been the question of the person.
+        return Some(match bad_lines {
+            0 => Err(SubagentTranscript.into()),
+            _ => Ok(None),
+        });
+    };
+
+    let session_id = match antigravity_chat_id(path) {
+        Some(id) => id.to_string(),
+        // Every uploaded transcript has the same name: tell them apart by how they begin.
+        None => {
+            let first = format!(
+                "{} {}",
+                text(first_input, "created_at"),
+                first_input["content"]
+            );
+            let digest = hex::encode(sha2::Sha256::digest(first.as_bytes()));
+            format!("transcript-{}", &digest[..24])
+        }
+    };
+
+    // Long texts are cut in the middle here. A second file beside this one has them whole.
+    let is_cut = |row: &&Value| {
+        let cut = row.get("truncated_fields").and_then(Value::as_array);
+        (is(row, "USER_INPUT") || is(row, "PLANNER_RESPONSE"))
+            && cut.is_some_and(|fields| fields.iter().any(|field| field == "content"))
+    };
+    let cut: HashSet<u64> = rows.iter().filter(is_cut).filter_map(step).collect();
+    let whole = match from_disk && !cut.is_empty() {
+        true => antigravity_whole_texts(&path.with_file_name("transcript_full.jsonl"), &cut),
+        false => HashMap::new(),
+    };
+
+    let key = |step: u64| format!("antigravity:{session_id}:{step}");
+    let mut turns: Vec<ImportedTurn> = Vec::new();
+    let mut touched_files = BTreeSet::new();
+    let mut subagent_count = 0usize;
+    // Tools that ran since the last message, with the first row of them. They belong to the answer
+    // that follows, as with Claude Code.
+    let mut tools: Vec<String> = Vec::new();
+    let mut first_tool: Option<(&Value, u64)> = None;
+    let only_tools = |tools: Vec<String>, first: Option<(&Value, u64)>| {
+        let (row, step) = first?;
+        let tools = dedup_keep_order(tools);
+        Some(ImportedTurn {
+            role: "assistant".to_string(),
+            content: format!("Tools run: {}", tools.join(", ")),
+            model_hint: some_text(row, "model"),
+            tool_actions: tools,
+            timestamp: some_text(row, "created_at"),
+            key: Some(format!("{}:tools", key(step))),
+        })
+    };
+    fn some_text(row: &Value, field: &str) -> Option<String> {
+        let text = row.get(field).and_then(Value::as_str);
+        text.filter(|t| !t.is_empty()).map(ToString::to_string)
+    }
+
+    for row in &rows {
+        let Some(step) = step(row) else {
+            // A line that Mirk itself puts in front has the older form.
+            if text(row, "role") == "user" && !text(row, "content").is_empty() {
+                turns.push(ImportedTurn {
+                    role: "user".to_string(),
+                    content: redact_sensitive_text(text(row, "content")),
+                    model_hint: None,
+                    tool_actions: Vec::new(),
+                    timestamp: None,
+                    key: some_text(row, "id").map(|id| format!("antigravity:{id}")),
+                });
+            }
+            continue;
+        };
+        let content = whole
+            .get(&step)
+            .map_or_else(|| text(row, "content"), String::as_str);
+        match text(row, "type") {
+            "USER_INPUT" => {
+                turns.extend(only_tools(std::mem::take(&mut tools), first_tool.take()));
+                let mut content = redact_sensitive_text(&antigravity_request(content));
+                if content.is_empty() {
+                    content = attachments_line(row);
+                }
+                if !content.is_empty() {
+                    turns.push(ImportedTurn {
+                        role: "user".to_string(),
+                        content,
+                        model_hint: None,
+                        tool_actions: Vec::new(),
+                        timestamp: some_text(row, "created_at"),
+                        key: Some(key(step)),
+                    });
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let calls = row.get("tool_calls").and_then(Value::as_array);
+                for call in calls.into_iter().flatten() {
+                    let name = some_text(call, "name").unwrap_or_else(|| "tool".to_string());
+                    subagent_count += usize::from(name == "invoke_subagent");
+                    tools.push(name);
+                    first_tool.get_or_insert((row, step));
+                    // Every argument is JSON again. A path that was cut is none.
+                    let path = call.get("args").map_or("", |args| text(args, "Path"));
+                    if let Ok(path) = serde_json::from_str::<String>(path) {
+                        if !path.is_empty() && !path.contains("<truncated") {
+                            touched_files.insert(path);
+                        }
+                    }
+                }
+                let content = redact_sensitive_text(content.trim());
+                if !content.is_empty() {
+                    first_tool = None;
+                    turns.push(ImportedTurn {
+                        role: "assistant".to_string(),
+                        content,
+                        model_hint: some_text(row, "model"),
+                        tool_actions: dedup_keep_order(std::mem::take(&mut tools)),
+                        timestamp: some_text(row, "created_at"),
+                        key: Some(key(step)),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    turns.extend(only_tools(tools, first_tool));
+
+    let mut asked = turns.iter().filter(|t| t.role == "user").peekable();
+    if asked.peek().is_none_or(|first| is_mirk_run(&first.content)) {
+        return Some(Ok(None));
+    }
+    let title = asked
+        .map(|t| title_from_text(&t.content))
+        // A picture alone says nothing about the chat.
+        .find(|title| !title.is_empty() && !ATTACHMENTS.contains(&title.as_str()))
+        .unwrap_or_else(|| "Antigravity session".to_string());
+    Some(Ok(Some(ImportedAgentSession {
+        source: ExternalAgentSource::Antigravity,
+        external_session_id: session_id,
+        folder: default_folder.to_string(),
+        working_dir: None,
+        title,
+        resume_cmd: None,
+        subagent_count,
+        touched_files: touched_files.into_iter().collect(),
+        turns,
+        transcript_path: path.to_string_lossy().to_string(),
+        bad_lines,
+        remote: false,
+        remote_ids: Vec::new(),
+    })))
+}
+
+/// The uncut texts of these steps. Empty when the file cannot be read: the cut ones stay then.
+fn antigravity_whole_texts(path: &Path, steps: &HashSet<u64>) -> HashMap<u64, String> {
+    let raw = read_transcript_lossy(path).unwrap_or_default();
+    let rows = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    rows.filter_map(|row| {
+        let step = row.get("step_index")?.as_u64()?;
+        let text = row.get("content")?.as_str()?;
+        steps.contains(&step).then(|| (step, text.to_string()))
+    })
+    .collect()
+}
+
+/// What the person wrote. Antigravity puts it between tags; a remark on one of its documents stands
+/// before them. The blocks that follow (time, open files, changed settings) are its own.
+fn antigravity_request(content: &str) -> String {
+    const OPEN: &str = "<USER_REQUEST>";
+    let Some((before, rest)) = content.split_once(OPEN) else {
+        return content.trim().to_string();
+    };
+    // The last one: the person can have written about these tags. Without any the end was cut off.
+    let end = rest
+        .rfind("</USER_REQUEST>")
+        .or_else(|| rest.find("<ADDITIONAL_METADATA>"));
+    let request = rest[..end.unwrap_or(rest.len())].trim();
+    let before = Some(before.trim()).filter(|text| !text.starts_with('<'));
+    let parts = [before.unwrap_or(""), request];
+    let parts = parts.into_iter().filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join("\n\n")
+}
+
+const ATTACHMENTS: [&str; 3] = ["[Image]", "[Audio]", "[File]"];
+
+/// Stands for a message without words, so that its answer does not seem to come from nowhere.
+fn attachments_line(row: &Value) -> String {
+    let files = row.get("media").and_then(Value::as_array);
+    let files = files.into_iter().flatten().map(|file| {
+        let kind = file.get("mime_type").and_then(Value::as_str).unwrap_or("");
+        match kind.split('/').next() {
+            Some("image") => ATTACHMENTS[0],
+            Some("audio") => ATTACHMENTS[1],
+            _ => ATTACHMENTS[2],
+        }
+    });
+    files.collect::<Vec<_>>().join("\n")
+}
+
+/// `from_disk`: other files may be read too, those beside `path`.
+fn parse_generic_agent_jsonl_from(
+    path: &Path,
+    raw: &str,
+    source: ExternalAgentSource,
+    default_folder: &str,
+    from_disk: bool,
+) -> Result<Option<ImportedAgentSession>> {
+    if source == ExternalAgentSource::Antigravity {
+        if let Some(read) = antigravity_session(path, raw, default_folder, from_disk) {
+            return read;
+        }
+    }
     let mut session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("ext-session")
         .to_string();
     if session_id == "transcript" {
-        if let Some(conv_id) = path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-        {
-            session_id = conv_id.to_string();
+        if let Some(id) = antigravity_chat_id(path) {
+            session_id = id.to_string();
         }
     }
 
@@ -1568,6 +1857,7 @@ fn parse_generic_agent_jsonl_str(
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines,
         remote: remote == Some(true),
+        remote_ids: Vec::new(),
     }))
 }
 
@@ -1902,6 +2192,7 @@ fn parse_gemini_cli_jsonl_str(
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines,
         remote: false,
+        remote_ids: Vec::new(),
     }))
 }
 
@@ -1972,6 +2263,7 @@ fn parse_gemini_cli_json_file_with_map(
         transcript_path: path.to_string_lossy().to_string(),
         bad_lines: 0,
         remote: false,
+        remote_ids: Vec::new(),
     })
 }
 
@@ -2121,6 +2413,16 @@ impl ImportedAgentSession {
         }
     }
 
+    /// Notes the folder the session works in, if it is known and the transcript did not say it.
+    fn use_folder(&mut self, dir: Option<String>) {
+        if let Some(dir) = dir.filter(|_| self.working_dir.is_none()) {
+            if let Some(name) = last_path_segment(&dir) {
+                self.folder = name;
+            }
+            self.working_dir = Some(dir);
+        }
+    }
+
     /// Fills turns lacking a timestamp (Gemini/Cursor/old Codex files) with the file's
     /// modification time, so a session sorts by when it was last active rather than imported.
     fn fill_missing_timestamps(&mut self, fallback: Option<&str>) {
@@ -2210,7 +2512,8 @@ impl TranscriptFile {
                 match gemini {
                     Some(sess) => Some(sess),
                     None => {
-                        parse_generic_agent_jsonl_str(path, &raw, src, default_folder_for(src))?
+                        let folder = default_folder_for(src);
+                        parse_generic_agent_jsonl_from(path, &raw, src, folder, true)?
                     }
                 }
             }
@@ -2234,6 +2537,7 @@ impl TranscriptFile {
                     transcript_path: path.to_string_lossy().to_string(),
                     bad_lines: 0,
                     remote: false,
+                    remote_ids: Vec::new(),
                 })
             }
         };
@@ -2257,19 +2561,29 @@ impl TranscriptFile {
     fn read_once(
         &self,
         gemini_projects: Option<&HashMap<String, String>>,
-    ) -> Result<Option<ImportedAgentSession>> {
+    ) -> Result<Result<ImportedAgentSession, NoSession>> {
         match self.read(gemini_projects) {
-            Err(err) if err.is::<TooLarge>() => Ok(None),
-            read => read,
+            Ok(session) => Ok(session.ok_or(NoSession::Empty)),
+            Err(err) if err.is::<TooLarge>() => Ok(Err(NoSession::Empty)),
+            Err(err) if err.is::<SubagentTranscript>() => Ok(Err(NoSession::Subagent)),
+            Err(err) => Err(err),
         }
     }
+}
+
+/// Why a transcript is not a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSession {
+    /// It holds no conversation, or cannot be read.
+    Empty,
+    Subagent,
 }
 
 /// What is remembered of a transcript that was read before.
 struct KnownTranscript {
     stamp: FileStamp,
-    /// The session without its turns and touched files; `None`: no conversation in the file.
-    session: Option<ImportedAgentSession>,
+    /// The session without its turns and touched files.
+    session: Result<ImportedAgentSession, NoSession>,
     stored: Option<StoredAs>,
 }
 
@@ -2297,8 +2611,8 @@ fn known_transcripts() -> std::sync::MutexGuard<'static, HashMap<PathBuf, KnownT
 /// Makes the next scan read every transcript again; with `sources`, only those of these agents.
 pub fn forget_known_transcripts(sources: Option<&[&str]>) {
     known_transcripts().retain(|_, known| match (sources, &known.session) {
-        (Some(sources), Some(sess)) => !sources.contains(&sess.source.as_str()),
-        (Some(_), None) => true,
+        (Some(sources), Ok(sess)) => !sources.contains(&sess.source.as_str()),
+        (Some(_), Err(_)) => true,
         (None, _) => false,
     });
 }
@@ -2376,6 +2690,7 @@ impl FoundSession {
             session.turns = full.turns;
             session.touched_files = full.touched_files;
             session.remote |= full.remote;
+            add_remote_ids(&mut session.remote_ids, full.remote_ids);
         }
         let receipt = file.and_then(|f| {
             Some(ImportReceipt {
@@ -2407,23 +2722,22 @@ impl ImportReceipt {
     }
 }
 
-/// What an earlier scan learned from `file`: `None` when it has to be read, `Some(None)` when it
-/// holds no conversation.
-fn recall_transcript(file: &TranscriptFile) -> Option<Option<FoundSession>> {
+/// What an earlier scan learned from `file`: `None` when it has to be read.
+fn recall_transcript(file: &TranscriptFile) -> Option<Result<FoundSession, NoSession>> {
     let map = known_transcripts();
     let known = map.get(&file.path)?;
     if file.stamp.as_ref() != Some(&known.stamp) {
         return None;
     }
-    Some(known.session.as_ref().map(|session| FoundSession {
-        session: session.clone(),
+    Some(known.session.clone().map(|session| FoundSession {
+        session,
         file: Some(file.clone()),
         unread: true,
         stored: known.stored.clone(),
     }))
 }
 
-fn remember_transcript(file: &TranscriptFile, session: Option<&ImportedAgentSession>) {
+fn remember_transcript(file: &TranscriptFile, session: Result<&ImportedAgentSession, NoSession>) {
     let Some(stamp) = file.stamp.clone() else {
         return;
     };
@@ -2440,6 +2754,7 @@ fn remember_transcript(file: &TranscriptFile, session: Option<&ImportedAgentSess
         transcript_path: s.transcript_path.clone(),
         bad_lines: s.bad_lines,
         remote: s.remote,
+        remote_ids: s.remote_ids.clone(),
     });
     known_transcripts().insert(
         file.path.clone(),
@@ -2457,13 +2772,17 @@ fn find_in_transcript(
     source: ExternalAgentSource,
     gemini_projects: Option<&HashMap<String, String>>,
     incremental: bool,
-) -> Option<FoundSession> {
-    // Antigravity notes this in another file, which changes on its own.
-    let remote =
-        source == ExternalAgentSource::Antigravity && is_remote_antigravity_transcript(&path);
+) -> Result<FoundSession, NoSession> {
+    let is_antigravity = source == ExternalAgentSource::Antigravity;
+    let transcript = is_antigravity.then(|| path.clone());
     let mut found = find_in_file(path, source, gemini_projects, incremental)?;
-    found.remote |= remote;
-    Some(found)
+    if let Some(transcript) = transcript {
+        // Antigravity notes this in another file, which changes on its own.
+        let chat = antigravity_chat_of(&transcript);
+        found.remote |= chat.remote;
+        found.use_folder(chat.folder);
+    }
+    Ok(found)
 }
 
 fn find_in_file(
@@ -2471,7 +2790,7 @@ fn find_in_file(
     source: ExternalAgentSource,
     gemini_projects: Option<&HashMap<String, String>>,
     incremental: bool,
-) -> Option<FoundSession> {
+) -> Result<FoundSession, NoSession> {
     let context = match source {
         _ if !incremental => String::new(),
         ExternalAgentSource::ClaudeCode => claude_subagent_files(&path).to_string(),
@@ -2490,9 +2809,11 @@ fn find_in_file(
         }
     }
     // A file that could not be read (in use, too large) is not remembered as empty.
-    let parsed = file.read_once(gemini_projects).ok()?;
+    let parsed = file
+        .read_once(gemini_projects)
+        .map_err(|_| NoSession::Empty)?;
     if incremental {
-        remember_transcript(&file, parsed.as_ref());
+        remember_transcript(&file, parsed.as_ref().map_err(|why| *why));
     }
     parsed.map(|session| FoundSession {
         session,
@@ -2575,11 +2896,16 @@ fn scan_transcript_directory(
     let mut sessions = Vec::new();
     for (file, _) in files {
         match find_in_transcript(file, source_hint, gemini_projects_map.as_ref(), incremental) {
-            Some(found) => {
+            Ok(found) => {
                 report.bad_lines += found.bad_lines;
                 sessions.push(found);
             }
-            None => report.unreadable_or_empty_files += 1,
+            // Only its content shows this, so it was not left out before.
+            Err(NoSession::Subagent) => {
+                report.scanned_files -= 1;
+                report.skipped_subagent_files += 1;
+            }
+            Err(NoSession::Empty) => report.unreadable_or_empty_files += 1,
         }
     }
     (sessions, report)
@@ -2977,14 +3303,16 @@ fn scan_claude_desktop(
             let load = |file: TranscriptFile| -> Option<FoundSession> {
                 if incremental {
                     if let Some(known) = recall_transcript(&file) {
-                        return known;
+                        return known.ok();
                     }
                 }
                 let parsed = file.read_once(None).ok()?;
-                if incremental && parsed.is_none() {
-                    remember_transcript(&file, None);
+                if let Err(why) = parsed.as_ref().map_err(|why| *why) {
+                    if incremental {
+                        remember_transcript(&file, Err(why));
+                    }
                 }
-                parsed.map(|session| FoundSession {
+                parsed.ok().map(|session| FoundSession {
                     session,
                     file: Some(file),
                     unread: false,
@@ -3055,7 +3383,7 @@ fn scan_claude_desktop(
                     }
                 }
                 if let Some(file) = sess.file.as_ref().filter(|_| incremental && !sess.unread) {
-                    remember_transcript(file, Some(&sess.session));
+                    remember_transcript(file, Ok(&sess.session));
                 }
                 report.bad_lines += sess.bad_lines;
                 sessions.push(sess);
@@ -3158,6 +3486,7 @@ fn parse_claude_history_jsonl_fallback(
                 transcript_path: history_file.to_string_lossy().to_string(),
                 bad_lines: 0,
                 remote: false,
+                remote_ids: Vec::new(),
             }
         })
         .collect()
@@ -3262,7 +3591,7 @@ fn discover_codex_sqlite_and_history_fallback(
                             } else if let Some(rp) = rollout_opt {
                                 let p = PathBuf::from(&rp);
                                 if p.is_file() {
-                                    if let Some(mut sess) = find_in_transcript(
+                                    if let Ok(mut sess) = find_in_transcript(
                                         p,
                                         ExternalAgentSource::CodexCli,
                                         None,
@@ -3366,6 +3695,7 @@ fn discover_codex_sqlite_and_history_fallback(
                     transcript_path: hist.to_string_lossy().to_string(),
                     bad_lines: 0,
                     remote: false,
+                    remote_ids: Vec::new(),
                 };
                 discovered.push(sess.into());
                 report.note_source(ExternalAgentSource::CodexCli, &hist, true, 1);
@@ -3471,6 +3801,7 @@ fn parse_gemini_logs_json_fallback(
                 transcript_path: logs_file.to_string_lossy().to_string(),
                 bad_lines: 0,
                 remote: false,
+                remote_ids: Vec::new(),
             });
         }
     }
@@ -3862,6 +4193,7 @@ pub fn parse_ide_global_cursor_disk_kv(
             transcript_path: global_vscdb_path.to_string_lossy().to_string(),
             bad_lines: 0,
             remote: false,
+            remote_ids: Vec::new(),
         });
     }
 
@@ -4038,6 +4370,7 @@ pub fn parse_ollama_desktop_sqlite(db_path: &Path, max_chats: usize) -> Vec<Impo
             transcript_path: db_path.to_string_lossy().to_string(),
             bad_lines: 0,
             remote: false,
+            remote_ids: Vec::new(),
         });
     }
 
@@ -4167,6 +4500,18 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                     discovered.push(s);
                 }
             }
+        }
+    }
+
+    // A running session is open to another device before its transcript says so.
+    let mut running = HashMap::new();
+    for base in &claude_bases {
+        add_claude_bridges(base, &mut running);
+    }
+    for sess in &mut discovered {
+        if let Some(ids) = running.get(&sess.external_session_id) {
+            sess.remote = true;
+            add_remote_ids(&mut sess.remote_ids, ids.iter().cloned());
         }
     }
 
@@ -4552,6 +4897,7 @@ pub fn parse_ide_vscdb_sessions(
             transcript_path: vscdb_path.to_string_lossy().to_string(),
             bad_lines: 0,
             remote: false,
+            remote_ids: Vec::new(),
         }
     };
 
@@ -4771,6 +5117,7 @@ fn raw_conversation_to_session(
         transcript_path: filename.to_string(),
         bad_lines: 0,
         remote: false,
+        remote_ids: Vec::new(),
     })
 }
 
@@ -5242,6 +5589,350 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_session_keeps_all_its_remote_names() {
+        let root = tmp_dir("remote-ids");
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let note = |of: &str, bridge: &str| {
+            let note = serde_json::json!({"type": "bridge-session", "sessionId": of,
+                "bridgeSessionId": bridge});
+            format!("{note}\n")
+        };
+        let path = root.join(format!("{id}.jsonl"));
+        let text = [
+            claude_line("u1", "first"),
+            note(id, "cse_01Ab"),
+            note("another", "cse_09Zz"),
+            note(id, ""),
+            note(id, "session_02Cd"),
+            note(id, "cse_01Ab"),
+            note(id, "not a name"),
+        ];
+        std::fs::write(&path, text.concat()).unwrap();
+        let scan = || {
+            scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true)
+                .0
+                .remove(0)
+        };
+        assert_eq!(scan().remote_ids, ["01Ab", "02Cd"]);
+        let mut again = scan();
+        assert!(again.is_unread());
+        assert_eq!(again.remote_ids, ["01Ab", "02Cd"]);
+        // The running program says it first; reading the messages later must not double it.
+        again.remote_ids = vec!["03Ef".into(), "01Ab".into()];
+        let (session, _) = again.into_session().unwrap();
+        assert_eq!(session.remote_ids, ["03Ef", "01Ab", "02Cd"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A step as Antigravity writes it.
+    fn step(n: u64, source: &str, kind: &str, more: Value) -> String {
+        let mut row = serde_json::json!({"step_index": n, "source": source, "type": kind,
+            "status": "DONE", "created_at": format!("2026-12-08T10:30:{n:02}Z")});
+        let more = more.as_object().unwrap().clone();
+        row.as_object_mut().unwrap().extend(more);
+        format!("{row}\n")
+    }
+
+    fn asks(n: u64, content: &str) -> String {
+        let content = format!(
+            "{content}\n<ADDITIONAL_METADATA>\nThe current local time is: now.\n</ADDITIONAL_METADATA>"
+        );
+        step(
+            n,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            serde_json::json!({"content": content}),
+        )
+    }
+
+    /// What the model does: an answer (may be empty), and the tools it calls with a path.
+    fn plans(n: u64, answer: &str, tools: &[(&str, &str)]) -> String {
+        let tools: Vec<Value> = tools
+            .iter()
+            .map(|(name, path)| {
+                serde_json::json!({"name": name, "args": {"Path": Value::from(*path).to_string()}})
+            })
+            .collect();
+        let mut more = serde_json::json!({"model": "gemini-x", "thinking": "hidden thought"});
+        if !answer.is_empty() {
+            more["content"] = answer.into();
+        }
+        if !tools.is_empty() {
+            more["tool_calls"] = tools.into();
+        }
+        step(n, "MODEL", "PLANNER_RESPONSE", more)
+    }
+
+    fn write_antigravity_chat(brain: &Path, id: &str, rows: &[String]) -> PathBuf {
+        let logs = brain.join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        std::fs::write(&path, rows.concat()).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_antigravity_transcript_becomes_a_chat() {
+        let root = tmp_dir("antigravity-steps");
+        let hidden = |n, kind: &str| {
+            step(
+                n,
+                "SYSTEM",
+                kind,
+                serde_json::json!({"content": "hidden note", "error": "hidden"}),
+            )
+        };
+        let rows = [
+            asks(
+                0,
+                "<USER_REQUEST>\nFix the <b>login</b> page\nplease\n</USER_REQUEST>",
+            ),
+            plans(
+                1,
+                "",
+                &[
+                    ("read_file", "C:\\a\\one.rs"),
+                    ("read_file", "C:\\a\\two.rs"),
+                ],
+            ),
+            step(
+                2,
+                "MODEL",
+                "GENERIC",
+                serde_json::json!({"content": "hidden output"}),
+            ),
+            hidden(3, "ERROR_MESSAGE"),
+            plans(
+                4,
+                "",
+                &[("edit_file", "C:\\a\\one.rs"), ("invoke_subagent", "")],
+            ),
+            hidden(5, "SYSTEM_MESSAGE"),
+            plans(6, "Done.", &[]),
+            hidden(7, "CHECKPOINT"),
+            asks(
+                8,
+                "Comments on artifact URI: x\n\nToo long.\n\n<USER_REQUEST>\n\n</USER_REQUEST>",
+            ),
+            plans(9, "", &[("run_command", "")]),
+        ];
+        let path = write_antigravity_chat(&root, "chat-1", &rows);
+        let source = ExternalAgentSource::Antigravity;
+        let read = || {
+            parse_generic_agent_jsonl_file(&path, source, "w")
+                .unwrap()
+                .unwrap()
+        };
+        let chat = read();
+        assert_eq!(chat.title, "Fix the <b>login</b> page");
+        assert_eq!(chat.external_session_id, "chat-1");
+        assert_eq!(
+            (chat.folder.as_str(), chat.working_dir.as_deref()),
+            ("w", None)
+        );
+        assert_eq!((chat.subagent_count, chat.bad_lines), (1, 0));
+        assert_eq!(chat.touched_files, ["C:\\a\\one.rs", "C:\\a\\two.rs"]);
+        let turns: Vec<_> = chat
+            .turns
+            .iter()
+            .map(|t| {
+                (
+                    t.role.as_str(),
+                    t.content.as_str(),
+                    t.key.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                (
+                    "user",
+                    "Fix the <b>login</b> page\nplease",
+                    "antigravity:chat-1:0"
+                ),
+                ("assistant", "Done.", "antigravity:chat-1:6"),
+                (
+                    "user",
+                    "Comments on artifact URI: x\n\nToo long.",
+                    "antigravity:chat-1:8"
+                ),
+                (
+                    "assistant",
+                    "Tools run: run_command",
+                    "antigravity:chat-1:9:tools"
+                ),
+            ]
+        );
+        let answer = &chat.turns[1];
+        assert_eq!(
+            answer.tool_actions,
+            ["read_file", "edit_file", "invoke_subagent"]
+        );
+        assert_eq!(answer.model_hint.as_deref(), Some("gemini-x"));
+        assert_eq!(answer.timestamp.as_deref(), Some("2026-12-08T10:30:06Z"));
+        assert!(!serde_json::to_string(&chat).unwrap().contains("hidden"));
+
+        // The answer comes: the keys of what was there stay, and the tools move into it.
+        append(&path, &plans(10, "Shorter now.", &[]));
+        let later = read();
+        assert_eq!(later.turns.len(), 4);
+        assert_eq!(later.turns[2].key, chat.turns[2].key);
+        assert_eq!(later.turns[3].tool_actions, ["run_command"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cut_antigravity_texts_are_taken_from_the_full_transcript() {
+        let root = tmp_dir("antigravity-cut");
+        let cut = |n, source: &str, kind: &str, content: &str| {
+            let more = serde_json::json!({"content": content, "truncated_fields": ["content"]});
+            step(n, source, kind, more)
+        };
+        let answer = "the beginning\n<truncated 9 bytes>\nthe end";
+        let rows = [
+            asks(0, "<USER_REQUEST>\nExplain\n</USER_REQUEST>"),
+            cut(1, "MODEL", "PLANNER_RESPONSE", answer),
+        ];
+        let path = write_antigravity_chat(&root, "chat", &rows);
+        let source = ExternalAgentSource::Antigravity;
+        let read = || {
+            let chat = parse_generic_agent_jsonl_file(&path, source, "w").unwrap();
+            chat.unwrap().turns.remove(1).content
+        };
+        assert_eq!(read(), answer, "better than nothing");
+        let full = plans(1, "the beginning, the middle, the end", &[]);
+        std::fs::write(path.with_file_name("transcript_full.jsonl"), full).unwrap();
+        assert_eq!(read(), "the beginning, the middle, the end");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_subagents_are_not_unreadable_chats() {
+        let root = tmp_dir("antigravity-subagents");
+        let request = |text: &str| asks(0, &format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"));
+        let brain = root.join("brain");
+        write_antigravity_chat(&brain, "chat", &[request("Hello"), plans(1, "Hi", &[])]);
+        let order = step(
+            0,
+            "SYSTEM",
+            "SYSTEM_MESSAGE",
+            serde_json::json!({"content": "Do it"}),
+        );
+        write_antigravity_chat(&brain, "helper", &[order, plans(1, "Did it", &[])]);
+        write_antigravity_chat(&brain, "broken", &["{}\n".to_string()]);
+        // Its question is damaged. That does not make it a helper of an agent.
+        let half = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"cont\n".to_string();
+        write_antigravity_chat(&brain, "cut", &[half, plans(1, "Fine", &[])]);
+        // The older form, and one of Mirk's own runs.
+        let old = "{\"role\":\"user\",\"content\":\"old\"}\n".to_string();
+        write_antigravity_chat(&brain, "old", &[old]);
+        let ours = request(&format!("{MIRK_PROMPT_TAG}\nReview this"));
+        write_antigravity_chat(&brain, "ours", &[ours, plans(1, "Fine", &[])]);
+        let db = root.join("conversations");
+        std::fs::create_dir_all(&db).unwrap();
+        let scan = || {
+            let (found, report) =
+                scan_transcript_directory(&brain, ExternalAgentSource::Antigravity, 9, true);
+            let mut ids: Vec<_> = found
+                .iter()
+                .map(|f| (f.external_session_id.clone(), f.working_dir.clone()))
+                .collect();
+            ids.sort();
+            let counts = (
+                report.scanned_files,
+                report.skipped_subagent_files,
+                report.unreadable_or_empty_files,
+            );
+            (ids, counts)
+        };
+        let chats = |folder: Option<&str>| {
+            vec![
+                ("chat".to_string(), folder.map(ToString::to_string)),
+                ("old".to_string(), None),
+            ]
+        };
+        assert_eq!(scan(), (chats(None), (5, 1, 3)));
+        assert_eq!(scan(), (chats(None), (5, 1, 3)), "from memory");
+
+        // The folder stands in the database, which may come later than the transcript.
+        let db = rusqlite::Connection::open(db.join("chat.db")).unwrap();
+        let uri = b"file:///srv/app";
+        let mut about = vec![0x0a, 17, 0x0a, 15];
+        about.extend(uri);
+        about.extend([0x3a, 15]);
+        about.extend(uri);
+        db.execute_batch(
+            "CREATE TABLE trajectory_metadata_blob (data BLOB); CREATE TABLE steps (metadata BLOB);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO trajectory_metadata_blob VALUES (?1)", [about])
+            .unwrap();
+        drop(db);
+        assert_eq!(scan().0, chats(Some("/srv/app")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_uploaded_antigravity_transcript_is_a_chat_of_its_own() {
+        let upload = |rows: &[String]| {
+            let name = "transcript.jsonl";
+            parse_raw_transcript_payload_all(name, &rows.concat(), None, None)
+        };
+        let first = asks(0, "<USER_REQUEST>\nOne\n</USER_REQUEST>");
+        let one = upload(std::slice::from_ref(&first)).remove(0);
+        let more = upload(&[first.clone(), plans(1, "Yes", &[])]).remove(0);
+        let two = upload(&[asks(0, "<USER_REQUEST>\nTwo\n</USER_REQUEST>")]).remove(0);
+        assert_eq!(one.external_session_id, more.external_session_id);
+        assert_ne!(one.external_session_id, two.external_session_id);
+        assert!(upload(&[plans(1, "Yes", &[])]).is_empty(), "a subagent");
+
+        // How Mirk reads a session it began itself: behind a line of its own.
+        let ours = asks(
+            0,
+            &format!("<USER_REQUEST>\n{MIRK_PROMPT_TAG}\nHi\n</USER_REQUEST>"),
+        );
+        assert!(upload(std::slice::from_ref(&ours)).is_empty());
+        let line = "{\"id\":\"mark\",\"role\":\"user\",\"content\":\"-\"}\n".to_string();
+        let ours = upload(&[line, ours, plans(1, "Hello", &[])]).remove(0);
+        let keys: Vec<_> = ours.turns.iter().map(|t| t.key.clone().unwrap()).collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys[0].ends_with(":mark"));
+    }
+
+    #[test]
+    fn the_words_of_an_antigravity_request() {
+        let request = antigravity_request;
+        assert_eq!(request("  no tags "), "no tags");
+        assert_eq!(
+            request("<USER_REQUEST>\nWhat does </USER_REQUEST> mean?\n</USER_REQUEST>\n<X>y</X>"),
+            "What does </USER_REQUEST> mean?"
+        );
+        assert_eq!(
+            request("<X>\ny\n</X>\n<USER_REQUEST>\nHi\n<ADDITIONAL_METADATA>z"),
+            "Hi"
+        );
+        let picture = |kind: &str| {
+            let empty = asks(0, "<USER_REQUEST>\n\n</USER_REQUEST>");
+            let mut row: Value = serde_json::from_str(&empty).unwrap();
+            row["media"] = serde_json::json!([{"mime_type": kind, "uri": "file:///x"}]);
+            let rows = format!(
+                "{row}\n{}",
+                asks(1, "<USER_REQUEST>\nSee it?\n</USER_REQUEST>")
+            );
+            let hint = Path::new("transcript.jsonl");
+            let chat =
+                parse_generic_agent_jsonl_str(hint, &rows, ExternalAgentSource::Antigravity, "w");
+            let chat = chat.unwrap().unwrap();
+            (chat.turns[0].content.clone(), chat.title)
+        };
+        let seen = |line: &str| (line.to_string(), "See it?".to_string());
+        assert_eq!(picture("image/png"), seen("[Image]"));
+        assert_eq!(picture("audio/mpeg"), seen("[Audio]"));
+        assert_eq!(picture("application/pdf"), seen("[File]"));
+    }
+
+    #[test]
     fn a_codex_session_is_remote_when_a_phone_began_it() {
         let parse = |originators: &[&str], source| {
             let metas = originators.iter().map(|originator| {
@@ -5311,7 +6002,7 @@ mod tests {
         let (found, report) =
             scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true);
         assert_eq!((found.len(), report.unreadable_or_empty_files), (0, 1));
-        assert!(known_transcripts()[&path].session.is_none());
+        assert!(known_transcripts()[&path].session.is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5565,6 +6256,18 @@ mod tests {
     }
 
     #[test]
+    fn titles_skip_attached_files() {
+        let title = title_from_text;
+        assert_eq!(
+            title(r"@[c:\Users\me\a b.pdf] @[/x/y.md] Read this"),
+            "Read this"
+        );
+        assert_eq!(title(r"@[c:\Users\me\a b.pdf]"), "a b.pdf");
+        assert_eq!(title("@[not closed"), "@[not closed");
+        assert_eq!(title("See @[/x/y.md]"), "See @[/x/y.md]");
+    }
+
+    #[test]
     fn titles_skip_wrappers_and_mirk_replayed_context() {
         assert_eq!(
             title_from_text("  Fix the login bug\nmore"),
@@ -5730,6 +6433,7 @@ mod tests {
             transcript_path: String::new(),
             bad_lines: 0,
             remote: false,
+            remote_ids: Vec::new(),
         };
         let a = mk("rollout-2025-05-07T10-11-22-aaaa");
         let b = mk("rollout-2025-05-07T17-33-44-bbbb");

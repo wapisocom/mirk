@@ -4627,6 +4627,7 @@ fn parse_single_morse_jsonl(path: &Path) -> Option<ImportedAgentSession> {
         transcript_path: path.to_string_lossy().into_owned(),
         bad_lines,
         remote: false,
+        remote_ids: Vec::new(),
     })
 }
 
