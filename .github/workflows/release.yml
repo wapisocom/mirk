@@ -71,6 +71,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries (locked)
+        env:
+          MIRK_REQUIRE_RESOURCES: "1"   # no Windows program without its icon
         run: cargo build --release --locked -p mirk-cli --target ${{ matrix.target }}
 
       - name: Stage assets

@@ -1,0 +1,789 @@
+//! Chat turns that Claude Code, Codex or Antigravity answer through their long-lived protocols
+//! ([`mirk_bridge::agents`]): the chat goes on in the tool's own session, the text appears while it
+//! is written, and the tool can ask the person during the turn.
+//!
+//! [`TurnScope::run`] is the one door for every provider call of a chat message. Providers without
+//! such a protocol, and tools that are too old for it, take the one-shot way behind the same door.
+
+use super::*;
+use crate::session_sync::OwnTurns;
+use mirk_bridge::agents::{
+    self, Access, AgentError, AgentEvent, AgentKind, ApprovalRequest, Decision, Turn, TurnHandle,
+    TurnOutcome, TurnRequest, TurnStatus,
+};
+use mirk_bridge::morse_agent::{MorseProgressCallback, MorseTaskStep};
+use mirk_bridge::providers::{self, ClaudeResume, WorkingTreeSnapshot};
+use mirk_bridge::{MorseLiveProgress, ProviderTurnOutput};
+use tokio::sync::{mpsc, Notify};
+use tokio::time::Instant as Clock;
+
+/// A turn that shows no sign of life for this long hangs. Waiting for the person does not count.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// How long a new message waits for the chat's stopped turn. Ending a program tree takes a while.
+const ENDING_LIMIT: Duration = Duration::from_secs(60);
+/// How long a closing Mirk waits until the tools have stopped.
+const CLOSING_LIMIT: Duration = Duration::from_secs(3);
+
+/// The running turns of this Mirk and what they ask the person.
+#[derive(Default)]
+pub(crate) struct AgentTurns {
+    running: Mutex<Vec<Running>>,
+    ended: Notify,
+    open: Mutex<Vec<OpenApproval>>,
+    /// Programs without the protocol, by path and version: an update gets a new chance.
+    too_old: Mutex<HashSet<String>>,
+    last_number: std::sync::atomic::AtomicU64,
+}
+
+struct Running {
+    number: u64,
+    thread_id: String,
+    turn: TurnHandle,
+}
+
+struct OpenApproval {
+    number: u64,
+    session_id: String,
+    thread_id: String,
+    task_id: String,
+    provider_id: String,
+    approval: ApprovalRequest,
+    turn: TurnHandle,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tells one installed program from another.
+fn stamp(report: &ProviderProbeReport) -> String {
+    let (path, version) = (&report.binary_path, &report.version);
+    format!("{} {path:?} {version:?}", report.provider_id.as_str())
+}
+
+impl AgentTurns {
+    /// Whether this provider can ask the person during a turn.
+    pub(crate) fn can_ask(&self, report: &ProviderProbeReport) -> bool {
+        AgentKind::from_provider(report.provider_id).is_some()
+            && !locked(&self.too_old).contains(&stamp(report))
+    }
+
+    async fn all_ended(&self, still: impl Fn(&Running) -> bool) {
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if !locked(&self.running).iter().any(&still) {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    /// Asks every tool to stop, which also answers open questions with "deny", and waits shortly.
+    pub(crate) async fn stop_all(&self) {
+        let turns: Vec<TurnHandle> = locked(&self.running)
+            .iter()
+            .map(|r| r.turn.clone())
+            .collect();
+        for turn in turns {
+            turn.stop().await;
+        }
+        let _ = tokio::time::timeout(CLOSING_LIMIT, self.all_ended(|_| true)).await;
+    }
+}
+
+/// What the turn's session is for.
+#[derive(Clone, Copy)]
+pub(crate) enum Place<'a> {
+    /// The chat itself: `Some` continues its session with this tool, `None` starts a new one.
+    Chat(Option<Resume<'a>>),
+    /// A side turn, such as one step of a relay, with a session of its own.
+    Aside,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Resume<'a> {
+    pub session_id: &'a str,
+    /// What was said since this tool last answered.
+    pub catch_up: &'a [(String, String)],
+}
+
+impl<'a> From<&'a (String, Vec<(String, String)>)> for Resume<'a> {
+    fn from((session_id, catch_up): &'a (String, Vec<(String, String)>)) -> Self {
+        Self {
+            session_id,
+            catch_up,
+        }
+    }
+}
+
+/// One provider call.
+#[derive(Clone, Copy)]
+pub(crate) struct Call<'a> {
+    pub report: &'a ProviderProbeReport,
+    pub spec: &'a ProviderModelSpec,
+    pub effort: &'a str,
+    pub history: &'a [(String, String)],
+    pub prompt: &'a str,
+    pub tasks: &'a [MorseTaskStep],
+    pub auto_finish: bool,
+    pub place: Place<'a>,
+    pub progress: Option<MorseProgressCallback<'a>>,
+}
+
+impl Call<'_> {
+    fn show(&self, phase: &str, detail: String) {
+        if let Some(progress) = self.progress {
+            let phase = phase.to_string();
+            progress(MorseLiveProgress::Stage { phase, detail });
+        }
+    }
+}
+
+/// What all provider calls of one chat message share.
+pub(crate) struct TurnScope<'a> {
+    pub state: &'a AppState,
+    pub thread: &'a mirk_store::ChatThreadSummary,
+    pub task_id: &'a str,
+    pub working_dir: &'a std::path::Path,
+    pub permission: mirk_core::PermissionMode,
+    /// The person wants to be asked before changes and was not asked yet, because the tool does it
+    /// during the turn. Nothing else may take over then.
+    pub ask_during_turn: bool,
+    /// Said once to the person, above the answer.
+    pub note: Mutex<Option<String>>,
+}
+
+/// No other model may get this message: one may have worked on it already, or the chat is only busy.
+pub(crate) fn must_stay_here(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<AgentError>(),
+        Some(AgentError::MaybeSent(_) | AgentError::Busy(_))
+    )
+}
+
+impl TurnScope<'_> {
+    pub(crate) async fn run(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
+        let turns = &self.state.agent_turns;
+        let Some(kind) = AgentKind::from_provider(call.report.provider_id) else {
+            return self.run_once(call).await;
+        };
+        if turns.can_ask(call.report) {
+            match self.run_agent(kind, call).await {
+                Err(err) if self.may_run_once(kind, &err) => {
+                    info!("{} takes the one-shot way: {err}", kind.name());
+                    locked(&turns.too_old).insert(stamp(call.report));
+                }
+                done => return done,
+            }
+        }
+        if self.ask_during_turn {
+            anyhow::bail!(
+                "This version of {} cannot ask you while it works, so nothing was started. \
+                 Update it, or send the message again: Mirk then asks you before it starts.",
+                kind.name()
+            );
+        }
+        self.run_once(call).await
+    }
+
+    fn may_run_once(&self, kind: AgentKind, err: &anyhow::Error) -> bool {
+        match err.downcast_ref::<AgentError>() {
+            Some(AgentError::TooOld(_)) => true,
+            // Other programs can answer for it.
+            Some(AgentError::NotInstalled) => kind == AgentKind::Antigravity,
+            _ => false,
+        }
+    }
+
+    async fn run_once(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
+        let claude = call.report.provider_id == ProviderId::ClaudeCode;
+        let store = &self.state.store;
+        let resume = match call.place {
+            Place::Chat(Some(resume)) if claude => Some(ClaudeResume {
+                session_id: resume.session_id,
+                catch_up: resume.catch_up,
+                fork: !store.is_external_session_linked(resume.session_id)?,
+            }),
+            _ => None,
+        };
+        // Its transcript will hold this turn too.
+        let own = (claude && matches!(call.place, Place::Chat(_)))
+            .then(|| OwnTurns::new(self.state, &self.thread.thread_id, AgentKind::Claude));
+        if let (Some(own), Some(resume)) = (&own, resume) {
+            own.runs_in(resume.session_id);
+        }
+        let out = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
+            call.report,
+            call.spec,
+            call.effort,
+            self.working_dir,
+            call.history,
+            call.prompt,
+            resume,
+            &self.state.discovery.creds(),
+            call.tasks,
+            call.auto_finish,
+            self.permission,
+            call.progress,
+        )
+        .await?;
+        if let (true, Some(id)) = (claude, &out.provider_session_id) {
+            let new = resume.is_none_or(|r| r.session_id != id);
+            self.link(AgentKind::Claude, call.place).save(id, new);
+            if let Some(own) = &own {
+                own.runs_in(id);
+            }
+        }
+        Ok(out)
+    }
+
+    fn link(&self, kind: AgentKind, place: Place<'_>) -> SessionLink {
+        SessionLink {
+            store: self.state.store.clone(),
+            thread_id: self.thread.thread_id.clone(),
+            kind,
+            of_the_chat: matches!(place, Place::Chat(_)),
+        }
+    }
+
+    async fn run_agent(&self, kind: AgentKind, call: Call<'_>) -> Result<ProviderTurnOutput> {
+        let dir = self.working_dir;
+        anyhow::ensure!(
+            dir.is_absolute() && dir.is_dir(),
+            "The project directory is unavailable: {}",
+            dir.display()
+        );
+        let effort = providers::native_effort(call.spec, call.effort)?;
+        let before = WorkingTreeSnapshot::take(dir).await;
+        let mut request = TurnRequest {
+            program: call.report.binary_path.as_ref().map(PathBuf::from),
+            cwd: dir.to_path_buf(),
+            prompt: String::new(),
+            model: Some(call.spec.api_model_id.clone()),
+            effort: effort.map(str::to_string),
+            access: Access::from(self.permission),
+            session_id: None,
+            fork: false,
+            client_id: self.task_id.to_string(),
+            images: Vec::new(),
+        };
+        let mut resume = match call.place {
+            Place::Chat(resume) => resume,
+            Place::Aside => None,
+        };
+        let outcome = loop {
+            let known = resume.map_or(call.history, |r| r.catch_up);
+            let prompt = providers::prompt_with_checklist(call.tasks, call.prompt);
+            request.prompt = providers::build_contextual_prompt(known, &prompt);
+            request.session_id = resume.map(|r| r.session_id.to_string());
+            match self.play(kind, call, request.clone()).await {
+                // The session is new to the tool, so it gets the whole conversation.
+                Err(err) if resume.is_some() && is_gone(&err) => {
+                    resume = None;
+                    request.fork = false;
+                    call.show("thinking", format!("Starting a new {} chat", kind.name()));
+                }
+                Err(AgentError::Busy(why)) if is_open_elsewhere(&why) && !request.fork => {
+                    if resume.is_none() {
+                        return Err(AgentError::Busy(why).into());
+                    }
+                    request.fork = true;
+                    let note = format!(
+                        "This chat is open in another {} window, so it goes on here as a copy.",
+                        kind.name()
+                    );
+                    call.show("thinking", note.clone());
+                    *locked(&self.note) = Some(note);
+                }
+                done => break done?,
+            }
+        };
+        let mut reply = redact_sensitive_text(&outcome.reply);
+        if outcome.status == TurnStatus::Stopped {
+            let stopped = format!(
+                "{} was stopped before it was done. It may already have changed files.",
+                kind.name()
+            );
+            // The person's own Stop ends the whole chat turn, so this one came from elsewhere.
+            if reply.trim().is_empty() {
+                return Err(AgentError::MaybeSent(stopped).into());
+            }
+            reply = format!("{}\n\n> {stopped}", reply.trim_end());
+        }
+        if reply.trim().is_empty() {
+            // The turn is done, and nobody knows what it did.
+            let why = "The provider returned an empty reply".to_string();
+            return Err(AgentError::MaybeSent(why).into());
+        }
+        Ok(ProviderTurnOutput {
+            content: reply,
+            provider_id: call.report.provider_id,
+            model_slug: call.spec.slug.clone(),
+            model_name: call.spec.name.clone(),
+            git_diff: providers::changes_of_turn(before, dir).await,
+            provider_session_id: outcome.session_id,
+            hit_round_limit: false,
+            usage: outcome.usage,
+        })
+    }
+
+    /// One attempt, from the start of the turn to its end.
+    async fn play(
+        &self,
+        kind: AgentKind,
+        call: Call<'_>,
+        request: TurnRequest,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.state
+            .wait_for_free_chat(&self.thread.thread_id)
+            .await?;
+        let new = request.session_id.is_none() || request.fork;
+        let own = matches!(call.place, Place::Chat(_))
+            .then(|| OwnTurns::new(self.state, &self.thread.thread_id, kind));
+        if let (Some(own), Some(id), false) = (&own, &request.session_id, request.fork) {
+            own.runs_in(id);
+        }
+        let turn = agents::start_turn(kind, request).await.inspect_err(|err| {
+            if let (Some(own), false) = (&own, matches!(err, AgentError::MaybeSent(_))) {
+                own.nothing_was_sent();
+            }
+        })?;
+        let link = self.link(kind, call.place);
+        let save = move |event: &AgentEvent| {
+            if let AgentEvent::Session { id, forked } = event {
+                link.save(id, new || *forked);
+                if let Some(own) = &own {
+                    own.runs_in(id);
+                }
+            }
+        };
+        let provider = call.report.provider_id;
+        let mut live = LiveTurn::new(self.state, self.thread, self.task_id, provider, turn, save);
+        let mut draft = Draft::default();
+        let mut silent_until = Clock::now() + SILENCE_LIMIT;
+        let mut worked = false;
+        loop {
+            let event = tokio::select! {
+                event = live.events.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+                text = draft.due() => {
+                    show_draft(call, &text);
+                    continue;
+                }
+                () = tokio::time::sleep_until(silent_until) => {
+                    if live.asks() {
+                        silent_until = Clock::now() + SILENCE_LIMIT;
+                        continue;
+                    }
+                    // Leaving stops the turn.
+                    return Err(AgentError::MaybeSent(format!(
+                        "{} timed out after {} minutes without a sign of life and was stopped.",
+                        kind.name(),
+                        SILENCE_LIMIT.as_secs() / 60
+                    )));
+                }
+            };
+            silent_until = Clock::now() + SILENCE_LIMIT;
+            live.note(&event);
+            worked |= shows_work(&event);
+            match event {
+                AgentEvent::Text(text) => draft.set(text),
+                event => {
+                    if let Some(text) = draft.take() {
+                        show_draft(call, &text);
+                    }
+                    match event {
+                        AgentEvent::Activity(line) => call.show("working", line),
+                        AgentEvent::Approval(ask) => call.show("approval", ask.title),
+                        AgentEvent::ApprovalGone(_) => {
+                            call.show("working", format!("{} goes on", kind.name()));
+                        }
+                        AgentEvent::Session { .. } | AgentEvent::Text(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(text) = draft.take() {
+            show_draft(call, &text);
+        }
+        live.outcome().await.map_err(|err| match err {
+            // The same text, so that a usage limit in it is still recognized.
+            AgentError::Failed(why) | AgentError::NotSignedIn(why) if worked => {
+                AgentError::MaybeSent(why)
+            }
+            err => err,
+        })
+    }
+}
+
+/// Lines about the connection to the vendor. The tool did nothing for the message yet.
+const NO_WORK: [&str; 4] = [
+    "Codex lost its connection",
+    "Claude does not answer",
+    "Waiting for your Claude usage limit",
+    "Summarizing the chat so far",
+];
+
+/// Whether the tool has begun to work on the message, so that nobody else may get it.
+fn shows_work(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::Text(text) => !text.trim().is_empty(),
+        AgentEvent::Activity(line) => !NO_WORK.iter().any(|start| line.starts_with(start)),
+        AgentEvent::Approval(_) => true,
+        AgentEvent::Session { .. } | AgentEvent::ApprovalGone(_) => false,
+    }
+}
+
+/// The tools say it in different ways.
+fn is_gone(err: &AgentError) -> bool {
+    match err {
+        AgentError::SessionGone(_) => true,
+        AgentError::Failed(why) => why.contains("no longer has this chat"),
+        _ => false,
+    }
+}
+
+/// Otherwise it is Mirk's own turn that has not ended, and a copy would split the chat.
+fn is_open_elsewhere(why: &str) -> bool {
+    why.contains("open in another")
+}
+
+fn show_draft(call: Call<'_>, text: &str) {
+    if let Some(progress) = call.progress {
+        progress(MorseLiveProgress::Draft {
+            draft_markdown: redact_sensitive_text(text),
+            detail: "Writing the answer".to_string(),
+        });
+    }
+}
+
+/// Every draft carries the whole answer, so a long one is shown less often than a short one.
+#[derive(Default)]
+struct Draft {
+    waiting: Option<String>,
+    not_before: Option<Clock>,
+}
+
+impl Draft {
+    fn set(&mut self, text: String) {
+        self.waiting = Some(text);
+    }
+
+    fn take(&mut self) -> Option<String> {
+        let text = self.waiting.take()?;
+        let pause = Duration::from_millis(80 + text.len() as u64 / 500);
+        self.not_before = Some(Clock::now() + pause);
+        Some(text)
+    }
+
+    /// The next text to show, as soon as it may be shown. Never while there is none.
+    async fn due(&mut self) -> String {
+        if self.waiting.is_none() {
+            std::future::pending::<()>().await;
+        }
+        if let Some(at) = self.not_before {
+            tokio::time::sleep_until(at).await;
+        }
+        self.take().unwrap_or_default()
+    }
+}
+
+/// Saves which session of a tool belongs to a chat.
+pub(crate) struct SessionLink {
+    store: MirkStore,
+    thread_id: String,
+    kind: AgentKind,
+    of_the_chat: bool,
+}
+
+/// The name of the tool in the store and in terminal commands.
+pub(crate) fn tool_name(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Claude => "claude",
+        AgentKind::Codex => "codex",
+        AgentKind::Antigravity => "antigravity",
+    }
+}
+
+/// What continues the session in a terminal; empty when there is nothing for it.
+pub(crate) fn resume_command(kind: AgentKind, id: &str) -> String {
+    match kind {
+        AgentKind::Claude => format!("claude --resume {id}"),
+        AgentKind::Codex => format!("codex resume {id}"),
+        AgentKind::Antigravity => String::new(),
+    }
+}
+
+impl SessionLink {
+    fn save(&self, id: &str, new: bool) {
+        let command = resume_command(self.kind, id);
+        let command = self.of_the_chat.then_some(command.as_str());
+        let tool = tool_name(self.kind);
+        let saved = self
+            .store
+            .link_agent_session(&self.thread_id, tool, id, command, new);
+        if let Err(err) = saved {
+            warn!("linking a {tool} session to its chat failed: {err}");
+        }
+    }
+}
+
+/// A running turn. However it is left, the tool is told to stop, its session stays linked, its
+/// questions disappear, and the chat is free again only when the tool is really done.
+pub(crate) struct LiveTurn {
+    pub events: mpsc::Receiver<AgentEvent>,
+    rest: Option<Rest>,
+}
+
+struct Rest {
+    state: AppState,
+    number: u64,
+    session_id: String,
+    thread_id: String,
+    task_id: String,
+    provider_id: &'static str,
+    handle: TurnHandle,
+    result: Option<tokio::task::JoinHandle<Result<TurnOutcome, AgentError>>>,
+    save: Box<dyn Fn(&AgentEvent) + Send + Sync>,
+}
+
+impl LiveTurn {
+    /// Takes a started turn into the list of running ones. `save` sees every event but questions,
+    /// also those that arrive after a Stop.
+    pub(crate) fn new(
+        state: &AppState,
+        thread: &mirk_store::ChatThreadSummary,
+        task_id: &str,
+        provider: ProviderId,
+        (handle, events, result): Turn,
+        save: impl Fn(&AgentEvent) + Send + Sync + 'static,
+    ) -> Self {
+        let turns = &state.agent_turns;
+        let number = turns
+            .last_number
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        locked(&turns.running).push(Running {
+            number,
+            thread_id: thread.thread_id.clone(),
+            turn: handle.clone(),
+        });
+        Self {
+            events,
+            rest: Some(Rest {
+                state: state.clone(),
+                number,
+                session_id: thread.session_id.clone(),
+                thread_id: thread.thread_id.clone(),
+                task_id: task_id.to_string(),
+                provider_id: provider.as_str(),
+                handle,
+                result: Some(result),
+                save: Box::new(save),
+            }),
+        }
+    }
+
+    /// Whether the person has a question to answer.
+    fn asks(&self) -> bool {
+        self.rest.as_ref().is_some_and(|rest| {
+            let open = locked(&rest.state.agent_turns.open);
+            let asks = open.iter().any(|ask| ask.number == rest.number);
+            asks
+        })
+    }
+
+    /// Every event has to pass here first: it is saved, and questions reach the person.
+    pub(crate) fn note(&self, event: &AgentEvent) {
+        if let Some(rest) = &self.rest {
+            rest.note(event);
+        }
+    }
+
+    pub(crate) async fn outcome(mut self) -> Result<TurnOutcome, AgentError> {
+        let Some(result) = self.rest.as_mut().and_then(|r| r.result.as_mut()) else {
+            return Err(AgentError::Failed("The turn is over.".to_string()));
+        };
+        let outcome = result.await;
+        // Nothing is left to stop.
+        if let Some(rest) = self.rest.take() {
+            rest.end();
+        }
+        outcome.unwrap_or_else(|err| {
+            warn!("a turn broke off: {err}");
+            Err(AgentError::MaybeSent(
+                "The answer broke off. Your message may have arrived, so Mirk does not send it \
+                 again."
+                    .to_string(),
+            ))
+        })
+    }
+}
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        let Some(mut rest) = self.rest.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            rest.end();
+            return;
+        };
+        let (_, nothing) = mpsc::channel(1);
+        let mut events = std::mem::replace(&mut self.events, nothing);
+        runtime.spawn(async move {
+            rest.handle.stop().await;
+            // The turn waits for a reader before it can end.
+            while let Some(event) = events.recv().await {
+                if !matches!(event, AgentEvent::Approval(_)) {
+                    rest.note(&event);
+                }
+            }
+            if let Some(result) = rest.result.take() {
+                let _ = result.await;
+            }
+            rest.end();
+        });
+    }
+}
+
+impl Rest {
+    fn note(&self, event: &AgentEvent) {
+        match event {
+            AgentEvent::Approval(approval) => {
+                let ask = OpenApproval {
+                    number: self.number,
+                    session_id: self.session_id.clone(),
+                    thread_id: self.thread_id.clone(),
+                    task_id: self.task_id.clone(),
+                    provider_id: self.provider_id.to_string(),
+                    approval: approval.clone(),
+                    turn: self.handle.clone(),
+                };
+                let event = ServerWsEvent::AgentApproval {
+                    session_id: ask.session_id.clone(),
+                    thread_id: ask.thread_id.clone(),
+                    task_id: ask.task_id.clone(),
+                    provider_id: ask.provider_id.clone(),
+                    approval: serde_json::json!(ask.approval),
+                };
+                locked(&self.state.agent_turns.open).push(ask);
+                let _ = self.state.events_tx.send(event);
+            }
+            AgentEvent::ApprovalGone(id) => self.state.close_approvals(self.number, Some(id)),
+            other => (self.save)(other),
+        }
+    }
+
+    fn end(&self) {
+        self.state.close_approvals(self.number, None);
+        let turns = &self.state.agent_turns;
+        locked(&turns.running).retain(|r| r.number != self.number);
+        turns.ended.notify_waiters();
+    }
+}
+
+impl AppState {
+    /// Mirk's own last turn in this chat may still be ending after a Stop.
+    pub(crate) async fn wait_for_free_chat(&self, thread_id: &str) -> Result<(), AgentError> {
+        let free = self.agent_turns.all_ended(|r| r.thread_id == thread_id);
+        if tokio::time::timeout(ENDING_LIMIT, free).await.is_err() {
+            return Err(AgentError::Busy(
+                "The stopped answer in this chat is still ending. Try again in a moment."
+                    .to_string(),
+            ));
+        }
+        if *self.shutdown_tx.borrow() {
+            return Err(AgentError::Failed(
+                "Mirk is closing, so this message did not run. Send it again.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Takes the questions of a turn off the screen: one, or all of them.
+    fn close_approvals(&self, number: u64, only: Option<&str>) {
+        let mut closed = Vec::new();
+        locked(&self.agent_turns.open).retain(|ask| {
+            let gone = ask.number == number && only.is_none_or(|id| id == ask.approval.id);
+            if gone {
+                closed.push(ServerWsEvent::AgentApprovalClosed {
+                    session_id: ask.session_id.clone(),
+                    thread_id: ask.thread_id.clone(),
+                    approval_id: ask.approval.id.clone(),
+                });
+            }
+            !gone
+        });
+        for event in closed {
+            let _ = self.events_tx.send(event);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP
+
+/// The open questions of a chat, for a page that was just loaded.
+pub(crate) async fn list_approvals_handler(
+    AxumPath(thread_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    open_approvals(&state, |ask| ask.thread_id == thread_id)
+}
+
+/// The open questions of every chat.
+pub(crate) async fn all_approvals_handler(
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    open_approvals(&state, |_| true)
+}
+
+fn open_approvals(
+    state: &AppState,
+    wanted: impl Fn(&OpenApproval) -> bool,
+) -> axum::response::Response {
+    let approvals: Vec<_> = locked(&state.agent_turns.open)
+        .iter()
+        .filter(|ask| wanted(ask))
+        .map(|ask| {
+            serde_json::json!({
+                "thread_id": ask.thread_id,
+                "task_id": ask.task_id,
+                "provider_id": ask.provider_id,
+                "approval": ask.approval,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "approvals": approvals })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DecisionBody {
+    decision: Decision,
+}
+
+/// The person's answer. 409: the question is not open any more, or the tool did not take it.
+pub(crate) async fn decide_approval_handler(
+    AxumPath((thread_id, approval_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+    Json(body): Json<DecisionBody>,
+) -> axum::response::Response {
+    let found = locked(&state.agent_turns.open)
+        .iter()
+        .find(|ask| ask.thread_id == thread_id && ask.approval.id == approval_id)
+        .map(|ask| (ask.number, ask.turn.clone()));
+    let Some((number, turn)) = found else {
+        return json_error(StatusCode::CONFLICT, "This question is no longer open.");
+    };
+    match turn.decide(&approval_id, body.decision).await {
+        Ok(()) => {
+            state.close_approvals(number, Some(&approval_id));
+            Json(serde_json::json!({ "status": "answered" })).into_response()
+        }
+        Err(err) => json_error(StatusCode::CONFLICT, &err.to_string()),
+    }
+}

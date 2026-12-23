@@ -25,6 +25,7 @@ mirk-core = { path = "../mirk-core" }
 mirk-server = { path = "../mirk-server" }
 mirk-store = { path = "../mirk-store" }
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
@@ -35,6 +36,10 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tao = "0.37"
+# The default feature is only the Linux backend.
+tray-icon = { version = "0.28", default-features = false }
+# Safe wrappers for the few Windows calls tao does not offer (the workspace forbids unsafe code).
+winsafe = { version = "0.0.29", features = ["shell"] }
 wry = "0.57"
 
 [lints]

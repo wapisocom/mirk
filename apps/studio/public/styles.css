@@ -482,8 +482,7 @@ body.is-desktop-app .app-titlebar {
   width: 100%;
 }
 
-.rail-icon-btn,
-.rail-folder-btn {
+.rail-icon-btn {
   position: relative;
   appearance: none;
   border: 1px solid transparent;
@@ -499,16 +498,9 @@ body.is-desktop-app .app-titlebar {
   transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple);
 }
 
-.rail-icon-btn:hover,
-.rail-folder-btn:hover {
+.rail-icon-btn:hover {
   background-color: var(--bg-hover);
   color: var(--text-primary);
-}
-
-.rail-folder-btn.is-active {
-  background-color: var(--bg-active);
-  color: var(--text-primary);
-  border-color: var(--border-subtle);
 }
 
 .sidebar-search-row {
@@ -1129,8 +1121,9 @@ body.is-desktop-app .app-titlebar {
 .calm-workspace-pane {
   flex: 1;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
+  /* Chat, message box, terminal. A vendor's page lies over the first two (see .remote-view). */
+  display: grid;
+  grid-template: minmax(0, 1fr) auto auto / minmax(0, 1fr);
   transition: opacity 240ms var(--ease-apple), transform 260ms var(--ease-apple);
 }
 
@@ -1872,15 +1865,6 @@ body.is-desktop-app .app-titlebar {
   color: var(--text-muted);
 }
 
-.sdk-app-chip {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-}
-
 .mini-sync-pill.is-busy {
   opacity: 0.7;
   cursor: progress;
@@ -2256,8 +2240,13 @@ body.is-desktop-app .app-titlebar {
 }
 
 @media (max-width: 1080px) {
-  .ide-layout {
+  .ide-shell .ide-layout,
+  .ide-shell.right-collapsed .ide-layout {
     grid-template-columns: 240px minmax(0, 1fr) 0px;
+  }
+  .ide-shell.left-collapsed .ide-layout,
+  .ide-shell.left-collapsed.right-collapsed .ide-layout {
+    grid-template-columns: 56px minmax(0, 1fr) 0px;
   }
   /* panel has zero width here: keep it out of the tab order / accessibility tree */
   .drawer-right {
@@ -2266,8 +2255,11 @@ body.is-desktop-app .app-titlebar {
 }
 
 @media (max-width: 760px) {
-  .ide-layout {
-    grid-template-columns: 0px minmax(0, 1fr) 0px;
+  .ide-shell .ide-layout,
+  .ide-shell.left-collapsed .ide-layout,
+  .ide-shell.right-collapsed .ide-layout,
+  .ide-shell.left-collapsed.right-collapsed .ide-layout {
+    grid-template-columns: minmax(0, 1fr) 0px;
   }
   .sidebar-left {
     visibility: hidden;
@@ -2305,46 +2297,6 @@ body.is-desktop-app .app-titlebar {
   cursor: progress;
 }
 
-.claude-import-zone {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border: 1px dashed var(--border-subtle);
-  border-radius: 10px;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
-}
-
-.claude-import-zone.is-drag {
-  border-color: var(--border-strong);
-  background-color: var(--bg-elevated);
-}
-
-.claude-import-zone.is-busy {
-  opacity: 0.6;
-  pointer-events: none;
-}
-
-.claude-import-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-  font-size: 11.5px;
-  color: var(--text-muted);
-  line-height: 1.45;
-}
-
-.claude-import-text strong {
-  font-size: 12px;
-  color: var(--text-primary);
-}
-
-.claude-import-zone .selector-pill {
-  flex-shrink: 0;
-}
-
 .mirk-toast {
   position: fixed;
   left: 50%;
@@ -2376,8 +2328,7 @@ body.is-desktop-app .app-titlebar {
 
 @media (prefers-reduced-motion: reduce) {
   .mirk-toast,
-  .open-claude-btn,
-  .claude-import-zone {
+  .open-claude-btn {
     transition: none;
   }
 }
@@ -6291,7 +6242,7 @@ html.theme-switching *::after {
   max-height: none;
 }
 
-/* ---------- Local / Cloud history tabs ---------- */
+/* ---------- Local / Remote history tabs ---------- */
 .history-tabs {
   flex: none;
   margin: 2px 2px 8px;
@@ -6349,213 +6300,6 @@ html.theme-switching *::after {
 .history-tab:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
-}
-
-/* Cloud services: one card each, above the cloud chats. */
-.cloud-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0 0 12px;
-}
-
-.cloud-card {
-  padding: 9px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 10px;
-  background-color: var(--bg-hover);
-}
-
-.cloud-card.is-web {
-  background-color: transparent;
-}
-
-.cloud-card-head {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.cloud-card-logo {
-  flex-shrink: 0;
-  width: 26px;
-  height: 26px;
-  display: grid;
-  place-items: center;
-  border-radius: 7px;
-  background-color: var(--bg-elevated);
-}
-
-.cloud-card-text {
-  flex: 1;
-  min-width: 0;
-}
-
-.cloud-card-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 6px;
-  /* One line: the company name drops out before it would run under the buttons. */
-  height: 18px;
-  overflow: hidden;
-  line-height: 18px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.cloud-card-by {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--text-muted);
-}
-
-.cloud-card-sub {
-  margin-top: 1px;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
-}
-
-.cloud-card-sub.is-ok {
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.cloud-card-sub.is-ok::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin: 0 6px 1px 0;
-  border-radius: 50%;
-  background-color: var(--status-ok);
-}
-
-.cloud-card-sub.is-err {
-  color: var(--status-err);
-}
-
-.cloud-card-actions {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.cloud-card-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background-color: var(--bg-elevated);
-  color: var(--text-primary);
-  font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  text-decoration: none;
-  cursor: pointer;
-  transition: border-color 140ms var(--ease-apple), background-color 140ms var(--ease-apple);
-}
-
-.cloud-card-btn:hover {
-  border-color: var(--border-strong);
-}
-
-.cloud-card-btn.is-primary {
-  border-color: transparent;
-  background-color: var(--btn-solid-bg);
-  color: var(--btn-solid-fg);
-}
-
-.cloud-card-btn:disabled {
-  opacity: 0.6;
-  cursor: progress;
-}
-
-.cloud-card-icon-btn {
-  appearance: none;
-  width: 26px;
-  height: 26px;
-  display: inline-grid;
-  place-items: center;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.cloud-card-icon-btn:hover {
-  background-color: var(--bg-active);
-  color: var(--text-primary);
-}
-
-.cloud-card-icon-btn:disabled svg {
-  animation: histSpin 0.9s linear infinite;
-}
-
-.cloud-key-form {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.cloud-key-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.cloud-key-row {
-  display: flex;
-  gap: 6px;
-}
-
-.cloud-key-input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--border-strong);
-  border-radius: 7px;
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
-  font-family: var(--font-mono, monospace);
-  font-size: 11.5px;
-}
-
-.cloud-key-input:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 0;
-}
-
-.cloud-key-hint {
-  font-size: 10.5px;
-  line-height: 1.45;
-  color: var(--text-muted);
-}
-
-.cloud-key-hint a {
-  color: var(--text-secondary);
-}
-
-.cloud-empty {
-  margin: 4px 4px 0;
-  padding: 12px;
-  border: 1px dashed var(--border-strong);
-  border-radius: 10px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--text-muted);
 }
 
 /* A cloud chat's composer: the agent's name instead of the local model controls. */
@@ -6740,3 +6484,867 @@ html.theme-switching *::after {
     animation: none;
   }
 }
+
+/* ---------- A quiet button for cards, forms and questions ---------- */
+.quiet-btn {
+  appearance: none;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-apple), border-color 140ms var(--ease-apple);
+}
+
+.quiet-btn:hover {
+  background-color: var(--bg-active);
+}
+
+.quiet-btn.is-solid {
+  border-color: transparent;
+  background-color: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+}
+
+.quiet-btn.is-solid:hover {
+  opacity: 0.9;
+}
+
+.quiet-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---------- Remote tab ---------- */
+/* What the sync says is about the history on this computer. */
+.folder-tree.is-remote > .sync-status-line,
+.folder-tree.is-remote > .history-sources-panel {
+  display: none;
+}
+
+.folder-tree.is-remote > .history-tabs {
+  margin-bottom: 10px;
+}
+
+.remote-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.remote-panel[hidden],
+.running-now[hidden],
+.readonly-banner[hidden],
+.composer-box[hidden],
+.remote-form[hidden],
+.remote-view[hidden] {
+  display: none;
+}
+
+.remote-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background-color: var(--bg-hover);
+}
+
+.remote-card.is-current {
+  border-color: var(--border-strong);
+  background-color: var(--bg-active);
+}
+
+.remote-card-logo {
+  flex-shrink: 0;
+  align-self: flex-start;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background-color: var(--bg-elevated);
+}
+
+.remote-card-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.remote-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--text-primary);
+}
+
+.remote-card-sub {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.remote-card .quiet-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.remote-new {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 6px;
+}
+
+.remote-new-btn {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.remote-new-btn:hover:not(:disabled),
+.remote-new-btn[aria-expanded="true"] {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.remote-new-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.remote-new-btn:focus-visible {
+  outline-offset: -2px;
+}
+
+.remote-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+}
+
+.remote-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.remote-row {
+  display: flex;
+  gap: 6px;
+}
+
+.remote-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+.remote-hint,
+.remote-empty {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.remote-new > .remote-hint {
+  padding: 4px 8px;
+}
+
+.remote-hint.remote-error {
+  color: var(--status-err);
+}
+
+.remote-empty {
+  padding: 2px 8px;
+}
+
+/* ---------- A vendor's page in the main area ---------- */
+/* Explicit places: the page shares the first two rows with the chat instead of getting its own. */
+.calm-workspace-pane > .chat-scroller,
+.calm-workspace-pane > .composer-zone,
+.calm-workspace-pane > .terminal-dock {
+  grid-column: 1;
+  min-width: 0;
+}
+
+.calm-workspace-pane > .chat-scroller {
+  grid-row: 1;
+}
+
+.calm-workspace-pane > .composer-zone {
+  grid-row: 2;
+}
+
+.calm-workspace-pane > .terminal-dock {
+  grid-row: 3;
+}
+
+.remote-view {
+  grid-row: 1 / span 2;
+  grid-column: 1;
+  z-index: 5;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-canvas);
+}
+
+.remote-toolbar {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 42px;
+  padding: 0 8px 0 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.remote-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.remote-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.remote-heading strong {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.remote-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Whose page this is matters most when a password is typed, so it is never cut at the end. */
+.remote-host {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  unicode-bidi: plaintext;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.remote-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.remote-actions .tb-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background-color: transparent;
+}
+
+.remote-loading {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+}
+
+.remote-loading::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 32%;
+  border-radius: 2px;
+  background-color: var(--focus-ring);
+  animation: remoteLoading 1.25s ease-in-out infinite;
+}
+
+@keyframes remoteLoading {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(320%); }
+}
+
+.remote-area {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+}
+
+.remote-note {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 380px;
+  padding: 24px;
+  text-align: center;
+}
+
+.remote-note strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.remote-note p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.remote-note-icon svg {
+  width: 30px;
+  height: 30px;
+}
+
+.remote-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+body.is-remote-view #open-in-claude-btn,
+body.is-remote-view #cli-resume-pill {
+  display: none !important;
+}
+
+/* Beside the page there is room for a message; over it, it could not be seen. */
+@media (min-width: 761px) {
+  body.is-remote-view .ide-shell:not(.left-collapsed):not(.stage-takeover) ~ .mirk-toast {
+    left: 12px;
+    bottom: 74px;
+    width: max-content;
+    max-width: 216px;
+    transform: translateY(8px);
+  }
+  body.is-remote-view .ide-shell:not(.left-collapsed):not(.stage-takeover) ~ .mirk-toast.is-visible {
+    transform: none;
+  }
+}
+
+/* ---------- Chats that work, wait for the person, or are open elsewhere ---------- */
+.thread-state {
+  flex-shrink: 0;
+  display: none;
+  align-items: center;
+  font-size: 0;
+}
+
+.thread-state::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.thread-row[data-state="working"] .thread-state,
+.thread-row[data-state="needs"] .thread-state,
+.thread-row[data-state="elsewhere"] .thread-state {
+  display: inline-flex;
+}
+
+.thread-row[data-state="working"] .thread-state::before {
+  background-color: var(--focus-ring);
+  animation: threadWorking 1.8s ease-in-out infinite;
+}
+
+.thread-row[data-state="elsewhere"] .thread-state::before {
+  border: 1.5px solid var(--text-muted);
+}
+
+/* The one state that asks for something says it in words. */
+.thread-row[data-state="needs"] .thread-state {
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.thread-row[data-state="needs"] .thread-state::before {
+  background-color: var(--status-warn);
+}
+
+.thread-row[data-state="needs"] .thread-time {
+  display: none;
+}
+
+/* The delete button takes the place at the end while the pointer is here. */
+.thread-row:has(.thread-del-btn):hover .thread-state,
+.thread-row:has(.thread-del-btn):focus-within .thread-state {
+  visibility: hidden;
+}
+
+@keyframes threadWorking {
+  50% { opacity: 0.35; }
+}
+
+.folder-group.is-collapsed.has-waiting .folder-left::after,
+.rail-project-btn.has-waiting::after {
+  content: "";
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: var(--status-warn);
+}
+
+.rail-project-btn.has-waiting {
+  position: relative;
+}
+
+.rail-project-btn.has-waiting::after {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  box-shadow: 0 0 0 2px var(--bg-sidebar);
+}
+
+.running-now {
+  margin: 0 0 10px;
+}
+
+.running-now-title {
+  margin: 0;
+  padding: 2px 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.running-now .thread-select-btn[aria-busy="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.running-where {
+  margin-left: 4px;
+  color: var(--text-muted);
+}
+
+.running-more {
+  appearance: none;
+  border: none;
+  background: none;
+  padding: 4px 8px 4px 30px;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.running-more:hover {
+  color: var(--text-primary);
+}
+
+/* ---------- What a tool asks during its turn ---------- */
+/* Boxes, dots and lists of the system in the colours of the theme. */
+[data-theme="dark"] :is(.approval-card, .remote-form) {
+  color-scheme: dark;
+}
+
+.chat-tail:not(:empty) {
+  margin-top: 24px;
+}
+
+.chat-tail {
+  gap: 12px;
+}
+
+.approval-card {
+  content-visibility: visible;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background-color: var(--bg-composer);
+}
+
+.approval-card:focus {
+  outline: none;
+}
+
+.approval-card.is-busy,
+#chat-approvals[inert] {
+  opacity: 0.6;
+}
+
+.approval-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.approval-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  margin-top: 2px;
+}
+
+.approval-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.approval-count {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.approval-detail {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background-color: var(--bg-sidebar);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  direction: ltr;
+  unicode-bidi: isolate;
+  tab-size: 4;
+}
+
+.approval-detail .is-add {
+  color: var(--diff-add-fg);
+}
+
+.approval-detail .is-del {
+  color: var(--diff-del-fg);
+}
+
+.approval-where,
+.approval-careful {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.approval-careful {
+  padding-left: 10px;
+  border-left: 2px solid var(--status-warn);
+  color: var(--text-primary);
+}
+
+.approval-where code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* One line for each thing the longer permission covers. */
+.approval-scope {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.approval-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.approval-status {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.approval-status.is-error {
+  color: var(--status-err);
+}
+
+.approval-question {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.approval-question legend {
+  padding: 0 0 6px;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+label.approval-option {
+  cursor: pointer;
+}
+
+label.approval-option:hover {
+  background-color: var(--bg-hover);
+}
+
+.approval-option > input:first-child {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 3px 0 0;
+  accent-color: var(--focus-ring);
+}
+
+.approval-option:has(.approval-input) {
+  align-items: center;
+}
+
+.approval-option:has(.approval-input) > input:first-child {
+  margin: 0;
+}
+
+.approval-input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.approval-question > .approval-input {
+  flex: none;
+}
+
+.live-step-bar.is-waiting .live-step-spinner {
+  width: 7px;
+  height: 7px;
+  border: none;
+  background-color: var(--status-warn);
+  animation: none;
+}
+
+.stop-circle-btn.is-stopping {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.readonly-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background-color: var(--bg-composer);
+}
+
+.readonly-text {
+  flex: 1 1 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.readonly-text strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* ---------- Narrow windows: the sidebar comes over the chat ---------- */
+.nav-scrim {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .sidebar-left {
+    position: fixed;
+    top: 38px;
+    bottom: 0;
+    left: 0;
+    z-index: 70;
+    width: min(300px, 86vw);
+    transform: translateX(-100%);
+    transition: transform 240ms var(--ease-apple), visibility 240ms;
+  }
+  .ide-shell.nav-open .sidebar-left {
+    visibility: visible;
+    transform: none;
+    box-shadow: var(--shadow-modal);
+  }
+  .ide-shell.nav-open .nav-scrim {
+    display: block;
+    position: fixed;
+    inset: 38px 0 0;
+    z-index: 69;
+    background-color: rgba(0, 0, 0, 0.4);
+  }
+  /* The small rail is for wide windows. */
+  .ide-shell.left-collapsed .sidebar-expanded-wrap {
+    display: flex;
+  }
+  .ide-shell.left-collapsed .sidebar-mini-rail {
+    display: none;
+  }
+  .remote-title {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-loading::before,
+  .thread-row[data-state="working"] .thread-state::before {
+    animation: none;
+  }
+  .remote-loading::before {
+    width: 100%;
+    opacity: 0.6;
+  }
+  .sidebar-left {
+    transition: none;
+  }
+}
+
+/* Providers: the three facts that decide whether a tool can be used, then the rest. */
+.sdk-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 3px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sdk-facts li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sdk-facts svg {
+  width: 11px;
+  height: 11px;
+  color: var(--status-ok);
+}
+
+.sdk-facts i {
+  width: 6px;
+  height: 6px;
+  margin: 0 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-muted);
+}
+
+.sdk-facts .is-warn i {
+  border-color: transparent;
+  background-color: var(--status-warn);
+}
+
+.sdk-facts .is-aside {
+  color: var(--text-muted);
+}
+
+/* Providers list while the first check of this computer still runs */
+.sdk-loading-note { margin: 0; color: var(--text-secondary, #a1a1aa); font-size: 13px; }
+.sdk-loading-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 64px;
+  padding: 0 16px;
+  border: 1px solid var(--border-subtle, rgba(127, 127, 140, 0.2));
+  border-radius: 14px;
+  animation: sdk-loading 1.6s ease-in-out infinite;
+}
+.sdk-loading-card i, .sdk-loading-card span { background: rgba(127, 127, 140, 0.22); border-radius: 8px; }
+.sdk-loading-card i { width: 32px; height: 32px; }
+.sdk-loading-card span { width: 38%; height: 12px; }
+@keyframes sdk-loading { 50% { opacity: 0.5; } }
+@media (prefers-reduced-motion: reduce) { .sdk-loading-card { animation: none; } }

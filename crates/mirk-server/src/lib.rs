@@ -1,14 +1,19 @@
+mod agent_sessions;
+mod agent_turns;
 pub mod auth;
 mod cloud;
 mod discovery;
+mod drafts;
+mod known_providers;
 pub mod measure;
 pub mod paths;
 mod provider_jobs;
+mod session_sync;
 pub mod terminal;
-pub use cloud::CloudBases;
 mod tool_setup;
 mod turn_checks;
 
+use crate::agent_turns::{Call, Place, Resume, TurnScope};
 use anyhow::Result;
 use axum::{
     extract::{
@@ -23,18 +28,18 @@ use axum::{
 use chrono::Utc;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use mirk_adapters::{build_dynamic_schemas_for_selection, BenchLmSyncClient, BENCHLM_ATTRIBUTION};
+use mirk_bridge::agents::AgentKind;
 use mirk_bridge::session_importer::{
     discover_local_sessions_incrementally, forget_known_transcripts,
 };
 use mirk_bridge::{
-    clear_provider_api_key, compile_handoff_capsule, credentials_from_env,
-    delete_morse_session_jsonl, discover_cloud_agent_sessions,
+    clear_provider_api_key, compile_handoff_capsule, delete_morse_session_jsonl,
     execute_arbiter_review_turn_with_creds, masked_key_prefix, normalize_morse_base_url,
     normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
-    parse_raw_transcript_payload_all, persist_morse_session_jsonl, save_provider_api_key,
-    scan_external_transcript_directory_with_report, validate_api_key_input, verify_morse_api_key,
-    ExternalAgentSource, ImportedAgentSession, MorsePersistedTurn, ProviderId, ProviderModelSpec,
-    ProviderProbeReport, RealGitDiff, ScanReport,
+    parse_raw_transcript_payload_all, persist_morse_session_jsonl, redact_sensitive_text,
+    save_provider_api_key, scan_external_transcript_directory_with_report, validate_api_key_input,
+    verify_morse_api_key, ExternalAgentSource, ImportedAgentSession, MorsePersistedTurn,
+    ProviderId, ProviderModelSpec, ProviderProbeReport, RealGitDiff, ScanReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
@@ -224,12 +229,21 @@ pub struct AppState {
     pub terminals: terminal::WorkspaceTerminalHub,
     /// DevSly network lookups and skills catalog (off until [`AppState::with_user_integrations`]).
     pub devsly: Arc<mirk_bridge::DevslyHub>,
-    /// Jules API base URL (tests point it at a local fake).
-    pub jules_base: String,
-    cloud_bases: CloudBases,
-    /// One message or stop at a time goes to the cloud agent of a chat.
-    cloud_gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Held while the record of a cloud chat is read, changed and written.
+    cloud_records: Arc<Mutex<()>>,
+    /// Reaches the desktop window that runs in this process, if there is one.
+    desktop_hook: Option<DesktopHook>,
+    /// Turns that run through the tools' own protocols, and what they ask.
+    agent_turns: Arc<agent_turns::AgentTurns>,
+    agent_sessions: Arc<agent_sessions::AgentSessions>,
+    /// What the running answers have shown so far.
+    drafts: Arc<drafts::Drafts>,
+    session_sync: Arc<session_sync::SessionSync>,
 }
+
+/// Tells the desktop window to `open`, start a `new_chat` or `quit`.
+/// Returns `false` while there is no window that could do it.
+pub type DesktopHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Boxed launcher for `install` / `login` (see [`AppState::with_provider_action_runner`]).
 pub type ProviderActionRunner = Arc<
@@ -325,16 +339,19 @@ impl AppState {
             login_poll: mirk_bridge::LoginPollOptions::default(),
             terminals: terminal::WorkspaceTerminalHub::new(),
             devsly: Arc::new(mirk_bridge::DevslyHub::disabled()),
-            jules_base: mirk_bridge::jules::JULES_API_BASE.to_string(),
-            cloud_bases: CloudBases::default(),
-            cloud_gates: Arc::default(),
+            cloud_records: Arc::default(),
+            desktop_hook: None,
+            agent_turns: Arc::default(),
+            agent_sessions: Arc::default(),
+            drafts: Arc::default(),
+            session_sync: Arc::default(),
         }
     }
 
-    /// Uses another Jules API address (tests: a local fake).
+    /// Lets `POST /api/v1/desktop/activate` reach the desktop window of this process.
     #[must_use]
-    pub fn with_jules_base(mut self, base: &str) -> Self {
-        self.jules_base = base.to_string();
+    pub fn with_desktop_hook(mut self, hook: DesktopHook) -> Self {
+        self.desktop_hook = Some(hook);
         self
     }
 
@@ -406,7 +423,7 @@ impl AppState {
     /// may point into.
     #[must_use]
     pub fn with_allowed_root(mut self, root: impl AsRef<Path>) -> Self {
-        if let Ok(canon) = root.as_ref().canonicalize() {
+        if let Ok(canon) = paths::canonical(root.as_ref()) {
             let mut roots = (*self.allowed_roots).clone();
             roots.push(canon);
             self.allowed_roots = Arc::new(roots);
@@ -632,10 +649,10 @@ impl AppState {
         BASE_CONTEXT_TOKENS + history.min(MAX_HISTORY_TOKENS)
     }
 
-    /// Claude continues its own session, so its next turn in this chat reads most of the context
-    /// from its cache. The router counts that when it compares costs.
+    /// These tools continue their own session, so the next turn in this chat reads most of the
+    /// context from a cache. The router counts that when it compares costs.
     fn note_warm_session(&self, session_id: &str, provider: ProviderId) {
-        if provider == ProviderId::ClaudeCode {
+        if AgentKind::from_provider(provider).is_some() {
             if let Ok(mut r) = self.router.lock() {
                 r.mark_session_warm(session_id, provider.engine_family());
             }
@@ -645,6 +662,11 @@ impl AppState {
     /// Ends the chat turn running in `session_id`, together with the CLI it started.
     /// Stops what runs in a chat. `chat_goes_away`: also a cloud answer that is still awaited.
     fn stop_running_turn(&self, session_id: &str, chat_goes_away: bool) {
+        // First: the turn's guard sees that it was stopped, and leaves the session to the caller.
+        self.in_flight_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         if let Some((_, abort_handle)) = self
             .chat_abort_handles
             .lock()
@@ -653,10 +675,6 @@ impl AppState {
         {
             abort_handle.abort();
         }
-        self.in_flight_chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
         // Last: a message still being sent sees that its turn is gone and stops its own run.
         self.stop_cloud_run(session_id, chat_goes_away);
     }
@@ -1524,13 +1542,11 @@ fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> 
 #[derive(Clone, Copy)]
 struct ImportScope {
     only: Option<ProviderId>,
-    /// Read cloud services now, not on the background schedule.
-    cloud: bool,
     /// Open every transcript again, also those that did not change.
     reread: bool,
 }
 
-/// The last pass of [`import_local_and_cloud_sessions_report`], for callers that waited for it.
+/// The last pass of [`import_local_sessions`], for callers that waited for it.
 struct FinishedImport {
     at: Instant,
     store: usize,
@@ -1543,27 +1559,10 @@ struct FinishedImport {
 static HISTORY_IMPORT: tokio::sync::Mutex<Option<FinishedImport>> =
     tokio::sync::Mutex::const_new(None);
 
-/// Background syncs list Codex cloud tasks at most this often: it starts the Codex CLI.
-const CODEX_CLOUD_BACKGROUND_GAP: Duration = Duration::from_secs(10 * 60);
-
-/// Whether to read the Codex cloud now. The time is noted before the attempt, so a slow or
-/// failing one is not repeated by the next scan.
-fn cloud_read_due(last: &Mutex<Option<Instant>>, asked: bool, gap: Duration) -> bool {
-    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-    let due = asked || last.is_none_or(|at| at.elapsed() >= gap);
-    if due {
-        *last = Some(Instant::now());
-    }
-    due
-}
-
-/// Imports local and cloud history, one pass at a time. A caller that had to wait gets the result
+/// Imports the history of the tools on this computer, one pass at a time. A caller that had to wait gets the result
 /// of the pass that ended meanwhile when it covers the same: running it again would find nothing
 /// new and the caller would not learn about the chats that just arrived.
-async fn import_local_and_cloud_sessions_report(
-    store: MirkStore,
-    scope: ImportScope,
-) -> ImportTally {
+async fn import_local_sessions(store: MirkStore, scope: ImportScope) -> ImportTally {
     let arrived = Instant::now();
     // A task of its own: when the page reloads its request is dropped, but the lock has to be
     // held until the pass really ends.
@@ -1574,14 +1573,13 @@ async fn import_local_and_cloud_sessions_report(
             done.at >= arrived
                 && done.store == store.handle_id()
                 && done.scope.only == scope.only
-                && (done.scope.cloud || !scope.cloud)
                 && (done.scope.reread || !scope.reread)
                 // A provider switched on meanwhile was skipped by that pass.
                 && done.prefs == prefs
         }) {
             return done.tally.clone();
         }
-        let tally = run_history_import(&store, scope, &prefs).await;
+        let tally = run_history_import(&store, scope).await;
         *last = Some(FinishedImport {
             at: Instant::now(),
             store: store.handle_id(),
@@ -1594,161 +1592,26 @@ async fn import_local_and_cloud_sessions_report(
     pass.await.unwrap_or_default()
 }
 
-/// Async zero-export session sync combining local SDK/Desktop/SQLite discovery with sanctioned
-/// Cloud conversation sync (OpenAI Conversations API + Codex Cloud CLI) for enabled providers.
-async fn run_history_import(
-    store: &MirkStore,
-    scope: ImportScope,
-    prefs: &HashMap<String, bool>,
-) -> ImportTally {
-    static LAST_CODEX_CLOUD_READ: Mutex<Option<Instant>> = Mutex::new(None);
-    let ImportScope {
-        only,
-        cloud,
-        reread,
-    } = scope;
-    let store_local = store.clone();
-    let mut tally = tokio::task::spawn_blocking(move || {
+/// Reads the history of the tools on this computer.
+async fn run_history_import(store: &MirkStore, scope: ImportScope) -> ImportTally {
+    let ImportScope { only, reread } = scope;
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
         if reread {
             forget_known_transcripts(None);
         }
-        import_local_sessions_report(&store_local, only)
+        import_local_sessions_report(&store, only)
     })
     .await
-    .unwrap_or_default();
-
-    let enabled_providers: HashSet<ProviderId> = ProviderId::ALL
-        .into_iter()
-        .filter(|p| {
-            only.is_none_or(|target| *p == target) && prefs.get(p.as_str()).copied().unwrap_or(true)
-        })
-        .collect();
-
-    // Codex is the only provider with a cloud listing here (Jules has its own schedule).
-    if enabled_providers.contains(&ProviderId::OpenAiCodex)
-        && cloud_read_due(&LAST_CODEX_CLOUD_READ, cloud, CODEX_CLOUD_BACKGROUND_GAP)
-    {
-        let creds = credentials_from_env();
-        let (cloud_sessions, cloud_scan) =
-            discover_cloud_agent_sessions(&creds, &enabled_providers).await;
-        tally.scan.merge(&cloud_scan);
-        if !cloud_sessions.is_empty() {
-            let store_cloud = store.clone();
-            if let Ok(persisted) = tokio::task::spawn_blocking(move || {
-                cloud_sessions
-                    .into_iter()
-                    .map(|sess| persist_imported_session(&store_cloud, sess, false))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            {
-                for outcome in persisted {
-                    tally.record(outcome);
-                }
-            }
-        }
-    }
-
-    tally
+    .unwrap_or_default()
 }
 
-/// Home whose Jules key may be used: only when this Mirk runs with the user's integrations
-/// (tests and embedded servers never read the user's key or call Jules).
-fn jules_home(state: &AppState) -> Option<std::path::PathBuf> {
-    state
-        .devsly
-        .is_enabled()
-        .then(|| state.devsly.home().to_path_buf())
-}
-
-/// Background syncs read Jules at most this often; a sync the user asks for always runs.
-const JULES_BACKGROUND_GAP: Duration = Duration::from_secs(5 * 60);
-
-/// The "Working: …" line of a Jules session changes while Jules works and ends with the work.
-fn drop_old_progress(store: &MirkStore, sess: &ImportedAgentSession) {
-    let Some(id) = sess.external_session_id.strip_prefix("jules-") else {
-        return;
-    };
-    let key = format!("jules:{id}:progress");
-    let now = sess
-        .turns
-        .iter()
-        .find(|t| t.key.as_deref() == Some(key.as_str()))
-        .map(|t| t.content.as_str());
-    if let Err(err) = store.drop_outdated_import(&sess.external_session_id, &key, now) {
-        warn!("removing an old Jules progress line failed: {err}");
-    }
-}
-
-/// Reads the user's Jules cloud sessions (official Jules API) when a key is set.
-async fn import_jules_sessions(
-    state: &AppState,
-    store: &MirkStore,
-    tally: &mut ImportTally,
-    force: bool,
-) {
-    let Some(home) = jules_home(state) else {
-        return;
-    };
-    let Some(key) = mirk_bridge::jules::jules_api_key(&home) else {
-        return;
-    };
-    if !force && !mirk_bridge::jules::jules_sync_due(JULES_BACKGROUND_GAP) {
-        return;
-    }
-    let http = mirk_bridge::discovery_http_client();
-    let base = state.jules_base.clone();
-    let sessions = match mirk_bridge::jules::fetch_jules_sessions(&http, &base, &key).await {
-        Ok(s) => s,
-        Err(err) => {
-            warn!(error = %err, "jules sync failed");
-            mirk_bridge::jules::record_jules_sync(Err(err.to_string()));
-            tally.scan.note_source(
-                ExternalAgentSource::JulesCloud,
-                std::path::Path::new("jules://sessions"),
-                false,
-                0,
-            );
-            return;
-        }
-    };
-    mirk_bridge::jules::record_jules_sync(Ok(sessions.len()));
-    tally.scan.note_source(
-        ExternalAgentSource::JulesCloud,
-        std::path::Path::new("jules://sessions"),
-        true,
-        sessions.len(),
-    );
-    let store = store.clone();
-    if let Ok(persisted) = tokio::task::spawn_blocking(move || {
-        sessions
-            .into_iter()
-            .map(|sess| {
-                drop_old_progress(&store, &sess);
-                persist_imported_session(&store, sess, false)
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    {
-        for outcome in persisted {
-            tally.record(outcome);
-        }
-    }
-}
-
-async fn import_allowed_local_and_cloud_sessions(
-    store: MirkStore,
-    only: Option<ProviderId>,
-) -> usize {
+async fn import_allowed_sessions(store: MirkStore, only: Option<ProviderId>) -> usize {
     let scope = ImportScope {
         only,
-        cloud: true,
         reread: false,
     };
-    import_local_and_cloud_sessions_report(store, scope)
-        .await
-        .changed()
+    import_local_sessions(store, scope).await.changed()
 }
 
 /// If launched inside a real git repository on disk, registers that real folder without fake
@@ -1771,11 +1634,15 @@ fn register_boot_folder(store: &MirkStore) {
 /// one as soon as it is shown and then refreshes its list.
 const BOOT_IMPORT_DELAY: Duration = Duration::from_secs(20);
 
+/// Only a real Mirk does: tests and embedders never read the user's history by themselves.
+fn reads_user_history(state: &AppState) -> bool {
+    state.devsly.is_enabled() && state.discovery.creds_override.is_none()
+}
+
 /// The first history import of a daemon that no page talks to. It runs beside the server, which
-/// answers from the start, and only for a real Mirk: tests and embedders never read the user's
-/// history.
+/// answers from the start.
 fn spawn_boot_history_import(state: &AppState) {
-    if !state.devsly.is_enabled() || state.discovery.creds_override.is_some() {
+    if !reads_user_history(state) {
         return;
     }
     let stop = state.shutdown_tx.subscribe();
@@ -1800,10 +1667,9 @@ async fn boot_history_import(store: MirkStore, delay: Duration, mut stop: watch:
     if !done {
         let scope = ImportScope {
             only: None,
-            cloud: false,
             reread: false,
         };
-        import_local_and_cloud_sessions_report(store, scope).await;
+        import_local_sessions(store, scope).await;
     }
 }
 
@@ -1812,8 +1678,8 @@ async fn refresh_live_providers_and_router(
 ) -> (Vec<ProviderProbeReport>, Vec<ProviderModelSpec>) {
     // Passive: reads the discovery cache only (a background refresh starts when due), then
     // synchronises router + store. Never calls an external API itself.
-    let r = state.refresh_providers_cached().await;
-    (r.reports, r.active_models)
+    let r = state.provider_list_or_wait().await;
+    (r.reports.clone(), r.active_models.clone())
 }
 
 const STUDIO_INDEX_HTML: &str = include_str!("../../../apps/studio/public/index.html");
@@ -1888,11 +1754,24 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/devsly/key",
             put(devsly_set_key_handler).delete(devsly_clear_key_handler),
         )
-        .route("/api/v1/cloud/status", get(cloud::cloud_status_handler))
-        .route("/api/v1/cloud/threads", post(cloud::create_thread_handler))
+        .route("/api/v1/approvals", get(agent_turns::all_approvals_handler))
         .route(
-            "/api/v1/cloud/:engine/key",
-            put(cloud::set_key_handler).delete(cloud::clear_key_handler),
+            "/api/v1/threads/:thread_id/approvals",
+            get(agent_turns::list_approvals_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/approvals/:approval_id",
+            post(agent_turns::decide_approval_handler),
+        )
+        .route("/api/v1/agent-sessions", get(agent_sessions::list_handler))
+        .route(
+            "/api/v1/agent-sessions/open",
+            post(agent_sessions::open_handler),
+        )
+        .route("/api/v1/remote/status", get(cloud::remote_status_handler))
+        .route(
+            "/api/v1/remote/codex/threads",
+            post(cloud::create_codex_thread_handler),
         )
         .route("/api/v1/devsly/lookup", post(devsly_lookup_handler))
         .route("/api/v1/devsly/skills", get(devsly_skills_handler))
@@ -1989,6 +1868,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/sessions/:session_id/events",
             post(post_event_handler),
         )
+        .route("/api/v1/desktop/activate", post(desktop_activate_handler))
         .route("/ws/client", get(ws_client_upgrade))
         .route("/ws/agent", get(ws_agent_upgrade))
         .layer(axum::extract::DefaultBodyLimit::max(
@@ -2083,6 +1963,7 @@ fn request_timeout(path: &str) -> Duration {
         || path.starts_with("/api/v1/import/")
         || path.starts_with("/api/v1/external-sessions")
         || path.starts_with("/api/v1/models/sync")
+        || path == "/api/v1/agent-sessions/open"
         || path.ends_with("/open-in-claude");
     if long {
         Duration::from_secs(20 * 60)
@@ -2104,6 +1985,26 @@ fn internal_error(context: &str, err: &dyn std::fmt::Display) -> axum::response:
         StatusCode::INTERNAL_SERVER_ERROR,
         &format!("{context} failed (see daemon log)"),
     )
+}
+
+#[derive(serde::Deserialize)]
+struct DesktopActivateBody {
+    action: String,
+}
+
+/// A second start of the desktop app calls this to bring the first window forward.
+/// 204 = the window was told, 409 = no window (yet), 400 = unknown action.
+async fn desktop_activate_handler(
+    State(state): State<AppState>,
+    Json(body): Json<DesktopActivateBody>,
+) -> axum::response::Response {
+    if !matches!(body.action.as_str(), "open" | "new_chat" | "quit") {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown desktop action");
+    }
+    match &state.desktop_hook {
+        Some(tell) if tell(&body.action) => StatusCode::NO_CONTENT.into_response(),
+        _ => json_error(StatusCode::CONFLICT, "No Mirk window is open"),
+    }
 }
 
 /// Outer middleware: all checks, then the security headers on whatever comes out.
@@ -2292,11 +2193,12 @@ where
     for (session_id, task_id) in state.store.unclaimed_chat_turns()? {
         drop(state.spawn_chat_turn(session_id, task_id));
     }
-    state.resume_cloud_runs(None);
+    state.settle_cloud_runs();
     spawn_boot_history_import(&state);
     let mut watcher = state.shutdown_tx.subscribe();
     let mut watcher_graceful = state.shutdown_tx.subscribe();
     let trigger = state.clone();
+    let turns = Arc::clone(&state.agent_turns);
     let handle = tokio::spawn(async move {
         let graceful = async move {
             tokio::select! {
@@ -2304,6 +2206,8 @@ where
                 _ = watcher_graceful.wait_for(|stop| *stop) => {},
             }
             trigger.request_shutdown();
+            // Answers open questions with "deny" and ends the requests that wait for an answer.
+            tokio::spawn(async move { trigger.agent_turns.stop_all().await });
         };
         let serve = axum::serve(
             listener,
@@ -2318,6 +2222,7 @@ where
             r = serve => r?,
             _ = drain_deadline => warn!("graceful shutdown timed out; closing remaining connections"),
         }
+        turns.stop_all().await;
         info!("mirkd stopped");
         Ok(())
     });
@@ -2530,20 +2435,39 @@ async fn provider_change_json(state: &AppState) -> serde_json::Map<String, serde
     }
 }
 
-async fn get_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let refreshed = state.refresh_providers_cached().await;
+#[derive(Deserialize)]
+struct ProvidersQuery {
+    /// 1 = only the last known list, without a new check (sent after `ProvidersUpdated`).
+    known: Option<u8>,
+}
+
+async fn get_providers_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ProvidersQuery>,
+) -> impl IntoResponse {
+    let known = (q.known == Some(1))
+        .then(|| state.known_provider_list())
+        .flatten();
+    let list = match known {
+        Some(list) => Some(list),
+        None => state.provider_list().await,
+    };
+    let empty = Vec::new();
+    let reports = list.as_ref().map_or(&empty, |l| &l.reports);
     let benchlm_catalog = state
         .benchlm_reference
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default();
     let usage = state.cached_usage();
-    let model_status = state.model_limit_status(&refreshed.reports);
+    let model_status = state.model_limit_status(reports);
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "providers": refreshed.details,
-            "active_models": refreshed.active_models,
+            // The very first check of this computer still runs: nothing is known yet.
+            "checking": list.is_none(),
+            "providers": list.as_ref().map(|l| l.details.as_slice()).unwrap_or_default(),
+            "active_models": list.as_ref().map(|l| l.active_models.as_slice()).unwrap_or_default(),
             "benchlm_catalog": benchlm_catalog,
             "model_state": state.model_state_json(),
             "usage": usage,
@@ -2554,9 +2478,8 @@ async fn get_providers_handler(State(state): State<AppState>) -> impl IntoRespon
 }
 
 async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
-    // Also re-scan real local + cloud agent transcripts whenever the user verifies SDK connections
-    let imported_sessions =
-        import_allowed_local_and_cloud_sessions(state.store.clone(), None).await;
+    // Also re-scan the local agent transcripts whenever the user verifies SDK connections
+    let imported_sessions = import_allowed_sessions(state.store.clone(), None).await;
     // Explicit user action: force live discovery (the bridge rate-limits it to 1 per 10 s).
     let refreshed = state.refresh_providers_forced().await;
     let discovery = discovery_summary(&refreshed.reports);
@@ -2750,7 +2673,7 @@ async fn providers_usage_handler(
     State(state): State<AppState>,
     Query(q): Query<UsageQuery>,
 ) -> impl IntoResponse {
-    let refreshed = state.refresh_providers_cached().await;
+    let refreshed = state.provider_list_or_wait().await;
     let usage = state
         .refresh_and_broadcast_usage(&refreshed.reports, q.force.unwrap_or(0) == 1)
         .await;
@@ -2894,8 +2817,11 @@ async fn run_provider_setup(
             ),
         ));
     };
-    if let Some(msg) = disruption_refusal(pid, action).await {
-        return Err(json_error(StatusCode::CONFLICT, &msg));
+    // A replaced launcher (tests) touches no tool of this computer.
+    if state.provider_runner.is_none() {
+        if let Some(msg) = disruption_refusal(pid, action).await {
+            return Err(json_error(StatusCode::CONFLICT, &msg));
+        }
     }
     let origin = origin_from_headers(headers);
     info!(
@@ -2965,7 +2891,7 @@ async fn login_provider_handler(
         if let Some(pid) = ProviderId::from_slug(&provider_id) {
             let _ = state.store.set_provider_enabled(pid.as_str(), true);
             let store = state.store.clone();
-            tokio::spawn(import_allowed_local_and_cloud_sessions(store, Some(pid)));
+            tokio::spawn(import_allowed_sessions(store, Some(pid)));
         }
     }
     provider_setup_response(&state, &detail).await
@@ -3500,24 +3426,6 @@ async fn devsly_clear_key_handler(State(state): State<AppState>) -> axum::respon
     (StatusCode::OK, Json(devsly_status_json(&state))).into_response()
 }
 
-/// What the Cloud tab shows about Jules, without revealing the key.
-fn jules_status_json(state: &AppState) -> serde_json::Value {
-    let home = jules_home(state);
-    let key = home.as_deref().and_then(mirk_bridge::jules::jules_api_key);
-    let sync = mirk_bridge::jules::last_jules_sync();
-    serde_json::json!({
-        "available": home.is_some(),
-        "key_configured": key.is_some(),
-        "key_source": home
-            .as_deref()
-            .map(mirk_bridge::jules::jules_key_source)
-            .unwrap_or("none"),
-        "key_prefix": key.as_deref().map(masked_key_prefix),
-        "key_page": mirk_bridge::jules::JULES_KEY_PAGE,
-        "last_sync": sync,
-    })
-}
-
 #[derive(Deserialize)]
 struct DevslyLookupBody {
     kind: String,
@@ -3891,6 +3799,7 @@ async fn get_thread_detail_handler(
         )
             .into_response();
     };
+    state.sync_opened_thread(&thread_id).await;
     let messages = state.store.list_messages(&thread_id).unwrap_or_default();
     let tasks = state
         .store
@@ -4146,12 +4055,18 @@ async fn cancel_thread_turn_handler(
             .into_response();
     }
 
+    // The ending turn forgets its draft, so it is read on both sides of the stop.
+    let before = state.drafts.get(&thread.session_id);
     state.stop_running_turn(&thread.session_id, false);
+    let draft = state.drafts.get(&thread.session_id).or(before);
+    let task_id = draft.as_ref().map(|d| d.task_id().to_string());
+    let answer = draft.and_then(drafts::Draft::stopped);
 
     let (machine, promoted) = match state.store.force_reset_session(
         &thread.session_id,
         body.clear_queue,
         "Stopped by user",
+        task_id.as_deref().zip(answer.as_ref()),
     ) {
         Ok(res) => res,
         Err(err) => return internal_error("Cancelling active turn", &err),
@@ -4160,6 +4075,9 @@ async fn cancel_thread_turn_handler(
         nonces.remove(&thread.session_id);
     }
     state.broadcast_session_snapshot(&machine);
+    if answer.is_some() {
+        state.tell_chat_changed(&thread);
+    }
 
     if let Some((next_cmd, next_rec)) = promoted {
         let _ = state.events_tx.send(ServerWsEvent::StateTransitioned {
@@ -4381,11 +4299,14 @@ async fn submit_chat_message(
             &format!("prompt must be 1-{MAX_PROMPT_CHARS} characters"),
         );
     }
+    if let Some(why) = cloud::read_only(&state, &thread).filter(|_| !body.handoff) {
+        return cloud::refuse_read_only(&why);
+    }
     if body.prompt.trim().eq_ignore_ascii_case("/compact") {
-        if cloud::engine_of(&thread).is_some() {
+        if cloud::is_codex(&thread) {
             return json_error(
                 StatusCode::CONFLICT,
-                "The cloud agent keeps its own memory, so this chat cannot be compacted.",
+                "Codex keeps its own memory in the cloud, so this chat cannot be compacted.",
             );
         }
         state.heal_stranded_chat_session(&thread.session_id);
@@ -4497,6 +4418,8 @@ struct ChatTurnExecutionGuard {
 
 impl Drop for ChatTurnExecutionGuard {
     fn drop(&mut self) {
+        self.state.drafts.remove(&self.session_id, &self.task_id);
+        let mut stopped = true;
         {
             let mut active = self
                 .state
@@ -4504,7 +4427,7 @@ impl Drop for ChatTurnExecutionGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(set) = active.get_mut(&self.session_id) {
-                set.remove(&self.task_id);
+                stopped = !set.remove(&self.task_id);
                 if set.is_empty() {
                     active.remove(&self.session_id);
                 }
@@ -4523,7 +4446,9 @@ impl Drop for ChatTurnExecutionGuard {
                 aborts.remove(&self.session_id);
             }
         }
-        if !self.finished_cleanly {
+        // Whoever stopped the turn resets the session too. A second event here could begin the next
+        // message of the queue, and that reset would then hit it.
+        if !self.finished_cleanly && !stopped {
             if let Ok(machine) = self.state.store.get_or_create_session(&self.session_id) {
                 if machine
                     .active_task
@@ -4551,6 +4476,14 @@ impl Drop for ChatTurnExecutionGuard {
 }
 
 impl AppState {
+    /// The chat got messages that belong to no running turn: open pages read it again.
+    fn tell_chat_changed(&self, thread: &mirk_store::ChatThreadSummary) {
+        let _ = self.events_tx.send(ServerWsEvent::ChatChanged {
+            session_id: thread.session_id.clone(),
+            thread_id: thread.thread_id.clone(),
+        });
+    }
+
     fn broadcast_session_snapshot(&self, machine: &mirk_core::SessionMachine) {
         let _ = self.events_tx.send(ServerWsEvent::SessionSnapshot {
             session_id: machine.session_id.clone(),
@@ -4601,6 +4534,7 @@ impl AppState {
             session_id,
             false,
             "Recovered stranded session state automatically",
+            None,
         ) {
             self.broadcast_session_snapshot(&healed);
             if let Some((next_cmd, next_rec)) = promoted {
@@ -4795,6 +4729,8 @@ async fn run_chat_message(
     approval: ExecutionApproval,
 ) -> axum::response::Response {
     let thread_id = thread.thread_id.clone();
+    // What was written in a terminal comes before this message.
+    state.sync_before_turn(&thread).await;
     let mut prior_messages = match state.store.list_messages(&thread_id) {
         Ok(messages) => messages,
         Err(err) => return internal_error("Loading chat history", &err),
@@ -4811,11 +4747,7 @@ async fn run_chat_message(
             .update_thread_title(&thread_id, short_title.trim());
     }
 
-    let cloud_engine = cloud::engine_of(&thread).filter(|_| !body.handoff);
     if !saved {
-        if cloud_engine == Some(mirk_bridge::CloudEngine::Jules) {
-            cloud::catch_up_with_jules(&state, &thread).await;
-        }
         let user_msg = ChatMessageRecord {
             message_id: user_id,
             thread_id: thread_id.clone(),
@@ -4838,9 +4770,16 @@ async fn run_chat_message(
         }
     }
 
-    // A hand-off asks for a model of this computer; everything else stays with the cloud agent.
-    if let Some(engine) = cloud_engine {
-        return cloud::run_cloud_message(state, thread, engine, task_id, body.prompt).await;
+    // A hand-off asks for a model of this computer.
+    if !body.handoff {
+        if cloud::is_codex(&thread) {
+            return cloud::run_codex_message(state, thread, task_id, body.prompt).await;
+        }
+        // Still in the queue from an earlier version.
+        if let Some(why) = cloud::read_only(&state, &thread) {
+            let conflict = StatusCode::CONFLICT;
+            return reject_chat_turn(&state, &thread, &task_id, &body.prompt, conflict, &why);
+        }
     }
 
     let context_tokens = state.chat_context_tokens(Some(&thread_id));
@@ -5133,7 +5072,35 @@ async fn run_chat_message(
         Some(mode) => mode,
     };
 
-    if requires_approval && approval != ExecutionApproval::Granted {
+    // Claude Code, Codex and Antigravity ask during the turn, where the person sees what for.
+    let can_ask = |provider: ProviderId| {
+        let report = providers.iter().find(|p| p.provider_id == provider);
+        report.is_some_and(|p| state.agent_turns.can_ask(p))
+    };
+    let planned_can_ask = match decomposition.as_ref().filter(|_| is_multi_agent) {
+        Some(plan) => plan.steps.iter().all(|step| {
+            let slug = &step.routing.selected_model_slug;
+            let model = active_models.iter().find(|m| m.slug == *slug);
+            model.is_some_and(|m| can_ask(m.provider_id))
+        }),
+        None => can_ask(chosen_spec.provider_id),
+    };
+    let needs_gate = requires_approval && approval != ExecutionApproval::Granted;
+    let ask_during_turn = needs_gate
+        && body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+        && planned_can_ask;
+    if ask_during_turn {
+        let session_id = &thread.session_id;
+        if let Err(err) = state.store.drop_final_approval(session_id, &task_id) {
+            return internal_error("Starting the turn", &err);
+        }
+        // Another model may take over only if it asks as well.
+        let askers = active_models.iter().filter(|m| can_ask(m.provider_id));
+        let askers: HashSet<String> = askers.map(|m| m.slug.clone()).collect();
+        allowed_slugs.retain(|slug| askers.contains(slug));
+    }
+
+    if needs_gate && !ask_during_turn {
         let gate_task = ThreadTaskItem {
             task_id: task_id.clone(),
             thread_id: thread_id.clone(),
@@ -5367,6 +5334,9 @@ on GitHub if your tools allow and follow what applies; never install anything wi
     let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
     let used_checklist_in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    let sid = thread.session_id.as_str();
+    state.drafts.begin(sid, &task_id, &thread_id);
+
     // Live progress of one provider call, labelled with the model that really runs. A relay step
     // must not replace the relay's own task list with the step's private checklist.
     let progress_for = |provider: &ProviderProbeReport,
@@ -5384,8 +5354,14 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         let term_wdir = working_dir.clone();
         let store_cb = state.store.clone();
         let used_chk_cb = Arc::clone(&used_checklist_in_turn);
+        let drafts = Arc::clone(&state.drafts);
+        drafts.change(sid, &task_id, |d| d.runs(spec, effort));
         move |prog: mirk_bridge::MorseLiveProgress| match prog {
             mirk_bridge::MorseLiveProgress::Stage { phase, detail } => {
+                // The tools' own protocols report these two only for what the tool did itself.
+                if ["working", "approval"].contains(&phase.as_str()) {
+                    drafts.change(&stream_sid, &stream_tid, drafts::Draft::works);
+                }
                 let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
                     session_id: stream_sid.clone(),
                     agent_source: stream_src.clone(),
@@ -5400,6 +5376,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                 draft_markdown,
                 detail,
             } => {
+                drafts.change(&stream_sid, &stream_tid, |d| d.shows(&draft_markdown));
                 let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
                     session_id: stream_sid.clone(),
                     agent_source: stream_src.clone(),
@@ -5417,6 +5394,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                 });
             }
             ref term_ev @ mirk_bridge::MorseLiveProgress::TerminalCommand { .. } => {
+                drafts.change(&stream_sid, &stream_tid, drafts::Draft::works);
                 term_hub_cb.record_ai_progress(
                     &term_thread_id,
                     &stream_sid,
@@ -5445,6 +5423,15 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                 broadcast_thread_tasks_raw(&store_cb, &stream_tx, &term_thread_id, &stream_sid);
             }
         }
+    };
+    let scope = TurnScope {
+        state: &state,
+        thread: &thread,
+        task_id: &task_id,
+        working_dir: &working_dir,
+        permission: exec_perm,
+        ask_during_turn,
+        note: Mutex::default(),
     };
     // Finished steps of a relay that failed later: their files are on disk, so the user sees them.
     let mut partial_relay: Option<(String, Option<RealGitDiff>)> = None;
@@ -5645,30 +5632,39 @@ Write in the exact same human language as the Overarching User Request.\n",
                 progress_pct: (30 + (idx * 55 / total_steps)) as u8,
             });
 
+            state.drafts.change(sid, &task_id, |d| {
+                d.runs_step(PipelineStepSummary {
+                    step_index: idx + 1,
+                    title: step.subtask.title.clone(),
+                    category: step.subtask.profile.category.label().to_string(),
+                    model_slug: String::new(),
+                    model_name: String::new(),
+                    effort: String::new(),
+                    relay_tokens: step_relay_tokens,
+                    touched_files: Vec::new(),
+                    failover_from: None,
+                });
+            });
             let step_history: &[(String, String)] = if idx == 0 { &history_pairs } else { &[] };
             let mut failover_from: Option<String> = None;
-            let active_creds = state.discovery.creds();
-
-            let mut step_outcome = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
-                &step_provider,
-                &step_spec,
-                &step_effort,
-                &working_dir,
-                step_history,
-                &step_prompt,
-                None,
-                &active_creds,
-                &[],
-                false,
-                exec_perm,
-                Some(&progress_for(
-                    &step_provider,
-                    &step_spec,
-                    &step_effort,
-                    false,
-                )),
-            )
-            .await;
+            let mut step_outcome = scope
+                .run(Call {
+                    report: &step_provider,
+                    spec: &step_spec,
+                    effort: &step_effort,
+                    history: step_history,
+                    prompt: &step_prompt,
+                    tasks: &[],
+                    auto_finish: false,
+                    place: Place::Aside,
+                    progress: Some(&progress_for(
+                        &step_provider,
+                        &step_spec,
+                        &step_effort,
+                        false,
+                    )),
+                })
+                .await;
 
             // Automatic mid-pipeline failover so completed upstream steps are never lost!
             if let Err(ref first_err) = step_outcome {
@@ -5687,7 +5683,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                     .difference(&runtime_excluded)
                     .cloned()
                     .collect();
-                if !rem.is_empty() {
+                if !rem.is_empty() && !agent_turns::must_stay_here(first_err) {
                     let fallback_rt = state.router.lock().ok().and_then(|r| {
                         r.route_with_connections(
                             &thread.session_id,
@@ -5717,23 +5713,29 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 .map_or("Provider default", EffortLevel::label)
                                 .to_string();
                             let prev_name = step_spec.name.clone();
-                            let retry =
-                                mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
-                                    &alt_prov,
-                                    &alt_spec,
-                                    &alt_effort,
-                                    &working_dir,
-                                    step_history,
-                                    &step_prompt,
-                                    None,
-                                    &active_creds,
-                                    &[],
-                                    false,
-                                    exec_perm,
-                                    Some(&progress_for(&alt_prov, &alt_spec, &alt_effort, false)),
-                                )
+                            let retry = scope
+                                .run(Call {
+                                    report: &alt_prov,
+                                    spec: &alt_spec,
+                                    effort: &alt_effort,
+                                    history: step_history,
+                                    prompt: &step_prompt,
+                                    tasks: &[],
+                                    auto_finish: false,
+                                    place: Place::Aside,
+                                    progress: Some(&progress_for(
+                                        &alt_prov,
+                                        &alt_spec,
+                                        &alt_effort,
+                                        false,
+                                    )),
+                                })
                                 .await;
-                            if retry.is_ok() {
+                            // An error of a model that has worked on it is the one to show.
+                            if !retry
+                                .as_ref()
+                                .is_err_and(|e| !agent_turns::must_stay_here(e))
+                            {
                                 failover_from = Some(prev_name);
                                 failover_recoveries += 1;
                                 step_spec = alt_spec;
@@ -5796,6 +5798,10 @@ Write in the exact same human language as the Overarching User Request.\n",
                     final_worker_effort = step_effort;
                     completed_relays.push(relay.clone());
                     step_outputs.push((relay, step_out.content));
+                    let so_far = synthesize_multi_agent_reply(&step_outputs);
+                    state.drafts.change(sid, &task_id, |d| {
+                        d.finishes(so_far, &pipeline_steps_summary);
+                    });
                 }
                 Err(err) => {
                     let _ = state.store.update_task_status(&sub_task_id, "failed");
@@ -5843,35 +5849,20 @@ Write in the exact same human language as the Overarching User Request.\n",
             )
         });
 
-        let claude_slugs: HashSet<String> = chosen_provider
-            .models
-            .iter()
-            .map(|m| m.slug.clone())
-            .collect();
-        // After "Compact context" the old session still holds everything that was compacted, so
-        // Claude starts a new one from the summary.
-        let claude_session = if !body.handoff
-            && chosen_provider.provider_id == ProviderId::ClaudeCode
-            && !compacted_since_last_claude_reply(&prior_messages, &claude_slugs)
-        {
-            thread_claude_session_id(thread.resume_cmd.as_deref())
-        } else {
-            None
+        // The chat's session with a tool, and what was said since it last answered here. After
+        // "Compact context" the old session still holds everything that was compacted, so the tool
+        // starts a new one from the summary.
+        let session_with = |report: &ProviderProbeReport| {
+            let kind = AgentKind::from_provider(report.provider_id).filter(|_| !body.handoff)?;
+            let tool = agent_turns::tool_name(kind);
+            let session = state.store.agent_session(&thread_id, tool).ok().flatten()?;
+            let own = OwnReplies::of(report, &thread.source_agent, &session);
+            if own.compacted_since(&prior_messages) {
+                return None;
+            }
+            Some((session.id, own.turns_since(&prior_messages)))
         };
-        let claude_catch_up = match &claude_session {
-            Some(_) => turns_since_last_claude_reply(&prior_messages, &claude_slugs),
-            None => Vec::new(),
-        };
-        let claude_resume =
-            claude_session
-                .as_deref()
-                .map(|sid| mirk_bridge::providers::ClaudeResume {
-                    session_id: sid,
-                    catch_up: claude_catch_up.as_slice(),
-                    fork: !state.store.is_external_session_linked(sid).unwrap_or(false),
-                });
-
-        let active_creds = state.discovery.creds();
+        let chat_session = session_with(&chosen_provider);
 
         if auto_finish {
             let pre_tasks = state
@@ -5945,36 +5936,32 @@ Write in the exact same human language as the Overarching User Request.\n",
                 Vec::new()
             };
 
-            let mut single_res = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
-                &chosen_provider,
-                &chosen_spec,
-                &chosen_effort,
-                &working_dir,
-                &rolling_history,
-                &pass_prompt,
-                if pass_idx == 0 {
-                    claude_resume
-                } else {
-                    pass_session
-                        .as_deref()
-                        .map(|session_id| mirk_bridge::providers::ClaudeResume {
-                            session_id,
-                            catch_up: &[],
-                            fork: false,
-                        })
-                },
-                &active_creds,
-                &pass_initial_tasks,
-                auto_finish,
-                exec_perm,
-                Some(&progress_for(
-                    &chosen_provider,
-                    &chosen_spec,
-                    &chosen_effort,
-                    true,
-                )),
-            )
-            .await;
+            let resume = if pass_idx == 0 {
+                chat_session.as_ref().map(Resume::from)
+            } else {
+                pass_session.as_deref().map(|session_id| Resume {
+                    session_id,
+                    catch_up: &[],
+                })
+            };
+            let mut single_res = scope
+                .run(Call {
+                    report: &chosen_provider,
+                    spec: &chosen_spec,
+                    effort: &chosen_effort,
+                    history: &rolling_history,
+                    prompt: &pass_prompt,
+                    tasks: &pass_initial_tasks,
+                    auto_finish,
+                    place: Place::Chat(resume),
+                    progress: Some(&progress_for(
+                        &chosen_provider,
+                        &chosen_spec,
+                        &chosen_effort,
+                        true,
+                    )),
+                })
+                .await;
 
             // Pass 1 in Auto: when a model hits its limit or its CLI fails, another one answers.
             if pass_idx == 0 {
@@ -5993,15 +5980,19 @@ Write in the exact same human language as the Overarching User Request.\n",
                     // A turn that ran into the time limit has worked for an hour: say so instead
                     // of starting it all over with another model.
                     let timed_out = err_str.contains(" timed out after ");
-                    if hit_limit.is_none() {
+                    let stays = agent_turns::must_stay_here(first_err);
+                    if hit_limit.is_none() && !stays {
                         state.note_model_failure(&chosen_spec.slug);
                     }
-                    if !is_pinned_active && !body.handoff && !timed_out {
+                    if !is_pinned_active && !body.handoff && !timed_out && !stays {
                         let fresh_limits = state.model_limit_status(&providers);
                         let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
                             fresh_limits.get(slug).map(|s| s.exhausted).unwrap_or(false)
                         });
                         rem.remove(&chosen_spec.slug);
+                        if ask_during_turn {
+                            rem.retain(|slug| allowed_slugs.contains(slug));
+                        }
                         if hit_limit.is_none() {
                             // A missing CLI or an expired sign-in affects all of its models.
                             let elsewhere: HashSet<String> = active_models
@@ -6060,30 +6051,39 @@ Write in the exact same human language as the Overarching User Request.\n",
                                             subagent_label: None,
                                             progress_pct: 60,
                                         });
-                                    let retry =
-                                        mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
-                                            &alt_prov,
-                                            &alt_spec,
-                                            &alt_effort,
-                                            &working_dir,
-                                            &rolling_history,
-                                            &pass_prompt,
-                                            None,
-                                            &active_creds,
-                                            &pass_initial_tasks,
+                                    let alt_session = session_with(&alt_prov);
+                                    let retry = scope
+                                        .run(Call {
+                                            report: &alt_prov,
+                                            spec: &alt_spec,
+                                            effort: &alt_effort,
+                                            history: &rolling_history,
+                                            prompt: &pass_prompt,
+                                            tasks: &pass_initial_tasks,
                                             auto_finish,
-                                            exec_perm,
-                                            Some(&progress_for(
-                                                &alt_prov, &alt_spec, &alt_effort, true,
+                                            place: Place::Chat(
+                                                alt_session.as_ref().map(Resume::from),
+                                            ),
+                                            progress: Some(&progress_for(
+                                                &alt_prov,
+                                                &alt_spec,
+                                                &alt_effort,
+                                                true,
                                             )),
-                                        )
+                                        })
                                         .await;
-                                    if retry.is_ok() {
-                                        failover_recoveries += 1;
-                                        reason = format!(
-                                            "{} failed, so {} answered · {reason}",
-                                            chosen_spec.name, alt_spec.name
-                                        );
+                                    // An error of a model that has worked on it is the one to show.
+                                    if !retry
+                                        .as_ref()
+                                        .is_err_and(|e| !agent_turns::must_stay_here(e))
+                                    {
+                                        if retry.is_ok() {
+                                            failover_recoveries += 1;
+                                            reason = format!(
+                                                "{} failed, so {} answered · {reason}",
+                                                chosen_spec.name, alt_spec.name
+                                            );
+                                        }
                                         chosen_spec = alt_spec.clone();
                                         chosen_provider = alt_prov.clone();
                                         chosen_effort = alt_effort.clone();
@@ -6102,25 +6102,18 @@ Write in the exact same human language as the Overarching User Request.\n",
             match single_res {
                 Ok(mut out) => {
                     state.clear_model_failure(&chosen_spec.slug);
-                    if chosen_provider.provider_id == ProviderId::ClaudeCode {
-                        if let Some(sid) = out.provider_session_id.as_deref() {
-                            let known = pass_session.as_deref().or(claude_session.as_deref());
-                            if known != Some(sid) {
-                                let _ = state.store.link_thread_external_session(
-                                    &thread_id,
-                                    sid,
-                                    &format!("claude --resume {sid}"),
-                                );
-                            }
-                            state
-                                .note_warm_session(&thread.session_id, chosen_provider.provider_id);
-                            pass_session = Some(sid.to_string());
-                        }
+                    if let Some(sid) = &out.provider_session_id {
+                        state.note_warm_session(&thread.session_id, chosen_provider.provider_id);
+                        pass_session = Some(sid.clone());
                     }
                     let reported_done = mirk_bridge::take_finished_steps(&mut out.content);
                     let pass_had_diff = out.git_diff.is_some();
                     merge_turn_diffs(&mut accumulated_diff, out.git_diff);
                     pass_contents.push(out.content.clone());
+                    let so_far = merge_multi_pass_replies(&pass_contents);
+                    state
+                        .drafts
+                        .change(sid, &task_id, |d| d.finishes(so_far, &[]));
 
                     if !auto_finish {
                         break;
@@ -6297,6 +6290,9 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                     if pass_idx == 0 {
                         first_pass_error = Some(err.to_string());
                     } else {
+                        let unfinished = state.drafts.get(sid);
+                        let unfinished = unfinished.map(|d| d.unfinished(&chosen_spec.slug));
+                        pass_contents.extend(unfinished.filter(|text| !text.is_empty()));
                         pass_contents.push(format!(
                             "> **Auto-Finish paused on continuation pass {}:** {}",
                             pass_idx + 1,
@@ -6316,6 +6312,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
     };
 
     let mut arbiter_verdict: Option<ArbiterVerdictData> = None;
+    // Only what went wrong, without the part of the answer that stays above it.
+    let mut error_text: Option<String> = None;
 
     let (reply_text, real_diff, task_status, display_model_name) = match turn_execution {
         Ok((mut current_content, mut current_diff)) => {
@@ -6463,21 +6461,18 @@ Produce the complete, corrected deliverable addressing every finding above while
                                             review.summary,
                                             issues_list
                                         );
-                                        if let Ok(refined_out) =
-                                            mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
-                                                &final_worker_provider,
-                                                &final_worker_spec,
-                                                &final_worker_effort,
-                                                &working_dir,
-                                                &[],
-                                                &refine_prompt,
-                                                None,
-                                                &judge_creds,
-                                                &[],
-                                                false,
-                                                exec_perm,
-                                                None,
-                                            )
+                                        if let Ok(refined_out) = scope
+                                            .run(Call {
+                                                report: &final_worker_provider,
+                                                spec: &final_worker_spec,
+                                                effort: &final_worker_effort,
+                                                history: &[],
+                                                prompt: &refine_prompt,
+                                                tasks: &[],
+                                                auto_finish: false,
+                                                place: Place::Aside,
+                                                progress: None,
+                                            })
                                             .await
                                         {
                                             let refined_content = refined_out.content;
@@ -6500,7 +6495,8 @@ Produce the complete, corrected deliverable addressing every finding above while
                                             {
                                                 // Keep the first answer unless the Judge rates the
                                                 // new one higher; its findings then still apply.
-                                                let improved = match (re_review.score, review.score) {
+                                                let improved = match (re_review.score, review.score)
+                                                {
                                                     (Some(new), Some(old)) => new > old,
                                                     (Some(_), None) => true,
                                                     (None, _) => false,
@@ -6786,11 +6782,22 @@ Produce the complete, corrected deliverable addressing every finding above while
                     failed_provider.company_name, failed_spec.name, err_text
                 ),
             };
+            let unfinished = state.drafts.get(sid);
+            let unfinished = unfinished.map(|d| d.unfinished(&failed_spec.slug));
+            let unfinished = unfinished.filter(|text| !text.is_empty());
+            error_text = Some(text.clone());
             chosen_provider = failed_provider;
             chosen_spec = failed_spec.clone();
             match partial_relay {
                 Some((finished, diff)) => (
-                    format!("{finished}\n\n---\n\n**The remaining steps did not run.** {text}"),
+                    format!(
+                        "{}\n\n---\n\n**The remaining steps did not run.** {text}",
+                        [Some(finished), unfinished]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    ),
                     diff.map(|d| CodeDiffSnippet {
                         file_path: d.file_path,
                         additions: d.additions,
@@ -6800,7 +6807,13 @@ Produce the complete, corrected deliverable addressing every finding above while
                     "failed",
                     failed_spec.name,
                 ),
-                None => (text, None, "failed", failed_spec.name),
+                None => {
+                    let text = match unfinished {
+                        Some(unfinished) => format!("{unfinished}\n\n---\n\n{text}"),
+                        None => text,
+                    };
+                    (text, None, "failed", failed_spec.name)
+                }
             }
         }
     };
@@ -6823,6 +6836,11 @@ Produce the complete, corrected deliverable addressing every finding above while
         effort: chosen_effort.clone(),
     };
 
+    let note = scope.note.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let reply_text = match note.filter(|_| task_status == "completed") {
+        Some(note) => format!("> {note}\n\n{reply_text}"),
+        None => reply_text,
+    };
     let completed_handoff = capsule.as_ref().filter(|_| task_status == "completed");
     let assistant_msg = ChatMessageRecord {
         message_id: if task_status == "failed" {
@@ -6982,7 +7000,7 @@ Produce the complete, corrected deliverable addressing every finding above while
         },
         Json(serde_json::json!({
             "status": if completed_handoff.is_some() { "handed_off" } else { task_status },
-            "error": (task_status == "failed").then_some(&assistant_msg.content),
+            "error": error_text,
             "capsule": completed_handoff,
             "thread": updated_thread,
             "messages": messages,
@@ -7002,70 +7020,113 @@ Produce the complete, corrected deliverable addressing every finding above while
         .into_response()
 }
 
-/// Claude Code session id behind a thread (`claude --resume <id>`), if any.
-fn thread_claude_session_id(resume_cmd: Option<&str>) -> Option<String> {
-    resume_cmd
-        .and_then(|c| c.trim().strip_prefix("claude --resume "))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ToString::to_string)
+/// The store looks for this beginning too.
+const IMPORTED_FROM: &str = "Imported from ";
+
+/// The `selection_reason` of messages that were read from a tool's own files.
+fn imported_from(source: ExternalAgentSource) -> String {
+    format!("{IMPORTED_FROM}{} local history", source.display_name())
 }
 
-/// Messages written after Claude's last answer in the thread (e.g. by other agents).
-/// When a Claude session is resumed these are the only turns Claude hasn't seen yet.
-fn turns_since_last_claude_reply(
-    messages: &[ChatMessageRecord],
-    claude_model_slugs: &HashSet<String>,
-) -> Vec<(String, String)> {
-    let mut tail = Vec::new();
-    for m in messages.iter().rev() {
-        if is_claude_session_reply(m, claude_model_slugs) {
-            break;
-        }
-        // Errors and approval cards are Mirk's own notes, not part of the conversation.
-        if !m.message_id.starts_with("error-") && !m.message_id.starts_with("gate-") {
-            tail.push((m.role.clone(), m.content.clone()));
+fn utc_time(text: &str) -> Option<chrono::DateTime<Utc>> {
+    let time = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(time.with_timezone(&Utc))
+}
+
+/// Tells the replies written in the chat's own session with a tool from all others. Continuing that
+/// session brings them back, so only what came after the last one has to be sent along.
+struct OwnReplies {
+    slugs: HashSet<String>,
+    /// Answers of these models count from here on. `None`: Mirk never ran a turn in the session.
+    since: Option<chrono::DateTime<Utc>>,
+    /// The chat was imported from this tool.
+    imported: bool,
+    /// How messages read from this tool's own files begin their [`ChatMessageRecord::selection_reason`].
+    read_from: Vec<String>,
+}
+
+impl OwnReplies {
+    fn of(
+        report: &ProviderProbeReport,
+        source_agent: &str,
+        session: &mirk_store::AgentSession,
+    ) -> Self {
+        let since = if report.provider_id == ProviderId::ClaudeCode {
+            // Older versions continued the session of Claude Code too, but of no other tool.
+            Some(chrono::DateTime::<Utc>::MIN_UTC)
+        } else {
+            session.since.as_deref().and_then(utc_time)
+        };
+        let sources = report.provider_id.history_sources();
+        let names = [
+            ExternalAgentSource::ClaudeCode,
+            ExternalAgentSource::ClaudeApp,
+            ExternalAgentSource::CodexCli,
+            ExternalAgentSource::Antigravity,
+        ]
+        .into_iter()
+        .filter(|source| sources.contains(&source.as_str()));
+        Self {
+            slugs: report.models.iter().map(|m| m.slug.clone()).collect(),
+            since,
+            imported: sources.contains(&source_agent),
+            read_from: names.map(imported_from).collect(),
         }
     }
-    tail.reverse();
-    tail
-}
 
-/// Whether `m` was written inside the chat's own Claude session, so that resuming it brings the
-/// message back. Relay steps, replies the Judge had reworked and Mirk's notes were not.
-fn is_claude_session_reply(m: &ChatMessageRecord, claude_model_slugs: &HashSet<String>) -> bool {
-    if m.role != "assistant"
-        || ["error-", "gate-", "compact-"]
+    /// Relay steps, replies the Judge had reworked and Mirk's notes were not written there.
+    fn contain(&self, m: &ChatMessageRecord) -> bool {
+        if m.role != "assistant"
+            || ["error-", "gate-", "compact-"]
+                .iter()
+                .any(|p| m.message_id.starts_with(p))
+        {
+            return false;
+        }
+        if m.arbiter
+            .as_ref()
+            .is_some_and(|a| a.refinement_applied || !a.pipeline_steps.is_empty())
+        {
+            return false;
+        }
+        match m.model_slug.as_deref() {
+            Some(slug) => {
+                let at = utc_time(&m.created_at);
+                self.slugs.contains(slug) && self.since.is_some_and(|since| Some(since) <= at)
+            }
+            // Imported turns carry no Mirk model slug, but most say where they come from.
+            None => match m.selection_reason.as_deref() {
+                Some(reason) if reason.starts_with(IMPORTED_FROM) => {
+                    self.read_from.iter().any(|from| from == reason)
+                }
+                _ => self.imported,
+            },
+        }
+    }
+
+    /// What the tool has not seen yet, such as answers of other models.
+    fn turns_since(&self, messages: &[ChatMessageRecord]) -> Vec<(String, String)> {
+        let mut tail = Vec::new();
+        for m in messages.iter().rev() {
+            if self.contain(m) {
+                break;
+            }
+            // Errors and approval cards are Mirk's own notes, not part of the conversation.
+            if !m.message_id.starts_with("error-") && !m.message_id.starts_with("gate-") {
+                tail.push((m.role.clone(), m.content.clone()));
+            }
+        }
+        tail.reverse();
+        tail
+    }
+
+    fn compacted_since(&self, messages: &[ChatMessageRecord]) -> bool {
+        messages
             .iter()
-            .any(|p| m.message_id.starts_with(p))
-    {
-        return false;
+            .rev()
+            .take_while(|m| !self.contain(m))
+            .any(|m| m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG))
     }
-    if m.arbiter
-        .as_ref()
-        .is_some_and(|a| a.refinement_applied || !a.pipeline_steps.is_empty())
-    {
-        return false;
-    }
-    match m.model_slug.as_deref() {
-        Some(slug) => claude_model_slugs.contains(slug),
-        // Imported Claude Code / Claude app turns carry no Mirk model slug
-        None => m
-            .model_name
-            .as_deref()
-            .is_some_and(|n| n.to_ascii_lowercase().contains("claude")),
-    }
-}
-
-fn compacted_since_last_claude_reply(
-    messages: &[ChatMessageRecord],
-    claude_model_slugs: &HashSet<String>,
-) -> bool {
-    messages
-        .iter()
-        .rev()
-        .take_while(|m| !is_claude_session_reply(m, claude_model_slugs))
-        .any(|m| m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG))
 }
 
 /// Largest accepted Claude export upload (the ZIP from Claude's 'Export data' e-mail).
@@ -7100,7 +7161,7 @@ fn persist_imported_session(
     force: bool,
 ) -> Option<ImportOutcome> {
     sess.assign_missing_keys();
-    let reason = format!("Imported from {} local history", sess.source.display_name());
+    let reason = imported_from(sess.source);
     let messages = sess
         .turns
         .iter()
@@ -7145,7 +7206,8 @@ fn persist_imported_session(
 struct ScanExternalBody {
     path: Option<String>,
     source: Option<ExternalAgentSource>,
-    /// The user asked for this sync: read cloud services now instead of on their own schedule.
+    /// The user asked for this sync: open every transcript again. The name is from the time when it
+    /// also read cloud services.
     #[serde(default)]
     cloud: bool,
 }
@@ -7184,15 +7246,14 @@ async fn scan_external_sessions_handler(
         })
         .await
     } else {
-        // Respects the per-company connection switches across both local SDK/Desktop stores and Cloud endpoints.
+        // Respects the per-company connection switches.
         // A sync the user asked for also opens the transcripts that look unchanged.
         let scope = ImportScope {
             only: None,
-            cloud: body.cloud,
             reread: body.cloud,
         };
-        let mut tally = import_local_and_cloud_sessions_report(store.clone(), scope).await;
-        import_jules_sessions(&state, &store, &mut tally, body.cloud).await;
+        let tally = import_local_sessions(store.clone(), scope).await;
+        state.sync_all_threads().await;
         Ok(tally)
     };
     let Ok(tally) = tally else {
@@ -7350,7 +7411,8 @@ async fn open_thread_in_claude_handler(
         )
             .into_response();
     };
-    let Some(sid) = thread_claude_session_id(thread.resume_cmd.as_deref()) else {
+    let session = state.store.agent_session_of(&thread_id, "claude");
+    let Ok(Some(sid)) = session else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -7375,6 +7437,12 @@ async fn open_thread_in_claude_handler(
 struct HandoffThreadBody {
     target_model_slug: Option<String>,
     continuation_prompt: Option<String>,
+    // As in `PostThreadMessageBody`.
+    effort_override: Option<EffortLevel>,
+    arbiter_mode: Option<ArbiterMode>,
+    auto_finish: Option<bool>,
+    permission_mode: Option<mirk_core::PermissionMode>,
+    attached_skills: Option<Vec<String>>,
 }
 
 const DEFAULT_HANDOFF_REQUEST: &str =
@@ -7394,11 +7462,11 @@ async fn handoff_thread_handler(
         model_override: body
             .target_model_slug
             .filter(|s| !s.is_empty() && s != "auto"),
-        effort_override: None,
-        arbiter_mode: None,
-        auto_finish: None,
-        permission_mode: None,
-        attached_skills: None,
+        effort_override: body.effort_override,
+        arbiter_mode: body.arbiter_mode,
+        auto_finish: body.auto_finish,
+        permission_mode: body.permission_mode,
+        attached_skills: body.attached_skills,
         mode: Some(RoutingMode::CriticalCode),
         handoff: true,
     };
@@ -7441,7 +7509,11 @@ fn handoff_source(
         .and_then(|m| m.model_slug.as_deref())
         .and_then(|slug| models.iter().find(|m| m.slug == slug))
         .map(|m| m.provider_id)
-        .or_else(|| ProviderId::for_history_source(source_agent));
+        // An agent in the cloud is not the tool on this computer, which may well go on for it.
+        .or_else(|| {
+            ProviderId::for_history_source(source_agent)
+                .filter(|_| !source_agent.ends_with("_cloud"))
+        });
     let label = last_reply
         .and_then(|m| m.model_name.as_deref())
         .unwrap_or(match source_agent {
@@ -7452,6 +7524,9 @@ fn handoff_source(
             "gemini_cli" => "Gemini CLI",
             "cursor_ide" => "Cursor",
             "morse_api" => "Morse",
+            "codex_cloud" => "Codex",
+            "claude_cloud" => "Claude",
+            "antigravity_cloud" => "Antigravity",
             "jules_cloud" => "Jules",
             _ => "Previous agent",
         });
@@ -8093,6 +8168,9 @@ async fn handle_client_ws(
                         if matches!(
                             bmsg,
                             ServerWsEvent::ToolSetupUpdated { .. }
+                                | ServerWsEvent::ProvidersUpdated
+                                | ServerWsEvent::AgentSessionsUpdated
+                                | ServerWsEvent::ChatChanged { .. }
                                 | ServerWsEvent::UsageUpdated { .. }
                                 | ServerWsEvent::TerminalEvent { .. }
                                 | ServerWsEvent::TasksUpdated { .. }
@@ -8103,6 +8181,11 @@ async fn handle_client_ws(
                         let filter_sid = sub_reader.lock().ok().and_then(|g| g.clone());
                         let matches_sub = match (&filter_sid, &bmsg) {
                             (None, _) => true,
+                            // The page also marks chats that are not open but wait for the person.
+                            (Some(sid), ServerWsEvent::AgentApproval { session_id, .. })
+                            | (Some(sid), ServerWsEvent::AgentApprovalClosed { session_id, .. }) => {
+                                send_origin != ClientOrigin::Cli || sid == session_id
+                            }
                             (Some(sid), ServerWsEvent::StateTransitioned { session_id, .. })
                             | (Some(sid), ServerWsEvent::DispatchResult { session_id, .. })
                             | (Some(sid), ServerWsEvent::AgentStreamChunk { session_id, .. })
@@ -8565,13 +8648,20 @@ mod security_tests {
 }
 
 #[cfg(test)]
-mod claude_link_tests {
-    use super::{
-        compacted_since_last_claude_reply, thread_claude_session_id, turns_since_last_claude_reply,
-        COMPACT_CHECKPOINT_SLUG,
-    };
+mod own_reply_tests {
+    use super::{imported_from, utc_time, OwnReplies, COMPACT_CHECKPOINT_SLUG};
+    use chrono::Utc;
+    use mirk_bridge::ExternalAgentSource;
     use mirk_store::ChatMessageRecord;
-    use std::collections::HashSet;
+
+    fn claude_replies() -> OwnReplies {
+        OwnReplies {
+            slugs: ["claude-sonnet".to_string()].into(),
+            since: Some(chrono::DateTime::<Utc>::MIN_UTC),
+            imported: false,
+            read_from: vec![imported_from(ExternalAgentSource::ClaudeCode)],
+        }
+    }
 
     fn msg(role: &str, content: &str, slug: Option<&str>, name: Option<&str>) -> ChatMessageRecord {
         ChatMessageRecord {
@@ -8589,24 +8679,54 @@ mod claude_link_tests {
             handoff: None,
             arbiter: None,
             needs_approval: false,
-            created_at: String::new(),
+            created_at: "2026-12-20T10:00:00Z".to_string(),
         }
     }
 
     #[test]
-    fn parses_claude_resume_commands_only() {
-        assert_eq!(
-            thread_claude_session_id(Some("claude --resume abc-123")).as_deref(),
-            Some("abc-123")
-        );
-        assert_eq!(thread_claude_session_id(Some("codex resume abc")), None);
-        assert_eq!(thread_claude_session_id(Some("claude --resume ")), None);
-        assert_eq!(thread_claude_session_id(None), None);
+    fn messages_from_a_terminal_count_for_the_tool_that_wrote_them() {
+        let read = |id: &str, source| ChatMessageRecord {
+            selection_reason: Some(imported_from(source)),
+            ..msg("assistant", id, None, Some("Some model"))
+        };
+        let own = claude_replies();
+        let mut messages = vec![
+            msg("user", "q1", None, None),
+            read("in the terminal", ExternalAgentSource::ClaudeCode),
+        ];
+        assert!(own.turns_since(&messages).is_empty());
+        messages.push(read("elsewhere", ExternalAgentSource::CodexCli));
+        assert_eq!(own.turns_since(&messages).len(), 1);
+    }
+
+    #[test]
+    fn answers_from_before_the_session_are_sent_along() {
+        // An imported Codex chat in which version 0.7.5 let Codex answer without its session.
+        let own = |since: Option<&str>| OwnReplies {
+            slugs: ["gpt-codex".to_string()].into(),
+            since: since.and_then(utc_time),
+            imported: true,
+            read_from: vec![imported_from(ExternalAgentSource::CodexCli)],
+        };
+        let mut messages = vec![
+            msg("user", "imported question", None, None),
+            msg("assistant", "imported answer", None, Some("Codex CLI")),
+            msg("user", "q", None, None),
+            msg("assistant", "one-shot answer", Some("gpt-codex"), None),
+        ];
+        assert_eq!(own(None).turns_since(&messages).len(), 2);
+        let linked = own(Some("2026-12-21T10:00:00Z"));
+        assert_eq!(linked.turns_since(&messages).len(), 2);
+        messages.push(ChatMessageRecord {
+            created_at: "2026-12-21T10:00:05Z".to_string(),
+            ..msg("assistant", "in the session", Some("gpt-codex"), None)
+        });
+        assert!(linked.turns_since(&messages).is_empty());
     }
 
     #[test]
     fn catch_up_contains_only_turns_after_claude() {
-        let slugs: HashSet<String> = ["claude-sonnet".to_string()].into_iter().collect();
+        let own = claude_replies();
         let messages = vec![
             msg("user", "q1", None, None),
             msg(
@@ -8623,7 +8743,7 @@ mod claude_link_tests {
                 Some("GPT Codex"),
             ),
         ];
-        let tail = turns_since_last_claude_reply(&messages, &slugs);
+        let tail = own.turns_since(&messages);
         assert_eq!(
             tail,
             vec![
@@ -8632,17 +8752,22 @@ mod claude_link_tests {
             ]
         );
 
-        // Imported Claude turns have no Mirk slug but a Claude model name
+        // Imported turns have no Mirk slug. They count for the tool they came from.
         let imported = vec![
             msg("user", "q1", None, None),
             msg("assistant", "imported", None, Some("claude-opus-4")),
         ];
-        assert!(turns_since_last_claude_reply(&imported, &slugs).is_empty());
+        assert_eq!(own.turns_since(&imported).len(), 2);
+        let own = OwnReplies {
+            imported: true,
+            ..own
+        };
+        assert!(own.turns_since(&imported).is_empty());
     }
 
     #[test]
     fn notes_and_replies_from_outside_the_session_do_not_hide_missed_turns() {
-        let slugs: HashSet<String> = ["claude-sonnet".to_string()].into();
+        let own = claude_replies();
         let claude = |id: &str| msg("assistant", id, Some("claude-sonnet"), Some("Claude"));
         let messages = [
             msg("user", "q1", None, None),
@@ -8652,7 +8777,8 @@ mod claude_link_tests {
             msg("user", "q3", None, None),
             claude("gate-task-3"),
         ];
-        let missed: Vec<String> = turns_since_last_claude_reply(&messages, &slugs)
+        let missed: Vec<String> = own
+            .turns_since(&messages)
             .into_iter()
             .map(|(_, text)| text)
             .collect();
@@ -8660,16 +8786,16 @@ mod claude_link_tests {
 
         // After a compaction the old session is left, until Claude has answered again.
         let mut compacted = messages[..2].to_vec();
-        assert!(!compacted_since_last_claude_reply(&compacted, &slugs));
+        assert!(!own.compacted_since(&compacted));
         compacted.push(msg(
             "assistant",
             "compact-1",
             Some(COMPACT_CHECKPOINT_SLUG),
             None,
         ));
-        assert!(compacted_since_last_claude_reply(&compacted, &slugs));
+        assert!(own.compacted_since(&compacted));
         compacted.push(claude("new session"));
-        assert!(!compacted_since_last_claude_reply(&compacted, &slugs));
+        assert!(!own.compacted_since(&compacted));
     }
 }
 
@@ -9065,7 +9191,6 @@ mod history_import_tests {
 
     const QUIET: ImportScope = ImportScope {
         only: None,
-        cloud: false,
         reread: false,
     };
 
@@ -9158,8 +9283,7 @@ mod history_import_tests {
         let _home = FakeHome::new();
         let store = FakeHome::store();
         let running = HISTORY_IMPORT.lock().await;
-        let ask =
-            |scope| tokio::spawn(import_local_and_cloud_sessions_report(store.clone(), scope));
+        let ask = |scope| tokio::spawn(import_local_sessions(store.clone(), scope));
         let (a, b) = (ask(QUIET), ask(QUIET));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!a.is_finished() && !b.is_finished(), "one at a time");
@@ -9168,7 +9292,7 @@ mod history_import_tests {
         assert_eq!(a.await.unwrap().created, 1);
         assert_eq!(b.await.unwrap().created, 1);
         // Asked after the pass ended: looks again.
-        let later = import_local_and_cloud_sessions_report(store.clone(), QUIET).await;
+        let later = import_local_sessions(store.clone(), QUIET).await;
         assert_eq!((later.created, later.unchanged), (0, 1));
 
         // A sync that wants more than the running one covers does its own pass.
@@ -9209,16 +9333,5 @@ mod history_import_tests {
         state.request_shutdown();
         boot_history_import(unused.clone(), Duration::from_secs(600), stopping).await;
         assert!(unused.list_threads().unwrap().is_empty());
-    }
-
-    #[test]
-    fn background_cloud_reads_keep_their_distance() {
-        let last = Mutex::new(None);
-        let gap = Duration::from_secs(600);
-        assert!(cloud_read_due(&last, false, gap));
-        assert!(!cloud_read_due(&last, false, gap));
-        assert!(cloud_read_due(&last, true, gap), "the user asked");
-        assert!(!cloud_read_due(&last, false, gap));
-        assert!(cloud_read_due(&last, false, Duration::ZERO));
     }
 }

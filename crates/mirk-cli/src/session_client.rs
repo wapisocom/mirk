@@ -267,6 +267,8 @@ pub async fn watch_session(
                     if matches!(
                         serde_json::from_str::<mirk_core::protocol::ServerWsEvent>(&txt),
                         Ok(mirk_core::protocol::ServerWsEvent::ToolSetupUpdated { .. }
+                            | mirk_core::protocol::ServerWsEvent::ProvidersUpdated
+                            | mirk_core::protocol::ServerWsEvent::AgentSessionsUpdated
                             | mirk_core::protocol::ServerWsEvent::UsageUpdated { .. }
                             | mirk_core::protocol::ServerWsEvent::TerminalEvent { .. }
                             | mirk_core::protocol::ServerWsEvent::TasksUpdated { .. })
@@ -300,7 +302,12 @@ pub async fn watch_session(
 }
 
 fn format_event(txt: &str) -> String {
-    match serde_json::from_str::<mirk_core::protocol::ServerWsEvent>(txt) {
+    use mirk_core::protocol::ServerWsEvent;
+    match serde_json::from_str::<ServerWsEvent>(txt) {
+        Ok(ServerWsEvent::AgentApproval { approval, .. }) => format!(
+            "Waiting for your answer in the Mirk window: {}",
+            approval["title"].as_str().unwrap_or("a question")
+        ),
         Ok(evt) => format!("{evt:?}"),
         Err(_) => txt.to_string(),
     }

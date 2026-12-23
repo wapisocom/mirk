@@ -32,8 +32,9 @@ did to your repository.
 Mirk's goals:
 
 - **One workspace.** Projects, chats and task lists from all your agents in a single three-pane UI.
-- **No new accounts.** Mirk drives the CLIs and SDK logins that are already on your machine. It does not ask
-  for your provider passwords and does not run a cloud service.
+- **No new accounts.** Mirk uses the vendors' own programs and the sign-ins they already have on your machine.
+  Claude, Codex and Antigravity need no API key. Mirk does not ask for your provider passwords and does not
+  run a cloud service.
 - **Deterministic sessions.** Every session is a state machine with explicit states and transitions
   (planning, executing, verifying, waiting for approval, completed, failed), stored in SQLite. A task does not
   silently jump from "running" to "done".
@@ -41,7 +42,7 @@ Mirk's goals:
   (using public [BenchLM.ai](https://benchlm.ai) benchmark data) and picks a model and an effort level. You can
   always override it.
 - **Local first.** Your chats and history stay on your computer. Your prompts go only to the provider you use,
-  through its own CLI or, for cloud chats and API-key providers, its API. Mirk also downloads missing provider
+  through its own CLI or, for API-key providers, its API. Mirk also downloads missing provider
   tools and public benchmark data; see [SECURITY.md](./SECURITY.md).
 
 Mirk is for developers who use more than one AI coding agent and want one place to resume, review and
@@ -110,10 +111,28 @@ imported from a small sample Claude Code transcript.
   Antigravity, Gemini) in the background, one at a time, from the vendors' own download servers and with
   their published checksums. Nothing that is already there is changed, and signing in stays with you. Set
   `MIRK_AUTO_INSTALL=0` to switch this off; *Connect* then sets up a tool when you press it.
-- **Cloud chats.** The *Cloud* tab chats with Antigravity and Claude (and Jules, if you connected it in an earlier version) running on the vendor's
-  computers, through their documented APIs and an API key you add (cloud use is billed to that key, apart
-  from a subscription). An answer that arrives while Mirk is closed is picked up on the next start. OpenAI has
-  no documented way to chat with Codex cloud tasks from another app yet.
+- **Questions in the chat.** When Claude, Codex or Antigravity asks for permission or has a question during a
+  turn, a card in the chat shows the exact command or change and its folder, with *Allow*, *Allow for this
+  chat* and *Deny*. The sidebar and the window title show which chats wait for you.
+- **Sessions that run elsewhere.** The *Local* tab marks chats that are working, need you, or are open in
+  another program on this computer, and lists running sessions that are not in Mirk yet.
+- **Remote.** The *Remote* tab opens the vendors' own pages. In the Windows app they open inside the Mirk
+  window, in a browser in a new tab. You sign in there once, with the vendor.
+
+  | | What its page shows | Chats in Mirk itself |
+  | --- | --- | --- |
+  | Claude ([claude.ai/code](https://claude.ai/code)) | Cloud sessions and connected computers | On this computer |
+  | Codex ([chatgpt.com/codex](https://chatgpt.com/codex)) | Cloud tasks | On this computer and in the cloud |
+  | Antigravity ([antigravity.google.com](https://antigravity.google.com)) | Remote conversations and connected computers | On this computer |
+
+  No vendor gives other apps a list of all your cloud sessions, so Mirk shows the vendor's page instead of a
+  list of its own that would be incomplete.
+- **Codex cloud chats.** Start one from Mirk, or add one by its link or ID, and continue it as a normal chat.
+  This uses the Codex CLI and your ChatGPT sign-in, and works on the project's GitHub repository. Mirk cannot
+  load a chat's earlier messages or answer a question that Codex asks in the cloud: use the Codex page for
+  that. *Stop* ends the wait in Mirk; the task may still run in the cloud.
+- **Older cloud chats** that used an API key (Claude, Antigravity, Jules) stay readable, and a model on this
+  computer can continue them.
 - **Cross-OS paths.** Windows, Git Bash, WSL and POSIX paths are normalised and quoted for the target shell.
 
 ### Operations

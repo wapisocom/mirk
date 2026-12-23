@@ -6,16 +6,17 @@
 //! * Sign-in: Gemini goes through `gemini --acp` (`initialize` -> `authenticate`), which lets the
 //!   CLI open the browser itself and write its own settings. When that cannot work (no browser,
 //!   old CLI) or for the other CLIs, a real terminal window is opened; on a machine without a
-//!   display the exact command is returned for the user to run. The result states honestly
+//!   display the exact command is returned for the user to run. Antigravity signs in through
+//!   `agy login`, which opens the browser by itself. The result states honestly
 //!   what happened and whether the user still has to act.
 //! * [`login_status_poll`] watches the sign-in state (2 s interval, up to 2 min) and can be
 //!   cancelled with a [`CancelHandle`].
 
+use crate::agents::{self, child::AgentChild, AgentKind};
 use crate::auth_detect::{self, AuthEnv, AuthReport, AuthState};
 use crate::path_norm::{try_quote_shell_arg, ShellDialect};
 use crate::providers::{
-    check_antigravity_install_and_auth, launch_desktop_path, open_system_url, provider_cli_binary,
-    provider_cli_binary_async, ProviderId, SdkActionOutcome,
+    open_system_url, provider_cli_binary, provider_cli_binary_async, ProviderId, SdkActionOutcome,
 };
 use crate::sdk_bin::{self, Platform};
 use crate::tool_install::{self, InstallPlaces, Tool};
@@ -35,6 +36,8 @@ pub const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Node can take many seconds to start the Gemini CLI for the first time.
 const ACP_EARLY_WAIT: Duration = Duration::from_secs(15);
 const ACP_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Long enough to notice an `agy` that cannot sign in at all.
+const AGY_LOGIN_EARLY_WAIT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------------------------
 // Result types (additive: `SdkActionOutcome` itself is unchanged)
@@ -212,12 +215,9 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
             status_from(provider, bin.is_some(), &rep)
         }
         ProviderId::Antigravity => {
-            let (installed, _bin, app, signed_in, _detail) =
-                check_antigravity_install_and_auth(&home);
-            let (g, c) = antigravity_clis(&env, fresh);
-            let rep =
-                auth_detect::antigravity_auth(signed_in, g.as_ref(), c.as_ref(), app.is_some());
-            status_from(provider, installed, &rep)
+            let bin = provider_cli_binary(provider);
+            let rep = auth_detect::detect_antigravity_auth(&env, bin.as_deref(), fresh);
+            status_from(provider, bin.is_some(), &rep)
         }
         ProviderId::OllamaLocal => {
             let installed = provider_cli_binary(provider).is_some();
@@ -273,15 +273,6 @@ pub fn provider_auth_status_blocking(provider: ProviderId, fresh: bool) -> Provi
     }
 }
 
-/// Sign-in state of the Gemini CLI and Claude Code: Antigravity chats run through one of them.
-fn antigravity_clis(env: &AuthEnv, fresh: bool) -> (Option<AuthReport>, Option<AuthReport>) {
-    let gemini = provider_cli_binary(ProviderId::GoogleGemini)
-        .map(|_| auth_detect::detect_gemini_auth(env).report);
-    let claude = provider_cli_binary(ProviderId::ClaudeCode)
-        .map(|b| auth_detect::detect_claude_auth(env, Some(&b), fresh));
-    (gemini, claude)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct LoginPollOptions {
     pub max_wait: Duration,
@@ -326,6 +317,9 @@ pub async fn login_status_poll(
         let done = st.installed && st.state != AuthState::NotAuthenticated && !st.needs_setup;
         let cancelled = cancel.is_cancelled();
         let timed_out = !done && started.elapsed() + opts.interval > opts.max_wait;
+        if done {
+            restart_programs(provider).await;
+        }
         if done || cancelled || timed_out {
             return LoginPollOutcome {
                 provider_id: provider,
@@ -340,6 +334,17 @@ pub async fn login_status_poll(
             };
         }
         tokio::time::sleep(opts.interval).await;
+    }
+}
+
+/// Lets Mirk's running programs of this tool go: they keep the sign-in and the version they have
+/// started with.
+async fn restart_programs(provider: ProviderId) {
+    let Some(kind) = AgentKind::from_provider(provider) else {
+        return;
+    };
+    if let Some(program) = provider_cli_binary_async(provider).await {
+        agents::restart(kind, &program).await;
     }
 }
 
@@ -577,6 +582,8 @@ pub async fn install_provider_sdk_with(
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             sdk_bin::apply_no_window_tokio(&mut cmd);
+            // Windows does not replace the file of a running program.
+            restart_programs(provider).await;
             let out = match tokio::time::timeout(opts.timeout, cmd.output()).await {
                 Err(_) => {
                     let mins = (opts.timeout.as_secs() / 60).max(1);
@@ -610,6 +617,7 @@ pub async fn install_provider_sdk_with(
                 ));
             }
             sdk_bin::forget_lookup_caches();
+            restart_programs(provider).await;
             let name = cli_command_name(provider);
             let found = opts.npm_bin.is_some()
                 || sdk_bin::locate_sdk_binary_async(&[name], &[])
@@ -921,7 +929,7 @@ enum AcpEvent {
     Closed,
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1161,6 +1169,8 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
         ProviderId::ClaudeCode => match provider_cli_binary_async(provider).await {
             None => missing("Claude Code"),
             Some(bin) => {
+                // They keep the old sign-in and would answer the next message with it.
+                agents::restart(AgentKind::Claude, &bin).await;
                 tokio::task::spawn_blocking(move || {
                     terminal_login(
                         provider,
@@ -1205,9 +1215,10 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
             None => missing("the Gemini CLI"),
             Some(bin) => gemini_login(provider, bin, cancel).await?,
         },
-        ProviderId::Antigravity => {
-            tokio::task::spawn_blocking(move || antigravity_login(provider)).await?
-        }
+        ProviderId::Antigravity => match provider_cli_binary_async(provider).await {
+            None => missing("Antigravity"),
+            Some(bin) => antigravity_login(provider, bin, cancel, AGY_LOGIN_EARLY_WAIT).await?,
+        },
         ProviderId::OllamaLocal => match provider_cli_binary(provider) {
             None => {
                 open_system_url("https://ollama.com/download");
@@ -1308,59 +1319,105 @@ async fn gemini_login(
     .map_err(Into::into)
 }
 
-fn antigravity_login(provider: ProviderId) -> SdkActionDetail {
-    let home = sdk_bin::user_home_dir();
-    let (_, bin, app, signed_in, detail) = check_antigravity_install_and_auth(&home);
-    let (gemini, claude) = antigravity_clis(&AuthEnv::real(&home), false);
-    let can_chat = [gemini, claude].iter().flatten().any(|r| r.state.usable());
-    // No sign-in in Antigravity itself can help here, so nobody is left waiting for one.
-    if !can_chat || (app.is_none() && bin.is_some() && !signed_in) {
-        return SdkActionDetail::new(
-            provider,
-            "login",
-            false,
-            "Antigravity models run through Claude Code or Gemini in Mirk. Connect one of those first; Antigravity is then ready by itself.",
-        );
-    }
-    let launched = match (app.as_deref(), bin.as_deref()) {
-        (Some(a), _) if launch_desktop_path(a) => true,
-        (_, Some(b)) if launch_desktop_path(b) => true,
-        _ => false,
+/// `agy login` opens the browser by itself and ends when the person has signed in there.
+async fn antigravity_login(
+    provider: ProviderId,
+    bin: PathBuf,
+    cancel: CancelHandle,
+    early_wait: Duration,
+) -> Result<SdkActionDetail> {
+    let detail = |ok: bool, message: &str| {
+        SdkActionDetail::new(provider, "login", ok, message).next(NextStep::Verify)
     };
-    if launched {
-        let (m, awaiting) = if signed_in {
-            (
-                format!("Antigravity app opened. Connection refreshed · {detail}."),
-                false,
-            )
-        } else {
-            (
-                "Antigravity app opened. Sign in with your Google account in the app; this card updates automatically.".to_string(),
-                true,
-            )
-        };
-        let mut d = SdkActionDetail::new(provider, "login", true, m).next(NextStep::Verify);
-        d.awaiting_user = awaiting;
-        d
-    } else if signed_in {
-        SdkActionDetail::new(
-            provider,
-            "login",
+    let program = bin.clone();
+    let now = tokio::task::spawn_blocking(move || {
+        let home = sdk_bin::user_home_dir();
+        auth_detect::detect_antigravity_auth(&AuthEnv::real(&home), Some(&program), true)
+    })
+    .await?;
+    if now.state == AuthState::Authenticated {
+        return Ok(detail(
             true,
-            format!(
-                "Could not launch the Antigravity app, but the local session is valid · {detail}."
-            ),
-        )
-        .next(NextStep::Verify)
-    } else {
-        SdkActionDetail::new(
-            provider,
-            "login",
-            false,
-            "Antigravity is still being set up. Try again in a moment.",
-        )
-        .next(NextStep::Install)
+            "Antigravity is signed in with your Google account.",
+        ));
     }
+    if now.detail == auth_detect::ANTIGRAVITY_TOO_OLD {
+        return Ok(detail(false, &now.detail));
+    }
+    if !gui_available(Platform::current()) {
+        let manual = manual_command(provider, &bin, &["login", "--no-browser"]);
+        let message = format!("No desktop session was found. Run \"{manual}\" in a terminal to sign in, then press Verify.");
+        return Ok(detail(false, &message).manual(manual));
+    }
+    let child = match AgentChild::spawn(AgentKind::Antigravity, &bin, &["login"], None).await {
+        Ok(child) => child,
+        Err(error) => return Ok(detail(false, &error.to_string())),
+    };
+    let sign_in = tokio::spawn(follow_antigravity_login(
+        child,
+        bin,
+        cancel,
+        ACP_TOTAL_TIMEOUT,
+    ));
+    Ok(match tokio::time::timeout(early_wait, sign_in).await {
+        Ok(Ok(Ok(()))) => detail(true, "Antigravity sign-in completed."),
+        Ok(Ok(Err(url))) => {
+            let mut failed = detail(
+                false,
+                "Antigravity could not start the sign-in. Try again in a moment.",
+            );
+            failed.login_url = url;
+            failed
+        }
+        Ok(Err(error)) => return Err(error.into()),
+        // Goes on by itself.
+        Err(_) => detail(
+            true,
+            "Your browser opens for the sign-in. Finish signing in to Google there. This card updates automatically.",
+        )
+        .awaiting(),
+    })
+}
+
+/// Waits for the end of `agy login`. An error carries the address it printed, if there was one.
+async fn follow_antigravity_login(
+    mut child: AgentChild,
+    program: PathBuf,
+    cancel: CancelHandle,
+    limit: Duration,
+) -> Result<(), Option<String>> {
+    const MAX_OUTPUT: u64 = 64 * 1024;
+    let mut text = Vec::new();
+    let stdout = child.take_stdout();
+    let read = async {
+        if let Some(stdout) = stdout {
+            let mut stdout = tokio::io::AsyncReadExt::take(stdout, MAX_OUTPUT);
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut text).await;
+        }
+        // Its end is what counts, not that of its output.
+        std::future::pending::<()>().await;
+    };
+    let cancelled = async {
+        while !cancel.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    };
+    let status = tokio::select! {
+        status = child.wait() => status.ok(),
+        () = read => None,
+        () = cancelled => None,
+        () = tokio::time::sleep(limit) => None,
+    };
+    let errors = child.errors();
+    child.finish(Duration::ZERO).await;
+    if status.is_some_and(|status| status.success()) {
+        auth_detect::invalidate_auth_cache();
+        // The one that runs may still work without the new sign-in.
+        agents::restart(AgentKind::Antigravity, &program).await;
+        return Ok(());
+    }
+    let printed = String::from_utf8_lossy(&text);
+    Err(extract_login_url(&printed).or_else(|| extract_login_url(&errors.text())))
 }
 
 #[cfg(test)]
@@ -1400,6 +1457,64 @@ mod tests {
         let odd = "npm warn x\nsomething broke\nnpm notice y\n";
         assert_eq!(summarize_npm_failure(odd, ""), "something broke");
         assert!(!summarize_npm_failure("", "").is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_signs_in_through_its_own_login_command() {
+        use crate::agents::fake_agent::FakeAgent;
+        use serde_json::json;
+        let login = |end: &[serde_json::Value]| {
+            let mut steps = vec![
+                json!({"args": ["--version"]}),
+                json!({"raw": "1.6.2"}),
+                json!({"exit": 0}),
+                json!({"args": ["login", "--status"]}),
+                json!({"exit": 1}),
+                json!({"args": ["login"]}),
+            ];
+            steps.extend_from_slice(end);
+            FakeAgent::new(&steps)
+        };
+        let start = |fake: &FakeAgent, wait: u64| {
+            let (bin, cancel) = (fake.program(), CancelHandle::new());
+            let wait = Duration::from_millis(wait);
+            let run = antigravity_login(ProviderId::Antigravity, bin, cancel.clone(), wait);
+            (run, cancel)
+        };
+        if !gui_available(Platform::current()) {
+            let fake = login(&[]);
+            let done = start(&fake, 0).0.await.unwrap();
+            assert!(done.manual_command.unwrap().contains("login --no-browser"));
+            return;
+        }
+
+        let fake = login(&[json!({"exit": 0})]);
+        let done = start(&fake, 30_000).0.await.unwrap();
+        assert!(
+            done.outcome.ok && !done.awaiting_user,
+            "{}",
+            done.outcome.message
+        );
+        let last = fake.starts().pop().unwrap();
+        assert_eq!(last.args, ["login"]);
+        assert!(last.api_keys.is_empty());
+
+        let address = "https://accounts.google.com/o/oauth2/auth?x=1";
+        let fake = login(&[
+            json!({"raw": format!("Open {address}")}),
+            json!({"wait_ms": 300}),
+            json!({"exit": 1}),
+        ]);
+        let failed = start(&fake, 30_000).0.await.unwrap();
+        assert!(!failed.outcome.ok);
+        assert_eq!(failed.login_url.as_deref(), Some(address));
+
+        // The person takes a while in the browser, and then gives up.
+        let fake = login(&[json!({"wait_ms": 60_000}), json!({"note": "still there"})]);
+        let (run, cancel) = start(&fake, 50);
+        let waiting = run.await.unwrap();
+        assert!(waiting.outcome.ok && waiting.awaiting_user);
+        cancel.cancel();
     }
 
     #[test]

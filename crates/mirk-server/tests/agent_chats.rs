@@ -1,0 +1,980 @@
+//! Chats that go on in the sessions of Claude Code and Codex, over HTTP, as a page does it.
+
+#[path = "../../mirk-bridge/tests/support/fake_agent.rs"]
+mod fake_agent;
+#[path = "support/tools_app.rs"]
+mod tools_app;
+
+use fake_agent::FakeAgent;
+use mirk_bridge::ProviderId;
+use reqwest::Method;
+use serde_json::{json, Value};
+use tools_app::{claude, claude_with, codex, new_id, says, until, App};
+
+const CLAUDE: &[ProviderId] = &[ProviderId::ClaudeCode];
+
+// ---------------------------------------------------------------------------------------------
+// What Claude Code says
+
+/// Only Mirk's chats have this argument.
+fn chat_part(words: &[&str]) -> Vec<Value> {
+    let words = [&["--permission-prompt-tool"], words].concat();
+    vec![json!({ "args": words })]
+}
+
+fn no_other_windows() -> Vec<Value> {
+    says(&["agents"], "[]")
+}
+
+fn greeting() -> Vec<Value> {
+    vec![
+        json!({"expect": {"type": "control_request", "request": {"subtype": "initialize"}}}),
+        json!({"send": {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$last/request_id",
+            "response": {"account": {"tokenSource": "claude.ai"}},
+        }}}),
+    ]
+}
+
+fn begin(session: &str) -> Vec<Value> {
+    vec![
+        json!({"expect": {"type": "user"}, "as": "message"}),
+        json!({"send": {"type": "system", "subtype": "init", "session_id": session}}),
+    ]
+}
+
+fn said(text: &str) -> Value {
+    json!({"send": {"type": "assistant", "uuid": new_id(), "parent_tool_use_id": null,
+        "message": {"content": [{"type": "text", "text": text}]}}})
+}
+
+fn answer(text: &str) -> Vec<Value> {
+    let result = json!({"send": {
+        "type": "result", "subtype": "success", "is_error": false, "result": text,
+        "terminal_reason": "completed", "num_turns": 1, "user_message_uuids": ["$message/uuid"],
+        "usage": {"input_tokens": 3, "output_tokens": 7},
+    }});
+    vec![said(text), result]
+}
+
+fn may_i(id: &str, tool: &str, input: Value) -> Value {
+    json!({"send": {"type": "control_request", "request_id": id, "request": {
+        "subtype": "can_use_tool", "tool_use_id": "toolu_1", "tool_name": tool, "input": input}}})
+}
+
+fn answered(id: &str, response: Value) -> Value {
+    json!({"expect": {"type": "control_response", "response": {
+        "subtype": "success", "request_id": id, "response": response}}})
+}
+
+/// What the person wrote, as it reached the tool.
+fn prompts(tool: &FakeAgent) -> Vec<String> {
+    let lines = tool.received().into_iter();
+    lines
+        .filter(|line| line["type"] == "user")
+        .map(|line| line["message"]["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn chat_starts(tool: &FakeAgent) -> Vec<Vec<String>> {
+    let starts = tool.starts().into_iter().map(|start| start.args);
+    starts
+        .filter(|args| args.iter().any(|a| a == "--permission-prompt-tool"))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_chat_is_one_session_with_live_text() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![said("Let me look."), json!({"wait_ms": 500})],
+        answer("All good."),
+        begin(&id),
+        answer("Still good."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let reply = app.ask(&chat, "Say how it looks").await;
+    assert_eq!(reply, "Let me look.\n\nAll good.");
+    let drafts = app.drafts();
+    assert!(drafts.contains(&"Let me look.".to_string()), "{drafts:?}");
+    assert_eq!(drafts.last(), Some(&reply));
+    let linked = app.store.agent_session_of(&chat, "claude").unwrap();
+    assert_eq!(linked.as_deref(), Some(id.as_str()));
+
+    assert_eq!(app.ask(&chat, "And now?").await, "Still good.");
+    assert_eq!(chat_starts(&app.claude).len(), 1, "{}", app.what_happened());
+    let sent = prompts(&app.claude);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], "And now?", "Claude knows the rest itself");
+    let expected = [
+        ("user", "Say how it looks"),
+        ("assistant", reply.as_str()),
+        ("user", "And now?"),
+        ("assistant", "Still good."),
+    ];
+    let messages = app.messages(&chat).await;
+    let messages: Vec<_> = messages
+        .iter()
+        .map(|(role, text)| (role.as_str(), text.as_str()))
+        .collect();
+    assert_eq!(messages, expected);
+
+    // Claude's own files hold this session and another one: only the other one is new to Mirk.
+    let other = new_id();
+    let files = app.root.join("home/.claude/projects/demo");
+    std::fs::create_dir_all(&files).unwrap();
+    for session in [&id, &other] {
+        let line = |role: &str, text: &str| {
+            json!({"type": role, "sessionId": session, "uuid": new_id(),
+                "cwd": app.root.join("demo"), "timestamp": "2026-12-20T10:00:00.000Z",
+                "message": {"role": role, "content": text}})
+            .to_string()
+        };
+        let lines = [line("user", "Say how it looks"), line("assistant", "Fine.")];
+        std::fs::write(files.join(format!("{session}.jsonl")), lines.join("\n")).unwrap();
+    }
+    let scan = "/external-sessions/scan";
+    for _ in 0..2 {
+        let (status, body) = app.call(Method::POST, scan, json!({})).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let mut chats = app.chats().await;
+    chats.retain(|c| *c != chat);
+    assert_eq!(chats.len(), 1, "one chat for the other session");
+    let imported = app.store.thread_of_agent_session(&other).unwrap();
+    assert_eq!(imported.as_ref(), chats.first());
+    assert_eq!(app.messages(&chat).await.len(), 4);
+}
+
+#[tokio::test]
+async fn questions_are_answered_on_the_page() {
+    let id = new_id();
+    let input = json!({"questions": [{"question": "Which color?", "header": "Color",
+        "multiSelect": false, "options": [
+            {"label": "Red", "description": "Warm"}, {"label": "Blue", "description": "Cold"}]}]});
+    let command = json!({"command": "git push"});
+    let tool = claude(&[
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![
+            may_i("a", "Bash", command.clone()),
+            answered("a", json!({"behavior": "allow", "updatedInput": command})),
+            may_i("b", "Bash", json!({"command": "rm -rf build"})),
+            answered("b", json!({"behavior": "deny"})),
+            may_i("c", "AskUserQuestion", input),
+            json!({"expect": {"response": {"request_id": "c", "response": {
+                "behavior": "allow",
+                "updatedInput": {"answers": {"Which color?": "Blue"}}}}}}),
+        ],
+        answer("Pushed."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let message = json!({"prompt": "git push the branch", "permission_mode": "ask"});
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let sending = tokio::spawn(app.http.post(path).json(&message).send());
+
+    let first = app.question().await;
+    assert_eq!(first["title"], "Run a command");
+    assert!(first["detail"].as_str().unwrap().contains("git push"));
+    let number = first["id"].as_str().unwrap().to_owned();
+    // A page that was loaded just now sees it too.
+    let open = app.open_questions(&chat).await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["approval"], first);
+    assert_eq!(open[0]["provider_id"], "claude_code");
+    let other_chat = app.chat().await;
+    assert!(app.open_questions(&other_chat).await.is_empty());
+    let all = app.get("/approvals").await;
+    assert_eq!(all["approvals"], json!(open));
+    assert_eq!(open[0]["thread_id"], *chat);
+    assert_eq!(
+        app.decide(&other_chat, &number, json!("allow")).await.0,
+        409
+    );
+    assert_eq!(app.decide(&chat, &number, json!("allow")).await.0, 200);
+    assert_eq!(app.decide(&chat, &number, json!("allow")).await.0, 409);
+
+    let second = app.question().await;
+    let number = second["id"].as_str().unwrap();
+    assert_eq!(app.decide(&chat, number, json!("deny")).await.0, 200);
+
+    let third = app.question().await;
+    let question = &third["questions"][0];
+    assert_eq!(question["text"], "Which color?");
+    let answers = json!({"answers": {question["id"].as_str().unwrap(): ["Blue"]}});
+    let number = third["id"].as_str().unwrap();
+    let (status, body) = app.decide(&chat, number, answers).await;
+    assert_eq!(status, 200, "{body}");
+
+    let reply = sending.await.unwrap().unwrap();
+    assert_eq!(reply.status(), 200, "{}", app.what_happened());
+    assert!(app.open_questions(&chat).await.is_empty());
+    let messages = app.messages(&chat).await;
+    assert_eq!(
+        messages.len(),
+        2,
+        "no other question came first: {messages:?}"
+    );
+    assert_eq!(messages[1].1, "Pushed.");
+    assert_eq!(app.claude.off_script(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn stop_works_at_every_moment() {
+    let id = new_id();
+    let mut starts_slowly = chat_part(&[]);
+    starts_slowly[0]["once"] = true.into();
+    starts_slowly.push(json!({"wait_ms": 600_000}));
+    let interrupted = vec![
+        json!({"expect": {"type": "control_request", "request": {"subtype": "interrupt"}},
+            "skip_others": true}),
+        json!({"send": {"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "terminal_reason": "aborted_streaming", "user_message_uuids": ["$message/uuid"]}}),
+    ];
+    let tool = claude(&[
+        no_other_windows(),
+        starts_slowly,
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![may_i("a", "Bash", json!({"command": "npm test"}))],
+        interrupted,
+        begin(&id),
+        answer("Back again."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let send = |prompt: &str| {
+        let body = json!({"prompt": prompt, "permission_mode": "ask"});
+        tokio::spawn(app.http.post(&path).json(&body).send())
+    };
+
+    let first = send("Say one");
+    until("the start", || chat_starts(&app.claude).len() == 1).await;
+    app.stop(&chat).await;
+    first.await.unwrap().unwrap();
+    assert!(prompts(&app.claude).is_empty());
+    let only = [("user".to_string(), "Say one".to_string())];
+    assert_eq!(app.messages(&chat).await, only, "nothing had arrived");
+
+    let second = send("Say two");
+    let question = app.question().await;
+    app.stop(&chat).await;
+    second.await.unwrap().unwrap();
+    // The question goes away with the turn.
+    let gone = json!([]);
+    let mut open = json!(app.open_questions(&chat).await);
+    while open != gone {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        open = json!(app.open_questions(&chat).await);
+    }
+    let number = question["id"].as_str().unwrap();
+    assert_eq!(app.decide(&chat, number, json!("allow")).await.0, 409);
+
+    let (status, body) = app
+        .send(
+            &chat,
+            json!({"prompt": "Say three", "permission_mode": "ask"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}\n{}", app.what_happened());
+    let messages = app.messages(&chat).await;
+    let texts: Vec<_> = messages.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["Say one", "Say two", STOPPED, "Say three", "Back again."]
+    );
+    assert_eq!(app.chats().await.len(), 1);
+    // Claude has seen the second message, so the third one goes alone.
+    assert_eq!(prompts(&app.claude).last().unwrap(), "Say three");
+}
+
+#[tokio::test]
+async fn an_open_question_does_not_outlive_mirk() {
+    let denied = json!({"expect": {"type": "control_response", "response": {
+        "request_id": "a", "response": {"behavior": "deny"}}}});
+    let tool = claude(&[
+        chat_part(&[]),
+        greeting(),
+        begin(&new_id()),
+        vec![may_i("a", "Bash", json!({"command": "npm test"})), denied],
+        vec![json!({"note": "denied"})],
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let body = json!({"prompt": "Say how", "permission_mode": "ask"});
+    let sending = tokio::spawn(app.http.post(path).json(&body).send());
+    app.question().await;
+    app.close().await;
+    let _ = sending.await.unwrap();
+    until("the answer", || app.claude.notes() == ["denied"]).await;
+}
+
+/// A chat whose first answer came from a session that is not open in Mirk any more.
+async fn chat_with_session(app: &App, session: &str) -> String {
+    let chat = app.chat().await;
+    let message = |id: &str, role: &str, text: &str, name: Option<&str>| {
+        let record = json!({"message_id": format!("{chat}-{id}"), "thread_id": chat, "seq": 0,
+            "role": role, "content": text, "model_slug": null, "model_name": name,
+            "effort": null, "selection_reason": null, "saved_tokens_pct": null,
+            "code_diff": null, "handoff": null, "arbiter": null, "needs_approval": false,
+            "created_at": "2026-12-20T10:00:00Z"});
+        let record = serde_json::from_value(record).unwrap();
+        app.store.append_message(&record).unwrap();
+    };
+    message("1", "user", "The word is pelican", None);
+    message("2", "assistant", "Noted.", Some("Claude Opus"));
+    let command = format!("claude --resume {session}");
+    app.store
+        .link_agent_session(&chat, "claude", session, Some(&command), true)
+        .unwrap();
+    chat
+}
+
+#[tokio::test]
+async fn a_session_open_elsewhere_goes_on_as_a_copy() {
+    let (open, copy) = (new_id(), new_id());
+    let windows = json!([{"pid": 7, "kind": "interactive", "cwd": "/a/shop", "startedAt": 5,
+        "sessionId": open, "status": "idle"}]);
+    let tool = claude(&[
+        says(&["agents"], &windows.to_string()),
+        chat_part(&["--fork-session"]),
+        greeting(),
+        begin(&copy),
+        answer("Copied."),
+        begin(&copy),
+        answer("Same copy."),
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = chat_with_session(&app, &open).await;
+    let reply = app.ask(&chat, "Go on").await;
+    assert!(reply.contains("goes on here as a copy"), "{reply}");
+    assert!(reply.ends_with("Copied."), "{reply}");
+    assert_eq!(app.ask(&chat, "And on").await, "Same copy.");
+    let starts = chat_starts(&app.claude);
+    // On a busy computer a start of the open session may be there too; it is ended unused.
+    let copies: Vec<_> = starts
+        .iter()
+        .filter(|args| args.iter().any(|arg| arg == "--fork-session"))
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert!(copies[0].contains(&open));
+    // Neither the old nor the new session may be imported as another chat.
+    for session in [&open, &copy] {
+        let owner = app.store.thread_of_agent_session(session).unwrap();
+        assert_eq!(owner.as_deref(), Some(chat.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn a_lost_session_starts_again_with_the_conversation() {
+    let (gone, new) = (new_id(), new_id());
+    let why = format!("No conversation found with session ID: {gone}");
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&["--resume"]),
+        vec![
+            json!({"send": {"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "errors": [why],
+                "startup_failure_reason": "resume_target_not_found"}}),
+            json!({"exit": 1}),
+        ],
+        chat_part(&[]),
+        greeting(),
+        begin(&new),
+        answer("Pelican."),
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = chat_with_session(&app, &gone).await;
+    assert_eq!(app.ask(&chat, "Which word?").await, "Pelican.");
+    let sent = prompts(&app.claude);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("The word is pelican"), "{}", sent[0]);
+    assert!(sent[0].contains("Which word?"));
+    let linked = app.store.agent_session_of(&chat, "claude").unwrap();
+    assert_eq!(linked, Some(new));
+}
+
+#[tokio::test]
+async fn a_message_that_may_have_arrived_is_never_repeated() {
+    let part = [
+        chat_part(&[]),
+        greeting(),
+        vec![json!({"expect": {"type": "user"}}), json!({"exit": 3})],
+    ];
+    // The other model is ready to take over, and must not.
+    let tool = claude_with(&["claude-opus-4-8", "claude-sonnet-4-6"], &part);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let providers = app.get("/providers").await;
+    let list = providers["providers"].as_array().unwrap();
+    let claude = list.iter().find(|p| p["provider_id"] == "claude_code");
+    let models = claude.unwrap()["models"].as_array().unwrap().len();
+    assert!(models >= 2, "{providers}");
+    let chat = app.chat().await;
+    let (status, body) = app.send(&chat, json!({"prompt": "Add one line"})).await;
+    assert!(status >= 400, "{body}");
+    assert_eq!(prompts(&app.claude).len(), 1, "{}", app.what_happened());
+    let messages = app.messages(&chat).await;
+    let last = &messages.last().unwrap().1;
+    assert!(last.contains("does not send it again"), "{messages:?}");
+}
+
+#[tokio::test]
+async fn an_old_claude_code_answers_the_old_way() {
+    let old = "error: unknown option '--permission-prompt-tool'\n";
+    let tool = claude(&[
+        [
+            chat_part(&[]),
+            vec![json!({ "stderr": old }), json!({"exit": 1})],
+        ]
+        .concat(),
+        vec![
+            json!({"args": ["--output-format", "json"]}),
+            json!({"read_text": true}),
+            json!({"raw": json!({"type": "result", "subtype": "success", "is_error": false,
+                "result": "Old way.", "session_id": new_id()}).to_string()}),
+            json!({"exit": 0}),
+        ],
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    assert_eq!(app.ask(&chat, "Say how").await, "Old way.");
+    assert_eq!(app.ask(&chat, "Once more").await, "Old way.");
+    let tried = chat_starts(&app.claude).len();
+    assert_eq!(tried, 1, "the new way is not tried again");
+}
+
+#[tokio::test]
+async fn sessions_of_this_computer_open_as_one_chat() {
+    let session = new_id();
+    let root = std::env::current_dir().unwrap();
+    let windows = json!([{"pid": 7, "kind": "interactive", "cwd": root, "startedAt": 5,
+        "sessionId": session, "name": "Fix the shop", "status": "busy"}]);
+    let tool = claude(&[says(&["agents"], &windows.to_string())]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let mut list = app.get("/agent-sessions").await;
+    let waiting = async {
+        while list["sessions"] == json!([]) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            list = app.get("/agent-sessions").await;
+        }
+    };
+    let waited = tokio::time::timeout(tools_app::LIMIT, waiting).await;
+    waited.unwrap_or_else(|_| panic!("no sessions: {}", app.what_happened()));
+    let row = &list["sessions"][0];
+    assert_eq!(row["kind"], "claude");
+    assert_eq!(row["id"], *session);
+    assert_eq!(row["state"], "working");
+    assert_eq!(row["open_elsewhere"], true);
+    assert_eq!(row["thread_id"], Value::Null);
+    let asked = |app: &App| {
+        let starts = app.claude.starts();
+        starts.iter().filter(|s| s.args[0] == "agents").count()
+    };
+    app.get("/agent-sessions").await;
+    assert_eq!(asked(&app), 1, "the list comes from memory");
+
+    let open = json!({"kind": "claude", "id": session});
+    let path = "/agent-sessions/open";
+    let (one, two) = tokio::join!(
+        app.call(Method::POST, path, open.clone()),
+        app.call(Method::POST, path, open)
+    );
+    assert_eq!(one.0, 200, "{}", one.1);
+    assert_eq!(one, two);
+    assert_eq!(app.chats().await.len(), 1);
+    let list = app.get("/agent-sessions").await;
+    assert_eq!(list["sessions"][0]["thread_id"], one.1["thread_id"]);
+    let unknown = json!({"kind": "claude", "id": new_id()});
+    assert_eq!(app.call(Method::POST, path, unknown).await.0, 404);
+}
+
+/// What stands below an answer that the person stopped.
+const STOPPED: &str = "> You stopped this answer. Files may already have been changed.";
+
+fn uses(tool: &str) -> Value {
+    json!({"send": {"type": "assistant", "uuid": new_id(), "parent_tool_use_id": null,
+        "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": tool,
+            "input": {"command": "npm test"}}]}}})
+}
+
+fn fails(why: &str) -> Value {
+    json!({"send": {"type": "result", "subtype": "error_during_execution", "is_error": true,
+        "result": why, "user_message_uuids": ["$message/uuid"]}})
+}
+
+#[tokio::test]
+async fn a_message_that_was_worked_on_goes_to_nobody_else() {
+    let two = ["claude-opus-4-8", "claude-sonnet-4-6"];
+    for (work, takes_over) in [
+        (uses("Bash"), false),
+        (said("I begin."), false),
+        (json!({"wait_ms": 1}), true),
+    ] {
+        let failing = vec![
+            work,
+            fails("API Error: the server broke down"),
+            json!({"exit": 1}),
+        ];
+        let mut first = chat_part(&[]);
+        first[0]["once"] = true.into();
+        let tool = claude_with(
+            &two,
+            &[
+                [first, greeting(), begin(&new_id()), failing].concat(),
+                chat_part(&[]),
+                greeting(),
+                begin(&new_id()),
+                answer("I took over."),
+            ],
+        );
+        let app = App::start(tool, codex(&[]), CLAUDE).await;
+        let chat = app.chat().await;
+        let (status, body) = app.send(&chat, json!({"prompt": "Add one line"})).await;
+        let sent = prompts(&app.claude).len();
+        assert_eq!(
+            sent,
+            if takes_over { 2 } else { 1 },
+            "{}",
+            app.what_happened()
+        );
+        assert_eq!(status < 300, takes_over, "{body}");
+        if !takes_over {
+            let last = app.messages(&chat).await.pop().unwrap().1;
+            assert!(last.contains("the server broke down"), "{last}");
+            let error = body["error"].as_str().unwrap();
+            assert!(
+                last.ends_with(error) && !error.contains("I begin."),
+                "{body}"
+            );
+            let begun = body["error"] != *last;
+            assert_eq!(begun, last.starts_with("I begin.\n\n---\n\n"), "{last}");
+        }
+    }
+}
+
+/// Answers a Stop as Claude Code does.
+fn interrupted() -> Vec<Value> {
+    vec![
+        json!({"expect": {"type": "control_request", "request": {"subtype": "interrupt"}},
+            "skip_others": true}),
+        json!({"send": {"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "terminal_reason": "aborted_streaming", "user_message_uuids": ["$message/uuid"]}}),
+    ]
+}
+
+#[tokio::test]
+async fn a_stopped_answer_stays_and_the_queue_goes_on() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![said("The first half.")],
+        interrupted(),
+        begin(&id),
+        answer("The next answer."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let http = app.http.clone();
+    let send = |prompt: &str| {
+        let body = json!({ "prompt": prompt });
+        tokio::spawn(http.post(&path).json(&body).send())
+    };
+    let first = send("Write it");
+    let mut shown = Vec::new();
+    while !shown.contains(&"The first half.".to_string()) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        shown.extend(app.drafts());
+    }
+    let second = send("And then");
+    until("the queue", || {
+        let thread = app.store.get_thread(&chat).unwrap().unwrap();
+        let session = app.store.get_or_create_session(&thread.session_id);
+        !session.unwrap().pending_queue.is_empty()
+    })
+    .await;
+    let stop = format!("/threads/{chat}/cancel");
+    let (status, body) = app.call(Method::POST, &stop, json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    let kept = format!("The first half.\n\n{STOPPED}");
+    let row = &body["messages"][1];
+    assert_eq!(row["content"], *kept, "{body}");
+    assert_eq!(row["model_slug"], "claude-opus-4-8");
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    until("the next answer", || {
+        app.store.list_messages(&chat).unwrap().len() >= 4
+    })
+    .await;
+    let messages = app.messages(&chat).await;
+    let texts: Vec<_> = messages.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["Write it", &kept, "And then", "The next answer."]);
+    assert_eq!(prompts(&app.claude)[1], "And then");
+}
+
+#[tokio::test]
+async fn stop_during_the_judge_keeps_the_answer() {
+    let mut first = chat_part(&[]);
+    first[0]["once"] = true.into();
+    let two = ["claude-opus-4-8", "claude-sonnet-4-6"];
+    let tool = claude_with(
+        &two,
+        &[
+            no_other_windows(),
+            first,
+            greeting(),
+            begin(&new_id()),
+            answer("The whole answer."),
+            // The Judge reads and says nothing.
+            vec![json!({"args": ["--output-format", "json"]})],
+            vec![json!({"note": "judge"}), json!({"wait_ms": 60_000})],
+        ],
+    );
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let body = json!({"prompt": "Check it", "arbiter_mode": "always",
+        "model_override": "claude-opus-4-8"});
+    let sending = tokio::spawn(app.http.post(path).json(&body).send());
+    until("the Judge", || app.claude.notes().contains(&"judge".into())).await;
+    app.stop(&chat).await;
+    sending.await.unwrap().unwrap();
+    let kept = format!("The whole answer.\n\n{STOPPED}");
+    assert_eq!(texts(&app, &chat), ["Check it", &kept]);
+}
+
+#[tokio::test]
+async fn a_handoff_takes_the_choices_of_the_page() {
+    let tool = claude_with(
+        &["claude-opus-4-8", "claude-sonnet-4-6"],
+        &[
+            no_other_windows(),
+            chat_part(&[]),
+            greeting(),
+            begin(&new_id()),
+            answer("I go on."),
+        ],
+    );
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let body = json!({"target_model_slug": "claude-sonnet-4-6", "continuation_prompt": "Go on",
+        "permission_mode": "ask", "arbiter_mode": "off", "auto_finish": false});
+    let path = format!("/threads/{chat}/handoff");
+    let (status, reply) = app.call(Method::POST, &path, body).await;
+    assert_eq!(status, 200, "{reply}");
+    let args = chat_starts(&app.claude).pop().unwrap().join(" ");
+    assert!(args.contains("--permission-mode default"), "{args}");
+    assert!(args.contains("--model claude-sonnet-4-6"), "{args}");
+}
+
+/// Claude Code's own file of a session.
+struct Transcript {
+    path: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    session: String,
+}
+
+impl Transcript {
+    fn of(app: &App, session: &str) -> Self {
+        let folder = app.root.join("home/.claude/projects/demo");
+        std::fs::create_dir_all(&folder).unwrap();
+        Self {
+            path: folder.join(format!("{session}.jsonl")),
+            cwd: app.root.join("demo"),
+            session: session.to_string(),
+        }
+    }
+
+    /// Written `ago` milliseconds before now.
+    fn write(&self, ago: i64, role: &str, text: &str) {
+        use std::io::Write;
+        let time = chrono::Utc::now() - chrono::Duration::milliseconds(ago);
+        let line = json!({"type": role, "sessionId": self.session, "uuid": new_id(),
+            "cwd": self.cwd, "timestamp": time.to_rfc3339(),
+            "message": {"role": role, "content": text}});
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.create(true).append(true).open(&self.path).unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+async fn scan(app: &App) {
+    let scan = "/external-sessions/scan";
+    let (status, body) = app.call(Method::POST, scan, json!({})).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+fn texts(app: &App, chat: &str) -> Vec<String> {
+    let messages = app.store.list_messages(chat).unwrap();
+    messages.into_iter().map(|m| m.content).collect()
+}
+
+/// Scans until the chat has so many messages: the end of a turn is noted shortly after its answer.
+async fn scan_until(app: &App, chat: &str, count: usize) {
+    let scanning = async {
+        while texts(app, chat).len() < count {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            scan(app).await;
+        }
+    };
+    let done = tokio::time::timeout(tools_app::LIMIT, scanning).await;
+    done.unwrap_or_else(|_| panic!("still {:?}", texts(app, chat)));
+}
+
+#[tokio::test]
+async fn what_is_written_in_a_terminal_appears_in_the_chat() {
+    let id = new_id();
+    let ask = json!({"command": "npm test"});
+    let mut first = chat_part(&[]);
+    first[0]["once"] = true.into();
+    let tool = claude(&[
+        no_other_windows(),
+        first,
+        greeting(),
+        begin(&id),
+        answer("From Mirk."),
+        chat_part(&["--resume"]),
+        greeting(),
+        begin(&id),
+        vec![
+            may_i("a", "Bash", ask.clone()),
+            answered("a", json!({"behavior": "allow", "updatedInput": ask})),
+        ],
+        answer("From Mirk again."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    app.ask(&chat, "In Mirk").await;
+    let file = Transcript::of(&app, &id);
+    // Claude Code writes these two lines a little late.
+    file.write(60_000, "user", "In Mirk");
+    file.write(59_000, "assistant", "From Mirk.");
+    scan(&app).await;
+    assert_eq!(texts(&app, &chat).len(), 2);
+
+    file.write(0, "user", "In the terminal");
+    file.write(0, "assistant", "From the terminal.");
+    scan_until(&app, &chat, 4).await;
+    scan(&app).await;
+    app.get(&format!("/threads/{chat}")).await;
+    let expected = [
+        "In Mirk",
+        "From Mirk.",
+        "In the terminal",
+        "From the terminal.",
+    ];
+    assert_eq!(texts(&app, &chat), expected);
+    let thread = app.store.get_thread(&chat).unwrap().unwrap();
+    assert_eq!(thread.title, "In Mirk");
+
+    // A turn that runs, and one more message in the terminal just before it.
+    file.write(0, "user", "One more");
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let body = json!({"prompt": "Test it", "permission_mode": "ask"});
+    let sending = tokio::spawn(app.http.post(path).json(&body).send());
+    let question = app.question().await;
+    file.write(0, "user", "Test it");
+    file.write(0, "assistant", "I ask first.");
+    scan(&app).await;
+    assert_eq!(texts(&app, &chat)[4..], ["One more", "Test it"]);
+    let number = question["id"].as_str().unwrap();
+    assert_eq!(app.decide(&chat, number, json!("allow")).await.0, 200);
+    let reply = sending.await.unwrap().unwrap();
+    assert_eq!(reply.status(), 200, "{}", app.what_happened());
+    let sent = prompts(&app.claude);
+    assert!(sent[1].ends_with("Test it"), "{sent:?}");
+    assert!(!sent[1].contains("From the terminal."), "{sent:?}");
+    file.write(0, "user", "Last one");
+    scan_until(&app, &chat, 8).await;
+    let end = ["One more", "Test it", "From Mirk again.", "Last one"];
+    assert_eq!(texts(&app, &chat)[4..], end);
+    assert_eq!(app.chats().await.len(), 1);
+
+    // A deleted chat does not come back.
+    let (status, _) = app
+        .call(Method::DELETE, &format!("/threads/{chat}"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    file.write(0, "user", "Too late");
+    scan(&app).await;
+    assert!(app.chats().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_stopped_turn_is_not_read_from_the_transcript() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![may_i("a", "Bash", json!({"command": "npm test"}))],
+        interrupted(),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let body = json!({"prompt": "Begin", "permission_mode": "ask"});
+    let sending = tokio::spawn(app.http.post(path).json(&body).send());
+    app.question().await;
+    let file = Transcript::of(&app, &id);
+    file.write(0, "user", "Begin");
+    app.stop(&chat).await;
+    file.write(0, "assistant", "I had begun.");
+    sending.await.unwrap().unwrap();
+    scan(&app).await;
+    assert_eq!(texts(&app, &chat), ["Begin", STOPPED]);
+    // Written after Claude has ended the turn.
+    let turn_is_noted = || {
+        let session = app.store.linked_sessions().unwrap().pop().unwrap();
+        app.store.covered(&session).unwrap().unwrap().turn.is_some()
+    };
+    until("the end of the turn", || !turn_is_noted()).await;
+    file.write(0, "user", "In the terminal");
+    scan_until(&app, &chat, 3).await;
+    assert_eq!(texts(&app, &chat), ["Begin", STOPPED, "In the terminal"]);
+}
+
+#[tokio::test]
+async fn sessions_from_before_are_followed_from_now_on() {
+    let app = App::start(claude(&[]), codex(&[]), CLAUDE).await;
+    // Linked by an older version, which noted nothing.
+    let old = new_id();
+    let chat = chat_with_session(&app, &old).await;
+    let file = Transcript::of(&app, &old);
+    file.write(60_000, "user", "The word is pelican");
+    file.write(59_000, "assistant", "Noted.");
+    file.write(9_000, "user", "Nobody knows whether the chat has this");
+    scan(&app).await;
+    assert_eq!(texts(&app, &chat).len(), 2);
+    file.write(-5, "user", "New");
+    scan_until(&app, &chat, 3).await;
+
+    // Mirk ended in the middle of a turn.
+    let broken = new_id();
+    let chat = chat_with_session(&app, &broken).await;
+    let session = app.store.linked_sessions().unwrap();
+    let session = session.into_iter().find(|s| s.id == broken).unwrap();
+    let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    app.store
+        .change_covered(&session, |covered| {
+            covered.until = Some(hour_ago);
+            covered.turn = Some(mirk_store::OwnTurn {
+                mirk: "an earlier one".into(),
+                number: 0,
+                since: hour_ago,
+            });
+        })
+        .unwrap();
+    let mut row = app.store.list_messages(&chat).unwrap().remove(0);
+    row.message_id = "user-task-9".into();
+    row.content = "Which word?".into();
+    app.store.append_message(&row).unwrap();
+    let file = Transcript::of(&app, &broken);
+    file.write(50_000, "user", "Context\n\n[New request]: Which word?");
+    file.write(40_000, "assistant", "It is");
+    file.write(30_000, "user", "In the terminal");
+    scan_until(&app, &chat, 4).await;
+    let expected = [
+        "The word is pelican",
+        "Noted.",
+        "Which word?",
+        "In the terminal",
+    ];
+    assert_eq!(texts(&app, &chat), expected);
+}
+
+#[tokio::test]
+async fn a_session_of_a_deleted_chat_opens_with_its_messages() {
+    let session = new_id();
+    let root = std::env::current_dir().unwrap();
+    let windows = json!([{"pid": 7, "kind": "interactive", "cwd": root, "startedAt": 5,
+        "sessionId": session, "name": "Fix the shop", "status": "idle"}]);
+    let tool = claude(&[says(&["agents"], &windows.to_string())]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let file = Transcript::of(&app, &session);
+    let wrapped = "Below are the previous conversation turns in this project. Go on:\n\n\
+        [User]: Hi\n\n[New request]: Fix the shop";
+    file.write(9_000, "user", wrapped);
+    file.write(8_000, "assistant", "Fixed.");
+    scan(&app).await;
+    let first = app.chats().await.pop().unwrap();
+    let (status, _) = app
+        .call(Method::DELETE, &format!("/threads/{first}"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    scan(&app).await;
+    assert!(app.chats().await.is_empty());
+
+    let mut list = app.get("/agent-sessions").await;
+    while list["sessions"] == json!([]) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        list = app.get("/agent-sessions").await;
+    }
+    let open = json!({"kind": "claude", "id": session});
+    let (status, body) = app.call(Method::POST, "/agent-sessions/open", open).await;
+    assert_eq!(status, 200, "{body}");
+    let chat = body["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(texts(&app, &chat), ["Fix the shop", "Fixed."]);
+    file.write(0, "user", "And the door");
+    scan_until(&app, &chat, 3).await;
+    assert_eq!(app.chats().await, [chat]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex
+
+#[tokio::test]
+async fn codex_works_in_its_own_thread() {
+    let reply = |result: Value| json!({"send": {"id": "$last/id", "result": result}});
+    let note = |method: &str, params: Value| json!({"send": {"method": method, "params": params}});
+    let session = new_id();
+    let thread = json!({"id": session, "status": {"type": "idle"}});
+    let turn = |status: &str| json!({"id": "u1", "status": status, "items": [], "error": null});
+    let said = json!({"id": "m1", "type": "agentMessage", "text": "Hello from Codex."});
+    let part = vec![
+        json!({"args": ["app-server"]}),
+        json!({"expect": {"method": "initialize"}}),
+        reply(json!({"userAgent": "mirk/0.179.0"})),
+        json!({"expect": {"method": "initialized"}}),
+        json!({"expect": {"method": "account/read"}}),
+        reply(
+            json!({"account": {"type": "chatgpt", "email": "a@example.com",
+            "planType": "plus"}, "requiresOpenaiAuth": true}),
+        ),
+        json!({"expect": {"method": "thread/start"}}),
+        reply(json!({"thread": thread, "sandbox": {"type": "workspaceWrite"}})),
+        json!({"expect": {"method": "turn/start"}}),
+        reply(json!({"turn": turn("inProgress")})),
+        note(
+            "item/completed",
+            json!({"threadId": session, "turnId": "u1", "item": said}),
+        ),
+        note(
+            "turn/completed",
+            json!({"threadId": session, "turn": turn("completed")}),
+        ),
+        json!({"expect": {"method": "thread/unsubscribe"}}),
+        reply(json!({"status": "unsubscribed"})),
+    ];
+    let app = App::start(claude(&[]), codex(&[part]), &[ProviderId::OpenAiCodex]).await;
+    let chat = app.chat().await;
+    assert_eq!(app.ask(&chat, "Say hello").await, "Hello from Codex.");
+    let linked = app.store.agent_session_of(&chat, "codex").unwrap();
+    assert_eq!(linked, Some(session));
+}

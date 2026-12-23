@@ -282,10 +282,10 @@ pub fn candidate_dirs(
             }
             if let Some(local) = get("LOCALAPPDATA") {
                 let base = PathBuf::from(local);
-                dirs.push(base.join("Programs").join("Antigravity").join("bin"));
-                dirs.push(base.join("Programs").join("Antigravity"));
-                // Where Google's own `agy` installer puts it.
+                // Where Google's own `agy` installer puts it. Before the desktop app, whose older
+                // versions have a launcher of the same name that only opens a window.
                 dirs.push(base.join("agy").join("bin"));
+                dirs.push(base.join("Programs").join("Antigravity").join("bin"));
                 dirs.push(base.join("Programs").join("Ollama"));
                 dirs.push(base.join("Programs").join("claude-code"));
                 dirs.push(
@@ -1033,6 +1033,37 @@ mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let _ = exec;
+    }
+
+    #[test]
+    fn the_antigravity_desktop_app_does_not_hide_its_command_line_tool() {
+        let local = tmp("agy");
+        let app = local.join("Programs").join("Antigravity");
+        let tool = local.join("agy").join("bin");
+        for dir in [&app.join("bin"), &tool] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        touch(&app.join("Antigravity.exe"), true);
+        // Of an older app: opens a window instead of answering.
+        touch(&app.join("bin").join("agy.cmd"), true);
+        let map = HashMap::from([(
+            "LOCALAPPDATA".to_string(),
+            local.to_string_lossy().to_string(),
+        )]);
+        let find = || {
+            let get = env_from_map(&map);
+            let dirs = candidate_dirs(Platform::Windows, &get, &local, None, &["agy"]);
+            locate_in(&["agy"], &[], Platform::Windows, &pathext_from(None), &dirs)
+        };
+        touch(&tool.join("agy.exe"), true);
+        let found = find().unwrap();
+        assert!(found.starts_with(&tool), "{}", found.display());
+
+        // The app alone is not the tool.
+        std::fs::remove_dir_all(&tool).unwrap();
+        std::fs::remove_dir_all(app.join("bin")).unwrap();
+        assert_eq!(find(), None);
+        let _ = std::fs::remove_dir_all(&local);
     }
 
     #[test]

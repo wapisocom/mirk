@@ -38,6 +38,9 @@ const state = {
   liveStagePhase: null,
   liveStageDetail: null,
   liveStageModel: null,
+  /** The provider that reported last, and when the shown turn began (0: before this chat was opened). */
+  liveStageSource: null,
+  turnBeganAt: 0,
   liveStreamDraft: null,
   recommendedSkills: [],
   attachedSkills: new Set(),
@@ -46,18 +49,16 @@ const state = {
   ws: null,
   searchQuery: "",
   threadsTotal: 0,
-  /** Chats that live in a cloud service (a connected Jules account); the rest are on this computer. */
+  /** Chats that live in a cloud service; the rest are on this computer. */
   cloudTotal: 0,
-  /** "local" or "cloud": the sidebar tab. */
+  /** "local" or "remote": the sidebar tab. */
   historyTab: (() => {
     try {
-      return localStorage.getItem("mirk.historyTab") === "cloud" ? "cloud" : "local";
+      return localStorage.getItem("mirk.historyTab") === "remote" ? "remote" : "local";
     } catch (_) {
       return "local";
     }
   })(),
-  /** `GET /api/v1/cloud/status` (Jules key state, last sync). */
-  cloudStatus: null,
   threadsNextCursor: null,
   /* Next page of the current search; the list itself keeps its own place */
   searchNextCursor: null,
@@ -163,6 +164,8 @@ function sourceAgentMeta(source = "mirk") {
       return { label: "Ollama", badge: "Ollama", brand: providerBrand("ollama") };
     case "morse_api":
       return { label: "Morse", badge: "Morse", brand: providerBrand("morse") };
+    case "codex_cloud":
+      return { label: "Codex Cloud", badge: "Codex", brand: providerBrand("openai") };
     case "antigravity_cloud":
       return { label: "Antigravity Cloud", badge: "AGY", brand: providerBrand("antigravity") };
     case "claude_cloud":
@@ -314,7 +317,7 @@ function initAriaSync() {
     if (root) {
       document
         .getElementById("toggle-left-btn")
-        ?.setAttribute("aria-expanded", root.classList.contains("left-collapsed") ? "false" : "true");
+        ?.setAttribute("aria-expanded", sidebarIsOpen() ? "true" : "false");
       document
         .getElementById("toggle-right-btn")
         ?.setAttribute("aria-expanded", root.classList.contains("right-collapsed") ? "false" : "true");
@@ -535,9 +538,7 @@ const STAGE_NODE_BY_PROVIDER = {
   google_gemini: "sdk-gemini",
   morse_api: "sdk-morse",
   ollama_local: "sdk-ollama",
-  antigravity_cloud: "sdk-antigravity",
-  claude_cloud: "sdk-claude",
-  jules_cloud: "sdk-gemini",
+  codex_cloud: "sdk-codex",
 };
 
 const STAGE_PHASE_LABELS = {
@@ -897,6 +898,15 @@ function stageOnSessionState(st) {
   } else if (st === "FAILED" || st === "ROLLED_BACK") {
     stageFinishTurn("failed", st === "FAILED" ? "Turn failed" : "Changes rolled back");
   }
+}
+
+function stageOnApproval(approval) {
+  const turn = stageLive.turn;
+  if (!turn || turn.endedAt) return;
+  turn.phase = "approval";
+  stageRecord("approval", `Needs your answer: ${stageClip(approval?.title, 80)}`, {
+    ripple: ["core", STAGE_COLORS.warn],
+  });
 }
 
 function stageFinishTurn(outcome, text) {
@@ -1314,6 +1324,25 @@ function applyLeftRailState(collapsed) {
   localStorage.setItem("mirk-rail-collapsed", collapsed ? "1" : "0");
   document.getElementById("ide-root")?.classList.toggle("left-collapsed", collapsed);
   renderMiniRail();
+  loadToolSessions(5000);
+}
+
+/* A narrow window has no room for the sidebar: it comes over the chat and goes again. */
+const narrowWindow = window.matchMedia("(max-width: 760px)");
+
+function sidebarIsOpen() {
+  const root = document.getElementById("ide-root");
+  return narrowWindow.matches ? root.classList.contains("nav-open") : !root.classList.contains("left-collapsed");
+}
+
+function setNavOpen(open) {
+  document.getElementById("ide-root").classList.toggle("nav-open", open && narrowWindow.matches);
+  if (open) loadToolSessions(5000);
+}
+
+function toggleSidebar() {
+  if (narrowWindow.matches) setNavOpen(!sidebarIsOpen());
+  else applyLeftRailState(!state.leftCollapsed);
 }
 
 function withBootTimeout(promise, ms = 4500) {
@@ -1355,11 +1384,13 @@ async function finishBootCurtain(bootStartedAt = Date.now()) {
 }
 
 /* ---------- Providers & models ---------- */
-async function loadProviders() {
-  const res = await fetch("/api/v1/providers");
+async function loadProviders({ knownOnly = false } = {}) {
+  const res = await fetch(`/api/v1/providers${knownOnly ? "?known=1" : ""}`);
   if (!res.ok) return;
   const data = await res.json();
   applyProvidersPayload(data);
+  // Very first start: `providers_updated` brings the list; this is for a lost event.
+  if (data.checking) setTimeout(() => loadProviders().catch(() => {}), 5000);
 }
 
 function saveEffortChoice() {
@@ -1547,6 +1578,8 @@ function modelNameOf(slug) {
 
 function applyProvidersPayload(data) {
   if (data.tool_setup && typeof data.tool_setup === "object") state.toolSetup = data.tool_setup;
+  // The very first check still runs: an empty list then does not mean that nothing is installed.
+  if (data.checking) return;
   if (Array.isArray(data.providers)) {
     state.providers = data.providers;
     overlayProviderWants();
@@ -1636,8 +1669,12 @@ function showToast(text, isError = false) {
   el.textContent = text;
   el.classList.toggle("is-error", !!isError);
   el.classList.add("is-visible");
+  if (remoteView.shown) syncRemotePage();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("is-visible"), 5200);
+  toastTimer = setTimeout(() => {
+    el.classList.remove("is-visible");
+    if (remoteView.shown) syncRemotePage();
+  }, 5200);
 }
 
 /* Destructive sidebar buttons take two clicks: the first turns the button into a red
@@ -1689,7 +1726,9 @@ function renderConnectedDock() {
   const readyCompanies = state.providers.filter((p) => p.ready);
   const sub = document.getElementById("connected-count-sub");
   if (sub) {
-    if (readyCompanies.length === 0) {
+    if (state.providers.length === 0) {
+      sub.textContent = "Looking for your apps…";
+    } else if (readyCompanies.length === 0) {
       sub.textContent = "Connect a provider";
     } else {
       // Real count: the models of the connected providers (not a fixed/seeded number).
@@ -1727,6 +1766,9 @@ function bindRailTooltips() {
     current = el;
     const title = el.getAttribute("data-rail-tip") || "";
     const sub = el.getAttribute("data-rail-tip-sub") || "";
+    // A page of a vendor lies over ours: only a tooltip of the system can be seen there.
+    el.title = remoteView.shown && remotePagesInside ? [title, sub].filter(Boolean).join(" · ") : "";
+    if (el.title) return;
     tip.innerHTML = `<div class="rail-tip-title">${escapeHtml(title)}</div>${sub ? `<div class="rail-tip-sub">${escapeHtml(sub)}</div>` : ""}`;
     tip.hidden = false;
     const r = el.getBoundingClientRect();
@@ -1835,6 +1877,8 @@ function renderMiniRail() {
       "Mirk";
     activeIcon.innerHTML = providerBrand(modelName).svg;
   }
+  // The buttons are new: they need their marks again.
+  paintAttention();
 }
 
 function renderModelPopover() {
@@ -2477,38 +2521,55 @@ function isBrainTabOpen(tab) {
 
 let lastConnectionsHtml = "";
 
+/** Shown until the first check of this computer is done, so the list is never just empty. */
+const PROVIDERS_LOADING_HTML = `
+  <p class="sdk-loading-note" role="status">Looking for Claude Code, Codex, Antigravity, Gemini and Ollama on this computer…</p>
+  ${'<div class="sdk-loading-card" aria-hidden="true"><i></i><span></span></div>'.repeat(4)}`;
+
 function renderConnectionsModal() {
   if (isBrainTabOpen("bench")) renderBenchTable();
   if (!isBrainTabOpen("companies")) return;
   const list = document.getElementById("companies-toggle-list");
 
-  if (list) {
+  if (list && state.providers.length === 0) {
+    list.innerHTML = PROVIDERS_LOADING_HTML;
+  } else if (list) {
     const html = state.providers
       .map((p) => {
         const b = providerBrand(p.provider_id);
         const isApiKeyProvider = p.provider_id === "morse_api";
-        // Identity badge: from the tri-state `auth_state` (the server never sends who is signed in).
-        let badgeHtml = `<span class="sdk-status-badge">${escapeHtml(
-          setupLabel(p.provider_id) || (p.provider_id === "ollama_local" ? "Optional" : "Ready to set up")
-        )}</span>`;
-        if (p.installed) {
-          if (p.auth_state === "unknown") {
-            badgeHtml = `<span class="sdk-status-badge is-warn" title="${escapeHtml(
-              p.auth_detail
-            )}">Sign-in unknown</span>`;
-          } else if (p.authenticated) {
-            badgeHtml = `<span class="sdk-status-badge is-ok">${isApiKeyProvider ? "API key active" : "Signed in"}</span>`;
-          } else if (p.needs_setup) {
-            badgeHtml = `<span class="sdk-status-badge is-warn">Needs one-time setup</span>`;
-          } else {
-            badgeHtml = `<span class="sdk-status-badge is-warn">${isApiKeyProvider ? "API key needed" : "Needs sign-in"}</span>`;
-          }
+        const isOllama = p.provider_id === "ollama_local";
+        const setup = setupLabel(p.provider_id);
+        const badgeHtml = p.ready
+          ? '<span class="sdk-status-badge is-ok"><i class="status-dot" aria-hidden="true"></i>Connected</span>'
+          : setup
+            ? `<span class="sdk-status-badge">${escapeHtml(setup)}</span>`
+            : isOllama && !p.installed
+              ? '<span class="sdk-status-badge">Optional</span>'
+              : "";
+        // The three things that make a provider usable, always in the same order. The sign-in comes
+        // from the tri-state `auth_state` (the server never sends who is signed in).
+        const facts = [];
+        if (!isApiKeyProvider) facts.push(p.installed ? ["ok", "Installed"] : ["no", "Not installed"]);
+        if (isApiKeyProvider) facts.push(p.authenticated ? ["ok", "API key saved"] : ["no", "No API key"]);
+        else if (p.installed && !isOllama) {
+          facts.push(
+            p.auth_state === "unknown"
+              ? ["warn", "Sign-in unknown"]
+              : p.authenticated
+                ? ["ok", "Signed in"]
+                : ["warn", p.needs_setup ? "Needs one-time setup" : "Not signed in"]
+          );
         }
-        if (p.ready) {
-          badgeHtml = `<span class="sdk-status-badge is-ok"><i class="status-dot" aria-hidden="true"></i>Connected</span>`;
-        } else if (p.installed && p.authenticated && !p.enabled) {
-          badgeHtml = `<span class="sdk-status-badge">Off</span> ${badgeHtml}`;
-        }
+        if (isApiKeyProvider ? p.authenticated : p.installed) facts.push(p.enabled ? ["ok", "On"] : ["no", "Off"]);
+        const factsHtml = `<ul class="sdk-facts">${facts
+          .map(
+            ([tone, text]) =>
+              `<li class="is-${tone}">${tone === "ok" ? CHECK_ICON_SVG : '<i aria-hidden="true"></i>'}${text}</li>`
+          )
+          .join("")}${
+          p.desktop_app ? `<li class="is-aside" title="${escapeHtml(p.desktop_app)}">Desktop app found</li>` : ""
+        }</ul>`;
 
         const flow = connectFlows[p.provider_id];
         const pidAttr = escapeHtml(p.provider_id);
@@ -2665,12 +2726,8 @@ function renderConnectionsModal() {
                           )}</span>`
                         : ""
                     }
-                    ${
-                      p.desktop_app
-                        ? `<span class="sdk-app-chip" title="${escapeHtml(p.desktop_app)}">Desktop app detected</span>`
-                        : ""
-                    }
                   </div>
+                  ${factsHtml}
                   <div class="company-sdk-sub" title="${escapeHtml(`${p.sdk_label} · ${p.auth_detail}`)}">${escapeHtml(subLine)}</div>
                 </div>
               </div>
@@ -3155,7 +3212,6 @@ async function loadFoldersAndThreads(selectFirst = false) {
     // Cloud chats can be older than the first page of everything: load them on their own.
     fetch("/api/v1/threads?limit=200&origin=cloud").catch(() => null),
   ]);
-  if (state.historyTab === "cloud") loadCloudStatus();
 
   if (fRes.ok) {
     const fData = await fRes.json();
@@ -3302,14 +3358,24 @@ function searchThreadsOnServer() {
   }, 300);
 }
 
+/** The title bar names what fills the window: the chat, or a vendor's page. */
+function syncCrumb() {
+  const folder = document.getElementById("crumb-folder-text");
+  const title = document.getElementById("crumb-thread-text");
+  const origin = document.getElementById("crumb-origin-badge");
+  const remote = remoteView.shown ? remoteView.vendor : null;
+  const thread = state.activeThread;
+  if (!folder || !title || !origin) return;
+  folder.textContent = remote ? "Remote" : thread?.folder || state.activeFolder || "Workspace";
+  title.textContent = remote ? remote.name : thread?.title || "New chat";
+  const named = !remote && thread?.source_agent && thread.source_agent !== "mirk";
+  origin.style.display = named ? "inline-block" : "none";
+  if (named) origin.textContent = sourceAgentMeta(thread.source_agent).label;
+}
+
 function renderEmptyOrHeader() {
-  const crumbFolder = document.getElementById("crumb-folder-text");
-  const crumbThread = document.getElementById("crumb-thread-text");
-  const crumbOrigin = document.getElementById("crumb-origin-badge");
   const drawerLabel = document.getElementById("drawer-folder-label");
-  if (crumbFolder) crumbFolder.textContent = state.activeFolder || "Workspace";
-  if (crumbThread) crumbThread.textContent = "New chat";
-  if (crumbOrigin) crumbOrigin.style.display = "none";
+  syncCrumb();
   if (drawerLabel) {
     drawerLabel.textContent = state.activeFolder
       ? `${state.activeFolder} tasks`
@@ -3331,18 +3397,18 @@ function relTime(iso) {
   return d.toLocaleDateString("en-US", sameYear ? { month: "short", day: "numeric" } : { month: "short", year: "numeric" });
 }
 
-/* ---------- Local / Cloud history tabs ---------- */
+/* ---------- Local / Remote history tabs ---------- */
 function threadOrigin(t) {
   return t?.origin === "cloud" ? "cloud" : "local";
 }
 
 function historyTabCounts() {
-  const cloud = Math.max(
+  const remote = Math.max(
     Number(state.cloudTotal) || 0,
     state.threads.filter((t) => threadOrigin(t) === "cloud").length
   );
   const all = Math.max(Number(state.threadsTotal) || 0, state.threads.length);
-  return { local: Math.max(0, all - cloud), cloud };
+  return { local: Math.max(0, all - remote), remote };
 }
 
 function renderHistoryTabs() {
@@ -3356,219 +3422,1037 @@ function renderHistoryTabs() {
     const n = counts[tab] || 0;
     const countEl = btn.querySelector(".history-tab-count");
     if (countEl) countEl.textContent = n ? String(n) : "";
-    btn.setAttribute("aria-label", `${tab === "cloud" ? "Cloud" : "Local"} chats, ${n}`);
+    btn.setAttribute("aria-label", `${tab === "remote" ? "Remote" : "Local"}, ${n} chat${n === 1 ? "" : "s"}`);
   });
+  const isRemote = state.historyTab === "remote";
+  document.getElementById("remote-panel").hidden = !isRemote;
+  document.querySelector(".folder-tree").classList.toggle("is-remote", isRemote);
+  document
+    .getElementById("history-panel")
+    .setAttribute("aria-labelledby", isRemote ? "history-tab-remote" : "history-tab-local");
 }
 
 function setHistoryTab(tab) {
-  const next = tab === "cloud" ? "cloud" : "local";
+  const next = tab === "remote" ? "remote" : "local";
   if (next === state.historyTab) return;
   state.historyTab = next;
   try {
     localStorage.setItem("mirk.historyTab", next);
   } catch (_) {}
   renderFolderTree();
-  if (next === "cloud") loadCloudStatus();
+  if (next === "remote") loadRemoteStatus();
+  else loadToolSessions(5000);
 }
 
-async function loadCloudStatus() {
+/* ---------- Questions of the running tools, and which chats wait for the person ---------- */
+/** thread id -> open requests in the order they came: {task_id, provider_id, approval}. */
+const openApprovals = new Map();
+/** Counts changes per chat, so that an older answer of the server never brings a card back. */
+const approvalChanges = new Map();
+/** Cards moved up or down: a click meant for the one before must not decide the next one. */
+let approvalsMovedAt = 0;
+
+const approvalsOf = (threadId) => openApprovals.get(threadId) || [];
+
+function setApprovals(threadId, list) {
+  approvalChanges.set(threadId, (approvalChanges.get(threadId) || 0) + 1);
+  if (list.length) openApprovals.set(threadId, list);
+  else if (openApprovals.delete(threadId)) noteToolState(threadId, "working");
+  if (threadId === state.activeThreadId) {
+    renderApprovals();
+    syncWorkingChrome();
+    updateLivePendingDom();
+  }
+  paintAttention();
+}
+
+function addApproval(threadId, entry) {
+  if (!threadId || !entry?.approval?.id) return;
+  // Whoever asks something has started.
+  if (threadId === state.activeThreadId) state.turnBeganAt = 0;
+  const list = approvalsOf(threadId).filter((e) => e.approval.id !== entry.approval.id);
+  setApprovals(threadId, [...list, entry]);
+}
+
+function dropApproval(threadId, approvalId) {
+  const list = approvalsOf(threadId);
+  const left = list.filter((e) => e.approval.id !== approvalId);
+  if (left.length !== list.length) setApprovals(threadId, left);
+}
+
+/** Asks the daemon what is still open: after a reload, a lost connection or a refused answer. */
+async function loadApprovals(threadId) {
+  if (!threadId) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = approvalChanges.get(threadId) || 0;
+    try {
+      const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/approvals`);
+      if (!res.ok) return;
+      const list = ((await res.json()).approvals || []).filter((e) => e?.approval?.id);
+      if ((approvalChanges.get(threadId) || 0) !== before) continue;
+      showOpenApprovals(threadId, list);
+      return;
+    } catch (_) {
+      return;
+    }
+  }
+}
+
+/** The open questions of all chats: an event of a chat that is not open here may have been missed. */
+async function loadOpenApprovals() {
+  const before = new Map(approvalChanges);
   try {
-    const res = await fetch("/api/v1/cloud/status");
+    const res = await fetch("/api/v1/approvals");
+    if (!res.ok) return;
+    const byThread = new Map([...openApprovals.keys()].map((id) => [id, []]));
+    for (const e of (await res.json()).approvals || []) {
+      if (!e?.thread_id || !e.approval?.id) continue;
+      byThread.set(e.thread_id, [...(byThread.get(e.thread_id) || []), e]);
+    }
+    byThread.forEach((list, threadId) => {
+      // An event that came in between is newer than this answer.
+      if (approvalChanges.get(threadId) === before.get(threadId)) showOpenApprovals(threadId, list);
+    });
+  } catch (_) {
+    /* asked again with the next connection */
+  }
+}
+
+/** Takes over what the daemon says is open, unless the page shows just that. */
+function showOpenApprovals(threadId, list) {
+  const ids = (l) => l.map((e) => e.approval.id).join("\n");
+  if (ids(list) !== ids(approvalsOf(threadId))) setApprovals(threadId, list);
+}
+
+/** Characters that can make a command look like another one are written out. */
+function visibleText(text) {
+  return String(text ?? "").replace(
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g,
+    (c) => (c === "\r" ? "" : `⟨U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}⟩`)
+  );
+}
+
+const CAREFUL_NOTE = "Check this one carefully before you allow it.";
+
+function approvalCard({ provider_id: providerId, approval }) {
+  const card = document.createElement("section");
+  card.className = "approval-card";
+  card.dataset.approval = approval.id;
+  const titleId = `approval-${++approvalCard.count}`;
+  card.setAttribute("aria-labelledby", titleId);
+  const brand = providerBrand(providerId);
+  const questions = Array.isArray(approval.questions) ? approval.questions : [];
+  const scope = approval.can_allow_session && !questions.length ? visibleText(approval.session_scope).trim() : "";
+  let detail = visibleText(approval.detail).trim();
+  const careful = detail.startsWith(CAREFUL_NOTE);
+  if (careful) detail = detail.slice(CAREFUL_NOTE.length).trim();
+  const lines = detail ? detail.split("\n") : [];
+  const isDiff = lines.some((l) => /^(@@ |diff --git |\+\+\+ |--- )/.test(l));
+  const detailHtml = isDiff
+    ? lines
+        .map((l) => `<span class="${l.startsWith("+") ? "is-add" : l.startsWith("-") ? "is-del" : ""}">${escapeHtml(l)}\n</span>`)
+        .join("")
+    : escapeHtml(detail);
+  card.innerHTML = `
+    <div class="approval-head">
+      <span class="approval-icon" aria-hidden="true">${brand.svg}</span>
+      <strong id="${titleId}" class="approval-title">${escapeHtml(visibleText(approval.title) || "May this go on?")}</strong>
+      <span class="approval-count" hidden></span>
+    </div>
+    ${careful ? `<p class="approval-careful">${CAREFUL_NOTE}</p>` : ""}
+    ${
+      detail
+        ? `<pre class="approval-detail" tabindex="0" aria-label="Exactly what ${escapeHtml(brand.company)} asks for">${detailHtml}</pre>`
+        : ""
+    }
+    ${lines.length > 12 ? `<p class="approval-where">${lines.length} lines. Scroll to see all of them.</p>` : ""}
+    ${approval.cwd ? `<p class="approval-where">In <code>${escapeHtml(visibleText(approval.cwd))}</code></p>` : ""}
+    <form class="approval-form" autocomplete="off" novalidate>
+      ${questions.map((q, i) => questionHtml(q, `${titleId}-${i}`)).join("")}
+      <div class="approval-actions">
+        ${
+          questions.length
+            ? `<button type="submit" class="quiet-btn is-solid" data-decide="answers" disabled>Send answer</button>
+               <button type="button" class="quiet-btn" data-decide="deny">Do not answer</button>`
+            : `<button type="button" class="quiet-btn" data-decide="allow">Allow</button>
+               ${
+                 approval.can_allow_session
+                   ? `<button type="button" class="quiet-btn" data-decide="allow_for_session"${scope ? ` aria-describedby="${titleId}-scope"` : ""} title="Do not ask again for this while the tool keeps running">Allow for this chat</button>`
+                   : ""
+               }
+               <button type="button" class="quiet-btn" data-decide="deny">Deny</button>`
+        }
+        <span class="approval-status" role="status"></span>
+      </div>
+      ${scope ? `<p id="${titleId}-scope" class="approval-where approval-scope">Allow for this chat also covers:\n${escapeHtml(scope)}</p>` : ""}
+    </form>`;
+  const form = card.querySelector("form");
+  form.addEventListener("input", (ev) => {
+    // Typing an answer picks it.
+    const other = ev.target.closest("[data-free]")?.closest(".approval-option")?.querySelector("[data-other]");
+    if (other && ev.target.value) other.checked = true;
+    const send = form.querySelector('[data-decide="answers"]');
+    if (send) send.disabled = !readAnswers(card, questions);
+  });
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const answers = readAnswers(card, questions);
+    if (answers) decideApproval(card, { answers });
+  });
+  card.addEventListener("click", (ev) => {
+    const choice = ev.target.closest("[data-decide]")?.dataset.decide;
+    if (choice && choice !== "answers") decideApproval(card, choice);
+  });
+  // A key that is still held down from the message box must never decide anything.
+  card.addEventListener("keydown", (ev) => {
+    if (ev.repeat && (ev.key === "Enter" || ev.key === " ") && ev.target.closest("button")) ev.preventDefault();
+  });
+  return card;
+}
+approvalCard.count = 0;
+
+function questionHtml(q, id) {
+  const options = Array.isArray(q.options) ? q.options : [];
+  const many = /\(You can choose more than one\.\)\s*$/.test(q.text || "");
+  const type = many ? "checkbox" : "radio";
+  const field = (label) =>
+    `<input class="approval-input" data-free type="${q.secret ? "password" : "text"}" autocomplete="${
+      q.secret ? "new-password" : "off"
+    }" spellcheck="false" aria-label="${label}" placeholder="${label}" />`;
+  return `
+    <fieldset class="approval-question" data-question>
+      <legend>${escapeHtml(visibleText(q.text))}</legend>
+      ${options
+        .map(
+          (o, i) => `
+        <label class="approval-option"><input type="${type}" name="${id}" data-option="${i}" /><span>${escapeHtml(visibleText(o))}</span></label>`
+        )
+        .join("")}
+      ${
+        options.length && q.free_text
+          ? `<div class="approval-option"><input type="${type}" name="${id}" data-other aria-label="Another answer" />${field("Another answer")}</div>`
+          : options.length
+            ? ""
+            : field("Your answer")
+      }
+    </fieldset>`;
+}
+
+/** {question id: [answers]}, or null while a question has none. */
+function readAnswers(card, questions) {
+  const answers = {};
+  const blocks = card.querySelectorAll("[data-question]");
+  for (const [i, q] of questions.entries()) {
+    const block = blocks[i];
+    const typed = block.querySelector("[data-free]")?.value || "";
+    const other = block.querySelector("[data-other]");
+    const picked = [...block.querySelectorAll("[data-option]:checked")].map((el) => q.options[Number(el.dataset.option)]);
+    if (other ? other.checked : typed) {
+      if (!typed.trim()) return null;
+      picked.push(typed);
+    }
+    if (!picked.length) return null;
+    answers[q.id] = picked;
+  }
+  return answers;
+}
+
+async function decideApproval(card, decision) {
+  const threadId = state.activeThreadId;
+  const id = card.dataset.approval;
+  if (card.classList.contains("is-busy") || performance.now() - approvalsMovedAt < 350) return;
+  const status = card.querySelector(".approval-status");
+  // A card that is out of reach loses the focus: renderApprovals passes it on.
+  card.dataset.hadFocus = card.contains(document.activeElement) ? "1" : "";
+  const setBusy = (busy) => {
+    card.classList.toggle("is-busy", busy);
+    card.querySelector("form").inert = busy;
+  };
+  setBusy(true);
+  status.classList.remove("is-error");
+  status.textContent = decision === "deny" ? "Denying…" : decision.answers ? "Sending…" : "Allowing…";
+  try {
+    const res = await fetch(
+      `/api/v1/threads/${encodeURIComponent(threadId)}/approvals/${encodeURIComponent(id)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      }
+    );
+    // Refused: either somebody else was faster, or the tool did not take this answer.
+    const refused = res.ok ? "" : await responseErrorText(res, "The answer was not sent");
+    if (res.status === 409) await loadApprovals(threadId);
+    if (res.ok || !approvalsOf(threadId).some((e) => e.approval.id === id)) {
+      if (refused) showToast(refused);
+      // A secret answer does not stay in the page.
+      card.querySelectorAll("[data-free]").forEach((el) => (el.value = ""));
+      dropApproval(threadId, id);
+      return;
+    }
+    status.textContent = refused;
+  } catch (_) {
+    status.textContent = "Could not reach the Mirk service. Try again.";
+  }
+  status.classList.add("is-error");
+  setBusy(false);
+}
+
+/** Adds and removes single cards: what is typed or focused in the others stays. */
+function renderApprovals() {
+  const box = document.getElementById("chat-approvals");
+  if (!box) return;
+  if (box.dataset.thread !== String(state.activeThreadId || "")) {
+    box.dataset.thread = String(state.activeThreadId || "");
+    box.replaceChildren();
+  }
+  const list = approvalsOf(state.activeThreadId);
+  const scroller = document.getElementById("chat-scroller");
+  const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
+  const cards = new Map([...box.children].map((c) => [c.dataset.approval, c]));
+  const wanted = new Set(list.map((e) => e.approval.id));
+  let moved = false;
+  let hadFocus = false;
+  cards.forEach((card, id) => {
+    if (wanted.has(id)) return;
+    hadFocus = hadFocus || card.dataset.hadFocus === "1" || card.contains(document.activeElement);
+    card.remove();
+    moved = true;
+  });
+  const added = list.filter((e) => !cards.has(e.approval.id));
+  added.forEach((e) => box.append(approvalCard(e)));
+  if (moved || added.length) approvalsMovedAt = performance.now();
+  [...box.children].forEach((card, i, all) => {
+    const count = card.querySelector(".approval-count");
+    count.hidden = all.length < 2;
+    count.textContent = `${i + 1} of ${all.length}`;
+  });
+  if (hadFocus) {
+    // Never onto a button of the next card.
+    const next = box.firstElementChild;
+    if (next) {
+      next.tabIndex = -1;
+      next.focus({ preventScroll: true });
+    } else document.getElementById("composer-input")?.focus({ preventScroll: true });
+  }
+  if (added.length) {
+    const first = added[0];
+    announce(`${providerBrand(first.provider_id).company} needs your answer: ${first.approval.title || ""}`);
+    // Only for the first one: the card someone is reading must not move away.
+    if (cards.size === 0 && nearBottom && !remoteView.shown) scrollChatToEnd(scroller);
+  }
+}
+
+/* Sessions of the tools on this computer, also those that run in a terminal or another app. */
+const toolSessions = { list: [], errors: [], byThread: new Map(), askedAt: 0, asking: false, askAgain: false };
+const SESSION_POLL_MS = 20000;
+/** What this page saw itself: chat id -> {state, at}. The list can be older than that. */
+const seenToolStates = new Map();
+
+function noteToolState(threadId, toolState) {
+  seenToolStates.set(threadId, { state: toolState, at: Date.now() });
+  const session = toolSessions.byThread.get(threadId);
+  if (session) session.state = toolState;
+}
+
+/** Asking makes the daemon look at the tools, so it is done only while the list can be seen. */
+function toolSessionsInView() {
+  return !document.hidden && !state.isBooting && sidebarIsOpen() && state.historyTab === "local";
+}
+
+async function loadToolSessions(maxAgeMs = 0) {
+  if (toolSessions.asking) {
+    // News: the answer that is on its way may be older.
+    if (!maxAgeMs) toolSessions.askAgain = true;
+    return;
+  }
+  if (!toolSessionsInView() || Date.now() - toolSessions.askedAt < maxAgeMs) return;
+  toolSessions.asking = true;
+  toolSessions.askedAt = Date.now();
+  try {
+    const res = await fetch("/api/v1/agent-sessions");
     if (!res.ok) return;
     const data = await res.json();
-    state.cloudStatus = data;
-    if (state.historyTab === "cloud") renderFolderTree();
-  } catch (_) {}
-}
-
-/* Cloud agents. A cloud chat is a normal Mirk chat whose messages are answered by the vendor's
-   cloud agent, through the vendor's documented API and an API key the person added. */
-const CLOUD_AGENTS = [
-  { id: "antigravity", name: "Antigravity", by: "Google", brand: "antigravity", key: "Gemini API key", keySite: "Google AI Studio" },
-  { id: "claude", name: "Claude", by: "Anthropic", brand: "claude", key: "Claude API key", keySite: "Claude Console" },
-  { id: "codex", name: "Codex", by: "OpenAI", brand: "openai" },
-  { id: "jules", name: "Jules", by: "Google", brand: "gemini", key: "Jules API key", keySite: "Jules settings", keyIsFree: true },
-];
-
-/** The open form in the Cloud tab: {id, kind: "key" | "new"} or null. */
-let cloudForm = null;
-let cloudBusy = null;
-
-function cloudAgentOf(thread) {
-  const id = /^(antigravity|claude|jules)_cloud$/.exec(thread?.source_agent || "")?.[1];
-  return id ? CLOUD_AGENTS.find((a) => a.id === id) : null;
-}
-
-function cloudStatusLine(a, st) {
-  if (a.id === "codex") return { text: "OpenAI does not let other apps chat with its cloud tasks yet.", tone: "muted" };
-  if (!st) return { text: "Checking…", tone: "muted" };
-  if (!st.can_chat) return { text: "Turned off in this Mirk", tone: "muted" };
-  if (!st.key_configured) return { text: "Connect it to chat with it here", tone: "muted" };
-  const sync = a.id === "jules" ? state.cloudStatus?.jules?.last_sync : null;
-  if (sync?.error) return { text: sync.error, tone: "err" };
-  const n = state.threads.filter((t) => t.source_agent === `${a.id}_cloud`).length;
-  // The green dot says that it is connected; the narrow card has no room for more.
-  return { text: n ? `${n} chat${n === 1 ? "" : "s"}` : "Connected", tone: "ok" };
-}
-
-function renderCloudForm(a, st) {
-  if (cloudForm?.id !== a.id) return "";
-  const busy = cloudBusy === a.id;
-  const off = cloudBusy ? "disabled" : "";
-  if (cloudForm.kind === "key") {
-    const page = st?.key_page || "#";
-    return `
-      <form class="cloud-key-form" data-cloud-form="${a.id}">
-        <label class="cloud-key-label" for="cloud-form-input">${escapeHtml(a.key)}</label>
-        <div class="cloud-key-row">
-          <input id="cloud-form-input" class="cloud-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" required ${off} />
-          <button type="submit" class="cloud-card-btn is-primary" ${off}>${busy ? "Checking…" : "Connect"}</button>
-        </div>
-        <div class="cloud-key-hint">Create one in <a href="${escapeHtml(page)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.keySite)} ↗</a>. ${
-          a.keyIsFree ? "" : `${escapeHtml(a.by)} bills cloud use to this key, apart from your subscription. `
-        }It is stored only on this computer.</div>
-      </form>`;
-  }
-  return `
-      <form class="cloud-key-form" data-cloud-form="${a.id}">
-        <label class="cloud-key-label" for="cloud-form-input">GitHub repository (optional)</label>
-        <div class="cloud-key-row">
-          <input id="cloud-form-input" class="cloud-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="owner/repository" ${off} />
-          <button type="submit" class="cloud-card-btn is-primary" ${off}>${busy ? "Starting…" : "Start"}</button>
-        </div>
-      </form>`;
-}
-
-function renderCloudCard(a) {
-  const st = state.cloudStatus?.engines?.[a.id];
-  const line = cloudStatusLine(a, st);
-  const open = cloudForm?.id === a.id;
-  const off = cloudBusy ? "disabled" : "";
-  let actions = "";
-  if (a.id !== "codex" && st?.can_chat) {
-    actions = st.key_configured
-      ? `<button type="button" class="cloud-card-btn${open ? "" : " is-primary"}" data-cloud-open="${a.id}" data-cloud-kind="new" aria-expanded="${open}" aria-label="${open ? "Cancel" : `New chat with ${escapeHtml(a.name)}`}" ${off}>${open ? "Cancel" : "New"}</button>
-         <button type="button" class="cloud-card-icon-btn" data-cloud-remove="${a.id}" title="Disconnect ${escapeHtml(a.name)} (chats stay)" aria-label="Disconnect ${escapeHtml(a.name)}" ${off}>
-           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
-         </button>`
-      : `<button type="button" class="cloud-card-btn" data-cloud-open="${a.id}" data-cloud-kind="key" aria-expanded="${open}" ${off}>${open ? "Cancel" : "Connect"}</button>`;
-  }
-  return `
-    <div class="cloud-card" data-cloud-card="${a.id}">
-      <div class="cloud-card-head">
-        <span class="cloud-card-logo" aria-hidden="true">${providerBrand(a.brand).svg}</span>
-        <div class="cloud-card-text">
-          <div class="cloud-card-title">${escapeHtml(a.name)} <span class="cloud-card-by">${escapeHtml(a.by)}</span></div>
-          <div class="cloud-card-sub is-${line.tone}">${escapeHtml(line.text)}</div>
-        </div>
-        <div class="cloud-card-actions">${actions}</div>
-      </div>
-      ${renderCloudForm(a, st)}
-    </div>`;
-}
-
-function renderCloudPanel() {
-  // Jules is shown only to people who use it; Antigravity is Google's main card.
-  const cards = CLOUD_AGENTS.filter(
-    (a) =>
-      a.id !== "jules" ||
-      state.cloudStatus?.engines?.jules?.key_configured ||
-      state.threads.some((t) => t.source_agent === "jules_cloud")
-  );
-  return `<div class="cloud-panel" aria-label="Cloud agents">${cards.map(renderCloudCard).join("")}</div>`;
-}
-
-async function cloudRequest(id, method, url, body) {
-  if (cloudBusy) return null;
-  cloudBusy = id;
-  renderFolderTree();
-  try {
-    const res = await fetch(url, {
-      method,
-      headers: { "Content-Type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
+    toolSessions.list = Array.isArray(data.sessions) ? data.sessions : [];
+    toolSessions.errors = Array.isArray(data.errors) ? data.errors : [];
+    const checkedAt = Date.parse(data.checked_at) || 0;
+    toolSessions.list.forEach((s) => {
+      const seen = seenToolStates.get(s.thread_id);
+      if (seen && seen.at > checkedAt) s.state = seen.state;
+      else if (seen) seenToolStates.delete(s.thread_id);
     });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) return data;
-    showToast(data.error || `That did not work (HTTP ${res.status}).`, true);
+    toolSessions.byThread = new Map(toolSessions.list.filter((s) => s.thread_id).map((s) => [s.thread_id, s]));
+    renderRunningNow();
+    paintAttention();
+  } catch (_) {
+    /* the next look tries again */
+  } finally {
+    toolSessions.asking = false;
+    if (toolSessions.askAgain) {
+      toolSessions.askAgain = false;
+      loadToolSessions();
+    }
+  }
+}
+
+/** While something runs or waits, in case one of the events was lost. */
+function checkOpenApprovals() {
+  const works = (s) => s.state === "working" || waitsForPerson(s);
+  if (state.inFlight.size || openApprovals.size || isSessionWorking() || toolSessions.list.some(works)) {
+    loadOpenApprovals();
+  }
+}
+
+const waitsForPerson = (session) => /^needs_/.test(session?.state || "");
+
+/** "needs", "working", "elsewhere" or "" for a chat in the sidebar. */
+function chatState(threadId) {
+  const session = toolSessions.byThread.get(threadId);
+  const open = threadId === state.activeThreadId;
+  if (approvalsOf(threadId).length || waitsForPerson(session) || (open && state.sessionState === "WAITING_APPROVAL")) {
+    return "needs";
+  }
+  if ((open ? isSessionWorking() : state.inFlight.has(threadId)) || session?.state === "working") return "working";
+  return session?.open_elsewhere ? "elsewhere" : "";
+}
+
+const CHAT_STATE_LABELS = { needs: "Needs you", working: "Working", elsewhere: "Open elsewhere" };
+const CHAT_STATE_TIPS = {
+  needs: "Waits for your answer",
+  working: "Working",
+  elsewhere: "Open in another program on this computer",
+};
+
+/** Puts the state on the rows that are there; the list itself is not drawn again. */
+function paintAttention() {
+  const waiting = [];
+  const folders = new Set();
+  const states = new Map();
+  state.threads.forEach((t) => {
+    const s = chatState(t.thread_id);
+    if (s) states.set(t.thread_id, s);
+    if (s !== "needs") return;
+    waiting.push(t);
+    folders.add(t.folder);
+  });
+  document.querySelectorAll("#folder-tree-container .thread-row").forEach((row) => {
+    const s = states.get(row.dataset.threadId) || "";
+    if ((row.dataset.state || "") === s) return;
+    row.dataset.state = s;
+    const mark = row.querySelector(".thread-state");
+    mark.textContent = s ? CHAT_STATE_LABELS[s] : "";
+    mark.title = s ? CHAT_STATE_TIPS[s] : "";
+  });
+  document.querySelectorAll("#folder-tree-container .folder-group").forEach((group) =>
+    group.classList.toggle("has-waiting", folders.has(group.dataset.folderGroup))
+  );
+  document.querySelectorAll("[data-rail-folder]").forEach((btn) =>
+    btn.classList.toggle("has-waiting", folders.has(btn.dataset.railFolder))
+  );
+  const title =
+    waiting.length === 0
+      ? "Mirk"
+      : waiting.length === 1
+        ? `Needs you: ${stageClip(waiting[0].title, 60)} – Mirk`
+        : `${waiting.length} chats need you – Mirk`;
+  if (document.title !== title) document.title = title;
+}
+
+const RUNNING_NOW_MAX = 5;
+let runningNowAll = false;
+let lastRunningNowHtml = "";
+
+/** Sessions that run now and are not in the list below. */
+function renderRunningNow() {
+  const box = document.getElementById("running-now");
+  if (!box) return;
+  const listed = new Set(state.threads.map((t) => t.thread_id));
+  const running =
+    state.historyTab === "local" && !state.searchQuery.trim()
+      ? toolSessions.list.filter((s) => (s.state !== "idle" || s.open_elsewhere) && !listed.has(s.thread_id))
+      : [];
+  const shown = runningNowAll ? running : running.slice(0, RUNNING_NOW_MAX);
+  const rows = shown.map((s) => {
+    const brand = providerBrand(s.kind);
+    const st = waitsForPerson(s) ? "needs" : s.state === "working" ? "working" : "elsewhere";
+    const title = tidyThreadTitle(s.title || `${brand.company} session`);
+    const project = splitPathParts(s.cwd || "").base;
+    return `
+      <div class="thread-row" data-state="${st}">
+        <button type="button" class="thread-select-btn" data-run-kind="${escapeHtml(s.kind)}" data-run-id="${escapeHtml(s.id)}" title="${escapeHtml(
+          `${title} · ${brand.company}${s.cwd ? ` · ${s.cwd}` : ""}`
+        )}">
+          <span class="thread-icon" aria-label="${escapeHtml(brand.company)}">${brand.svg}</span>
+          <span class="thread-title-text">${escapeHtml(title)}${s.cwd ? ` <span class="running-where">${escapeHtml(project)}</span>` : ""}</span>
+          <span class="thread-state" title="${CHAT_STATE_TIPS[st]}">${CHAT_STATE_LABELS[st]}</span>
+        </button>
+      </div>`;
+  });
+  const html = running.length
+    ? `<h2 id="running-now-title" class="running-now-title">Running now</h2>${rows.join("")}${
+        running.length > shown.length
+          ? `<button type="button" class="running-more" data-run-more>Show ${running.length - shown.length} more</button>`
+          : ""
+      }`
+    : "";
+  if (html === lastRunningNowHtml) return;
+  lastRunningNowHtml = html;
+  const focused = document.activeElement?.dataset?.runId;
+  box.hidden = !html;
+  box.innerHTML = html;
+  if (focused) box.querySelector(`[data-run-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+async function openToolSession(btn) {
+  if (btn.getAttribute("aria-busy") === "true") return;
+  const { runKind: kind, runId: id } = btn.dataset;
+  leaveRemoteView();
+  const known = toolSessions.list.find((s) => s.kind === kind && s.id === id)?.thread_id;
+  btn.setAttribute("aria-busy", "true");
+  try {
+    let threadId = known;
+    if (!threadId) {
+      const res = await fetch("/api/v1/agent-sessions/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, id }),
+      });
+      if (!res.ok) {
+        showToast(await responseErrorText(res, "Could not open this session"), true);
+        return;
+      }
+      threadId = (await res.json()).thread_id;
+      const session = toolSessions.list.find((s) => s.kind === kind && s.id === id);
+      if (session) {
+        session.thread_id = threadId;
+        toolSessions.byThread.set(threadId, session);
+      }
+      await loadFoldersAndThreads(false);
+    }
+    setNavOpen(false);
+    await openThread(threadId);
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
   } finally {
-    cloudBusy = null;
+    btn.removeAttribute("aria-busy");
   }
-  renderFolderTree();
-  return null;
 }
 
-async function submitCloudForm(a, value) {
-  if (cloudForm?.kind === "key") {
-    if (!value) return;
-    const data = await cloudRequest(a.id, "PUT", `/api/v1/cloud/${a.id}/key`, { api_key: value });
-    if (!data) return;
-    state.cloudStatus = data;
-    cloudForm = { id: a.id, kind: "new" };
-    showToast(`${a.name} is connected.`);
-    showCloudForm();
-    if (data.imported_count) await loadFoldersAndThreads(false);
-    return;
-  }
-  const thread = await cloudRequest(a.id, "POST", "/api/v1/cloud/threads", { engine: a.id, repo: value || null });
-  if (!thread) return;
-  cloudForm = null;
-  state.collapsedFolders.delete(thread.folder);
-  await loadFoldersAndThreads(false);
-  await openThread(thread.thread_id);
-  renderFolderTree();
-  document.getElementById("composer-input")?.focus();
+function initAttention() {
+  document.getElementById("running-now")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-run-more]")) {
+      runningNowAll = true;
+      renderRunningNow();
+      return;
+    }
+    const btn = ev.target.closest("[data-run-id]");
+    if (btn) openToolSession(btn);
+  });
+  setInterval(() => loadToolSessions(SESSION_POLL_MS - 1000), SESSION_POLL_MS);
+  // Also while the window is in the background: its title in the taskbar calls the person.
+  setInterval(checkOpenApprovals, 5000);
+  document.addEventListener("visibilitychange", () => loadToolSessions(5000));
 }
 
-async function disconnectCloud(a) {
-  if (!confirm(`Disconnect ${a.name}? Its chats stay in Mirk.`)) return;
-  const data = await cloudRequest(a.id, "DELETE", `/api/v1/cloud/${a.id}/key`);
-  if (!data) return;
-  state.cloudStatus = data;
-  if (cloudForm?.id === a.id) cloudForm = null;
-  renderFolderTree();
-  showToast(`${a.name} is disconnected.`);
+/* ---------- Remote: the vendors' own pages, and Codex cloud chats ---------- */
+/* No vendor gives other apps a list of all cloud sessions, but its own page shows and manages all
+   of them. The desktop window lays that page over #remote-area; a browser opens it in a new tab. */
+const REMOTE_VENDORS = [
+  {
+    id: "claude",
+    name: "Claude",
+    url: "https://claude.ai/code",
+    about: "Cloud sessions and connected computers.",
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    url: "https://chatgpt.com/codex",
+    about: "All your Codex cloud tasks.",
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    url: "https://antigravity.google.com",
+    about: "Remote chats and connected computers.",
+  },
+];
+const remotePagesInside = window.__MIRK_REMOTE_PAGES__ === true;
+
+const remoteView = {
+  vendor: null,
+  /** The page has its place on screen; menus and dialogs may still cover it for a moment. */
+  shown: false,
+  /** The window holds a page for this vendor (also while it is hidden). */
+  open: false,
+  /** What the window was told last. */
+  visible: false,
+  area: "",
+  page: null,
+  /** The person clicked or typed in Mirk since the page was covered. */
+  mirkUsed: false,
+  openedAt: 0,
+  frame: 0,
+  showTimer: null,
+};
+
+function sendRemote(message) {
+  sendDesktopIpc(`remote:${JSON.stringify(message)}`);
 }
 
-/** Draws the open form empty, so a key never stays in the page, and puts the caret in it. */
-function showCloudForm() {
-  const old = document.getElementById("cloud-form-input");
-  if (old) old.value = "";
-  renderFolderTree();
-  document.getElementById("cloud-form-input")?.focus();
+function remoteAreaNow() {
+  const r = document.getElementById("remote-area").getBoundingClientRect();
+  return {
+    x: r.x,
+    y: r.y,
+    width: r.width,
+    height: r.height,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    scale: window.devicePixelRatio || 1,
+  };
 }
 
-function bindCloudPanel(container) {
-  const agent = (id) => CLOUD_AGENTS.find((a) => a.id === id);
-  container.querySelectorAll("[data-cloud-open]").forEach((btn) =>
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.cloudOpen;
-      cloudForm = cloudForm?.id === id ? null : { id, kind: btn.dataset.cloudKind };
-      showCloudForm();
-    })
-  );
-  container.querySelectorAll("[data-cloud-remove]").forEach((btn) =>
-    btn.addEventListener("click", () => disconnectCloud(agent(btn.dataset.cloudRemove)))
-  );
-  container.querySelector("[data-cloud-form]")?.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const form = ev.currentTarget;
-    submitCloudForm(agent(form.dataset.cloudForm), form.querySelector("input").value.trim());
+/** Something of Mirk lies where the page is: the page would hide it. */
+function remoteIsCovered() {
+  const root = document.getElementById("ide-root");
+  if (state.stageTakeover || root?.classList.contains("nav-open")) return true;
+  if (document.querySelector(".modal-backdrop.is-open")) return true;
+  const area = document.getElementById("remote-area").getBoundingClientRect();
+  return [...document.querySelectorAll(".popover-menu.is-open, .mirk-toast.is-visible")].some((el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
   });
 }
 
-/** In a cloud chat the agent chooses its own model, so the local controls make way for its name. */
+/** Tells the window where the page belongs, or to uncover the place. Hiding never waits. */
+function syncRemotePage() {
+  if (!remotePagesInside || !remoteView.vendor) return;
+  const wanted = remoteView.shown && !remoteView.page?.error && !remoteIsCovered();
+  if (!wanted) {
+    clearTimeout(remoteView.showTimer);
+    remoteView.showTimer = null;
+    if (remoteView.visible) {
+      remoteView.visible = false;
+      remoteView.mirkUsed = false;
+      sendRemote({ action: "hide" });
+    }
+    return;
+  }
+  if (!remoteView.open) {
+    // Never opened, or the window gave its memory back after a long time in the background.
+    remoteView.open = true;
+    remoteView.visible = true;
+    remoteView.openedAt = Date.now();
+    if (remoteView.page && !remoteView.page.open) {
+      remoteView.page = null;
+      renderRemoteView();
+    }
+    const area = remoteAreaNow();
+    remoteView.area = JSON.stringify(area);
+    sendRemote({ action: "open", vendor: remoteView.vendor.id, area });
+    return;
+  }
+  const area = remoteAreaNow();
+  const key = JSON.stringify(area);
+  if (key !== remoteView.area) {
+    remoteView.area = key;
+    sendRemote({ action: "bounds", area });
+  }
+  // A moment later: from one menu to the next the page must not flash in between.
+  if (!remoteView.visible && !remoteView.showTimer) {
+    remoteView.showTimer = setTimeout(() => {
+      remoteView.showTimer = null;
+      if (!remoteView.shown || remoteView.page?.error || remoteIsCovered()) return;
+      remoteView.visible = true;
+      // Whoever types in Mirk by now keeps the keyboard.
+      sendRemote({ action: "show", keyboard: !remoteView.mirkUsed });
+    }, 90);
+  }
+}
+
+/** Follows sidebars, panels and the window edge, at most once per frame. */
+function scheduleRemoteBounds() {
+  if (!remoteView.shown || remoteView.frame) return;
+  remoteView.frame = requestAnimationFrame(() => {
+    remoteView.frame = 0;
+    syncRemotePage();
+  });
+}
+
+function openRemotePage(vendorId) {
+  const vendor = REMOTE_VENDORS.find((v) => v.id === vendorId);
+  if (!vendor || !remotePagesInside) return;
+  if (state.stageTakeover) toggleImmersiveStage(false);
+  setNavOpen(false);
+  if (remoteView.vendor !== vendor) {
+    remoteView.vendor = vendor;
+    remoteView.open = false;
+    remoteView.page = null;
+  } else if (remoteView.page?.error) {
+    retryRemotePage();
+  } else if (!remoteView.shown) {
+    // "open" also gives the keyboard to a page that is still there.
+    remoteView.open = false;
+  }
+  setRemoteShown(true);
+  announce(`${vendor.name} is open in Mirk.`);
+}
+
+function setRemoteShown(shown) {
+  remoteView.shown = shown;
+  document.body.classList.toggle("is-remote-view", shown);
+  document.getElementById("remote-view").hidden = !shown;
+  // The chat stays where it is underneath, out of reach of the keyboard.
+  document.getElementById("chat-scroller").inert = shown;
+  document.querySelector(".composer-zone").inert = shown;
+  renderRemoteView();
+  syncRemotePage();
+  syncCrumb();
+  document.querySelectorAll("[data-remote-card]").forEach((card) =>
+    card.classList.toggle("is-current", shown && card.dataset.remoteCard === remoteView.vendor?.id)
+  );
+}
+
+/** Back to the chat. The page is kept, so that "Open" brings it back as it was. */
+function leaveRemoteView() {
+  if (remoteView.shown) setRemoteShown(false);
+}
+
+function retryRemotePage() {
+  const page = remoteView.page;
+  // A page that never came up has to be opened again; one that lost the network is loaded again.
+  const reload = page?.open && page.error === "network";
+  if (page) Object.assign(page, { error: null, loading: true });
+  if (reload) sendRemote({ action: "reload" });
+  else remoteView.open = false;
+}
+
+/** News from the window about the page, see crates/mirk-cli/src/remote_rules.rs. */
+function onRemoteState(page) {
+  if (!page || page.vendor !== remoteView.vendor?.id) return;
+  remoteView.page = page;
+  remoteView.open = page.open;
+  if (!page.open) remoteView.visible = false;
+  else if (page.visible) remoteView.visible = true;
+  renderRemoteView();
+  // Not after a page has gone: reopenRemotePage does that when the person comes back.
+  if (page.open || page.error) syncRemotePage();
+}
+
+/** The window ends a page nobody saw for a long time, also while it is in the tray. */
+function reopenRemotePage() {
+  // Not at once again, should a page end by itself.
+  if (document.hidden || remoteView.open || Date.now() - remoteView.openedAt < 60000) return;
+  syncRemotePage();
+}
+
+function renderRemoteView() {
+  const { vendor, page } = remoteView;
+  if (!vendor || !remoteView.shown) return;
+  const text = (id, value) => {
+    const el = document.getElementById(id);
+    if (el.textContent !== value) el.textContent = value;
+  };
+  const icon = document.getElementById("remote-icon");
+  if (icon.dataset.vendor !== vendor.id) {
+    icon.dataset.vendor = vendor.id;
+    icon.innerHTML = providerBrand(vendor.id).svg;
+  }
+  const loading = !page || page.loading;
+  text("remote-name", vendor.name);
+  text("remote-title", page?.title && page.title !== vendor.name ? page.title : "");
+  text("remote-host", page?.host || "");
+  document.getElementById("remote-loading").hidden = !loading;
+  document.getElementById("remote-view").setAttribute("aria-label", `${vendor.name} page`);
+  document.getElementById("remote-area").setAttribute("aria-busy", loading ? "true" : "false");
+  document.querySelector('[data-remote-act="back"]').disabled = !page?.canGoBack;
+
+  const kind = page?.error || (loading ? "loading" : page.open ? "quiet" : "closed");
+  const note = document.getElementById("remote-note");
+  const key = `${vendor.id}:${kind}`;
+  if (note.dataset.key === key) return;
+  note.dataset.key = key;
+  if (kind === "loading" || kind === "quiet") {
+    note.innerHTML = `<span class="remote-note-icon" aria-hidden="true">${providerBrand(vendor.id).svg}</span>
+      ${kind === "loading" ? `<p>Opening ${escapeHtml(vendor.name)}…</p>` : ""}`;
+    return;
+  }
+  if (kind === "closed") {
+    note.innerHTML = `<span class="remote-note-icon" aria-hidden="true">${providerBrand(vendor.id).svg}</span>
+      <strong>${escapeHtml(vendor.name)} was closed</strong>
+      <p>Mirk closes a page that was not used for a long time. You stay signed in.</p>
+      <div class="remote-note-actions">
+        <button type="button" class="quiet-btn is-solid" data-remote-act="retry">Load again</button>
+      </div>`;
+    return;
+  }
+  note.innerHTML = `
+    <span class="remote-note-icon" aria-hidden="true">${providerBrand(vendor.id).svg}</span>
+    <strong>${kind === "network" ? `${escapeHtml(vendor.name)} did not load` : "This page cannot be shown here"}</strong>
+    <p>${
+      kind === "network"
+        ? "Check your internet connection, then try again."
+        : "Mirk could not start the page view. You can use the page in your browser instead."
+    }</p>
+    <div class="remote-note-actions">
+      <button type="button" class="quiet-btn is-solid" data-remote-act="retry">Try again</button>
+      <button type="button" class="quiet-btn" data-remote-act="browser">Open in your browser</button>
+    </div>`;
+}
+
+function onRemoteAction(act) {
+  if (act === "close") {
+    const { vendor } = remoteView;
+    sendRemote({ action: "close" });
+    Object.assign(remoteView, { open: false, visible: false, page: null });
+    setRemoteShown(false);
+    remoteView.vendor = null;
+    announce(`${vendor?.name || "The page"} is closed.`);
+    document.getElementById("composer-input")?.focus({ preventScroll: true });
+  } else if (act === "retry") {
+    retryRemotePage();
+    renderRemoteView();
+    syncRemotePage();
+  } else if (act === "reload" && (remoteView.page?.error || !remoteView.open)) {
+    onRemoteAction("retry");
+  } else {
+    sendRemote({ action: act });
+  }
+}
+
+function initRemoteView() {
+  renderRemotePanel();
+  if (!remotePagesInside) return;
+  window.__mirkRemote = onRemoteState;
+  document.getElementById("remote-view").addEventListener("click", (ev) => {
+    const act = ev.target.closest("[data-remote-act]")?.dataset.remoteAct;
+    if (act) onRemoteAction(act);
+  });
+  new ResizeObserver(scheduleRemoteBounds).observe(document.getElementById("remote-area"));
+  window.addEventListener("resize", scheduleRemoteBounds);
+  window.addEventListener("focus", reopenRemotePage);
+  document.addEventListener("visibilitychange", reopenRemotePage);
+  ["pointerdown", "keydown"].forEach((type) =>
+    window.addEventListener(type, () => (remoteView.mirkUsed = true), true)
+  );
+  // Moving without a new size, as at the end of leaving the live stage.
+  document.getElementById("ide-root").addEventListener("transitionend", scheduleRemoteBounds);
+  // Whatever can lie over the page opens and closes by a class.
+  const covers = new MutationObserver(() => {
+    if (remoteView.shown) syncRemotePage();
+  });
+  document
+    .querySelectorAll("#ide-root, .modal-backdrop, .popover-menu")
+    .forEach((el) => covers.observe(el, { attributes: true, attributeFilter: ["class"] }));
+}
+
+/* The Remote tab: what a chat's source says about where it runs. */
+const CLOUD_CHATS = {
+  codex_cloud: { name: "Codex", brand: "openai" },
+  // Earlier versions of Mirk reached these with an API key. They can be read and handed over.
+  claude_cloud: { name: "Claude", brand: "claude", readOnly: true },
+  antigravity_cloud: { name: "Antigravity", brand: "antigravity", readOnly: true },
+  jules_cloud: { name: "Jules", brand: "gemini", readOnly: true },
+};
+
+/** Read-only chats the person chose to continue on this computer. */
+const handedOver = new Set();
+
+/** The cloud agent of a chat, or null once a model of this computer has taken it over. */
+function cloudAgentOf(thread) {
+  const agent = CLOUD_CHATS[thread?.source_agent] || null;
+  if (agent?.readOnly && (thread.handoff_from || handedOver.has(thread.thread_id))) return null;
+  return agent;
+}
+
+/** `GET /api/v1/remote/status`: whether Codex cloud chats can be started from here. */
+let codexCloud = null;
+/** The open form under the cards: "new", "add" or null. */
+let remoteForm = null;
+
+async function loadRemoteStatus() {
+  try {
+    const res = await fetch("/api/v1/remote/status");
+    if (!res.ok) return;
+    codexCloud = (await res.json()).codex_cloud || null;
+    syncRemotePanel();
+  } catch (_) {
+    /* asked again when the tab is opened */
+  }
+}
+
+/** Built once; later only the parts that change are touched, so typed text stays. */
+function renderRemotePanel() {
+  const panel = document.getElementById("remote-panel");
+  const arrow =
+    '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>';
+  panel.innerHTML = `
+    ${REMOTE_VENDORS.map(
+      (v) => `
+      <div class="remote-card" data-remote-card="${v.id}">
+        <span class="remote-card-logo" aria-hidden="true">${providerBrand(v.id).svg}</span>
+        <div class="remote-card-text">
+          <div class="remote-card-title">${v.name}</div>
+          <div class="remote-card-sub">${v.about}</div>
+        </div>
+        ${
+          remotePagesInside
+            ? `<button type="button" class="quiet-btn" data-remote-open="${v.id}" aria-label="Open ${v.name}">Open</button>`
+            : `<a class="quiet-btn" href="${v.url}" target="_blank" rel="noopener noreferrer" aria-label="Open ${v.name} in a new tab">Open ${arrow}</a>`
+        }
+      </div>`
+    ).join("")}
+    <div class="remote-new">
+      <button type="button" class="remote-new-btn" data-remote-form="new" aria-expanded="false" aria-controls="remote-form">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        New Codex cloud chat</button>
+      <button type="button" class="remote-new-btn" data-remote-form="add" aria-expanded="false" aria-controls="remote-form">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+        Add by link or ID</button>
+      <p id="remote-why" class="remote-hint" hidden></p>
+      <form id="remote-form" class="remote-form" hidden></form>
+    </div>`;
+  panel.addEventListener("click", (ev) => {
+    const open = ev.target.closest("[data-remote-open]");
+    if (open) openRemotePage(open.dataset.remoteOpen);
+    const form = ev.target.closest("[data-remote-form]");
+    if (form) showRemoteForm(remoteForm === form.dataset.remoteForm ? null : form.dataset.remoteForm);
+  });
+  panel.querySelector("#remote-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    submitRemoteForm();
+  });
+  panel.querySelector("#remote-form").addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    ev.stopPropagation();
+    const opener = panel.querySelector(`[data-remote-form="${remoteForm}"]`);
+    showRemoteForm(null);
+    opener?.focus();
+  });
+  syncRemotePanel();
+}
+
+function syncRemotePanel() {
+  const off = codexCloud?.available === false;
+  document.querySelectorAll("[data-remote-form]").forEach((btn) => {
+    btn.disabled = !codexCloud?.available;
+  });
+  const why = document.getElementById("remote-why");
+  if (!why) return;
+  why.hidden = !off;
+  why.textContent = off ? codexCloud.reason || "Codex cloud chats are not available on this computer." : "";
+  if (off && remoteForm) showRemoteForm(null);
+}
+
+function showRemoteForm(kind) {
+  remoteForm = kind;
+  const form = document.getElementById("remote-form");
+  document.querySelectorAll("[data-remote-form]").forEach((btn) =>
+    btn.setAttribute("aria-expanded", btn.dataset.remoteForm === kind ? "true" : "false")
+  );
+  form.hidden = !kind;
+  if (!kind) {
+    form.innerHTML = "";
+    return;
+  }
+  const projects = state.folders.filter((f) => f.working_dir);
+  form.innerHTML =
+    kind === "new"
+      ? `
+      <label class="remote-label" for="remote-input">Project</label>
+      <div class="remote-row">
+        <select id="remote-input" class="remote-input">
+          ${projects
+            .map(
+              (f) =>
+                `<option value="${escapeHtml(f.folder_name)}"${f.folder_name === state.activeFolder ? " selected" : ""}>${escapeHtml(f.folder_name)}</option>`
+            )
+            .join("")}
+          <option value="">No project</option>
+        </select>
+        <button type="submit" class="quiet-btn is-solid">Start</button>
+      </div>
+      <p class="remote-hint">Codex works on the project's GitHub repository, not on the files of this computer.</p>`
+      : `
+      <label class="remote-label" for="remote-input">Link or ID of the chat</label>
+      <div class="remote-row">
+        <input id="remote-input" class="remote-input" type="text" autocomplete="off" spellcheck="false" placeholder="chatgpt.com/codex/…" required />
+        <button type="submit" class="quiet-btn is-solid">Add</button>
+      </div>
+      <p class="remote-hint">You can continue the chat here. Its earlier messages stay on the Codex page.</p>`;
+  document.getElementById("remote-input").focus();
+}
+
+async function submitRemoteForm() {
+  const form = document.getElementById("remote-form");
+  const btn = form.querySelector("button");
+  const value = document.getElementById("remote-input").value.trim();
+  if (btn.disabled || (remoteForm === "add" && !value)) return;
+  const label = btn.textContent;
+  const fail = (text) => {
+    let el = form.querySelector(".remote-error");
+    if (!el) {
+      el = document.createElement("p");
+      el.className = "remote-hint remote-error";
+      el.setAttribute("role", "alert");
+      form.append(el);
+    }
+    el.textContent = text;
+  };
+  btn.disabled = true;
+  btn.textContent = remoteForm === "new" ? "Starting…" : "Adding…";
+  try {
+    const res = await fetch("/api/v1/remote/codex/threads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(remoteForm === "add" ? { session_id: value } : value ? { folder_id: value } : {}),
+    });
+    if (!res.ok) {
+      fail(await responseErrorText(res, "That did not work"));
+      return;
+    }
+    const { thread_id: threadId } = await res.json();
+    showRemoteForm(null);
+    leaveRemoteView();
+    await loadFoldersAndThreads(false);
+    await openThread(threadId);
+    document.getElementById("composer-input")?.focus();
+  } catch (_) {
+    fail("Could not reach the Mirk service.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+/** A cloud agent chooses its own model, so the local controls make way for its name. A chat of a
+    cloud connection Mirk no longer has shows how to go on instead of a message box. */
 function syncCloudComposer() {
-  const a = cloudAgentOf(state.activeThread);
+  const agent = cloudAgentOf(state.activeThread);
   const box = document.querySelector(".composer-box");
   const input = document.getElementById("composer-input");
-  if (!box || !input) return;
-  box.classList.toggle("is-cloud", Boolean(a));
-  input.placeholder = a ? `Message ${a.name} in the cloud…` : "Ask Mirk to build, fix or explain something…";
+  const banner = document.getElementById("readonly-banner");
+  if (!box || !input || !banner) return;
+  const readOnly = Boolean(agent?.readOnly);
+  box.classList.toggle("is-cloud", Boolean(agent));
+  box.hidden = readOnly;
+  banner.hidden = !readOnly;
+  if (readOnly && banner.dataset.agent !== agent.name) {
+    banner.dataset.agent = agent.name;
+    banner.innerHTML = `
+      <div class="readonly-text"><strong>This ${escapeHtml(agent.name)} cloud chat is read-only</strong>
+      <span>Mirk no longer uses API keys for cloud chats. A model on this computer can take over from here.</span></div>
+      <button type="button" class="quiet-btn is-solid" data-hand-over>Continue on this computer</button>`;
+  }
+  const takingOver = handedOver.has(state.activeThreadId) && !state.activeThread?.handoff_from;
+  input.placeholder = takingOver
+    ? "What should happen next? The model gets a summary of this chat."
+    : agent
+      ? `Message ${agent.name} in the cloud…`
+      : "Ask Mirk to build, fix or explain something…";
   let tag = document.getElementById("cloud-chat-tag");
-  if (!a) {
+  if (!agent) {
     tag?.remove();
     return;
   }
@@ -3578,7 +4462,15 @@ function syncCloudComposer() {
     tag.className = "cloud-chat-tag";
     box.querySelector(".composer-pills-left")?.prepend(tag);
   }
-  tag.innerHTML = `${providerBrand(a.brand).svg}<span>${escapeHtml(a.name)} · Cloud</span>`;
+  tag.innerHTML = `${providerBrand(agent.brand).svg}<span>${escapeHtml(agent.name)} · Cloud</span>`;
+}
+
+function handOverChat() {
+  if (!state.activeThreadId) return;
+  handedOver.add(state.activeThreadId);
+  syncCloudComposer();
+  scheduleLivePreview();
+  document.getElementById("composer-input")?.focus();
 }
 
 let lastFolderTreeHtml = null;
@@ -3586,13 +4478,10 @@ let lastFolderTreeHtml = null;
 function renderFolderTree() {
   const container = document.getElementById("folder-tree-container");
   if (!container) return;
-  // Re-rendering must not drop what the user is typing.
-  const oldInput = document.getElementById("cloud-form-input");
-  const typed = oldInput?.value || "";
-  const wasTyping = Boolean(oldInput) && document.activeElement === oldInput;
   const q = state.searchQuery.toLowerCase();
-  const isCloud = state.historyTab === "cloud";
+  const isRemote = state.historyTab === "remote";
   renderHistoryTabs();
+  renderRunningNow();
   const countEl = document.getElementById("history-count");
   if (countEl) {
     const total = state.threadsTotal || state.threads.length;
@@ -3600,7 +4489,7 @@ function renderFolderTree() {
     countEl.hidden = !total;
   }
 
-  if (!isCloud && state.folders.length === 0 && state.threads.length === 0) {
+  if (!isRemote && state.folders.length === 0 && state.threads.length === 0) {
     lastFolderTreeHtml = null;
     container.innerHTML = `
       <div class="history-empty">
@@ -3614,15 +4503,15 @@ function renderFolderTree() {
     return;
   }
 
-  const tab = isCloud ? "cloud" : "local";
-  const tabThreads = state.threads.filter((t) => threadOrigin(t) === tab);
+  const origin = isRemote ? "cloud" : "local";
+  const tabThreads = state.threads.filter((t) => threadOrigin(t) === origin);
   const html = state.folders
     .map((fObj) => {
       const folder = fObj.folder_name;
       const allInFolder = tabThreads.filter((t) => t.folder === folder);
       if (allInFolder.length === 0) {
         // A project shows in the tab that holds its chats; an empty one is a local project.
-        if (isCloud || state.threads.some((t) => t.folder === folder)) return "";
+        if (isRemote || state.threads.some((t) => t.folder === folder)) return "";
       }
       const folderThreads = allInFolder.filter((t) => {
         if (!q) return true;
@@ -3652,6 +4541,7 @@ function renderFolderTree() {
               )}" title="${escapeHtml(`${t.title} · ${src.label}${whenFull ? ` · ${whenFull}` : ""}`)}">
                 <span class="thread-icon" aria-label="${escapeHtml(src.label)}">${src.brand.svg}</span>
                 <span class="thread-title-text">${escapeHtml(t.title)}</span>
+                <span class="thread-state"></span>
                 ${when ? `<span class="thread-time">${escapeHtml(when)}</span>` : ""}
               </button>
               <button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(
@@ -3679,7 +4569,7 @@ function renderFolderTree() {
               ${allInFolder.length ? `<span class="folder-count">${allInFolder.length}</span>` : ""}
             </div>
             ${
-              isCloud
+              isRemote
                 ? ""
                 : `<button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
                     folder
@@ -3706,7 +4596,7 @@ function renderFolderTree() {
 
   const localLoaded = state.threads.filter((t) => threadOrigin(t) === "local").length;
   const moreHtml =
-    !isCloud && (q ? state.searchNextCursor : state.threadsNextCursor)
+    !isRemote && (q ? state.searchNextCursor : state.threadsNextCursor)
       ? `<button type="button" class="history-more-btn" data-load-more-threads ${
           state.threadsLoadingMore ? "disabled" : ""
         }>${state.threadsLoadingMore ? "Loading…" : q ? "Show more results" : `Show older chats · ${localLoaded} of ${historyTabCounts().local}`}</button>`
@@ -3715,24 +4605,22 @@ function renderFolderTree() {
   if (!listHtml) {
     listHtml = q
       ? `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`
-      : isCloud
-        ? `<div class="cloud-empty">No cloud chats yet. They work like your other chats, but the agent runs on the vendor's computers and keeps going when Mirk is closed.</div>`
+      : isRemote
+        ? `<p class="remote-empty">Codex cloud chats from Mirk appear here. No vendor lets other apps list all your cloud sessions, so their own pages above show the rest.</p>`
         : "";
   }
-  const nextHtml = (isCloud ? renderCloudPanel() : "") + listHtml + moreHtml;
+  const nextHtml = listHtml + moreHtml;
   // Most refreshes change nothing in the list: keep its rows (and the pointer's place) then.
-  if (lastFolderTreeHtml === nextHtml && container.childElementCount) return;
+  if (lastFolderTreeHtml === nextHtml && container.childElementCount) {
+    paintAttention();
+    return;
+  }
   lastFolderTreeHtml = nextHtml;
   container.innerHTML = nextHtml;
+  paintAttention();
   container
     .querySelector("[data-load-more-threads]")
     ?.addEventListener("click", () => loadMoreThreads());
-  if (isCloud) {
-    bindCloudPanel(container);
-    const input = document.getElementById("cloud-form-input");
-    if (input && typed) input.value = typed;
-    if (input && wasTyping) input.focus();
-  }
 }
 
 /* ---------- History sync status + sources panel ---------- */
@@ -3795,9 +4683,6 @@ function renderSyncStatus(mode) {
 /* "C:\\Users\\me\\.claude\\projects" -> "~\\.claude\\projects" (the home part adds nothing). */
 function shortHomePath(p) {
   const path = String(p || "");
-  if (path.startsWith("openai-cloud://") || path.startsWith("codex-cloud://")) {
-    return path;
-  }
   const m = path.match(
     /^(.*?)([\\/])((?:\.(?:mirk|claude|codex|gemini|config|local|cache)|AppData|Library[\\/]Application Support)(?:[\\/].*)?)$/
   );
@@ -3830,12 +4715,16 @@ function renderSourcesPanel() {
       )}">Not on this computer: ${escapeHtml(missing.map((x) => x.label).join(", "))}</div>`
     : "";
   const empty = sources.length ? "" : '<div class="src-missing">Not synced yet.</div>';
+  // Which of the tools could not say what runs right now.
+  const problems = toolSessions.errors
+    .map((e) => `<div class="src-missing">${escapeHtml(`${providerBrand(e.kind).company}: ${e.message}`)}</div>`)
+    .join("");
   panel.innerHTML = `
-    ${rows}${missingLine}${empty}
+    ${rows}${missingLine}${empty}${problems}
     <div class="src-actions">
       <button type="button" class="src-link" data-src-sync>Sync now</button>
       <span aria-hidden="true">·</span>
-      <span style="font-size:11px;color:var(--text-muted);">Auto-synced (SDK · Desktop · Cloud)</span>
+      <span>Also syncs by itself</span>
     </div>`;
   panel.querySelector("[data-src-sync]")?.addEventListener("click", () =>
     document.getElementById("sync-external-btn")?.click()
@@ -3864,14 +4753,16 @@ function applyThreadPayload(data) {
   applyThreadPayload._fp = nextFp;
 
   state.activeThread = data.thread;
-  syncCloudComposer();
   state.activeThreadId = data.thread.thread_id;
+  syncCloudComposer();
   if (prevThreadId !== data.thread.thread_id) {
     // What was streaming belongs to the other chat.
     state.liveStreamDraft = null;
     state.liveStagePhase = null;
     state.liveStageDetail = null;
     state.liveStageModel = null;
+    state.liveStageSource = null;
+    state.turnBeganAt = 0;
     stageSwitchChat(prevThreadId, data.thread.thread_id, data.session?.state || "IDLE");
     const unsent = state.unsentPrompts.get(data.thread.thread_id);
     if (unsent && (messageArrived(unsent.prompt, nextMsgs, nextQueue) || restoreComposer(unsent))) {
@@ -3898,25 +4789,12 @@ function applyThreadPayload(data) {
   state.pendingQueue = nextQueue;
   appliedSessionStamp = sessionStamp(data.session);
 
-  const srcMeta = sourceAgentMeta(data.thread.source_agent);
-  const crumbFolder = document.getElementById("crumb-folder-text");
-  const crumbThread = document.getElementById("crumb-thread-text");
-  const crumbOrigin = document.getElementById("crumb-origin-badge");
   const drawerLabel = document.getElementById("drawer-folder-label");
   const cliPill = document.getElementById("cli-resume-pill");
   const stageFolder = document.getElementById("immersive-folder-tag");
 
-  if (crumbFolder) crumbFolder.textContent = data.thread.folder;
-  if (crumbThread) crumbThread.textContent = data.thread.title;
+  syncCrumb();
   if (stageFolder) stageFolder.textContent = data.thread.folder;
-  if (crumbOrigin) {
-    if (data.thread.source_agent && data.thread.source_agent !== "mirk") {
-      crumbOrigin.style.display = "inline-block";
-      crumbOrigin.textContent = srcMeta.label;
-    } else {
-      crumbOrigin.style.display = "none";
-    }
-  }
   if (drawerLabel) drawerLabel.textContent = `${data.thread.folder} tasks`;
 
   const openClaudeBtn = document.getElementById("open-in-claude-btn");
@@ -3944,6 +4822,7 @@ function applyThreadPayload(data) {
     renderMessages();
   }
   if (prevThreadId !== data.thread.thread_id) {
+    renderApprovals();
     syncTerminalForActiveThread();
     renderBackgroundSkillSuggestions();
     scheduleLivePreview();
@@ -3963,6 +4842,8 @@ function applyThreadPayload(data) {
 
 /** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. */
 async function createNewThread(folder) {
+  leaveRemoteView();
+  setNavOpen(false);
   let targetFolder = folder || state.activeFolder || "workspace";
   // A cloud agent's folder has no directory on this computer.
   const cloudOnly = (name) => {
@@ -4019,9 +4900,17 @@ async function openThread(threadId) {
     // A later click won while this response was in flight: drop the stale one.
     if (mySeq !== openThreadSeq) return;
     applyThreadPayload(data);
+    loadApprovals(threadId);
   } catch (_) {
     if (mySeq === openThreadSeq) showToast("Could not reach the Mirk service.", true);
   }
+}
+
+/** A chat the person picked: it takes the place of a vendor's page and of the narrow sidebar. */
+function showThread(threadId) {
+  leaveRemoteView();
+  setNavOpen(false);
+  return openThread(threadId);
 }
 
 /* ---------- Chat rendering ---------- */
@@ -4241,6 +5130,7 @@ function prettyToolName(name) {
 function renderMessages() {
   const col = document.getElementById("chat-messages-column");
   if (!col) return;
+  renderQueue();
 
   if (state.messages.length === 0 && state.pendingQueue.length === 0) {
     renderMessages._prev = { key: `${state.activeThreadId || ""}`, count: 0 };
@@ -4427,7 +5317,7 @@ function renderMessages() {
           </div>
         </div>`;
   });
-  const rebuilt = patchMessageColumn(col, renderKey, messageHtml, pendingReplyHtml() + pendingQueueHtml(), freshFrom);
+  const rebuilt = patchMessageColumn(col, renderKey, messageHtml, pendingReplyHtml(), freshFrom);
   // Kept messages still have their listeners from the render that created them.
   const unbound = (selector) =>
     [...col.querySelectorAll(selector)].filter((el) => !el._bound && (el._bound = true));
@@ -4513,22 +5403,6 @@ function renderMessages() {
       }
       await openThread(state.activeThreadId);
       ensureSessionWatchdog();
-    });
-  });
-
-  unbound("[data-queue-run-now]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      await cancelActiveTurn({ clearQueue: false });
-    });
-  });
-
-  unbound("[data-queue-remove]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const qid = btn.getAttribute("data-queue-remove");
-      if (!qid) return;
-      btn.disabled = true;
-      await cancelActiveTurn({ queueId: qid });
     });
   });
 
@@ -4807,7 +5681,8 @@ function renderComposerPills() {
       permPillBtn.title = "Ask First Permissions: pause for confirmation before destructive actions";
     } else {
       permLabelEl.textContent = "Auto-Edit";
-      permPillBtn.title = "Auto-Edit Permissions: automatically grants all workspace file read/create/edit/overwrite/delete & local build/test operations";
+      permPillBtn.title =
+        "Auto-Edit: file changes in the project run without a question. The tools may still ask before they run a command.";
     }
     document.querySelectorAll("#permissions-popover [data-perm]").forEach((button) => {
       button.classList.toggle("is-selected", button.dataset.perm === pm);
@@ -5278,6 +6153,8 @@ function renderDevslyCard(s) {
 function isSessionWorking() {
   return (
     state.isSending ||
+    // A tool that asks something is in the middle of its turn.
+    approvalsOf(state.activeThreadId).length > 0 ||
     state.sessionState === "PLANNING" ||
     state.sessionState === "EXECUTING" ||
     state.sessionState === "VERIFYING"
@@ -5287,13 +6164,24 @@ function isSessionWorking() {
 function syncWorkingChrome() {
   const busy = isSessionWorking();
   const busyOrGate = busy || state.sessionState === "WAITING_APPROVAL";
+  if (!busyOrGate && isStopping()) endStopping(state.activeThreadId || "");
+  // All chats share this box, so it follows the one that is shown.
+  document.getElementById("chat-approvals").inert = isStopping();
   const hasDraft = Boolean(document.getElementById("composer-input")?.value.trim());
   document.getElementById("ide-root")?.classList.toggle("is-working", busy);
   document.getElementById("header-stage-dot")?.classList.toggle("is-busy", busy);
   document.getElementById("rail-agent-pulse")?.classList.toggle("is-busy", busy);
   const stopBtn = document.getElementById("stop-turn-btn");
   if (stopBtn) {
+    const stopping = isStopping();
+    if (!busyOrGate && document.activeElement === stopBtn) {
+      document.getElementById("composer-input")?.focus({ preventScroll: true });
+    }
     stopBtn.style.display = busyOrGate ? "inline-flex" : "none";
+    stopBtn.classList.toggle("is-stopping", stopping);
+    stopBtn.setAttribute("aria-disabled", stopping ? "true" : "false");
+    stopBtn.title = stopping ? "Stopping…" : "Stop current turn";
+    stopBtn.setAttribute("aria-label", stopping ? "Stopping" : "Stop active turn");
   }
   const sendBtn = document.getElementById("send-message-btn");
   if (sendBtn) {
@@ -5301,6 +6189,70 @@ function syncWorkingChrome() {
     sendBtn.classList.toggle("is-empty", !hasDraft);
     sendBtn.title = busyOrGate ? "Queue follow-up message (Enter)" : "Send (Enter)";
   }
+  // This runs with every key: the sidebar only needs to know when the state changes.
+  const mark = `${state.activeThreadId}:${busy}:${state.sessionState === "WAITING_APPROVAL"}`;
+  if (syncWorkingChrome._mark !== mark) {
+    syncWorkingChrome._mark = mark;
+    paintAttention();
+  }
+}
+
+/* A stopped tool can need some seconds to end: the page says so from the first moment. */
+const stoppingChats = new Map();
+const isStopping = () => stoppingChats.has(state.activeThreadId || "");
+
+function beginStopping(threadId) {
+  clearTimeout(stoppingChats.get(threadId));
+  // Should the end never be reported, the daemon knows how things stand.
+  const timer = setTimeout(() => {
+    endStopping(threadId);
+    if (threadId === state.activeThreadId) refreshActiveChat(state.activeSessionId);
+  }, 25000);
+  stoppingChats.set(threadId, timer);
+  paintStopping(threadId);
+}
+
+function endStopping(threadId) {
+  if (!stoppingChats.has(threadId)) return;
+  clearTimeout(stoppingChats.get(threadId));
+  stoppingChats.delete(threadId);
+  paintStopping(threadId);
+}
+
+function paintStopping(threadId) {
+  if (threadId !== (state.activeThreadId || "")) return;
+  syncWorkingChrome();
+  updateLivePendingDom();
+}
+
+const TOOL_NAMES = {
+  claude_code: "Claude",
+  openai_codex: "Codex",
+  codex_cloud: "Codex",
+  antigravity: "Antigravity",
+};
+
+/** The name of the tool that is starting for this turn, "" once it has reported anything. */
+function startingTool() {
+  const detail = state.liveStageDetail || "";
+  if (state.liveStreamDraft || (detail && !/^working with /i.test(detail))) return "";
+  // An older tool says nothing until it is done: after a while it is working, not starting.
+  if (!state.turnBeganAt || Date.now() - state.turnBeganAt > 45000) return "";
+  const slug = state.modelOverride !== "auto" ? state.modelOverride : state.livePreviewRouting?.selected_model_slug;
+  const source =
+    state.liveStageSource ||
+    (cloudAgentOf(state.activeThread) ? state.activeThread.source_agent : null) ||
+    state.activeModels.find((m) => m.slug === slug)?.provider_id;
+  return TOOL_NAMES[providerKey(source)] || "";
+}
+
+/** What the running turn does right now, for the line under its answer. */
+function currentStep(fallbackVerb) {
+  if (isStopping()) return { verb: "Stopping…", target: "", dir: "" };
+  if (approvalsOf(state.activeThreadId).length) return { verb: "Waiting for your answer", target: "", dir: "", waits: true };
+  const tool = startingTool();
+  if (tool) return { verb: `Starting ${tool}…`, target: "", dir: "" };
+  return formatLiveStepStatus(state.liveStageDetail, fallbackVerb);
 }
 
 function splitPathParts(rawPath) {
@@ -5403,7 +6355,7 @@ function buildPendingHeaderMeta() {
     return {
       chipLabel: `${cloud.name} · Cloud`,
       svg: providerBrand(cloud.brand).svg,
-      step: formatLiveStepStatus(state.liveStageDetail, "Thinking…"),
+      step: currentStep("Thinking…"),
     };
   }
   const r = state.livePreviewRouting;
@@ -5421,7 +6373,7 @@ function buildPendingHeaderMeta() {
     return {
       chipLabel: `${prefix}${activeName}`,
       svg: jb.svg,
-      step: formatLiveStepStatus(state.liveStageDetail, `${prefix}${activeName}`),
+      step: currentStep(`${prefix}${activeName}`),
     };
   }
   const slug = state.modelOverride !== "auto" ? state.modelOverride : r?.selected_model_slug;
@@ -5431,13 +6383,13 @@ function buildPendingHeaderMeta() {
   return {
     chipLabel: name,
     svg: b.svg,
-    step: formatLiveStepStatus(state.liveStageDetail, "Thinking…"),
+    step: currentStep("Thinking…"),
   };
 }
 
 function renderLiveStepBarHtml(step) {
   return `
-    <div id="live-step-bar" class="live-step-bar">
+    <div id="live-step-bar" class="live-step-bar${step.waits ? " is-waiting" : ""}">
       <span class="live-step-spinner" aria-hidden="true"></span>
       <span id="live-step-verb" class="live-step-verb">${escapeHtml(step.verb || "Working…")}</span>
       <span id="live-step-target" class="live-step-target" style="${step.target ? "" : "display:none;"}">${escapeHtml(step.target || "")}</span>
@@ -5450,7 +6402,8 @@ function pendingReplyHtml() {
   const last = state.messages[state.messages.length - 1];
   if (!isSessionWorking()) return "";
   if (!last && !state.isSending) return "";
-  if (last && last.role !== "user" && !["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState)) {
+  if (last && last.role !== "user" && !["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) &&
+      !approvalsOf(state.activeThreadId).length) {
     return "";
   }
   const meta = buildPendingHeaderMeta();
@@ -5521,9 +6474,7 @@ function updateLivePendingDom() {
     tmp.innerHTML = html.trim();
     const node = tmp.firstElementChild;
     if (!node) return;
-    const firstQueued = col.querySelector(".msg-queued-card");
-    if (firstQueued) col.insertBefore(node, firstQueued);
-    else col.appendChild(node);
+    col.appendChild(node);
     if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
     return;
   }
@@ -5581,6 +6532,7 @@ function updateLivePendingDom() {
     }
   }
 
+  document.getElementById("live-step-bar")?.classList.toggle("is-waiting", Boolean(meta.step.waits));
   const verbEl = document.getElementById("live-step-verb");
   const targetEl = document.getElementById("live-step-target");
   const dirEl = document.getElementById("live-step-dir");
@@ -5607,11 +6559,20 @@ function updateLivePendingDom() {
   if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
 }
 
+/** The waiting messages, below the running answer and its questions. */
+function renderQueue() {
+  const box = document.getElementById("chat-queue");
+  const html = pendingQueueHtml();
+  if (!box || box._lastHtml === html) return;
+  box._lastHtml = html;
+  box.innerHTML = html;
+}
+
 function pendingQueueHtml() {
   if (!Array.isArray(state.pendingQueue) || state.pendingQueue.length === 0) return "";
   const waitHint =
-    state.sessionState === "WAITING_APPROVAL"
-      ? "Waiting for approval above"
+    state.sessionState === "WAITING_APPROVAL" || approvalsOf(state.activeThreadId).length
+      ? "Waits for your answer above"
       : "Runs next automatically";
   return state.pendingQueue
     .map(
@@ -5638,7 +6599,16 @@ function pendingQueueHtml() {
 
 async function cancelActiveTurn(opts = {}) {
   const threadId = state.activeThreadId;
+  const queueEdit = opts.queueId || opts.queueOnly;
+  if (!queueEdit) {
+    if (isStopping()) return;
+    // The chat of a first message is still being made: the message then stays in the box.
+    if (!threadId && !state.inFlight.get("")) return;
+    beginStopping(threadId || "");
+    announce("Stopping.");
+  }
   if (!threadId) return;
+  const queued = state.pendingQueue.length;
   try {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/cancel`, {
       method: "POST",
@@ -5651,26 +6621,30 @@ async function cancelActiveTurn(opts = {}) {
     });
     if (res.ok) {
       const data = await res.json();
+      const working = ["PLANNING", "EXECUTING", "VERIFYING"].includes(data.session?.state);
+      const nextRuns = working && queued > (data.session?.pending_queue || []).length;
+      if (!queueEdit && nextRuns) endStopping(threadId);
       if (state.activeThreadId !== threadId) return;
-      const queueEdit = opts.queueId || opts.queueOnly;
-      if (!queueEdit) state.liveStreamDraft = null;
+      if (!queueEdit && (!working || nextRuns)) state.liveStreamDraft = null;
       applyThreadPayload(data);
       ensureSessionWatchdog();
       if (opts.queueOnly) showToast("Queue cleared.");
-      if (!queueEdit) {
+      if (!queueEdit && nextRuns) showToast("Running next queued message…");
+      else if (!queueEdit && !working) {
         showToast(
-          opts.clearQueue
-            ? "Stopped turn and cleared queue."
-            : state.pendingQueue.length > 0 ||
-              ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState)
-            ? "Running next queued message…"
-            : "Turn stopped."
+          data.thread?.source_agent === "codex_cloud"
+            ? "Stopped here. The task may still run in the cloud."
+            : opts.clearQueue
+              ? "Stopped turn and cleared queue."
+              : "Turn stopped."
         );
       }
     } else {
+      if (!queueEdit) endStopping(threadId);
       showToast(await responseErrorText(res, "Could not stop the turn"), true);
     }
   } catch (_) {
+    if (!queueEdit) endStopping(threadId);
     showToast("Could not reach the Mirk service.", true);
   }
 }
@@ -5747,9 +6721,13 @@ async function sendPrompt(opts = {}) {
     else state.inFlight.delete(id);
   };
   track(key, 1);
+  leaveRemoteView();
 
   stageOnPromptSent(prompt, alreadyBusy);
   if (!alreadyBusy) {
+    state.turnBeganAt = Date.now();
+    state.liveStageSource = null;
+    setTimeout(scheduleLivePendingDom, 45500);
     state.liveStagePhase = null;
     state.liveStageDetail = null;
     state.liveStageModel = null;
@@ -5768,11 +6746,13 @@ async function sendPrompt(opts = {}) {
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
   };
   let requestOk = false;
+  /** The daemon said that nothing runs or waits in this chat any more. */
+  let turnOver = false;
   let targetThreadId = state.activeThreadId;
   try {
     if (!targetThreadId) {
       targetThreadId = await createNewThread(state.activeFolder || "workspace");
-      if (!targetThreadId) return; // The text is still in the box.
+      if (!targetThreadId || stoppingChats.has("")) return; // The text is still in the box.
       track(targetThreadId, 1);
       track(key, -1);
       key = targetThreadId;
@@ -5797,23 +6777,37 @@ async function sendPrompt(opts = {}) {
       renderMessages();
     }
 
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(targetThreadId)}/messages`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prompt,
-        model_override: state.modelOverride === "auto" ? null : state.modelOverride,
-        effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
-        arbiter_mode: state.arbiterMode,
-        auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
-        permission_mode: state.permissionMode || "auto_edit",
-        attached_skills: unsent.skills.length > 0 ? unsent.skills : null,
-      }),
-    });
+    const thread = state.activeThreadId === targetThreadId ? state.activeThread : null;
+    const post = (path, body) =>
+      fetch(`/api/v1/threads/${encodeURIComponent(targetThreadId)}/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const model = state.modelOverride === "auto" ? null : state.modelOverride;
+    const settings = {
+      effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
+      arbiter_mode: state.arbiterMode,
+      auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
+      permission_mode: state.permissionMode || "auto_edit",
+      attached_skills: unsent.skills.length > 0 ? unsent.skills : null,
+    };
+    // A model of this computer takes over a chat of an old cloud connection.
+    const handOver = () => post("handoff", { continuation_prompt: prompt, target_model_slug: model, ...settings });
+    const send = () => post("messages", { prompt, model_override: model, ...settings });
+    let res = await (handedOver.has(targetThreadId) && !thread?.handoff_from ? handOver() : send());
+    if (res.status === 409 && thread?.handoff_from) {
+      const refused = await res.clone().json().catch(() => null);
+      if (refused?.code === "cloud_chat_read_only") res = await handOver();
+    }
 
     if (res.ok) {
       requestOk = true;
       const data = await res.json();
+      turnOver =
+        data.status !== "queued" &&
+        !["PLANNING", "EXECUTING", "VERIFYING"].includes(data.session?.state) &&
+        !data.session?.pending_queue?.length;
       if (state.activeThreadId === targetThreadId) {
         if (data.status !== "queued") {
           state.liveStreamDraft = null;
@@ -5828,7 +6822,8 @@ async function sendPrompt(opts = {}) {
       // A turn that ran and failed is in the chat already; only a message that never got there
       // goes back into the box.
       const answer = await res.json().catch(() => null);
-      await messageRefused(targetThreadId, unsent, reason, answer?.status === "failed");
+      turnOver = answer?.status === "failed";
+      await messageRefused(targetThreadId, unsent, reason, turnOver);
     }
     await loadFoldersAndThreads(false);
     // limits may have changed after a real SDK turn
@@ -5840,6 +6835,13 @@ async function sendPrompt(opts = {}) {
     }
   } finally {
     track(key, -1);
+    endStopping("");
+    if (key && !state.inFlight.has(key)) {
+      // The answer can be "queued", or the next message has begun: only the daemon knows what is open.
+      await loadApprovals(key);
+      if (turnOver && !approvalsOf(key).length && !state.inFlight.has(key)) noteToolState(key, "idle");
+      paintAttention();
+    }
     // Another chat may be open by now; its turn is none of this request's business.
     if (!targetThreadId || state.activeThreadId === targetThreadId) {
       if (!isSessionWorking()) {
@@ -5850,6 +6852,7 @@ async function sendPrompt(opts = {}) {
         state.liveStagePhase = null;
         state.liveStageDetail = null;
         state.liveStageModel = null;
+        state.liveStageSource = null;
         state.liveStreamDraft = null;
       }
       renderMessages();
@@ -6209,6 +7212,17 @@ async function refreshActiveChat(sessionId) {
   } catch (_) {}
 }
 
+let chatListTimer = 0;
+
+/** Several chats often change together: one new list is enough for all of them. */
+function refreshChatListSoon() {
+  if (chatListTimer) return;
+  chatListTimer = setTimeout(() => {
+    chatListTimer = 0;
+    loadFoldersAndThreads(false).catch(() => {});
+  }, 500);
+}
+
 let sessionWatchdogTimer = null;
 /** What the shown chat's session looked like when it was last loaded. */
 let appliedSessionStamp = "";
@@ -6251,6 +7265,8 @@ function resyncAfterLostEvents() {
   resyncTimer = setTimeout(() => {
     resyncTimer = null;
     if (state.activeSessionId) refreshActiveChat(state.activeSessionId);
+    loadOpenApprovals();
+    loadToolSessions();
     if (termState.open) syncTerminalForActiveThread();
   }, 400);
 }
@@ -6301,6 +7317,7 @@ function connectWebSocket() {
     }
     // Whatever happened while the connection was down is only in the daemon.
     if (connectWebSocket._wasOpen) resyncAfterLostEvents();
+    else loadOpenApprovals();
     connectWebSocket._wasOpen = true;
   });
 
@@ -6316,6 +7333,31 @@ function connectWebSocket() {
         // The daemon dropped events this page read too slowly, possibly the finished reply:
         // fetch the chat and terminal again instead of waiting for events that will not come.
         resyncAfterLostEvents();
+        return;
+      }
+      if (msg.event === "providers_updated") {
+        loadProviders({ knownOnly: true }).catch(() => {});
+        // Codex may have been installed, signed in or switched on.
+        if (state.historyTab === "remote") loadRemoteStatus();
+        return;
+      }
+      if (msg.event === "agent_approval") {
+        addApproval(msg.thread_id, msg);
+        if (msg.thread_id === state.activeThreadId) stageOnApproval(msg.approval);
+        return;
+      }
+      if (msg.event === "agent_approval_closed") {
+        dropApproval(msg.thread_id, msg.approval_id);
+        return;
+      }
+      if (msg.event === "chat_changed") {
+        // Written in a terminal, or the part of an answer that was kept after Stop.
+        if (msg.thread_id === state.activeThreadId) refreshActiveChat(msg.session_id);
+        refreshChatListSoon();
+        return;
+      }
+      if (msg.event === "agent_sessions_updated") {
+        loadToolSessions();
         return;
       }
       if (msg.event === "tool_setup_updated") {
@@ -6335,6 +7377,7 @@ function connectWebSocket() {
         state.liveStagePhase = msg.phase || null;
         state.liveStageDetail = msg.detail || null;
         state.liveStageModel = msg.model_name || null;
+        state.liveStageSource = msg.agent_source || null;
         if (isSessionWorking()) scheduleLivePendingDom();
         stageOnActivity(msg);
       }
@@ -6370,8 +7413,16 @@ function connectWebSocket() {
           queueChanged = prevQ !== nextQ;
           state.pendingQueue = msg.pending_queue;
         }
-        if (["WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state)) {
+        const over = ["COMPLETED", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state);
+        if (over && approvalsOf(state.activeThreadId).length) setApprovals(state.activeThreadId, []);
+        if (over) noteToolState(state.activeThreadId, "idle");
+        if (over || (msg.state === "WAITING_APPROVAL" && !approvalsOf(state.activeThreadId).length)) {
           state.liveStreamDraft = null;
+        }
+        // The next message of the queue begins: that one is not being stopped.
+        if (msg.event === "state_transitioned" && msg.state === "PLANNING") {
+          state.turnBeganAt = Date.now();
+          endStopping(state.activeThreadId);
         }
         updateSessionPill(msg.state);
         if (msg.event === "session_snapshot") {
@@ -6792,8 +7843,7 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false, k
     const res = await fetch("/api/v1/external-sessions/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      // A sync the user asks for also reads cloud services now; background ones use their pace.
-      body: JSON.stringify({ cloud: !quiet }),
+      body: "{}",
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -6907,8 +7957,10 @@ function bindEvents() {
       toggleImmersiveStage(false);
       return;
     }
-    applyLeftRailState(!state.leftCollapsed);
+    toggleSidebar();
   });
+  document.getElementById("nav-scrim")?.addEventListener("click", () => setNavOpen(false));
+  narrowWindow.addEventListener("change", () => setNavOpen(false));
   document.getElementById("rail-expand-btn")?.addEventListener("click", () => {
     applyLeftRailState(false);
   });
@@ -6936,7 +7988,7 @@ function bindEvents() {
     state.activeFolder = folder;
     const firstInFolder = state.threads.find((t) => t.folder === folder);
     if (firstInFolder) {
-      await openThread(firstInFolder.thread_id);
+      await showThread(firstInFolder.thread_id);
     } else {
       await createNewThread(folder);
     }
@@ -6992,6 +8044,11 @@ function bindEvents() {
         pill?.focus();
         return;
       }
+      if (ideRoot.classList.contains("nav-open")) {
+        setNavOpen(false);
+        document.getElementById("toggle-left-btn")?.focus();
+        return;
+      }
       if (state.stageTakeover) {
         toggleImmersiveStage(false);
       }
@@ -7000,7 +8057,7 @@ function bindEvents() {
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "b") {
       ev.preventDefault();
       if (state.stageTakeover) toggleImmersiveStage(false);
-        applyLeftRailState(!state.leftCollapsed);
+      toggleSidebar();
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
@@ -7015,7 +8072,7 @@ function bindEvents() {
     if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
       if (state.stageTakeover) toggleImmersiveStage(false);
-      if (state.leftCollapsed) applyLeftRailState(false);
+      if (!sidebarIsOpen()) toggleSidebar();
       const search = document.getElementById("thread-search-input");
       search?.focus();
       search?.select();
@@ -7178,6 +8235,7 @@ function bindEvents() {
       }
       stageLive.byChat.delete(id);
       state.unsentPrompts.delete(id);
+      openApprovals.delete(id);
       await loadFoldersAndThreads(true);
       return;
     }
@@ -7194,7 +8252,7 @@ function bindEvents() {
       const tid =
         openTarget.getAttribute("data-open-thread") ||
         openTarget.getAttribute("data-thread-id");
-      await openThread(tid);
+      await showThread(tid);
       return;
     }
 
@@ -7260,6 +8318,17 @@ function bindEvents() {
   document.getElementById("send-message-btn")?.addEventListener("click", () => sendPrompt());
   document.getElementById("stop-turn-btn")?.addEventListener("click", () => {
     cancelActiveTurn({ clearQueue: false });
+  });
+  document.getElementById("chat-queue")?.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-queue-run-now], [data-queue-remove]");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const queueId = btn.getAttribute("data-queue-remove");
+    await cancelActiveTurn(queueId ? { queueId } : { clearQueue: false });
+    btn.disabled = false;
+  });
+  document.getElementById("readonly-banner")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-hand-over]")) handOverChat();
   });
   document.getElementById("compact-context-btn")?.addEventListener("click", compactActiveThread);
 
@@ -7377,7 +8446,7 @@ function bindEvents() {
         next === "full_auto"
           ? "Permissions: Full Auto · Zero prompts for all file, git, and terminal actions."
           : next === "auto_edit"
-          ? "Permissions: Auto-Edit · All workspace file operations run automatically without prompts."
+          ? "Auto-Edit: file changes in the project run without a question. The tools may still ask before they run a command."
           : "Permissions: Ask First · Mirk will ask before destructive actions."
       );
     });
@@ -8149,6 +9218,8 @@ async function bootstrapStudioBeforeReveal() {
     bindEvents();
     bindTerminalDockEvents();
     bindChatCopyControls();
+    initRemoteView();
+    initAttention();
     syncWorkingChrome();
     connectWebSocket();
 
@@ -8177,6 +9248,8 @@ async function continueBootInBackground(providersReady) {
   loadDevslyStatus();
   Promise.resolve(updateLivePreview()).catch(() => {});
   Promise.resolve(loadUsage(true)).catch(() => {});
+  if (state.historyTab === "remote") loadRemoteStatus();
+  loadToolSessions();
   await providersReady;
   catchUpWithDiscovery();
   if (state.benchlmCatalog.length < 100) {

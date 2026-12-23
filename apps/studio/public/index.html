@@ -119,6 +119,7 @@
 
     <!-- 3-PANE WORKSPACE BODY -->
     <div id="workspace-grid" class="ide-layout">
+      <div id="nav-scrim" class="nav-scrim" aria-hidden="true"></div>
       <!-- LEFT SIDEBAR: Collapsible 268px Tree <-> 56px Apple Mini-Rail -->
       <aside id="sidebar-left" class="sidebar-left" aria-label="Projects, agent histories and connected providers">
         <div class="sidebar-expanded-wrap">
@@ -143,21 +144,21 @@
                 <span id="history-count" class="history-count" aria-label="Number of chats"></span>
               </div>
               <div class="history-actions">
-                <button id="sync-external-btn" type="button" class="hist-icon-btn" title="Auto-sync chat history across Claude, Codex, Gemini, Antigravity, Cursor, Ollama and Cloud" aria-label="Sync chat history">
+                <button id="sync-external-btn" type="button" class="hist-icon-btn" title="Sync the chats of Claude, Codex, Gemini, Antigravity, Cursor and Ollama" aria-label="Sync chat history">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
                 </button>
               </div>
             </div>
             <div class="segmented-switch history-tabs" role="tablist" aria-label="Where the chats live">
-              <button id="history-tab-local" type="button" role="tab" aria-selected="true" aria-controls="folder-tree-container" class="seg-btn history-tab is-active" data-history-tab="local" title="Chats saved on this computer">
+              <button id="history-tab-local" type="button" role="tab" aria-selected="true" aria-controls="history-panel" class="seg-btn history-tab is-active" data-history-tab="local" title="Chats saved on this computer">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>
                 <span>Local</span>
                 <span id="history-tab-local-count" class="history-tab-count"></span>
               </button>
-              <button id="history-tab-cloud" type="button" role="tab" aria-selected="false" aria-controls="folder-tree-container" tabindex="-1" class="seg-btn history-tab" data-history-tab="cloud" title="Chats that run in a cloud service">
+              <button id="history-tab-remote" type="button" role="tab" aria-selected="false" aria-controls="history-panel" tabindex="-1" class="seg-btn history-tab" data-history-tab="remote" title="Sessions that run in the cloud or on another computer">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H7a5 5 0 1 1 .9-9.92A6 6 0 0 1 19 11.5a3.75 3.75 0 0 1-1.5 7.5Z"/></svg>
-                <span>Cloud</span>
-                <span id="history-tab-cloud-count" class="history-tab-count"></span>
+                <span>Remote</span>
+                <span id="history-tab-remote-count" class="history-tab-count"></span>
               </button>
             </div>
             <button id="sync-status-line" type="button" class="sync-status-line" aria-expanded="false" aria-controls="history-sources-panel">
@@ -166,7 +167,11 @@
               <svg class="sync-status-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
             <div id="history-sources-panel" class="history-sources-panel" hidden></div>
-            <div id="folder-tree-container"></div>
+            <div id="history-panel" role="tabpanel" aria-labelledby="history-tab-local">
+              <div id="remote-panel" class="remote-panel" hidden></div>
+              <section id="running-now" class="running-now" aria-labelledby="running-now-title" hidden></section>
+              <div id="folder-tree-container"></div>
+            </div>
           </div>
 
           <div class="sidebar-footer">
@@ -213,10 +218,13 @@
         <div id="calm-workspace-pane" class="calm-workspace-pane">
           <div id="chat-scroller" class="chat-scroller" role="region" aria-label="Conversation" tabindex="0">
             <div id="chat-messages-column" class="chat-column"></div>
+            <div id="chat-approvals" class="chat-column chat-tail"></div>
+            <div id="chat-queue" class="chat-column chat-tail"></div>
           </div>
 
           <div class="composer-zone">
             <div class="composer-container">
+              <div id="readonly-banner" class="readonly-banner" role="status" hidden></div>
               <div id="skill-suggest-bar" class="skill-suggest-bar" role="status" aria-live="polite">
                 <span style="color:var(--text-secondary);display:inline-flex;align-items:center;gap:6px;">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
@@ -246,7 +254,7 @@
                       <span id="arbiter-pill-label">Judge: Auto</span>
                     </button>
 
-                    <button id="permissions-pill-btn" type="button" class="selector-pill is-perm-auto" aria-haspopup="true" aria-expanded="false" aria-controls="permissions-popover" title="Workspace Permissions: Auto-Edit automatically approves all file operations without prompting">
+                    <button id="permissions-pill-btn" type="button" class="selector-pill is-perm-auto" aria-haspopup="true" aria-expanded="false" aria-controls="permissions-popover" title="Auto-Edit: file changes in the project run without a question. The tools may still ask before they run a command.">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
                       <span id="permissions-pill-label">Auto-Edit</span>
                     </button>
@@ -284,7 +292,7 @@
                     </div>
 
                     <div id="permissions-popover" class="popover-menu permissions-popover-menu" role="group" aria-label="Workspace permissions">
-                      <button type="button" class="popover-item" data-perm="auto_edit"><span>✦ Auto-Edit</span><span style="color:var(--text-muted);font-size:11px;">Auto-allow all file ops</span></button>
+                      <button type="button" class="popover-item" data-perm="auto_edit"><span>✦ Auto-Edit</span><span style="color:var(--text-muted);font-size:11px;">File changes run, commands may ask</span></button>
                       <button type="button" class="popover-item" data-perm="full_auto"><span>⚡ Full Auto</span><span style="color:var(--text-muted);font-size:11px;">Zero prompts · Files &amp; shell</span></button>
                       <button type="button" class="popover-item" data-perm="ask"><span>Ask First</span><span style="color:var(--text-muted);font-size:11px;">Confirm destructive actions</span></button>
                     </div>
@@ -308,6 +316,31 @@
               </div>
             </div>
           </div>
+
+          <!-- A vendor's own page. The desktop window lays it over #remote-area, above everything there. -->
+          <section id="remote-view" class="remote-view" aria-label="Remote page" hidden>
+            <div class="remote-toolbar">
+              <span id="remote-icon" class="remote-icon" aria-hidden="true"></span>
+              <span class="remote-heading"><strong id="remote-name"></strong><span id="remote-title" class="remote-title"></span></span>
+              <span id="remote-host" class="remote-host"></span>
+              <div class="remote-actions" role="group" aria-label="Page controls">
+                <button type="button" class="tb-icon-btn" data-remote-act="back" title="Back" aria-label="Back" disabled>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+                </button>
+                <button type="button" class="tb-icon-btn" data-remote-act="reload" title="Reload" aria-label="Reload page">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><polyline points="20 4 20 11 13 11"/></svg>
+                </button>
+                <button type="button" class="tb-icon-btn" data-remote-act="browser" title="Open in your browser" aria-label="Open in your browser">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3h7v7"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>
+                </button>
+                <button type="button" class="tb-icon-btn" data-remote-act="close" title="Close page (you stay signed in)" aria-label="Close page">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+              <span id="remote-loading" class="remote-loading" aria-hidden="true" hidden></span>
+            </div>
+            <div id="remote-area" class="remote-area"><div id="remote-note" class="remote-note" role="status"></div></div>
+          </section>
 
           <!-- INTEGRATED AI-SYNCED WORKSPACE TERMINAL DOCK -->
           <section id="workspace-terminal-dock" class="terminal-dock" aria-label="AI-synced workspace terminal" hidden>

@@ -1,0 +1,375 @@
+//! Which session of Claude Code, Codex or Antigravity belongs to which chat.
+//!
+//! A chat remembers the last session of every tool that answered in it, so that the tool continues
+//! where it was. This lives in `linked_external_sessions` next to the plain session ids, which the
+//! history import skips, as `<tool>:<session id>`. The table is the one older versions know.
+
+use super::*;
+
+fn key(tool: &str, session_id: &str) -> String {
+    format!("{tool}:{session_id}")
+}
+
+/// Tool and session of a terminal command. Only these two forms continue a session: a chat can also
+/// hold others, such as `codex cloud apply <task>` from version 0.7.5.
+fn session_of_command(resume_cmd: &str) -> Option<(&str, &str)> {
+    let words: Vec<&str> = resume_cmd.split_whitespace().collect();
+    let (tool, id) = match words[..] {
+        ["claude", "--resume", id] => ("claude", id),
+        ["codex", "resume", id] => ("codex", id),
+        _ => return None,
+    };
+    (!id.starts_with('-')).then_some((tool, id))
+}
+
+/// The session in which a tool goes on in a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSession {
+    pub id: String,
+    /// When Mirk's first turn ran in it. `None`: none did, the chat only knows it from the import
+    /// or from an older version.
+    pub since: Option<String>,
+}
+
+fn put_link(tx: &Transaction<'_>, external_id: &str, thread_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO linked_external_sessions (external_session_id, thread_id, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(external_session_id) DO UPDATE SET
+            thread_id = excluded.thread_id, created_at = excluded.created_at",
+        params![external_id, thread_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// The session of a tool. The time stays that of the first turn, also when the chat goes on in it.
+fn put_tool_link(tx: &Transaction<'_>, tool: &str, id: &str, thread_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO linked_external_sessions (external_session_id, thread_id, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(external_session_id) DO UPDATE SET
+            created_at = CASE WHEN thread_id = excluded.thread_id
+                              THEN created_at ELSE excluded.created_at END,
+            thread_id = excluded.thread_id",
+        params![key(tool, id), thread_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn agent_session_in(
+    conn: &Connection,
+    thread_id: &str,
+    tool: &str,
+) -> Result<Option<AgentSession>> {
+    let linked = conn
+        .query_row(
+            "SELECT substr(external_session_id, length(?2) + 1), created_at
+               FROM linked_external_sessions
+              WHERE thread_id = ?1 AND substr(external_session_id, 1, length(?2)) = ?2
+              ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![thread_id, key(tool, "")],
+            |r| {
+                Ok(AgentSession {
+                    id: r.get(0)?,
+                    since: Some(r.get(1)?),
+                })
+            },
+        )
+        .optional()?;
+    if linked.is_some() {
+        return Ok(linked);
+    }
+    // An imported chat, or one from before version 0.8.
+    let resume_cmd: Option<String> = conn
+        .query_row(
+            "SELECT resume_cmd FROM chat_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(resume_cmd
+        .as_deref()
+        .and_then(session_of_command)
+        .filter(|(of, _)| *of == tool)
+        .map(|(_, id)| AgentSession {
+            id: id.to_string(),
+            since: None,
+        }))
+}
+
+impl MirkStore {
+    /// Mirk's turn runs in this session, so the history import must not make a chat of it. With
+    /// `resume_cmd` it becomes the session in which the chat goes on; an empty command means that
+    /// there is none for a terminal. `new`: the session began with this turn.
+    pub fn link_agent_session(
+        &self,
+        thread_id: &str,
+        tool: &str,
+        session_id: &str,
+        resume_cmd: Option<&str>,
+        new: bool,
+    ) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT external_session_id, resume_cmd FROM chat_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((old_id, old_cmd)) = before else {
+            // Deleted while the turn ran: the import must not bring the chat back.
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_external_sessions (external_session_id, deleted_at)
+                 VALUES (?1, ?2)",
+                params![session_id, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        };
+        if new {
+            // The import may have been faster and made a chat of its own.
+            let copies: Vec<String> = tx
+                .prepare(
+                    "SELECT thread_id FROM chat_threads t
+                      WHERE external_session_id = ?1 AND thread_id <> ?2
+                        AND NOT EXISTS (SELECT 1 FROM chat_messages m
+                                         WHERE m.thread_id = t.thread_id
+                                           AND m.external_message_key IS NULL)",
+                )?
+                .query_map(params![session_id, thread_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for copy in copies {
+                Self::delete_thread_in_tx(&tx, &copy, false)?;
+            }
+        }
+        if let Some(resume_cmd) = resume_cmd {
+            if let Some(old_id) = old_id.filter(|id| id != session_id) {
+                // The chat loses sight of this session below. It still belongs to it.
+                put_link(&tx, &old_id, thread_id)?;
+                let old_tool = old_cmd.as_deref().and_then(session_of_command);
+                if let Some((old_tool, _)) = old_tool.filter(|(old, _)| *old != tool) {
+                    tx.execute(
+                        "INSERT INTO linked_external_sessions
+                            (external_session_id, thread_id, created_at)
+                         VALUES (?1, ?2, ?3) ON CONFLICT(external_session_id) DO NOTHING",
+                        params![key(old_tool, &old_id), thread_id, Utc::now().to_rfc3339()],
+                    )?;
+                }
+            }
+            // A session belongs to one chat.
+            tx.execute(
+                "UPDATE chat_threads SET external_session_id = NULL, resume_cmd = NULL
+                  WHERE external_session_id = ?1 AND thread_id <> ?2",
+                params![session_id, thread_id],
+            )?;
+            tx.execute(
+                "UPDATE chat_threads SET external_session_id = ?2, resume_cmd = NULLIF(?3, '')
+                  WHERE thread_id = ?1",
+                params![thread_id, session_id, resume_cmd],
+            )?;
+            put_tool_link(&tx, tool, session_id, thread_id)?;
+        }
+        put_link(&tx, session_id, thread_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The session in which `tool` last answered in this chat.
+    pub fn agent_session_of(&self, thread_id: &str, tool: &str) -> Result<Option<String>> {
+        Ok(self
+            .agent_session(thread_id, tool)?
+            .map(|session| session.id))
+    }
+
+    pub fn agent_session(&self, thread_id: &str, tool: &str) -> Result<Option<AgentSession>> {
+        agent_session_in(&self.lock(), thread_id, tool)
+    }
+
+    /// True when Mirk itself has run a turn in this session, or its chat has moved on from it.
+    pub fn is_external_session_linked(&self, external_session_id: &str) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM linked_external_sessions WHERE external_session_id = ?1)",
+            params![external_session_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The chat that holds a session of a tool, whether Mirk runs it or imported it.
+    pub fn thread_of_agent_session(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT thread_id FROM (
+                    SELECT thread_id, 0 AS place FROM linked_external_sessions
+                     WHERE external_session_id = ?1
+                    UNION ALL
+                    SELECT thread_id, 1 FROM chat_threads WHERE external_session_id = ?1
+                 ) ORDER BY place LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn imported(id: &str, resume_cmd: &str) -> ImportedThreadInput {
+        ImportedThreadInput {
+            thread_id: format!("imp-{id}"),
+            folder: "proj".into(),
+            title: "Imported".into(),
+            working_dir: None,
+            source_agent: "claude_code".into(),
+            external_session_id: id.into(),
+            resume_cmd: Some(resume_cmd.into()),
+            subagent_count: 0,
+            selection_reason: "Imported from Claude Code".into(),
+            default_model_name: "Claude".into(),
+            messages: vec![ImportedMessageInput {
+                key: format!("{id}:1"),
+                message_id: format!("m-{id}"),
+                role: "user".into(),
+                content: "hello".into(),
+                model_name: None,
+                created_at: None,
+            }],
+            touched_files: Vec::new(),
+            force: false,
+        }
+    }
+
+    #[test]
+    fn every_tool_keeps_its_session_in_the_chat() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t1", "proj", "Chat").unwrap();
+        let of = |tool: &str| store.agent_session_of("t1", tool).unwrap();
+        assert_eq!(of("claude"), None);
+        let link = |tool: &str, id: &str, cmd: &str| {
+            store
+                .link_agent_session("t1", tool, id, Some(cmd), true)
+                .unwrap()
+        };
+        link("claude", "c1", "claude --resume c1");
+        link("codex", "x1", "codex resume x1");
+        link("antigravity", "a1", "");
+        assert_eq!(of("claude").as_deref(), Some("c1"));
+        assert_eq!(of("codex").as_deref(), Some("x1"));
+        assert_eq!(of("antigravity").as_deref(), Some("a1"));
+        link("claude", "c2", "claude --resume c2");
+        assert_eq!(of("claude").as_deref(), Some("c2"));
+        let thread = store.get_thread("t1").unwrap().unwrap();
+        assert_eq!(thread.resume_cmd.as_deref(), Some("claude --resume c2"));
+
+        // A side turn, such as one step of a relay, changes nothing of that.
+        store
+            .link_agent_session("t1", "claude", "side", None, true)
+            .unwrap();
+        assert_eq!(of("claude").as_deref(), Some("c2"));
+        for id in ["c1", "c2", "x1", "a1", "side"] {
+            let skipped = store.upsert_imported_session(&imported(id, "")).unwrap();
+            assert_eq!(skipped.skipped_reason.as_deref(), Some("linked"), "{id}");
+            let owner = store.thread_of_agent_session(id).unwrap();
+            assert_eq!(owner.as_deref(), Some("t1"));
+        }
+        assert_eq!(store.list_threads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_imported_chat_keeps_its_first_session_when_another_tool_answers() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let input = imported("c1", "claude --resume c1");
+        store.upsert_imported_session(&input).unwrap();
+        let of = |tool: &str| store.agent_session_of("imp-c1", tool).unwrap();
+        assert_eq!(of("claude").as_deref(), Some("c1"));
+        assert_eq!(of("codex"), None);
+        store
+            .link_agent_session("imp-c1", "codex", "x1", Some("codex resume x1"), true)
+            .unwrap();
+        assert_eq!(of("claude").as_deref(), Some("c1"));
+        assert_eq!(of("codex").as_deref(), Some("x1"));
+        store.upsert_imported_session(&input).unwrap();
+        assert_eq!(store.list_threads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cloud_task_is_not_a_session() {
+        let store = MirkStore::open_in_memory().unwrap();
+        for (n, command) in [
+            "codex cloud apply task_e_x",
+            "codex resume",
+            "claude --resume --help",
+            "codex exec x1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("s{n}");
+            store
+                .upsert_imported_session(&imported(&id, command))
+                .unwrap();
+            for tool in ["claude", "codex"] {
+                let session = store.agent_session(&format!("imp-{id}"), tool).unwrap();
+                assert_eq!(session, None, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_knows_since_when_mirk_runs_in_it() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .upsert_imported_session(&imported("x1", "codex resume x1"))
+            .unwrap();
+        let session = || store.agent_session("imp-x1", "codex").unwrap().unwrap();
+        assert_eq!((session().id.as_str(), session().since), ("x1", None));
+        let link = |id: &str| {
+            let command = format!("codex resume {id}");
+            store
+                .link_agent_session("imp-x1", "codex", id, Some(&command), false)
+                .unwrap();
+        };
+        link("x1");
+        let first = session().since;
+        assert!(first.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        link("x1");
+        assert_eq!(session().since, first);
+        link("x2");
+        assert_eq!(session().id, "x2");
+        assert!(session().since > first);
+    }
+
+    #[test]
+    fn a_copy_made_by_a_faster_import_goes_away() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t1", "proj", "Chat").unwrap();
+        let input = imported("c1", "claude --resume c1");
+        store.upsert_imported_session(&input).unwrap();
+        assert_eq!(store.list_threads().unwrap().len(), 2);
+        store
+            .link_agent_session("t1", "claude", "c1", Some("claude --resume c1"), true)
+            .unwrap();
+        store.upsert_imported_session(&input).unwrap();
+        let left = store.list_threads().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].thread_id, "t1");
+    }
+
+    #[test]
+    fn a_session_of_a_deleted_chat_does_not_come_back() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store
+            .link_agent_session("gone", "claude", "c1", Some("claude --resume c1"), true)
+            .unwrap();
+        let input = imported("c1", "claude --resume c1");
+        let outcome = store.upsert_imported_session(&input).unwrap();
+        assert_eq!(outcome.skipped_reason.as_deref(), Some("deleted"));
+        assert!(store.list_threads().unwrap().is_empty());
+    }
+}

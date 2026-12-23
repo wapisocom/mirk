@@ -84,6 +84,30 @@ pub enum ServerWsEvent {
     ToolSetupUpdated {
         tools: serde_json::Value,
     },
+    /// The check of the installed tools ended after a page had got the last known list.
+    ProvidersUpdated,
+    /// A tool asks during a turn: it waits until the person answers, or the turn is stopped.
+    AgentApproval {
+        session_id: String,
+        thread_id: String,
+        task_id: String,
+        provider_id: String,
+        /// `id`, `title`, `detail`, `cwd`, `can_allow_session` and `questions`.
+        approval: serde_json::Value,
+    },
+    /// This question is no longer open: answered, withdrawn, or the turn ended.
+    AgentApprovalClosed {
+        session_id: String,
+        thread_id: String,
+        approval_id: String,
+    },
+    /// The list of the tools' own sessions changed (`GET /api/v1/agent-sessions`).
+    AgentSessionsUpdated,
+    /// A chat got messages outside of a turn: written in a terminal, or kept after a Stop.
+    ChatChanged {
+        session_id: String,
+        thread_id: String,
+    },
     UsageUpdated {
         usage: serde_json::Value,
         model_status: serde_json::Value,

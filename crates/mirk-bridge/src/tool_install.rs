@@ -13,6 +13,7 @@
 //!
 //! `PATH`, shell profiles and an existing installation are never changed.
 
+use crate::agents::{self, AgentKind};
 use crate::providers::ProviderId;
 use crate::sdk_bin::{self, ProcessTreeGuard};
 use serde::Deserialize;
@@ -99,6 +100,9 @@ impl Tool {
             .into_iter()
             .collect();
         if self == Tool::Antigravity {
+            // Older versions of the desktop app put a launcher of the same name on the PATH that
+            // only opens a window.
+            extra.push(InstallPlaces::default().agy_path());
             extra.push(PathBuf::from(
                 "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
             ));
@@ -262,11 +266,27 @@ impl InstallPlaces {
 pub async fn install_tool(tool: Tool, places: &InstallPlaces) -> Outcome<()> {
     let client = places.client()?;
     let work = WorkDir::create(&places.tools_dir())?;
+    // Windows does not replace the file of a running program.
+    end_waiting_programs(tool).await;
     match tool {
         Tool::Claude => install_claude(places, &client, &work.0).await,
         Tool::Codex => install_codex(places, &client, &work.0).await,
         Tool::Antigravity => install_agy(places, &client, &work.0).await,
         Tool::Gemini => install_gemini(places, &client, &work.0).await,
+    }?;
+    // They may have been needed meanwhile, and would go on with the old version.
+    end_waiting_programs(tool).await;
+    Ok(())
+}
+
+/// Mirk's own programs of `tool`; see [`agents::restart`].
+async fn end_waiting_programs(tool: Tool) {
+    let Some(kind) = AgentKind::from_provider(tool.provider()) else {
+        return;
+    };
+    let program = tokio::task::spawn_blocking(move || tool.find_quick()).await;
+    if let Ok(Some(program)) = program {
+        agents::restart(kind, &program).await;
     }
 }
 

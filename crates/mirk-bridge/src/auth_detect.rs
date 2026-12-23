@@ -14,6 +14,7 @@
 //! No credential value and no account identity (e-mail) is ever returned, logged or serialised:
 //! only the verdict and a generic description.
 
+use crate::agents::child::inherited_api_key_vars;
 use crate::sdk_bin::{self, EnvGet, Platform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,12 +135,29 @@ type CodexKey = (PathBuf, PathBuf, PathBuf);
 
 static CODEX_STATUS_CACHE: Mutex<Option<HashMap<CodexKey, CodexEntry>>> = Mutex::new(None);
 
+/// The last answer of each `agy`, with its age.
+static ANTIGRAVITY_STATUS_CACHE: Mutex<Option<HashMap<CacheKey, (Instant, AuthReport)>>> =
+    Mutex::new(None);
+/// `agy` has more than 300 MB, so asking it is slow, and on a busy computer very slow.
+const ANTIGRAVITY_POSITIVE_TTL: Duration = Duration::from_secs(5 * 60);
+const ANTIGRAVITY_STATUS_TIMEOUT: Duration = Duration::from_secs(25);
+const ANTIGRAVITY_OTHER_TTL: Duration = Duration::from_secs(60);
+/// The first `agy` with `login --status`, and with everything Mirk needs of `agy acp`. An older one
+/// may take unknown words for a message to the model.
+pub(crate) const ANTIGRAVITY_MIN_VERSION: (u64, u64, u64) = (1, 5, 28);
+pub(crate) const ANTIGRAVITY_TOO_OLD: &str =
+    "This version of Antigravity is too old for Mirk. Update Antigravity.";
+
 /// Forgets cached CLI answers (call after a sign-in attempt so the next check is real).
 pub fn invalidate_auth_cache() {
     if let Ok(mut g) = claude_cache().lock() {
         *g = None;
     }
     if let Ok(mut g) = CODEX_STATUS_CACHE.lock() {
+        *g = None;
+    }
+    // Never waits for an `agy` that is answering right now.
+    if let Ok(mut g) = ANTIGRAVITY_STATUS_CACHE.try_lock() {
         *g = None;
     }
 }
@@ -183,7 +201,8 @@ pub fn parse_claude_auth_status(stdout: &str, exit_ok: bool) -> Option<AuthRepor
 
 /// Environment that pins a CLI status check to the home Mirk was given (never the real user's
 /// when a home is supplied): HOME / USERPROFILE plus the CLIs' own override variables, which are
-/// set only when the injected environment has them and removed otherwise.
+/// set only when the injected environment has them and removed otherwise. API keys are left out as
+/// in a chat: a key is no sign-in that Mirk would use.
 fn pinned_envs(env: &AuthEnv) -> Vec<(String, Option<String>)> {
     let home = env.home.to_string_lossy().to_string();
     let mut v = vec![
@@ -193,6 +212,7 @@ fn pinned_envs(env: &AuthEnv) -> Vec<(String, Option<String>)> {
     for k in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME"] {
         v.push((k.to_string(), (env.get)(k)));
     }
+    v.extend(inherited_api_key_vars().into_iter().map(|k| (k, None)));
     v
 }
 
@@ -200,6 +220,7 @@ fn run_pinned(
     env: &AuthEnv,
     bin: &Path,
     args: &[&str],
+    timeout: Duration,
 ) -> Result<sdk_bin::CliRun, sdk_bin::RunError> {
     let owned = pinned_envs(env);
     let refs: Vec<(&str, Option<&str>)> = owned
@@ -207,7 +228,7 @@ fn run_pinned(
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
     let cwd = env.home.is_dir().then_some(env.home);
-    sdk_bin::run_blocking_with(bin, args, CLI_STATUS_TIMEOUT, cwd, &refs)
+    sdk_bin::run_blocking_with(bin, args, timeout, cwd, &refs)
 }
 
 fn claude_status_via_cli(env: &AuthEnv, bin: &Path, fresh: bool) -> Option<AuthReport> {
@@ -226,7 +247,7 @@ fn claude_status_via_cli(env: &AuthEnv, bin: &Path, fresh: bool) -> Option<AuthR
             }
         }
     }
-    let run = run_pinned(env, bin, &["auth", "status"]).ok()?;
+    let run = run_pinned(env, bin, &["auth", "status"], CLI_STATUS_TIMEOUT).ok()?;
     let rep = parse_claude_auth_status(&run.stdout, run.code == Some(0))?;
     if let Ok(mut g) = claude_cache().lock() {
         g.get_or_insert_with(HashMap::new)
@@ -430,7 +451,7 @@ pub fn detect_codex_auth(env: &AuthEnv, bin: Option<&Path>, fresh: bool) -> Auth
             }
         }
     }
-    let report = run_pinned(env, b, &["login", "status"])
+    let report = run_pinned(env, b, &["login", "status"], CLI_STATUS_TIMEOUT)
         .ok()
         .and_then(|run| parse_codex_login_status(run.code, &run.stdout, &run.stderr))
         .unwrap_or_else(|| codex_auth_from_files(env));
@@ -738,52 +759,85 @@ pub fn gemini_key_from_dotenv(env: &AuthEnv) -> Option<String> {
 // Antigravity
 // ---------------------------------------------------------------------------------------------
 
-/// Antigravity counts as signed in only with a signed-in account (e-mail found in its app
-/// state) or a usable local CLI that chats can be routed through. The mere existence of its
-/// data folder proves nothing.
-pub fn antigravity_auth(
-    signed_in_account: bool,
-    gemini: Option<&AuthReport>,
-    claude: Option<&AuthReport>,
-    app_installed: bool,
-) -> AuthReport {
-    // The desktop app cannot be driven from outside: without one of the CLIs no chat can run.
-    if signed_in_account
-        && [gemini, claude]
-            .into_iter()
-            .flatten()
-            .any(|r| r.state.usable())
-    {
-        return AuthReport::new(
-            AuthState::Authenticated,
-            AuthSource::DesktopApp,
-            "Antigravity account connected",
-        );
-    }
-    if signed_in_account {
-        return AuthReport::new(
-            AuthState::NotAuthenticated,
-            AuthSource::DesktopApp,
-            "Antigravity is signed in, but Mirk runs its models through the Gemini CLI or Claude Code. Connect one of them first.",
-        );
-    }
-    let usable_cli = [gemini, claude]
-        .into_iter()
-        .flatten()
-        .find(|r| r.state == AuthState::Authenticated);
-    if usable_cli.is_some() {
-        return AuthReport::new(
+/// Reads the exit code of `agy login --status`: 0 = signed in, 1 = not. Everything else (a crash, an
+/// old version without the command) says nothing. What it prints may name the account, so it is
+/// not looked at.
+fn antigravity_report(code: Option<i32>) -> AuthReport {
+    match code {
+        Some(0) => AuthReport::new(
             AuthState::Authenticated,
             AuthSource::Cli,
-            "Antigravity chats run through your signed-in Gemini / Claude CLI",
+            "Google account connected",
+        ),
+        Some(1) => AuthReport::new(
+            AuthState::NotAuthenticated,
+            AuthSource::Cli,
+            "Antigravity is not signed in. Press Connect to sign in with Google.",
+        ),
+        _ => AuthReport::new(
+            AuthState::Unknown,
+            AuthSource::SecureStorage,
+            "Mirk could not check the Antigravity sign-in. It is checked again soon.",
+        ),
+    }
+}
+
+/// Sign-in state of Antigravity, from its command-line tool `agy`. The desktop app and its folders
+/// prove nothing. The answer is kept for a while; `fresh` asks again.
+pub fn detect_antigravity_auth(env: &AuthEnv, bin: Option<&Path>, fresh: bool) -> AuthReport {
+    let Some(bin) = bin else {
+        return AuthReport::new(
+            AuthState::NotAuthenticated,
+            AuthSource::None,
+            "Antigravity is not set up yet. Press Connect and Mirk sets it up.",
+        );
+    };
+    let key: CacheKey = (bin.to_path_buf(), env.home.to_path_buf());
+    // Held while `agy` runs: callers that ask at the same time share one answer.
+    let mut cache = ANTIGRAVITY_STATUS_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let last = cache.as_ref().and_then(|m| m.get(&key)).cloned();
+    if let Some((at, report)) = last.as_ref().filter(|_| !fresh) {
+        let ttl = if report.state == AuthState::Authenticated {
+            ANTIGRAVITY_POSITIVE_TTL
+        } else {
+            ANTIGRAVITY_OTHER_TTL
+        };
+        if at.elapsed() < ttl {
+            return report.clone();
+        }
+    }
+    let version = crate::providers::read_cli_version(bin, "--version", ANTIGRAVITY_STATUS_TIMEOUT)
+        .and_then(|version| crate::model_discovery::parse_semver(&version));
+    if version.is_some_and(|version| version < ANTIGRAVITY_MIN_VERSION) {
+        return AuthReport::new(
+            AuthState::Unknown,
+            AuthSource::SecureStorage,
+            ANTIGRAVITY_TOO_OLD,
         );
     }
-    let detail = if app_installed {
-        "Antigravity is installed but not signed in. Open Antigravity and sign in with Google."
-    } else {
-        "Antigravity is not signed in. Open Antigravity and sign in with Google."
+    let run =
+        version.map(|_| run_pinned(env, bin, &["login", "--status"], ANTIGRAVITY_STATUS_TIMEOUT));
+    let timed_out = matches!(run, None | Some(Err(sdk_bin::RunError::Timeout)));
+    let mut report = antigravity_report(run.and_then(Result::ok).and_then(|run| run.code));
+    if let Some((_, last)) = last.filter(|_| timed_out) {
+        // A busy computer does not sign anybody out.
+        report = last;
+    }
+    cache
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (Instant::now(), report.clone()));
+    report
+}
+
+/// Whether the last answer of any `agy` was "not signed in". Never waits.
+pub(crate) fn antigravity_was_signed_out() -> bool {
+    let Ok(cache) = ANTIGRAVITY_STATUS_CACHE.try_lock() else {
+        return false;
     };
-    AuthReport::new(AuthState::NotAuthenticated, AuthSource::None, detail)
+    let mut reports = cache.iter().flat_map(HashMap::values);
+    reports.any(|(_, report)| report.state == AuthState::NotAuthenticated)
 }
 
 /// Whether a CLI failure text is a sign-in problem (Gemini exit 41 etc.).
@@ -1103,39 +1157,51 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_folder_alone_is_not_a_sign_in() {
-        let not = antigravity_auth(false, None, None, true);
-        assert_eq!(not.state, AuthState::NotAuthenticated);
-        assert!(not.detail.contains("Open Antigravity and sign in"));
-        let via_cli = antigravity_auth(
-            false,
-            Some(&AuthReport::new(
-                AuthState::Authenticated,
-                AuthSource::Cli,
-                "x",
-            )),
-            None,
-            true,
-        );
-        assert_eq!(via_cli.state, AuthState::Authenticated);
-        let unknown_cli = antigravity_auth(
-            false,
-            Some(&AuthReport::new(
-                AuthState::Unknown,
-                AuthSource::SecureStorage,
-                "x",
-            )),
-            None,
-            true,
-        );
-        assert_eq!(unknown_cli.state, AuthState::NotAuthenticated);
-        // A signed-in desktop app without a CLI cannot answer a chat.
-        let account_only = antigravity_auth(true, None, None, true);
-        assert_eq!(account_only.state, AuthState::NotAuthenticated);
-        assert!(account_only.detail.contains("Gemini CLI or Claude Code"));
-        let claude = AuthReport::new(AuthState::Unknown, AuthSource::SecureStorage, "x");
-        let with_account = antigravity_auth(true, None, Some(&claude), true);
-        assert_eq!(with_account.state, AuthState::Authenticated);
+    fn antigravity_sign_in_comes_from_the_exit_code_of_agy() {
+        use crate::agents::fake_agent::FakeAgent;
+        let status = |code: i32| {
+            let fake = FakeAgent::new(&[
+                serde_json::json!({"args": ["--version"]}),
+                serde_json::json!({"raw": "1.6.2"}),
+                serde_json::json!({"exit": 0}),
+                serde_json::json!({"args": ["login", "--status"]}),
+                serde_json::json!({"raw": "Signed in as somebody@example.com"}),
+                serde_json::json!({"exit": code}),
+            ]);
+            let map = HashMap::new();
+            let get = env_from_map(&map);
+            let env = env_with(fake.dir(), &map, &get, Platform::current());
+            let report = detect_antigravity_auth(&env, Some(&fake.program()), false);
+            // The second question is answered from memory, a fresh one is not.
+            detect_antigravity_auth(&env, Some(&fake.program()), false);
+            assert_eq!(fake.starts().len(), 2);
+            detect_antigravity_auth(&env, Some(&fake.program()), true);
+            assert_eq!(fake.starts().len(), 3);
+            assert!(fake.starts()[1].api_keys.is_empty());
+            assert!(!report.detail.contains('@'), "{}", report.detail);
+            report.state
+        };
+        assert_eq!(status(0), AuthState::Authenticated);
+        assert_eq!(status(1), AuthState::NotAuthenticated);
+        // Neither yes nor no, such as a crash.
+        assert_eq!(status(2), AuthState::Unknown);
+
+        let map = HashMap::new();
+        let get = env_from_map(&map);
+        let env = env_with(Path::new("/nowhere"), &map, &get, Platform::current());
+        // An old version is never asked: it could take the words for a message.
+        let old = FakeAgent::new(&[
+            serde_json::json!({"raw": "1.5.2"}),
+            serde_json::json!({"exit": 0}),
+        ]);
+        let report = detect_antigravity_auth(&env, Some(&old.program()), true);
+        assert_eq!(report.state, AuthState::Unknown);
+        assert_eq!(report.detail, ANTIGRAVITY_TOO_OLD);
+        assert_eq!(old.starts().len(), 1);
+
+        let missing = detect_antigravity_auth(&env, None, true);
+        assert_eq!(missing.state, AuthState::NotAuthenticated);
+        assert!(missing.detail.contains("not set up"));
     }
 
     #[test]

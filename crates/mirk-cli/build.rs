@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/mirk.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MIRK_REQUIRE_RESOURCES");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -22,7 +23,11 @@ fn main() {
         .set("ProductVersion", version)
         .set("FileVersion", version);
     if let Err(err) = res.compile() {
-        // Never fail the build over cosmetics; the app still works without resources.
+        // Release builds must have the icon. A developer without the Windows SDK can still build:
+        // the app then draws its icon itself.
+        if std::env::var_os("MIRK_REQUIRE_RESOURCES").is_some_and(|v| v != "0" && !v.is_empty()) {
+            panic!("could not embed Windows resources: {err}");
+        }
         println!("cargo:warning=could not embed Windows resources: {err}");
     }
 }

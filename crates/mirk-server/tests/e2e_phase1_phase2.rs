@@ -420,6 +420,7 @@ async fn phase5_studio_threads_messages_and_connections_e2e() {
             &path,
             r#"#!/bin/sh
 case "$1" in --version) echo fixture-codex; exit 0;; esac
+case "$1" in app-server) echo "error: unrecognized subcommand 'app-server'" >&2; exit 2;; esac
 case "$2" in --help) echo '-c, --config <key=value>'; exit 0;; esac
 printf '%s\n' "$@" > codex-args.txt
 cat >/dev/null
@@ -433,7 +434,7 @@ echo 'Codex SDK: queued reply'
     #[cfg(windows)]
     let mock_codex = {
         let path = temp_dir.join("codex.cmd");
-        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo fixture-codex & exit /b 0)\r\nif \"%~2\"==\"--help\" (echo -c, --config & exit /b 0)\r\necho Codex SDK: queued reply\r\n").unwrap();
+        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo fixture-codex & exit /b 0)\r\nif \"%~1\"==\"app-server\" (echo error: unrecognized subcommand 'app-server' 1>&2 & exit /b 2)\r\nif \"%~2\"==\"--help\" (echo -c, --config & exit /b 0)\r\necho Codex SDK: queued reply\r\n").unwrap();
         path
     };
     std::env::set_var("MIRK_CODEX_BIN", &mock_codex);

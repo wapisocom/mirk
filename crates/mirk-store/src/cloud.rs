@@ -5,11 +5,11 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudThread {
     pub thread_id: String,
-    /// `jules`, `antigravity` or `claude`.
+    /// `codex`, or `jules`, `antigravity` and `claude` in chats of older versions.
     pub engine: String,
-    /// `owner/repo` the first message starts with.
+    /// `owner/repo` the first message started with (older versions only).
     pub repo: Option<String>,
-    /// Where the conversation continues on the vendor's side (JSON of the bridge's `CloudRef`).
+    /// Where the conversation continues on the vendor's side (JSON).
     pub reference: String,
     /// The answer Mirk still waits for. It outlives a restart.
     pub run_id: Option<String>,
@@ -67,31 +67,11 @@ impl MirkStore {
         Ok(())
     }
 
-    /// Updates where the conversation stands while `run_id` is still awaited. `false` when it is
-    /// not any more (stopped, or answered elsewhere).
-    pub fn update_cloud_reference(
-        &self,
-        thread_id: &str,
-        run_id: &str,
-        reference: &str,
-    ) -> Result<bool> {
-        let changed = self.lock().execute(
-            "UPDATE cloud_threads SET reference = ?3 WHERE thread_id = ?1 AND run_id = ?2",
-            params![thread_id, run_id, reference],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Ends the wait for `run_id` and notes where the conversation continues (`None`: as stored).
+    /// Ends the wait for `run_id` and notes where the conversation continues.
     /// Only one caller gets `true`, so an answer is saved once.
-    pub fn finish_cloud_run(
-        &self,
-        thread_id: &str,
-        run_id: &str,
-        reference: Option<&str>,
-    ) -> Result<bool> {
+    pub fn finish_cloud_run(&self, thread_id: &str, run_id: &str, reference: &str) -> Result<bool> {
         let changed = self.lock().execute(
-            "UPDATE cloud_threads SET run_id = NULL, task_id = NULL, reference = COALESCE(?3, reference)
+            "UPDATE cloud_threads SET run_id = NULL, task_id = NULL, reference = ?3
               WHERE thread_id = ?1 AND run_id = ?2",
             params![thread_id, run_id, reference],
         )?;
@@ -154,42 +134,6 @@ impl MirkStore {
             )
             .optional()?)
     }
-
-    /// Mirk writes this chat itself from now on, so the history sync leaves the vendor's session
-    /// alone and nothing appears twice.
-    pub fn own_cloud_session(&self, thread_id: &str, external_session_id: &str) -> Result<()> {
-        let mut guard = self.lock();
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE chat_threads SET external_session_id = ?2 WHERE thread_id = ?1",
-            params![thread_id, external_session_id],
-        )?;
-        tx.execute(
-            "INSERT INTO linked_external_sessions (external_session_id, thread_id, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
-            params![external_session_id, thread_id, Utc::now().to_rfc3339()],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Removes one imported message when it is not `keep` any more. Used for the "Working: …"
-    /// line of a Jules session, which changes and later disappears.
-    pub fn drop_outdated_import(
-        &self,
-        external_session_id: &str,
-        key: &str,
-        keep: Option<&str>,
-    ) -> Result<bool> {
-        let changed = self.lock().execute(
-            "DELETE FROM chat_messages
-              WHERE external_message_key = ?2 AND content IS NOT ?3
-                AND thread_id IN (SELECT thread_id FROM chat_threads WHERE external_session_id = ?1)",
-            params![external_session_id, key, keep],
-        )?;
-        Ok(changed > 0)
-    }
 }
 
 #[cfg(test)]
@@ -234,15 +178,12 @@ mod tests {
         assert_eq!(store.get_thread("t1").unwrap().unwrap().origin, "cloud");
         assert_eq!(store.awaited_cloud_threads().unwrap(), vec![t]);
 
-        assert!(!store.finish_cloud_run("t1", "another", None).unwrap());
-        assert!(store
-            .update_cloud_reference("t1", "r1", "{\"a\":1}")
-            .unwrap());
-        assert!(store.finish_cloud_run("t1", "r1", None).unwrap());
-        assert!(!store.finish_cloud_run("t1", "r1", Some("{}")).unwrap());
+        let end = |run: &str, reference: &str| store.finish_cloud_run("t1", run, reference);
+        assert!(!end("another", "{}").unwrap());
+        assert!(end("r1", "{\"a\":1}").unwrap());
+        assert!(!end("r1", "{}").unwrap());
         let stored = store.get_cloud_thread("t1").unwrap().unwrap();
         assert_eq!(stored.reference, "{\"a\":1}");
-        assert!(!store.update_cloud_reference("t1", "r1", "{}").unwrap());
         assert!(store.awaited_cloud_threads().unwrap().is_empty());
 
         store.delete_thread("t1").unwrap();

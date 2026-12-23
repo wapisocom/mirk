@@ -12,8 +12,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod agent_sessions;
 mod cloud;
+mod session_sync;
+pub use agent_sessions::AgentSession;
 pub use cloud::CloudThread;
+pub use session_sync::{Covered, LinkedSession, OwnTurn};
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
@@ -106,7 +110,7 @@ pub struct ChatThreadSummary {
     pub handoff_from: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    /// `"cloud"` for chats read from a cloud service (Jules, OpenAI, Codex Cloud), else `"local"`.
+    /// `"cloud"` for chats of a cloud service, else `"local"`.
     #[serde(default = "local_origin")]
     pub origin: String,
 }
@@ -116,7 +120,7 @@ fn local_origin() -> String {
 }
 
 /// SQL condition matching cloud chats; keep in step with [`thread_origin`].
-const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('jules_cloud', 'antigravity_cloud', 'claude_cloud')
+const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('codex_cloud', 'jules_cloud', 'antigravity_cloud', 'claude_cloud')
     OR COALESCE(external_session_id, '') LIKE 'codex-cloud-%'
     OR COALESCE(external_session_id, '') LIKE 'conv\_%' ESCAPE '\')";
 
@@ -125,7 +129,7 @@ pub fn thread_origin(source_agent: &str, external_session_id: Option<&str>) -> &
     let ext = external_session_id.unwrap_or("");
     let own = matches!(
         source_agent,
-        "jules_cloud" | "antigravity_cloud" | "claude_cloud"
+        "codex_cloud" | "jules_cloud" | "antigravity_cloud" | "claude_cloud"
     );
     if own || ext.starts_with("codex-cloud-") || ext.starts_with("conv_") {
         "cloud"
@@ -1397,39 +1401,6 @@ impl MirkStore {
         Ok(count == 1)
     }
 
-    /// Remembers the provider-side session behind a thread (and its resume command).
-    pub fn link_thread_external_session(
-        &self,
-        thread_id: &str,
-        external_session_id: &str,
-        resume_cmd: &str,
-    ) -> Result<()> {
-        let mut guard = self.lock();
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A provider session belongs to exactly one thread: the latest link wins and the previous
-        // owner (if any) forgets it, so thread rows and the link table never disagree.
-        tx.execute(
-            "UPDATE chat_threads SET external_session_id = NULL, resume_cmd = NULL
-             WHERE external_session_id = ?1 AND thread_id <> ?2",
-            params![external_session_id, thread_id],
-        )?;
-        let updated = tx.execute(
-            "UPDATE chat_threads SET external_session_id = ?2, resume_cmd = ?3 WHERE thread_id = ?1",
-            params![thread_id, external_session_id, resume_cmd],
-        )?;
-        if updated == 0 {
-            anyhow::bail!("cannot link external session: thread {thread_id} does not exist");
-        }
-        tx.execute(
-            "INSERT INTO linked_external_sessions (external_session_id, thread_id, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(external_session_id) DO UPDATE SET thread_id = excluded.thread_id",
-            params![external_session_id, thread_id, Utc::now().to_rfc3339()],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Tags a Mirk-created chat thread as a Morse conversation (`source_agent = 'morse_api'`)
     /// and links its local Morse vault session id (`morse:<thread_id>`) so history sync never
     /// creates duplicate rows while allowing full recovery if the database is ever reset.
@@ -1459,17 +1430,6 @@ impl MirkStore {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    /// True when a provider session already belongs to a Mirk thread.
-    pub fn is_external_session_linked(&self, external_session_id: &str) -> Result<bool> {
-        let guard = self.lock();
-        let n: i64 = guard.query_row(
-            "SELECT (SELECT COUNT(*) FROM linked_external_sessions WHERE external_session_id = ?1)",
-            params![external_session_id],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
     }
 
     /// True when the user deleted the thread that held this provider session.
@@ -2687,34 +2647,9 @@ impl MirkStore {
     /// have changed files already), and queued messages would otherwise vanish with their text.
     fn note_lost_chat_work(tx: &Transaction<'_>, machine: &SessionMachine) -> Result<()> {
         let note = |thread_id: &str, id: String, role: &str, content: String| {
-            Self::insert_message(
-                tx,
-                &ChatMessageRecord {
-                    message_id: id,
-                    thread_id: thread_id.to_string(),
-                    seq: 0,
-                    role: role.to_string(),
-                    content,
-                    model_slug: None,
-                    model_name: (role == "assistant").then(|| "Mirk".to_string()),
-                    effort: None,
-                    selection_reason: None,
-                    saved_tokens_pct: None,
-                    code_diff: None,
-                    handoff: None,
-                    arbiter: None,
-                    needs_approval: false,
-                    created_at: Utc::now().to_rfc3339(),
-                },
-            )
+            Self::insert_note(tx, thread_id, id, role, content)
         };
-        let thread_exists = |thread_id: &str| -> Result<bool> {
-            Ok(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE thread_id = ?1)",
-                params![thread_id],
-                |r| r.get(0),
-            )?)
-        };
+        let thread_exists = |thread_id: &str| Self::has_thread(tx, thread_id);
         if let Some((task, chat)) = machine
             .active_task
             .as_ref()
@@ -2723,12 +2658,8 @@ impl MirkStore {
             if thread_exists(&chat.thread_id)? {
                 // Taken from the queue while Mirk was closing, but not started.
                 let never_started = machine.state == SessionState::Planning && !chat.claimed;
-                let already_in_chat: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE message_id = ?1)",
-                    params![format!("user-{}", task.task_id)],
-                    |r| r.get(0),
-                )?;
-                if never_started && !already_in_chat {
+                // A turn that had begun may not have come to saving the message either.
+                if !Self::has_prompt_of(tx, &task.task_id)? {
                     note(
                         &chat.thread_id,
                         format!("restart-{}", task.task_id),
@@ -2755,7 +2686,7 @@ impl MirkStore {
                 } else if cloud_has_it == Some(false) {
                     "Mirk was closed before this message reached the cloud agent. Send it again to run it."
                 } else if cloud_has_it == Some(true) {
-                    "Mirk was closed before the cloud agent answered. The agent keeps working, and its answer appears here by itself. There is no need to send the message again."
+                    "Mirk was closed before the cloud agent had answered. The task may still be running there, so do not send the message again. Check it on the agent's own page."
                 } else {
                     "Mirk was closed while this reply was being written. Files may already have been changed. Send the request again to continue."
                 };
@@ -2791,20 +2722,93 @@ impl MirkStore {
         Ok(())
     }
 
+    /// A chat row without the details of a model's answer.
+    fn insert_note(
+        tx: &Transaction<'_>,
+        thread_id: &str,
+        message_id: String,
+        role: &str,
+        content: String,
+    ) -> Result<()> {
+        Self::insert_message(
+            tx,
+            &ChatMessageRecord {
+                message_id,
+                thread_id: thread_id.to_string(),
+                seq: 0,
+                role: role.to_string(),
+                content,
+                model_slug: None,
+                model_name: (role == "assistant").then(|| "Mirk".to_string()),
+                effort: None,
+                selection_reason: None,
+                saved_tokens_pct: None,
+                code_diff: None,
+                handoff: None,
+                arbiter: None,
+                needs_approval: false,
+                created_at: Utc::now().to_rfc3339(),
+            },
+        )
+    }
+
+    fn has_thread(tx: &Transaction<'_>, thread_id: &str) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE thread_id = ?1)",
+            params![thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether the chat has the message that this task answers.
+    fn has_prompt_of(tx: &Transaction<'_>, task_id: &str) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE message_id = ?1)",
+            params![format!("user-{task_id}")],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Cancels/unlocks the active turn on `session_id` (optionally clearing `pending_queue`),
     /// returning the updated machine and the next FIFO command if `clear_queue == false` and
     /// queued work was promoted into `PLANNING`.
+    ///
+    /// `answer`: a task and what it had written when it was stopped. It is saved only when that
+    /// task has not saved its own answer in the meantime.
     pub fn force_reset_session(
         &self,
         session_id: &str,
         clear_queue: bool,
         reason: &str,
+        answer: Option<(&str, &ChatMessageRecord)>,
     ) -> Result<(SessionMachine, Option<(PendingCommand, TransitionRecord)>)> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let prev_hist_len = machine.history.len();
 
+        // Stopped so early that the turn has not saved the person's message yet.
+        if let Some(task) = machine.active_task.as_ref() {
+            if let Some(chat) = &task.chat {
+                if Self::has_thread(&tx, &chat.thread_id)?
+                    && !Self::has_prompt_of(&tx, &task.task_id)?
+                {
+                    let id = format!("user-{}", task.task_id);
+                    Self::insert_note(&tx, &chat.thread_id, id, "user", task.prompt.clone())?;
+                }
+            }
+        }
+        if let Some((_, message)) = answer.filter(|(task_id, message)| {
+            let active = machine.active_task.as_ref();
+            machine.state.is_locked()
+                && active.is_some_and(|active| {
+                    let chat = active.chat.as_ref();
+                    active.task_id == *task_id
+                        && chat.is_some_and(|chat| chat.thread_id == message.thread_id)
+                })
+        }) {
+            Self::insert_message(&tx, message)?;
+        }
         tx.execute(
             "UPDATE chat_messages SET needs_approval = 0
              WHERE needs_approval != 0
@@ -2913,6 +2917,22 @@ impl MirkStore {
         Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
         tx.commit()?;
         Ok(Some(claimed))
+    }
+
+    /// The running turn asks the person itself, so its end needs no approval of its own.
+    pub fn drop_final_approval(&self, session_id: &str, task_id: &str) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let task = machine.active_task.as_mut();
+        let Some(task) = task.filter(|t| t.task_id == task_id && t.requires_approval_on_commit)
+        else {
+            return Ok(());
+        };
+        task.requires_approval_on_commit = false;
+        Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn submit_with_chat(
@@ -4065,9 +4085,10 @@ mod tests {
         }
         assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
         let messages = store.list_messages("th-q").unwrap();
-        assert!(messages
-            .iter()
-            .any(|m| m.role == "user" && m.content == "Kuyruktaki mesajım"));
+        for prompt in ["running", "Kuyruktaki mesajım"] {
+            let kept = messages.iter().filter(|m| m.content == prompt);
+            assert_eq!(kept.count(), 1, "{prompt}");
+        }
         assert_eq!(
             messages
                 .iter()
@@ -4083,7 +4104,7 @@ mod tests {
     #[test]
     fn a_restart_says_whether_the_cloud_agent_has_the_message() {
         for (asked_by, says) in [
-            ("t-1", "keeps working"),
+            ("t-1", "do not send the message again"),
             ("t-0", "before this message reached"),
         ] {
             let store = MirkStore::open_in_memory().unwrap();
@@ -4091,7 +4112,7 @@ mod tests {
             store
                 .save_cloud_thread(&CloudThread {
                     thread_id: "th-c".into(),
-                    engine: "claude".into(),
+                    engine: "codex".into(),
                     repo: None,
                     reference: "{}".into(),
                     run_id: Some("r1".into()),
@@ -4458,7 +4479,13 @@ mod tests {
             )
             .unwrap();
         store
-            .link_thread_external_session("th-x", "ext-1", "claude --resume ext-1")
+            .link_agent_session(
+                "th-x",
+                "claude",
+                "ext-1",
+                Some("claude --resume ext-1"),
+                false,
+            )
             .unwrap();
         // Put prompts into the snapshot, the queue and the transition log of the thread's session.
         drive_to_verifying(&store, "sess-th-x");
@@ -4640,10 +4667,10 @@ mod tests {
         store.create_thread("t1", "p", "1").unwrap();
         store.create_thread("t2", "p", "2").unwrap();
         store
-            .link_thread_external_session("t1", "ext", "resume 1")
+            .link_agent_session("t1", "claude", "ext", Some("resume 1"), false)
             .unwrap();
         store
-            .link_thread_external_session("t2", "ext", "resume 2")
+            .link_agent_session("t2", "claude", "ext", Some("resume 2"), false)
             .unwrap();
         assert_eq!(
             store.get_thread("t1").unwrap().unwrap().external_session_id,
@@ -4663,12 +4690,13 @@ mod tests {
                 &store,
                 "SELECT COUNT(*) FROM linked_external_sessions WHERE thread_id='t2'"
             ),
-            1
+            2,
+            "once by its own id and once as the session of the tool"
         );
-        assert!(store.is_external_session_linked("ext").unwrap());
-        assert!(store
-            .link_thread_external_session("nope", "x", "r")
-            .is_err());
+        assert_eq!(
+            store.thread_of_agent_session("ext").unwrap().as_deref(),
+            Some("t2")
+        );
     }
 
     #[test]
@@ -4868,10 +4896,63 @@ mod tests {
         assert_eq!(after_rm.pending_queue.len(), 1);
 
         let (promoted_machine, promoted) = store
-            .force_reset_session(sid, false, "User clicked Run now")
+            .force_reset_session(sid, false, "User clicked Run now", None)
             .unwrap();
         assert_eq!(promoted_machine.state, SessionState::Planning);
         assert_eq!(promoted.unwrap().0.task_id, "t-q2");
         assert!(promoted_machine.pending_queue.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_answer_is_saved_only_while_its_task_runs() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let chat = store.create_thread("t", "demo", "Stop").unwrap();
+        let (sid, id) = (chat.session_id.as_str(), chat.thread_id.as_str());
+        let submit = |task: &str| {
+            let turn = mirk_core::state_machine::ChatTurn {
+                thread_id: id.to_string(),
+                request: serde_json::json!({}),
+                approval: Default::default(),
+                claimed: false,
+                needs_resubmission: false,
+            };
+            store
+                .submit_with_chat(sid, task, "q", ClientOrigin::Web, false, Some(turn))
+                .unwrap();
+        };
+        let row = |message_id: &str| ChatMessageRecord {
+            message_id: message_id.to_string(),
+            thread_id: id.to_string(),
+            seq: 0,
+            role: "assistant".to_string(),
+            content: "half".to_string(),
+            model_slug: None,
+            model_name: None,
+            effort: None,
+            selection_reason: None,
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            arbiter: None,
+            needs_approval: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let stop = |task: &str, answer: &ChatMessageRecord| {
+            store
+                .force_reset_session(sid, false, "Stop", Some((task, answer)))
+                .unwrap();
+            let messages = store.list_messages(id).unwrap();
+            messages
+                .into_iter()
+                .map(|m| m.message_id)
+                .collect::<Vec<_>>()
+        };
+        submit("one");
+        submit("two");
+        // The turn had not saved the person's message yet; it is never lost.
+        assert_eq!(stop("one", &row("m1")), ["user-one", "m1"]);
+        // "one" was over when this Stop came: the next task runs, or none.
+        assert_eq!(stop("one", &row("m2")), ["user-one", "m1", "user-two"]);
+        assert_eq!(stop("two", &row("m3")), ["user-one", "m1", "user-two"]);
     }
 }

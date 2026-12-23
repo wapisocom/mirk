@@ -51,7 +51,8 @@ fn signature(pid: ProviderId) -> Option<Signature> {
             not_this_tool: &[],
         }),
         ProviderId::Antigravity => Some(Signature {
-            names: &["antigravity"],
+            // The desktop app and the command-line tool share one sign-in.
+            names: &["antigravity", "agy"],
             markers: &["antigravity"],
             not_this_tool: &[],
         }),
@@ -242,6 +243,7 @@ mod tests {
 300|1|node|node /usr/lib/node_modules/@google/gemini-cli/dist/index.js
 400|1|Antigravity.exe|\"C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe\" --type=renderer
 500|1|codex.exe|C:\\Users\\u\\AppData\\Roaming\\npm\\codex.exe
+401|1|agy.exe|C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe
 600|1|mirkd|/opt/mirk/mirkd --port 7171
 700|1|Claude.exe|\"C:\\Program Files\\Claude\\Claude.exe\"
 800|1|bash|bash -c echo hi";
@@ -257,7 +259,7 @@ mod tests {
     fn finds_each_providers_processes() {
         assert_eq!(pids(ProviderId::ClaudeCode), vec![200, 201, 700]);
         assert_eq!(pids(ProviderId::GoogleGemini), vec![300]);
-        assert_eq!(pids(ProviderId::Antigravity), vec![400]);
+        assert_eq!(pids(ProviderId::Antigravity), vec![400, 401]);
         assert_eq!(pids(ProviderId::OpenAiCodex), vec![500]);
         assert!(pids(ProviderId::OllamaLocal).is_empty());
     }

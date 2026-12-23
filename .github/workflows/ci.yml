@@ -85,6 +85,8 @@ jobs:
           toolchain: "1.97.0"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+        env:
+          MIRK_REQUIRE_RESOURCES: "1"   # the icon tests need the embedded icon
 
   windows-smoke:
     name: Windows smoke (real binaries)
@@ -99,6 +101,8 @@ jobs:
           toolchain: "1.97.0"
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
+        env:
+          MIRK_REQUIRE_RESOURCES: "1"   # no Windows program without its icon
         run: cargo build --release --locked -p mirk-server -p mirk-cli
       - name: Start mirkd and probe it
         shell: bash
@@ -149,6 +153,7 @@ jobs:
         with:
           node-version: "22"
       - run: node --check apps/studio/public/app.js
+      - run: node --test apps/studio/tests/page.test.mjs
 
   audit:
     name: cargo-audit (RustSec)

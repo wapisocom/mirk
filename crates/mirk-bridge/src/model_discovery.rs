@@ -265,6 +265,10 @@ pub trait ModelDiscovery: Send + Sync {
     fn has_credentials(&self) -> bool {
         false
     }
+    /// How long [`Self::discover_live`] may take.
+    fn live_budget(&self) -> Duration {
+        PROVIDER_BUDGET
+    }
     /// Non-reversible fingerprint of the credential + endpoint, used to invalidate caches
     /// when the key changes. `0` = no credential.
     fn fingerprint(&self) -> u64 {
@@ -447,7 +451,7 @@ pub fn discoverer_for(
             base: crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref()),
             api_key: creds.morse_api_key.clone(),
         }),
-        ProviderId::Antigravity => Box::new(AntigravityStatic),
+        ProviderId::Antigravity => Box::new(AntigravityDiscovery),
     }
 }
 
@@ -1907,22 +1911,132 @@ pub fn antigravity_fallback_models() -> Vec<DiscoveredModel> {
     ]
 }
 
-/// Antigravity has no public listing API: static list, always "not live".
-pub struct AntigravityStatic;
+/// The models of the signed-in Google account, as `agy` lists them.
+pub struct AntigravityDiscovery;
 
-impl ModelDiscovery for AntigravityStatic {
+impl ModelDiscovery for AntigravityDiscovery {
     fn provider(&self) -> ProviderId {
         ProviderId::Antigravity
     }
+
+    /// Antigravity's own choice, until its list is known: names that were built in would soon be
+    /// wrong. Only without `agy` the programs of other providers answer, with the names they know.
     fn offline_models(&self, _home: &Path) -> Vec<DiscoveredModel> {
-        antigravity_fallback_models()
+        if crate::providers::provider_cli_binary_quick(ProviderId::Antigravity).is_none() {
+            return antigravity_fallback_models();
+        }
+        vec![DiscoveredModel::new(
+            "auto",
+            "Antigravity (automatic)",
+            ModelSource::Fallback,
+            RunnableVia::Cli,
+        )]
     }
+
+    fn fingerprint(&self) -> u64 {
+        // Its sign-in is not a file that could be looked at.
+        let signed_out = crate::auth_detect::antigravity_was_signed_out();
+        cli_fingerprint(ProviderId::Antigravity, Some(signed_out.into()))
+    }
+
+    fn live_budget(&self) -> Duration {
+        AGY_LIST_TIMEOUT
+    }
+
     fn discover_live<'a>(
         &'a self,
         _http: &'a reqwest::Client,
     ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, DiscoveryError>> {
-        Box::pin(async { Err(DiscoveryError::NoCredentials) })
+        Box::pin(async {
+            let bin = crate::providers::provider_cli_binary_async(ProviderId::Antigravity).await;
+            match bin {
+                Some(bin) if !crate::auth_detect::antigravity_was_signed_out() => {
+                    antigravity_models_from_cli(&bin, AGY_LIST_TIMEOUT).await
+                }
+                _ => Err(DiscoveryError::NoCredentials),
+            }
+        })
     }
+}
+
+/// `agy models`.
+pub async fn antigravity_models_from_cli(
+    bin: &Path,
+    timeout: Duration,
+) -> Result<Vec<DiscoveredModel>, DiscoveryError> {
+    let version = crate::providers::cached_cli_version(bin, timeout)
+        .await
+        .and_then(|v| parse_semver(&v));
+    if version.is_none_or(|v| v < crate::auth_detect::ANTIGRAVITY_MIN_VERSION) {
+        return Err(DiscoveryError::Parse("no usable agy".to_string()));
+    }
+    let run = run_cli_discovery(bin, &["models"], timeout).await?;
+    let models = parse_antigravity_models(&run.stdout);
+    if run.code != Some(0) || models.is_empty() {
+        return Err(DiscoveryError::Parse(format!(
+            "agy models exited with {:?}",
+            run.code
+        )));
+    }
+    Ok(models)
+}
+
+/// Reads lines such as `gemini-4-neon-high   Gemini Neon (High)`. Entries that differ only in the
+/// level of thinking become one model with these levels.
+pub fn parse_antigravity_models(stdout: &str) -> Vec<DiscoveredModel> {
+    let text = crate::provider_setup::strip_ansi(stdout);
+    let listed: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|line| line.trim().split_once("  "))
+        .map(|(id, name)| (id.trim(), name.trim()))
+        .filter(|(id, name)| validate_cli_model_id(id) && !name.is_empty())
+        .collect();
+    // Mirk's names of the levels; "xhigh" is the most that some models have.
+    let split = |id: &'_ str| -> Option<(String, &'static str)> {
+        let (family, level) = id.rsplit_once('-')?;
+        let level = match level {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "max" => "max",
+            _ => return None,
+        };
+        Some((family.to_string(), level))
+    };
+    let mut out: Vec<DiscoveredModel> = Vec::new();
+    for (id, name) in &listed {
+        let mut model = DiscoveredModel::new(
+            id,
+            &sanitize_display_name(name, id),
+            ModelSource::CliList,
+            RunnableVia::Cli,
+        );
+        if let Some((family, _)) = split(id) {
+            let mut levels: Vec<&str> = listed
+                .iter()
+                .filter_map(|(other, _)| split(other))
+                .filter(|(other, _)| *other == family)
+                .map(|(_, level)| level)
+                .collect();
+            levels.sort_by_key(|level| {
+                ["low", "medium", "high", "max"]
+                    .iter()
+                    .position(|l| l == level)
+            });
+            levels.dedup();
+            if levels.len() > 1 && !listed.iter().any(|(other, _)| *other == family) {
+                let short = name.rsplit_once(" (").map_or(*name, |(short, _)| short);
+                model.display_name = sanitize_display_name(short, &family);
+                model.api_model_id = family;
+                model.supports_effort = Some(true);
+                model.effort_levels = levels.into_iter().map(str::to_string).collect();
+            }
+        }
+        out.push(model);
+    }
+    dedupe(&mut out);
+    out.truncate(MAX_MODELS);
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2456,6 +2570,8 @@ pub const GEMINI_LIST_MIN_VERSION: (u64, u64, u64) = (0, 67, 0);
 pub const GEMINI_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Budget for `codex debug models`.
 pub const CODEX_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// `agy` has more than 300 MB and asks Google for its list.
+pub const AGY_LIST_TIMEOUT: Duration = Duration::from_secs(45);
 const CLAUDE_HELP_TIMEOUT: Duration = Duration::from_secs(6);
 /// Whole CLI-listing step of one provider.
 pub const CLI_LIST_BUDGET: Duration = Duration::from_secs(20);
@@ -2529,15 +2645,20 @@ async fn run_cli_discovery(
     let bin = bin.to_path_buf();
     let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
     let home = crate::sdk_bin::user_home_dir();
+    // Only Gemini chats may work with an API key, so only its list may come from one.
+    let is_gemini = bin
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("gemini"));
+    let keys = if is_gemini {
+        Vec::new()
+    } else {
+        crate::agents::child::inherited_api_key_vars()
+    };
     tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::sdk_bin::run_blocking_with(
-            &bin,
-            &refs,
-            timeout,
-            Some(&home),
-            &[("NO_BROWSER", Some("true"))],
-        )
+        let mut env = vec![("NO_BROWSER", Some("true"))];
+        env.extend(keys.iter().map(|key| (key.as_str(), None)));
+        crate::sdk_bin::run_blocking_with(&bin, &refs, timeout, Some(&home), &env)
     })
     .await
     .map_err(|_| DiscoveryError::Network("cli task failed".to_string()))?
@@ -2980,7 +3101,7 @@ pub async fn discover_provider(
         }
     };
     let live_fut = async {
-        match tokio::time::timeout(PROVIDER_BUDGET, d.discover_live(http)).await {
+        match tokio::time::timeout(d.live_budget(), d.discover_live(http)).await {
             Ok(r) => r,
             Err(_) => Err(DiscoveryError::Network(
                 "provider time budget exceeded".to_string(),
@@ -4104,6 +4225,75 @@ mod cli_listing_tests {
             if m.api_model_id == "gemini-2.5-pro" {
                 assert_eq!(m.display_name, "Gemini 2.5 Pro");
             }
+        }
+    }
+
+    #[test]
+    fn antigravity_models_are_grouped_by_their_level() {
+        let list = parse_antigravity_models(concat!(
+            "Available models:\n",
+            "\u{1b}[1mgemini-4-neon-high\u{1b}[0m            Gemini Neon (High)\n",
+            "gemini-4-neon-low             Gemini Neon (Low)\n",
+            "gemini-4-neon-xhigh           Gemini Neon (XHigh)\n",
+            "gemini-pro-orchestrator  Orchestrator (Carbon)\n",
+            "claude-opus-high  Claude Opus (High)\n",
+            "both  Both\nboth-low  Both (Low)\nboth-high  Both (High)\n",
+            "--flag  Not a model\n",
+        ));
+        let found: Vec<(&str, &str, String)> = list
+            .iter()
+            .map(|m| {
+                let levels = m.effort_levels.join(" ");
+                (m.api_model_id.as_str(), m.display_name.as_str(), levels)
+            })
+            .collect();
+        let row = |id, name, levels: &str| (id, name, levels.to_string());
+        assert_eq!(
+            found,
+            [
+                row("gemini-4-neon", "Gemini Neon", "low high max"),
+                row("gemini-pro-orchestrator", "Orchestrator (Carbon)", ""),
+                // Its only level says nothing about a choice.
+                row("claude-opus-high", "Claude Opus (High)", ""),
+                row("both", "Both", ""),
+                row("both-low", "Both (Low)", ""),
+                row("both-high", "Both (High)", ""),
+            ]
+        );
+        assert!(parse_antigravity_models("Not signed in\n").is_empty());
+
+        let specs = crate::providers::specs_from_discovered(ProviderId::Antigravity, &list);
+        assert_eq!(specs[0].slug, "agy-gemini-4-neon");
+        let effort = |level| specs[0].chat_effort(Some(level), None);
+        assert!(effort(mirk_core::EffortLevel::Max).unwrap().is_some());
+        assert!(effort(mirk_core::EffortLevel::Medium).is_err());
+    }
+
+    #[tokio::test]
+    async fn antigravity_models_come_from_agy() {
+        use crate::agents::fake_agent::FakeAgent;
+        use serde_json::json;
+        let agy = |version: &str, code: i32| {
+            FakeAgent::new(&[
+                json!({"args": ["--version"]}),
+                json!({"raw": version}),
+                json!({"exit": 0}),
+                json!({"args": ["models"]}),
+                json!({"raw": "gemini-4-neon  Gemini Neon"}),
+                json!({"exit": code}),
+            ])
+        };
+        let limit = Duration::from_secs(30);
+        let good = agy("1.6.2", 0);
+        let models = antigravity_models_from_cli(&good.program(), limit)
+            .await
+            .unwrap();
+        assert_eq!(models[0].api_model_id, "gemini-4-neon");
+        assert_eq!(models[0].source, ModelSource::CliList);
+        assert!(good.starts().iter().all(|start| start.api_keys.is_empty()));
+        for bad in [agy("1.6.2", 1), agy("1.5.2", 0)] {
+            let failed = antigravity_models_from_cli(&bad.program(), limit).await;
+            assert!(matches!(failed, Err(DiscoveryError::Parse(_))));
         }
     }
 

@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{info, warn};
 
+use crate::known_providers::{KnownProviders, FRESH_WAIT};
+
 /// Minimum spacing of background refresh attempts triggered by passive reads.
 const BG_REFRESH_SPACING: Duration = Duration::from_secs(20);
 /// Minimum spacing of forced refreshes that a person triggers (Verify / sync). System-driven
@@ -51,6 +53,9 @@ pub(crate) struct DiscoveryRuntime {
     /// that service brings its own limiter).
     user_force_spacing: Duration,
     last_user_force: Mutex<Option<Instant>>,
+    pub known: KnownProviders,
+    /// How long a page waits for a fresh check (without limit when a service is injected).
+    pub fresh_wait: Duration,
 }
 
 impl DiscoveryRuntime {
@@ -63,6 +68,7 @@ impl DiscoveryRuntime {
             None,
         );
         rt.user_force_spacing = USER_FORCE_SPACING;
+        rt.fresh_wait = FRESH_WAIT;
         rt
     }
 
@@ -81,6 +87,8 @@ impl DiscoveryRuntime {
             seeded: AtomicBool::new(false),
             user_force_spacing: Duration::ZERO,
             last_user_force: Mutex::new(None),
+            known: KnownProviders::default(),
+            fresh_wait: Duration::from_secs(3600),
         }
     }
 
@@ -227,10 +235,20 @@ impl AppState {
     pub(crate) async fn refresh_providers_cached(&self) -> ProviderRefresh {
         self.seed_discovery_from_store();
         let outcomes = self.cached_outcomes();
-        let details = self.probe_details(&outcomes).await;
+        let refreshed = self.finish_refresh(outcomes).await;
+        self.spawn_background_discovery();
+        refreshed
+    }
+
+    /// A refresh result for a list that is already there.
+    pub(crate) fn provider_refresh_from(
+        &self,
+        details: Vec<ProviderProbeDetail>,
+    ) -> ProviderRefresh {
+        self.seed_discovery_from_store();
+        let outcomes = self.cached_outcomes();
         let reports: Vec<ProviderProbeReport> = details.iter().map(|d| d.report.clone()).collect();
         let active_models = self.apply_provider_reports(&reports, &outcomes);
-        self.spawn_background_discovery();
         ProviderRefresh {
             reports,
             details,
@@ -304,16 +322,22 @@ impl AppState {
         let creds = self.discovery.creds();
         let home = self.discovery.home();
         let prefs = self.store.provider_preferences().unwrap_or_default();
-        let mut details = probe_all_providers_detailed_with(&prefs, outcomes, &creds, &home).await;
-        let now = self.store.provider_preferences().unwrap_or(prefs);
-        for d in &mut details {
+        let check = self.discovery.known.begin_check();
+        let details = probe_all_providers_detailed_with(&prefs, outcomes, &creds, &home).await;
+        let mut details = self.discovery.known.finish_check(check, details, &home);
+        self.apply_switches_and_keys(&mut details);
+        details
+    }
+
+    pub(crate) fn apply_switches_and_keys(&self, details: &mut [ProviderProbeDetail]) {
+        let now = self.store.provider_preferences().unwrap_or_default();
+        for d in details.iter_mut() {
             let r = &mut d.report;
             let usable = r.installed && r.authenticated;
             r.enabled = now.get(r.provider_id.as_str()).copied().unwrap_or(usable);
             r.ready = r.enabled && usable;
         }
-        self.mark_api_keys(&mut details);
-        details
+        self.mark_api_keys(details);
     }
 
     /// Align `has_api_key` / `api_key_prefix` with the active credentials and re-score against the

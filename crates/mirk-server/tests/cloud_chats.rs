@@ -1,392 +1,249 @@
-//! Cloud chats over HTTP against a local fake of the Gemini Interactions API: connect, chat,
-//! follow up, stop, and pick up an answer that was still awaited when Mirk closed.
+//! Codex chats in the cloud, and the chats of earlier versions' cloud agents, over HTTP.
 
-use axum::{
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-};
-use mirk_server::{spawn_server, AppState, CloudBases, DaemonMode};
+#[path = "../../mirk-bridge/tests/support/fake_agent.rs"]
+mod fake_agent;
+#[path = "support/tools_app.rs"]
+mod tools_app;
+
+use fake_agent::FakeAgent;
+use mirk_bridge::ProviderId;
 use mirk_store::{CloudThread, MirkStore};
+use reqwest::Method;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use tools_app::{claude, codex, new_id, says, until, App};
 
-const KEY: &str = "AIzaTestKey-000000000000";
+const CODEX: &[ProviderId] = &[ProviderId::OpenAiCodex];
 
-#[derive(Default)]
-struct Fake {
-    /// Bodies of the messages that arrived, in order. Turn `n` is interaction `i<n>`.
-    sent: Vec<Value>,
-    reads: usize,
-    cancelled: Vec<String>,
-}
-type Shared = Arc<Mutex<Fake>>;
-
-fn allowed(headers: &HeaderMap) -> bool {
-    headers.get("x-goog-api-key").is_some_and(|k| k == KEY)
+fn started(words: &[&str], session: &str) -> Vec<Value> {
+    vec![
+        json!({ "args": words }),
+        json!({"read_text": true}),
+        json!({"send": {"type": "thread.started", "thread_id": session}}),
+    ]
 }
 
-async fn fake_google(fake: Shared) -> String {
-    let app = Router::new()
-        .route(
-            "/v1beta/models",
-            get(|headers: HeaderMap| async move {
-                if allowed(&headers) {
-                    Json(json!({ "models": [] })).into_response()
-                } else {
-                    StatusCode::UNAUTHORIZED.into_response()
-                }
-            }),
-        )
-        .route(
-            "/v1beta/interactions",
-            post(
-                |State(f): State<Shared>, Json(body): Json<Value>| async move {
-                    let slow = body["input"] == "slow start";
-                    let n = {
-                        let mut f = f.lock().unwrap();
-                        f.sent.push(body);
-                        f.sent.len()
-                    };
-                    if slow {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    Json(json!({ "id": format!("i{n}"), "status": "in_progress",
-                             "environment_id": "env1" }))
-                },
-            ),
-        )
-        .route(
-            "/v1beta/interactions/:id",
-            get(
-                |State(f): State<Shared>, headers: HeaderMap, Path(id): Path<String>| async move {
-                    if !allowed(&headers) {
-                        return StatusCode::UNAUTHORIZED.into_response();
-                    }
-                    let mut f = f.lock().unwrap();
-                    f.reads += 1;
-                    let n: usize = id[1..].parse().unwrap();
-                    let prompt = f
-                        .sent
-                        .get(n - 1)
-                        .map_or("", |b| b["input"].as_str().unwrap());
-                    let done = prompt != "wait forever" && f.reads % 2 == 0;
-                    Json(json!({
-                    "id": id, "environment_id": "env1",
-                    "status": if done { "completed" } else { "in_progress" },
-                    "steps": [{ "type": "model_output",
-                                "content": [{ "type": "text", "text": format!("Answer {n}") }] }]
-                }))
-                .into_response()
-                },
-            ),
-        )
-        .route(
-            "/v1beta/interactions/:id/cancel",
-            post(
-                |State(f): State<Shared>, Path(id): Path<String>| async move {
-                    f.lock().unwrap().cancelled.push(id);
-                    Json(json!({}))
-                },
-            ),
-        )
-        .with_state(fake);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}")
+fn said(text: &str) -> Value {
+    json!({"send": {"type": "item.completed",
+        "item": {"id": new_id(), "type": "agent_message", "text": text}}})
 }
 
-struct App {
-    http: reqwest::Client,
-    base: String,
-    home: std::path::PathBuf,
+fn done() -> Vec<Value> {
+    let usage = json!({"input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 2});
+    vec![
+        json!({"send": {"type": "turn.completed", "usage": usage}}),
+        json!({"exit": 0}),
+    ]
 }
 
-impl App {
-    async fn start(store: MirkStore, google: &str) -> Self {
-        Self::start_with_key(store, google, Some(KEY)).await
-    }
-
-    async fn start_with_key(store: MirkStore, google: &str, key: Option<&str>) -> Self {
-        let home = std::env::temp_dir().join(format!("mirk-cloud-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(home.join(".mirk")).unwrap();
-        // A hub with a home turns user integrations on for this test home only.
-        let hub = mirk_bridge::DevslyHub::new(
-            home.clone(),
-            Some(home.join(".mirk").join("devsly_skills.json")),
-            "http://127.0.0.1:9",
-        );
-        if let Some(key) = key {
-            let engine = mirk_bridge::CloudEngine::Antigravity;
-            mirk_bridge::cloud_keys::save_cloud_key(&home, engine, key).unwrap();
-        }
-        let state = AppState::new(DaemonMode::Local, store)
-            .with_devsly(Arc::new(hub))
-            .with_cloud_bases(CloudBases {
-                jules: Some("http://127.0.0.1:9".into()),
-                gemini: Some(google.into()),
-                anthropic: Some("http://127.0.0.1:9".into()),
-            });
-        let (addr, _server) = spawn_server("127.0.0.1:0".parse().unwrap(), state.clone())
-            .await
-            .unwrap();
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", state.auth_token()).parse().unwrap(),
-        );
-        Self {
-            http: reqwest::Client::builder()
-                .default_headers(headers)
-                .build()
-                .unwrap(),
-            base: format!("http://{addr}/api/v1"),
-            home,
-        }
-    }
-
-    async fn call(&self, method: reqwest::Method, path: &str, body: Value) -> (u16, Value) {
-        let answer = self
-            .http
-            .request(method, format!("{}{path}", self.base))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let status = answer.status().as_u16();
-        (status, answer.json().await.unwrap_or_default())
-    }
-
-    async fn texts(&self, thread: &str) -> Vec<String> {
-        let path = format!("/threads/{thread}");
-        let (_, body) = self.call(reqwest::Method::GET, &path, json!({})).await;
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m["content"].as_str().unwrap().to_string())
-            .collect()
-    }
+fn cloud_starts(tool: &FakeAgent) -> Vec<Vec<String>> {
+    let starts = tool.starts().into_iter().map(|start| start.args);
+    starts
+        .filter(|args| args.iter().any(|a| a == "--cloud"))
+        .collect()
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
+async fn new_cloud_chat(app: &App, body: Value) -> String {
+    let path = "/remote/codex/threads";
+    let (status, answer) = app.call(Method::POST, path, body).await;
+    assert!(status < 300, "{answer}");
+    answer["thread_id"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]
-async fn a_cloud_chat_works_like_a_local_one() {
-    use reqwest::Method;
-    let fake = Shared::default();
-    let app = App::start(
-        MirkStore::open_in_memory().unwrap(),
-        &fake_google(fake.clone()).await,
-    )
-    .await;
+async fn codex_starts_and_continues_a_cloud_chat() {
+    let session = new_id();
+    let mut waits = started(&["resume", "--cloud"], &session);
+    waits[0]["once"] = true.into();
+    waits.extend([said("Half an"), json!({"wait_ms": 600_000})]);
+    let tool = codex(&[
+        waits,
+        started(&["resume", "--cloud"], &session),
+        vec![said("Goes on.")],
+        done(),
+        started(&["exec", "--cloud"], &session),
+        vec![said("I look."), said("Done.")],
+        done(),
+    ]);
+    let mut app = App::start(claude(&[]), tool, CODEX).await;
+    let status = app.get("/remote/status").await;
+    let expected = json!({"codex_cloud": {"available": true, "reason": null}});
+    assert_eq!(status, expected, "{}", app.what_happened());
 
-    // Status names no key; a wrong key is refused and the good one stays.
-    let (_, status) = app.call(Method::GET, "/cloud/status", json!({})).await;
-    assert_eq!(status["engines"]["antigravity"]["key_configured"], true);
-    assert_eq!(status["engines"]["claude"]["key_configured"], false);
-    assert_eq!(status["engines"]["codex"]["can_chat"], false);
-    assert!(!status.to_string().contains(KEY));
-    let wrong = json!({ "api_key": "AIzaWrongKey-11111111111" });
-    let (code, _) = app.call(Method::PUT, "/cloud/antigravity/key", wrong).await;
-    assert_eq!(code, 401);
-    let (code, _) = app
-        .call(
-            Method::POST,
-            "/cloud/threads",
-            json!({ "engine": "claude" }),
-        )
-        .await;
-    assert_eq!(code, 409, "no key for Claude");
+    let chat = new_cloud_chat(&app, json!({})).await;
+    let detail = app.get(&format!("/threads/{chat}")).await;
+    assert_eq!(detail["thread"]["source_agent"], "codex_cloud");
+    assert_eq!(detail["thread"]["origin"], "cloud");
+    assert_eq!(app.ask(&chat, "Fix the test").await, "I look.\n\nDone.");
+    assert!(app.drafts().contains(&"I look.".to_string()));
 
-    let bad = json!({ "engine": "antigravity", "repo": "webapp" });
-    let (code, _) = app.call(Method::POST, "/cloud/threads", bad).await;
-    assert_eq!(code, 400, "no message could ever be sent there");
-    let new = json!({ "engine": "antigravity", "repo": "https://github.com/acme/webapp.git" });
-    let (code, thread) = app.call(Method::POST, "/cloud/threads", new).await;
-    assert_eq!(code, 201);
-    assert_eq!(thread["origin"], "cloud");
-    assert_eq!(thread["folder"], "webapp");
-    let id = thread["thread_id"].as_str().unwrap();
-    let messages = format!("/threads/{id}/messages");
-
-    for (n, prompt) in ["Add a test", "And another"].into_iter().enumerate() {
-        let (code, body) = app
-            .call(Method::POST, &messages, json!({ "prompt": prompt }))
-            .await;
-        assert_eq!(code, 200, "{body}");
-        assert_eq!(body["session"]["state"], "COMPLETED");
-        let last = body["messages"].as_array().unwrap().last().unwrap().clone();
-        assert_eq!(last["content"], format!("Answer {}", n + 1));
-        assert_eq!(last["model_name"], "Antigravity · Cloud");
-    }
-    {
-        let fake = fake.lock().unwrap();
-        assert!(fake.sent[0]["environment"]["sources"][0]["source"]
-            .as_str()
-            .unwrap()
-            .ends_with("acme/webapp"));
-        assert_eq!(fake.sent[1]["previous_interaction_id"], "i1");
-        assert_eq!(fake.sent[1]["environment"], "env1");
-    }
-
-    let (code, body) = app
-        .call(Method::POST, &messages, json!({ "prompt": "/compact" }))
-        .await;
-    assert_eq!(code, 409, "{body}");
-
-    // Stop reaches the vendor, and the chat goes on afterwards.
-    let sending = app.call(Method::POST, &messages, json!({ "prompt": "wait forever" }));
-    let stopping = async {
-        while fake.lock().unwrap().sent.len() < 3 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        app.call(Method::POST, &format!("/threads/{id}/cancel"), json!({}))
-            .await
+    // Stopped here, it goes on there: what had arrived stays, with a note.
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let body = json!({"prompt": "A long task"});
+    let sending = tokio::spawn(app.http.post(path).json(&body).send());
+    let draft = || {
+        let record = app.store.get_cloud_thread(&chat).unwrap().unwrap();
+        record.reference.contains("Half an")
     };
-    let (_, (code, body)) = tokio::join!(sending, stopping);
-    assert_eq!(code, 200, "{body}");
-    for _ in 0..50 {
-        if !fake.lock().unwrap().cancelled.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(fake.lock().unwrap().cancelled, ["i3"]);
-    let (code, body) = app
-        .call(Method::POST, &messages, json!({ "prompt": "Go on" }))
-        .await;
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(app.texts(id).await.last().unwrap(), "Answer 4");
-    // The stopped turn cannot be continued, the one before it can.
-    assert_eq!(
-        fake.lock().unwrap().sent[3]["previous_interaction_id"],
-        "i2"
-    );
+    until("the first words", draft).await;
+    app.stop(&chat).await;
+    sending.await.unwrap().unwrap();
+    let messages = app.messages(&chat).await;
+    let last = &messages.last().unwrap().1;
+    assert!(last.starts_with("Half an\n\n> "), "{messages:?}");
+    assert!(app.store.awaited_cloud_threads().unwrap().is_empty());
 
-    // Stopped while the message is still on its way: the agent is stopped once it has started,
-    // and only then does the next message go out.
-    let sending = app.call(Method::POST, &messages, json!({ "prompt": "slow start" }));
-    let stopping = async {
-        while fake.lock().unwrap().sent.len() < 5 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let cancel = format!("/threads/{id}/cancel");
-        app.call(Method::POST, &cancel, json!({})).await.0
-    };
-    assert_eq!(tokio::join!(sending, stopping).1, 200);
-    let (code, body) = app
-        .call(Method::POST, &messages, json!({ "prompt": "Once more" }))
-        .await;
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(app.texts(id).await.last().unwrap(), "Answer 6");
-    let fake = fake.lock().unwrap();
-    assert_eq!(fake.cancelled, ["i3", "i5"]);
-    assert_eq!(fake.sent[5]["previous_interaction_id"], "i4");
+    assert_eq!(app.ask(&chat, "Go on").await, "Goes on.");
+    let starts = cloud_starts(&app.codex);
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    assert!(!starts[0].contains(&session));
+    assert!(starts[1].contains(&session) && starts[2].contains(&session));
+    assert_eq!(app.codex.texts().last().unwrap(), "Go on");
+
+    // The same cloud chat never becomes two.
+    let link = format!("https://chatgpt.com/codex/tasks/{session}");
+    let again = new_cloud_chat(&app, json!({ "session_id": link })).await;
+    assert_eq!(again, chat);
+    let elsewhere = new_id();
+    let other = new_cloud_chat(&app, json!({ "session_id": elsewhere })).await;
+    let record = app.store.get_cloud_thread(&other).unwrap().unwrap();
+    assert!(record.reference.contains(&elsewhere));
+    let path = "/remote/codex/threads";
+    let wrong = json!({"session_id": "https://example.com/x"});
+    assert_eq!(app.call(Method::POST, path, wrong).await.0, 400);
+    let unknown = json!({"folder_id": "nowhere"});
+    assert_eq!(app.call(Method::POST, path, unknown).await.0, 404);
 }
 
-/// A chat `t1` whose first message is with the cloud agent.
-fn store_with_awaited_answer(fake: &Shared) -> MirkStore {
-    fake.lock()
-        .unwrap()
-        .sent
-        .push(json!({ "input": "Slow job" }));
-    let store = MirkStore::open_in_memory().unwrap();
+#[tokio::test]
+async fn an_uncertain_cloud_message_is_not_sent_again() {
+    let session = new_id();
+    let mut part = started(&["exec", "--cloud"], &session);
+    let check = format!("Error: Check Cloud thread {session} before retrying submission\n");
+    part.extend([json!({ "stderr": check }), json!({"exit": 1})]);
+    let app = App::start(claude(&[]), codex(&[part]), CODEX).await;
+    let chat = new_cloud_chat(&app, json!({})).await;
+    let (status, body) = app.send(&chat, json!({"prompt": "Fix it"})).await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(cloud_starts(&app.codex).len(), 1);
+    let record = app.store.get_cloud_thread(&chat).unwrap().unwrap();
+    assert!(record.reference.contains(&session), "the chat is known");
+    assert_eq!(record.run_id, None);
+}
+
+#[tokio::test]
+async fn codex_without_cloud_says_what_is_missing() {
+    let old = FakeAgent::new(
+        &[
+            says(&["--version"], "codex-cli 0.100.0"),
+            says(&["login", "status"], "Logged in using ChatGPT"),
+            says(&["exec", "--help"], "  --json  Print events"),
+            vec![json!({"args": []}), json!({"exit": 1})],
+        ]
+        .concat(),
+    );
+    let app = App::start(claude(&[]), old, CODEX).await;
+    let status = app.get("/remote/status").await;
+    assert_eq!(status["codex_cloud"]["available"], false);
+    let reason = status["codex_cloud"]["reason"].as_str().unwrap();
+    assert!(reason.contains("Update Codex"), "{reason}");
+    drop(app);
+
+    let app = App::start(claude(&[]), codex(&[]), &[]).await;
+    let status = app.get("/remote/status").await;
+    let reason = status["codex_cloud"]["reason"].as_str().unwrap();
+    assert!(reason.contains("switched off"), "{reason}");
+}
+
+fn cloud_chat(store: &MirkStore, id: &str, agent: &str, awaited: bool) {
+    let source = format!("{agent}_cloud");
     store
-        .create_thread_full(
-            "t1",
-            "webapp",
-            None,
-            "Slow job",
-            "antigravity_cloud",
-            None,
-            None,
-            0,
-        )
+        .create_thread_full(id, "webapp", None, "Slow job", &source, None, None, 0)
         .unwrap();
+    let reference = json!({"session_id": new_id(), "draft": "Half an"}).to_string();
     store
         .save_cloud_thread(&CloudThread {
-            thread_id: "t1".into(),
-            engine: "antigravity".into(),
+            thread_id: id.into(),
+            engine: agent.into(),
             repo: None,
-            reference: json!({ "session_id": "i1", "last_run_id": "i1" }).to_string(),
-            run_id: Some("i1".into()),
-            task_id: Some("task-1".into()),
-            url: None,
+            reference,
+            run_id: awaited.then(|| format!("run-{id}")),
+            task_id: awaited.then(|| format!("task-{id}")),
+            url: Some("https://example.com/job".into()),
         })
         .unwrap();
-    store
-}
-
-async fn expect_the_answer(app: &App, store: &MirkStore) {
-    for _ in 0..200 {
-        if !app.texts("t1").await.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(app.texts("t1").await, ["Answer 1"]);
-    assert!(store.awaited_cloud_threads().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn an_answer_awaited_when_mirk_closed_arrives_after_the_next_start() {
-    let fake = Shared::default();
-    let store = store_with_awaited_answer(&fake);
-    let app = App::start(store.clone(), &fake_google(fake).await).await;
-    expect_the_answer(&app, &store).await;
+async fn answers_awaited_at_the_end_of_mirk_are_settled() {
+    let store = MirkStore::open_in_memory().unwrap();
+    cloud_chat(&store, "t1", "codex", true);
+    cloud_chat(&store, "t2", "jules", true);
+    let app = App::start_with(store, claude(&[]), codex(&[]), CODEX).await;
+    assert!(app.store.awaited_cloud_threads().unwrap().is_empty());
+    let codex = app.messages("t1").await;
+    assert_eq!(codex.len(), 1);
+    assert!(codex[0].1.starts_with("Half an\n\n> "), "{codex:?}");
+    let jules = app.messages("t2").await;
+    assert_eq!(jules.len(), 1);
+    assert!(jules[0].1.contains("https://example.com/job"), "{jules:?}");
 }
 
 #[tokio::test]
-async fn a_missing_key_does_not_lose_an_awaited_answer() {
-    use reqwest::Method;
-    let fake = Shared::default();
-    let store = store_with_awaited_answer(&fake);
-    let app = App::start_with_key(store.clone(), &fake_google(fake).await, None).await;
-
-    // Stopping something else in the chat leaves the earlier answer awaited.
-    let (code, body) = app
-        .call(Method::POST, "/threads/t1/cancel", json!({}))
-        .await;
-    assert_eq!(code, 200, "{body}");
-    // A new message cannot overtake it, and nothing is written into the chat as its answer.
-    let (code, _) = app
-        .call(
-            Method::POST,
-            "/threads/t1/messages",
-            json!({ "prompt": "Next" }),
-        )
-        .await;
-    assert_eq!(code, 401);
-    assert_eq!(store.awaited_cloud_threads().unwrap().len(), 1);
-
-    let (code, body) = app
-        .call(
-            Method::PUT,
-            "/cloud/antigravity/key",
-            json!({ "api_key": KEY }),
-        )
-        .await;
-    assert_eq!(code, 200, "{body}");
-    for _ in 0..200 {
-        if store.awaited_cloud_threads().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+async fn chats_of_former_cloud_agents_are_read_only_until_handed_over() {
+    let store = MirkStore::open_in_memory().unwrap();
+    for (id, agent) in [("t1", "claude"), ("t2", "antigravity"), ("t3", "jules")] {
+        cloud_chat(&store, id, agent, false);
     }
-    let texts = app.texts("t1").await;
-    assert_eq!(
-        texts.iter().filter(|t| *t == "Answer 1").count(),
-        1,
-        "{texts:?}"
-    );
+    let session = new_id();
+    let tool = claude(&[vec![
+        json!({"args": ["--permission-prompt-tool"]}),
+        json!({"expect": {"type": "control_request"}}),
+        json!({"send": {"type": "control_response", "response": {"subtype": "success",
+            "request_id": "$last/request_id",
+            "response": {"account": {"tokenSource": "claude.ai"}}}}}),
+        json!({"expect": {"type": "user"}, "as": "message"}),
+        json!({"send": {"type": "system", "subtype": "init", "session_id": session}}),
+        json!({"send": {"type": "result", "subtype": "success", "is_error": false,
+            "result": "I take over.", "terminal_reason": "completed", "num_turns": 1,
+            "user_message_uuids": ["$message/uuid"], "usage": {}}}),
+        json!({"expect": {"type": "user"}, "as": "message"}),
+        json!({"send": {"type": "system", "subtype": "init", "session_id": session}}),
+        json!({"send": {"type": "result", "subtype": "success", "is_error": false,
+            "result": "Here I am.", "terminal_reason": "completed", "num_turns": 1,
+            "user_message_uuids": ["$message/uuid"], "usage": {}}}),
+    ]]);
+    let app = App::start_with(store, tool, codex(&[]), &[ProviderId::ClaudeCode]).await;
+    for id in ["t1", "t2", "t3"] {
+        for prompt in ["Go on", "/compact"] {
+            let (status, body) = app.send(id, json!({ "prompt": prompt })).await;
+            assert_eq!(status, 409, "{body}");
+            assert_eq!(body["code"], "cloud_chat_read_only");
+        }
+        assert!(app.messages(id).await.is_empty(), "nothing was added");
+    }
+    let dir = json!({"working_dir": app.root.join("demo")});
+    let (status, body) = app.call(Method::PATCH, "/threads/t1", dir).await;
+    assert_eq!(status, 204, "{body}");
+    let hand_over = json!({"continuation_prompt": "Say what is left"});
+    let (status, body) = app
+        .call(Method::POST, "/threads/t1/handoff", hand_over)
+        .await;
+    assert_eq!(status, 200, "{body}\n{}", app.what_happened());
+    let messages = app.messages("t1").await;
+    assert_eq!(messages.last().unwrap().1, "I take over.");
+    assert_eq!(app.ask("t1", "Still there?").await, "Here I am.");
+}
+
+#[tokio::test]
+async fn the_key_routes_are_gone() {
+    let app = App::start(claude(&[]), codex(&[]), &[]).await;
+    for (method, path) in [
+        (Method::GET, "/cloud/status"),
+        (Method::POST, "/cloud/threads"),
+        (Method::PUT, "/cloud/jules/key"),
+        (Method::DELETE, "/cloud/claude/key"),
+    ] {
+        let (status, _) = app.call(method, path, json!({"api_key": "x"})).await;
+        assert_eq!(status, 404, "{path}");
+    }
 }

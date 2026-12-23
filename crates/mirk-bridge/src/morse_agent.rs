@@ -184,16 +184,14 @@ pub struct StoredApiCredentials {
     /// DevSly network-lookup key (see [`crate::devsly`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devsly_api_key: Option<String>,
-    /// Google Jules API key for the cloud chat list (see [`crate::jules`]).
+    /// Keys of the cloud chats that earlier versions had. Nothing uses them any more; they are only
+    /// kept in the file when another key in it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jules_api_key: Option<String>,
-    /// Keys of the cloud chats (see [`crate::cloud_keys`]). Kept apart from the two above so a
-    /// cloud key never makes the local Claude Code or Gemini CLI use paid API access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_gemini_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_anthropic_api_key: Option<String>,
-    /// The agent and environment Mirk made with that Claude key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_claude_agent: Option<(String, String)>,
 }

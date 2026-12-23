@@ -1,10 +1,9 @@
+pub mod agents;
 pub mod auth_detect;
 pub mod claude_export;
 pub mod cloud;
-pub mod cloud_keys;
 pub mod devsly;
 pub mod executor;
-pub mod jules;
 pub mod model_discovery;
 pub mod morse_agent;
 pub mod path_norm;
@@ -21,7 +20,6 @@ pub mod usage;
 
 pub use auth_detect::{AuthReport, AuthSource, AuthState, GeminiAuthKind};
 pub use claude_export::{parse_claude_export_bytes, parse_claude_export_json, CLAUDE_APP_FOLDER};
-pub use cloud::{CancelOutcome, CloudCtx, CloudEngine, CloudError, CloudKeys, CloudPoll, CloudRef};
 pub use devsly::{DevslyHub, DevslyLookup, LookupOutcome, SkillHit};
 pub use executor::{
     discover_installed_clis, execute_bridge_job, execute_bridge_job_with_policy,
@@ -32,7 +30,7 @@ pub use model_discovery::{
     claude_known_catalog_models, credential_fingerprint, credentials_from_env,
     credentials_from_env_and_home, credentials_from_lookup, discover_provider, discoverer_for,
     discovery_http_client, morse_fallback_models, ollama_base_from_host, supplement_claude_catalog,
-    AnthropicDiscovery, AntigravityStatic, ClaudeCliAliases, CodexCliCache, DiscoveredModel,
+    AnthropicDiscovery, AntigravityDiscovery, ClaudeCliAliases, CodexCliCache, DiscoveredModel,
     DiscoveryError, DiscoveryErrorKind, DiscoveryOutcome, DiscoveryService, GeminiDiscovery,
     ModelDiscovery, ModelSource, MorseDiscovery, OllamaDiscovery, OpenAiDiscovery,
     ProviderCredentials, RunnableVia,
@@ -71,14 +69,14 @@ pub use providers::{
     JUDGE_ADVISORY_MIN_SCORE,
 };
 pub use session_importer::{
-    compile_handoff_capsule, discover_claude_desktop_sessions, discover_cloud_agent_sessions,
+    compile_handoff_capsule, discover_claude_desktop_sessions,
     discover_default_local_agent_sessions, discover_default_local_agent_sessions_with_report,
-    fetch_openai_cloud_conversations, normalize_timestamp, parse_claude_code_jsonl_file,
-    parse_cursor_vscdb_readonly, parse_gemini_cli_jsonl_file, parse_generic_agent_jsonl_file,
-    parse_ide_global_cursor_disk_kv, parse_ide_vscdb_sessions, parse_ollama_desktop_sqlite,
-    parse_raw_transcript_payload, parse_raw_transcript_payload_all, redact_sensitive_text,
-    scan_external_transcript_directory, scan_external_transcript_directory_with_report,
-    ExternalAgentSource, HandoffCapsule, ImportedAgentSession, ImportedTurn, ScanReport,
+    normalize_timestamp, parse_claude_code_jsonl_file, parse_cursor_vscdb_readonly,
+    parse_gemini_cli_jsonl_file, parse_generic_agent_jsonl_file, parse_ide_global_cursor_disk_kv,
+    parse_ide_vscdb_sessions, parse_ollama_desktop_sqlite, parse_raw_transcript_payload,
+    parse_raw_transcript_payload_all, redact_sensitive_text, scan_external_transcript_directory,
+    scan_external_transcript_directory_with_report, ExternalAgentSource, HandoffCapsule,
+    ImportedAgentSession, ImportedTurn, ScanReport,
 };
 pub use tunnel::{
     agent_token_from_env, build_tunnel_request, default_agent_id, run_bridge_connection_once,

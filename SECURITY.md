@@ -5,9 +5,9 @@ your computer. This document describes what Mirk stores, what leaves your machin
 **current security limitations**, and how to report a vulnerability. It is written to match
 the code; where a protection is planned but not implemented it says so.
 
-> **Read the limitations first:** hub mode, the agent tunnel and the approval events have
-> no authentication or signatures yet (see [Known limitations](#known-limitations)). Use
-> Mirk in its default local mode on `127.0.0.1` only.
+> **Read the limitations first:** hub mode and the agent tunnel are protected by one shared
+> access token only, and approval events are not signed (see
+> [Known limitations](#known-limitations)). Use Mirk in its default local mode.
 
 ## What stays on your computer
 
@@ -15,9 +15,13 @@ the code; where a protection is planned but not implemented it says so.
 | --- | --- | --- |
 | Chat history, tasks, imported sessions | SQLite database. Mirk Studio (`mirk` / `mirk studio`) uses `~/.mirk/mirk.db`. The `mirkd` / `mirk daemon` commands default to **`./.mirk/mirk.db` relative to the current working directory** unless `--db` / `MIRK_DB_PATH` is set. | File permissions are restricted to your user on macOS/Linux (0600/0700); on Windows the file inherits the profile ACLs. Deleted rows are zeroed (`secure_delete`) and the WAL is truncated after deletions. Note: deleting a chat currently removes the chat record but may leave its session/queue/transition rows in the database. |
 | WebView data (Windows) | `%LOCALAPPDATA%\MirkStudio\WebView2` | Theme and UI preferences only. |
+| Pages of the *Remote* tab (Windows) | `%LOCALAPPDATA%\MirkStudio\RemotePages` | A browser profile of its own for claude.ai, chatgpt.com and antigravity.google.com: cookies, sign-ins and cache, written by WebView2. Mirk does not read it. Sign out on the page, or delete the folder while Mirk is closed, to remove it. |
 | Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads or logs these tokens. It reads them only to check sign-in status and limits. |
-| API keys you enter | `~/.mirk/credentials.json` | Plain text. Readable only by your user on macOS/Linux (0600); on Windows the file inherits the profile ACLs. |
+| API keys you enter | `~/.mirk/credentials.json` | Plain text. Readable only by your user on macOS/Linux (0600); on Windows the file inherits the profile ACLs. Keys for cloud chats from earlier versions are no longer used, but they stay in this file until you delete them; revoke them at the vendor if you do not need them. |
 
+- **Questions of the tools** (permissions and answers in the chat) go to the tool that asked. A
+  question that is still open is kept in memory only, and an answer to a secret question is never
+  stored, logged or sent to other windows.
 - **Disconnecting a provider** keeps its imported chat history; only the connection is
   switched off. Deleting the imported history is a separate, explicit action ("Remove imported
   chats…"). The original files of that tool are never touched.
@@ -44,11 +48,13 @@ Mirk itself has no telemetry, analytics or crash reporting, and the UI loads no
 third-party fonts, scripts or images. The outbound connections made by the code are:
 
 - **The AI provider you chose to run a prompt with**, through that provider's own official
-  CLI and your own account. API keys you add yourself (provider keys and cloud chat keys) are
-  stored in `~/.mirk/credentials.json` and sent only to the service they belong to.
-- **Cloud chats**, only with a key you add: your messages and the repository you name go
-  directly to `generativelanguage.googleapis.com`, `api.anthropic.com` or
-  `jules.googleapis.com`.
+  CLI and your own account. Chats with Claude, Codex and Antigravity use only the sign-in of
+  their own tool, never an API key. Provider keys you add yourself are stored in `~/.mirk/credentials.json` and sent only to the service they belong to.
+- **Codex cloud chats**, only when you start or add one: the Codex CLI sends your messages to
+  OpenAI with your ChatGPT sign-in, and Codex works on the project's GitHub repository.
+- **Pages of the *Remote* tab**, only when you open one: `claude.ai`, `chatgpt.com`,
+  `antigravity.google.com` and what these sites load. They are ordinary websites with the
+  vendor's own terms, cookies and analytics.
 - **Morse** (`inference.trymorse.ai`), only with a key you add: your prompts, and the project
   text its tools read for them, go directly to its API.
 - **Usage-limit checks.** Using the OAuth access token already held by Claude Code or the
@@ -73,7 +79,8 @@ third-party fonts, scripts or images. The outbound connections made by the code 
 ## Claude app chats
 
 Mirk never reads the Claude desktop app's cookies or session storage and never talks to
-claude.ai on your behalf. Regular Claude app chats are imported only from the official
+claude.ai on your behalf. The *Remote* tab only shows you the page; Mirk does not read or
+control what is on it. Regular Claude app chats are imported only from the official
 export file you download yourself (Settings → Privacy → Export data); the file is parsed
 locally and secrets in it are redacted before storage. Messages sent from Mirk go through
 Claude Code, signed in with your own Claude account, and can be continued in the Claude
@@ -81,9 +88,10 @@ desktop app with *Open in Claude* (`claude --desktop --resume <session>`).
 
 ## Local server hardening
 
-The Studio window talks to a small server. **By default it listens on `127.0.0.1:7420`, but
-the bind address is configurable (`--bind` / `MIRK_BIND`) and Mirk does not stop you from
-binding it to a non-loopback address; do not do this.** In local mode it:
+The Studio window talks to a small server. By default it listens on `127.0.0.1:7420`. The
+address is configurable (`--bind` / `MIRK_BIND`), but **local mode refuses to listen on a
+non-loopback address**; only hub mode can. Every request to `/api/` and `/ws/` needs the access
+token of the server, in both modes. In local mode the server also:
 
 - rejects requests whose `Host` is not a loopback name (blocks DNS-rebinding attacks),
 - rejects cross-origin and cross-site requests, including WebSocket upgrades, so web pages
@@ -92,12 +100,17 @@ binding it to a non-loopback address; do not do this.** In local mode it:
   `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy` and
   `Cross-Origin-Resource-Policy` headers (COEP is not sent).
 
-These checks rely on request headers and run only in **local mode**. There is no
-per-session token yet, so any process on your machine (and, if you changed the bind
-address, a host that can spoof the `Host` header) can talk to the API.
+The `Host` and origin checks rely on request headers and run only in **local mode**. There the
+page receives the access token from the server itself. The token therefore keeps websites out, but
+not the other programs on your computer: they can load the page too and read the token from it.
 
-The native Windows window only displays the local app; links to other sites open in your
-default browser, and `file:` / `javascript:` navigations are refused. Developer tools are
+The native Windows window displays the local app; its links to other sites open in your
+default browser, and `file:` / `javascript:` navigations are refused. The *Remote* tab is the one
+exception: it shows the Claude, Codex or Antigravity page in a separate WebView2 with its own
+profile. Mirk gives the page no message channel and no token, so it cannot reach the local API. Mirk
+reads the page's title and address to show them, and asks it for its protocol (`location.protocol`)
+to notice a failed load; it adds no script that stays in the page. The toolbar above it shows which
+site you are on: check it before you type a password. Developer tools are
 disabled in release builds. On macOS and Linux the `Mirk-Studio` binary only starts the
 daemon and opens your default browser. `apps/studio/src-tauri/tauri.conf.json` is an unused
 scaffold; no Tauri build is produced.
@@ -128,21 +141,22 @@ Installers are pinned to a release tag and verify checksums (see README).
 
 ## Known limitations
 
-- **Hub mode (`mirkd --mode hub`), `/ws/agent` and `mirk agent` have no authentication and no
-  TLS requirement.** Anyone who can reach a hub can register as an agent and can send
-  commands (including a verification shell command) that a connected agent executes with
-  that user's privileges. Run only in local mode, on loopback; do not expose a hub or
-  connect `mirk agent` to one you do not fully control.
-- **Approval is not cryptographically signed.** Approval and verification events are
-  accepted from clients as plain messages; the "arbiter" score and human-approval gate are
+- **Hub mode (`mirkd --mode hub`) has one shared access token and no TLS of its own.** The API,
+  `/ws/agent` and `mirk agent` need this token, but there are no separate users or rights: anyone
+  who has it can register as an agent and can send commands (including a verification shell
+  command) that a connected agent executes with that user's privileges. `mirk agent` refuses an
+  unencrypted connection to another computer, so a hub needs a TLS proxy in front of it. Do not
+  expose a hub or connect `mirk agent` to one you do not fully control.
+- **Approval is not cryptographically signed.** Approving needs the access token and a single-use
+  code, but any client with the token can get that code; the "arbiter" score and human-approval gate are
   not a security boundary. `mirk audit` uses placeholder inputs and is a demo.
 - **The CLI-spawned child processes have no timeout** yet; a hung provider CLI can leave a
   session stuck in `EXECUTING`.
 - Prompts are passed to provider CLIs as command-line arguments in some paths, so they
   may be visible to other local users via the process list.
 - Path hygiene checks are lexical and not a sandbox.
-- Other programs running under **your own user account** can reach `127.0.0.1` like any
-  local app; protect your account with a password and keep your OS up to date.
+- Other programs running on your computer can reach `127.0.0.1` and get the access token from the
+  page (see [Local server hardening](#local-server-hardening)); protect your account with a password and keep your OS up to date.
 - Provider sign-in tokens are stored by the providers' own tools; API keys you enter are stored
   by Mirk.
 - Chats you have with the Claude or Gemini desktop apps are stored in those vendors'

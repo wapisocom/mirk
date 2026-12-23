@@ -1,6 +1,9 @@
 //! Model discovery end to end against a fake provider HTTP server (127.0.0.1, no real network,
 //! no real API keys), plus regression tests for the injected Studio JS and probe authorization.
 
+#[path = "../../mirk-bridge/tests/support/fake_agent.rs"]
+mod fake_agent;
+
 use chrono::Utc;
 use mirk_bridge::{
     discovery_http_client, specs_from_discovered, DiscoveredModel, DiscoveryOutcome,
@@ -12,7 +15,7 @@ use mirk_server::{spawn_server, AppState, DaemonMode};
 use mirk_store::MirkStore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------------------------
@@ -77,7 +80,20 @@ struct Harness {
     handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
+/// The tools that are installed on this computer must not answer for the fake provider.
+fn use_no_installed_tools() {
+    static BROKEN: OnceLock<fake_agent::FakeAgent> = OnceLock::new();
+    BROKEN.get_or_init(|| {
+        let broken = fake_agent::FakeAgent::new(&[json!({"exit": 1})]);
+        for tool in ["CLAUDE", "CODEX", "GEMINI", "AGY"] {
+            std::env::set_var(format!("MIRK_{tool}_BIN"), broken.program());
+        }
+        broken
+    });
+}
+
 async fn harness(mode: Mode) -> (Harness, Arc<Fake>) {
+    use_no_installed_tools();
     let (fake, fake_base) = start_fake(mode).await;
     let svc = DiscoveryService::with_clients(discovery_http_client(), discovery_http_client())
         .with_min_force_interval(Duration::ZERO);

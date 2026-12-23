@@ -18,8 +18,14 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::agents::child::{inherited_api_key_vars, use_own_sign_in};
+use crate::agents::{
+    self, Access, AgentError, AgentEvent, AgentKind, Decision, TurnHandle, TurnOutcome,
+    TurnRequest, TurnStatus,
+};
 use crate::sdk_bin::{cli_command, ProcessTreeGuard};
 use crate::session_importer::redact_sensitive_text;
+use crate::tool_install::Tool;
 
 /// Official AI Company / Agent SDK & Inference API providers supported by Mirk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -216,7 +222,11 @@ impl ProviderModelSpec {
                                 && self.effort_levels.iter().any(|e| e == "high"))
                     }
                 }
-                ProviderId::GoogleGemini | ProviderId::Antigravity => false,
+                ProviderId::Antigravity => {
+                    let want = level.label().to_ascii_lowercase();
+                    self.effort_levels.contains(&want)
+                }
+                ProviderId::GoogleGemini => false,
             };
         if !supported && requested.is_some() {
             anyhow::bail!(
@@ -372,7 +382,8 @@ pub fn specs_from_discovered(
                 ProviderId::OllamaLocal => is_gpt_oss(&m.api_model_id),
                 // Gemini's headless CLI exposes no per-turn effort option. Model-level
                 // thinking support alone does not make it controllable from this CLI.
-                ProviderId::GoogleGemini | ProviderId::Antigravity => false,
+                ProviderId::GoogleGemini => false,
+                ProviderId::Antigravity => !m.effort_levels.is_empty(),
             },
             source: m.source,
             runnable_via: m.runnable_via,
@@ -743,6 +754,9 @@ fn version_cache() -> &'static std::sync::Mutex<VersionCache> {
 /// once, and an old one is renewed in the background.
 fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
     const LIMIT: Duration = Duration::from_secs(4);
+    if let Some(version) = gemini_package_version(bin) {
+        return Some(version);
+    }
     let known = file_stamp(bin).and_then(|stamp| {
         let cache = version_cache().lock().ok()?;
         let fresh = cache.get(bin, arg, stamp, Instant::now()).is_some();
@@ -758,8 +772,33 @@ fn read_quick_version(bin: &Path, arg: &str) -> Option<String> {
     Some(version)
 }
 
+/// The version of a Gemini CLI that npm installed, from its package file. Starting it only to ask
+/// took 13 to 24 seconds on a busy Windows computer.
+fn gemini_package_version(bin: &Path) -> Option<String> {
+    const PACKAGE: &str = "@google/gemini-cli";
+    if !bin.file_stem()?.eq_ignore_ascii_case("gemini") {
+        return None;
+    }
+    // Windows: the launcher lies next to `node_modules`. Elsewhere it is a link into the package.
+    let beside = bin.parent()?.join("node_modules").join(PACKAGE);
+    let real = bin.canonicalize().ok()?;
+    std::iter::once(beside.as_path())
+        .chain(real.ancestors().skip(1).take(4))
+        .find_map(|dir| {
+            let text = std::fs::read(dir.join("package.json")).ok()?;
+            let package: serde_json::Value = serde_json::from_slice(&text).ok()?;
+            let version = package.get("version")?.as_str()?;
+            (package.get("name")?.as_str()? == PACKAGE)
+                .then(|| version.trim().chars().take(48).collect::<String>())
+                .filter(|v| !v.is_empty())
+        })
+}
+
 /// `read_quick_version` with an explicit time limit; answers are shared through one cache.
-fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
+pub(crate) fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
+    if let Some(version) = gemini_package_version(bin) {
+        return Some(version);
+    }
     // One lock per tool: the startup refresh and the first page load both ask at once, and
     // the second must wait for the first answer instead of starting the same slow CLI again.
     type Gates = HashMap<(PathBuf, String), std::sync::Arc<std::sync::Mutex<()>>>;
@@ -818,6 +857,9 @@ fn read_cli_version(bin: &Path, arg: &str, limit: Duration) -> Option<String> {
         return None;
     }
     let mut cmd = crate::sdk_bin::cli_std_command(bin, &[arg]).ok()?;
+    for name in inherited_api_key_vars() {
+        cmd.env_remove(name);
+    }
     apply_no_window_std(&mut cmd);
     let version = probe_output_with_timeout(cmd, limit)
         .filter(|out| out.status.success())
@@ -1010,134 +1052,8 @@ fn antigravity_desktop_app() -> Option<PathBuf> {
     detect_desktop_app(&["Antigravity", "Google Antigravity"], &extra)
 }
 
-fn extract_first_email(text: &str) -> Option<String> {
-    let bytes: Vec<char> = text.chars().collect();
-    for (i, c) in bytes.iter().enumerate() {
-        if *c != '@' {
-            continue;
-        }
-        let is_part = |ch: char| ch.is_ascii_alphanumeric() || "._%+-".contains(ch);
-        let mut s = i;
-        while s > 0 && is_part(bytes[s - 1]) {
-            s -= 1;
-        }
-        let mut e = i + 1;
-        while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || ".-".contains(bytes[e])) {
-            e += 1;
-        }
-        let local: String = bytes[s..i].iter().collect();
-        let domain: String = bytes[i + 1..e].iter().collect();
-        let domain = domain.trim_end_matches('.').to_string();
-        if !local.is_empty() && domain.contains('.') {
-            return Some(format!("{local}@{domain}"));
-        }
-    }
-    None
-}
-
-/// Best-effort, read-only lookup of the signed-in Antigravity account e-mail from the app state DB.
-fn antigravity_signed_in_email(home: &Path) -> Option<String> {
-    let mut dbs = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        dbs.push(PathBuf::from(appdata).join("Antigravity/User/globalStorage/state.vscdb"));
-    }
-    dbs.push(home.join("Library/Application Support/Antigravity/User/globalStorage/state.vscdb"));
-    dbs.push(home.join(".config/Antigravity/User/globalStorage/state.vscdb"));
-    for db in dbs.into_iter().filter(|p| p.is_file()) {
-        let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            continue;
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key LIKE '%authStatus%' OR key LIKE '%antigravityAuth%' LIMIT 8",
-        ) else {
-            continue;
-        };
-        let Ok(rows) = stmt.query_map([], |r| r.get::<_, Option<String>>(0)) else {
-            continue;
-        };
-        for v in rows.flatten().flatten() {
-            if let Some(email) = extract_first_email(&v) {
-                return Some(email);
-            }
-        }
-    }
-    None
-}
-
-/// Returns `(installed, cli_bin, desktop_app, authenticated, detail)`.
-pub(crate) fn check_antigravity_install_and_auth(
-    home: &Path,
-) -> (bool, Option<PathBuf>, Option<PathBuf>, bool, String) {
-    let mut extra = Vec::new();
-    if let Ok(custom) = std::env::var("MIRK_AGY_BIN") {
-        extra.push(PathBuf::from(custom));
-    }
-    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local_appdata)
-            .join("Programs")
-            .join("Antigravity");
-        extra.push(base.join("bin").join("agy.cmd"));
-        extra.push(base.join("bin").join("antigravity.cmd"));
-    }
-    extra.push(PathBuf::from(
-        "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
-    ));
-
-    let bin = locate_sdk_binary(&["agy", "antigravity"], &extra).filter(|b| {
-        // `Antigravity.exe` is the GUI app, not the CLI
-        b.file_name()
-            .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("antigravity.exe"))
-            .unwrap_or(true)
-    });
-    let app = antigravity_desktop_app();
-
-    // Check real local Antigravity user data directories (skipping cloud VM token mount)
-    let is_cloud_devbox = Path::new("/opt/antigravity/tokens").exists();
-    let appdata_ag = std::env::var_os("APPDATA")
-        .map(|a| PathBuf::from(a).join("Antigravity"))
-        .unwrap_or_default();
-    let mac_ag = home.join("Library/Application Support/Antigravity");
-    let linux_ag = home.join(".config/Antigravity");
-    let dot_gemini_ag = home.join(".gemini").join("antigravity");
-    let dot_jetski = home.join(".gemini").join("jetski");
-
-    let has_user_state = (!appdata_ag.as_os_str().is_empty() && appdata_ag.is_dir())
-        || mac_ag.is_dir()
-        || linux_ag.is_dir()
-        || dot_gemini_ag.is_dir()
-        || (!is_cloud_devbox && dot_jetski.is_dir());
-
-    let installed = bin.is_some() || app.is_some() || has_user_state;
-    if !installed {
-        return (
-            false,
-            None,
-            None,
-            false,
-            "Antigravity is not set up yet. Press Connect and Mirk sets it up.".to_string(),
-        );
-    }
-
-    // Signed in only when the app state holds an account. A data folder or an installed app
-    // proves nothing (the caller may add "a usable Gemini / Claude CLI" on top). The account
-    // itself is never exposed.
-    let authenticated = antigravity_signed_in_email(home).is_some();
-    let detail = match (authenticated, has_user_state, app.is_some()) {
-        (true, _, _) => "Antigravity account connected".to_string(),
-        (false, _, true) => {
-            "Antigravity is installed but not signed in. Open Antigravity and sign in with Google."
-                .to_string()
-        }
-        _ => "AGY CLI detected".to_string(),
-    };
-    (installed, bin, app, authenticated, detail)
-}
-
-/// `MIRK_*_BIN` override + normal lookup for the CLI of `provider` (Antigravity has no single CLI
-/// and returns `None`).
+/// `MIRK_*_BIN` override + normal lookup for the CLI of `provider`. For Antigravity this is `agy`,
+/// never the desktop app.
 pub(crate) fn provider_cli_binary(provider: ProviderId) -> Option<PathBuf> {
     provider_cli_binary_with(provider, false)
 }
@@ -1162,7 +1078,9 @@ fn provider_cli_binary_with(provider: ProviderId, quick: bool) -> Option<PathBuf
         ProviderId::OpenAiCodex => ("MIRK_CODEX_BIN", &["codex"]),
         ProviderId::GoogleGemini => ("MIRK_GEMINI_BIN", &["gemini"]),
         ProviderId::OllamaLocal => ("MIRK_OLLAMA_BIN", &["ollama"]),
-        ProviderId::Antigravity | ProviderId::MorseApi => return None,
+        ProviderId::Antigravity if quick => return Tool::Antigravity.find_quick(),
+        ProviderId::Antigravity => return Tool::Antigravity.find(),
+        ProviderId::MorseApi => return None,
     };
     let extra: Vec<PathBuf> = std::env::var_os(var)
         .map(PathBuf::from)
@@ -1541,50 +1459,28 @@ pub async fn probe_all_providers_detailed_with(
 
     let (claude, codex, gemini, ollama) = tokio::join!(claude, codex, gemini, ollama);
 
-    // Antigravity chats run through the local Gemini / Claude CLI: it is signed in only with an
-    // Antigravity account or one of those CLIs ready.
+    // Antigravity is its command-line tool `agy`; the desktop app is a separate fact.
     let agy = {
-        let h = home.clone();
-        let (g_auth, c_auth) = (
-            gemini.installed.then(|| gemini.auth.clone()),
-            claude.installed.then(|| claude.auth.clone()),
-        );
-        let usable = |r: &Option<AuthReport>| r.as_ref().is_some_and(|r| r.state.usable());
-        let (runs_gemini, runs_claude) = (usable(&g_auth), usable(&c_auth));
-        let (installed, bin, app, signed_in, _detail) =
-            blocking(move || check_antigravity_install_and_auth(&h))
-                .await
-                .unwrap_or((false, None, None, false, String::new()));
-        let auth = if installed {
-            auth_detect::antigravity_auth(
-                signed_in,
-                g_auth.as_ref(),
-                c_auth.as_ref(),
-                app.is_some(),
-            )
-        } else {
-            not_signed_in("Antigravity is not set up yet. Press Connect and Mirk sets it up.")
-        };
-        let (mut models, info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
-        if runs_gemini || runs_claude {
-            // Each model family runs through its own CLI; one that is missing cannot answer.
-            models.retain(|m| {
-                if m.api_model_id.contains("claude") {
-                    runs_claude
-                } else {
-                    runs_gemini
-                }
-            });
-        }
+        let bin = provider_cli_binary_async(ProviderId::Antigravity).await;
+        let (h, b) = (home.clone(), bin.clone());
+        let auth = blocking(move || {
+            let env = auth_detect::AuthEnv::real(&h);
+            auth_detect::detect_antigravity_auth(&env, b.as_deref(), false)
+        });
+        let app = blocking(antigravity_desktop_app);
+        let (auth, app) = tokio::join!(auth, app);
+        let auth =
+            auth.unwrap_or_else(|| not_signed_in("Mirk could not check the Antigravity sign-in."));
+        let (models, info) = models_for(ProviderId::Antigravity, discovered, &creds, &home);
         ProbeParts {
             provider: ProviderId::Antigravity,
-            installed,
+            installed: bin.is_some(),
             auth,
             version: quick_version_async(bin.clone()).await,
             bin,
-            desktop_app: app,
+            desktop_app: app.flatten(),
             install_hint: "Mirk sets this up by itself",
-            login_hint: "Open the Antigravity app and sign in with your Google account",
+            login_hint: "Sign in with your Google account in the browser",
             models,
             info,
             has_api_key: false,
@@ -1680,7 +1576,7 @@ pub async fn open_claude_session_in_desktop(
 }
 
 /// Session ids are passed as process arguments: allow only id-like characters.
-fn is_safe_session_id(id: &str) -> bool {
+pub(crate) fn is_safe_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -1698,7 +1594,7 @@ const CLI_OUTPUT_GRACE: Duration = Duration::from_secs(5);
 
 /// Model ids come from catalogs / user config and end up as CLI arguments: refuse anything that
 /// could be parsed as a flag or split into several arguments.
-fn ensure_safe_model_id(model_id: &str) -> Result<()> {
+pub(crate) fn ensure_safe_model_id(model_id: &str) -> Result<()> {
     let ok = !model_id.is_empty()
         && model_id.len() <= 128
         && !model_id.starts_with('-')
@@ -1843,6 +1739,7 @@ async fn run_claude_print_once(
         }
     }
     let mut cmd = cli_command(bin, &args)?;
+    use_own_sign_in(&mut cmd);
     cmd.current_dir(dir);
     let out =
         run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Claude Code SDK").await?;
@@ -1935,12 +1832,14 @@ async fn run_claude_print(
 /// mode; the CLI places the stdin text in front of it. Verified with gemini-cli 0.72.0.
 /// `GEMINI_CLI_TRUST_WORKSPACE=true` stops headless runs in a project folder from failing with
 /// exit 55 ("not a trusted directory"); the folder was chosen by the user in Mirk.
+/// Antigravity chats pass `own_sign_in`: unlike Gemini, they never use an API key.
 async fn run_gemini_print(
     bin: &Path,
     dir: &Path,
     model_id: &str,
     prompt: &str,
     permission_mode: mirk_core::PermissionMode,
+    own_sign_in: bool,
 ) -> Result<String> {
     ensure_safe_model_id(model_id)?;
     let extra_args: &[&str] = match permission_mode {
@@ -1950,9 +1849,16 @@ async fn run_gemini_print(
         }
         mirk_core::PermissionMode::FullAuto => &["--prompt= ", "-y", "-m", model_id],
     };
-    let mut cmd = cli_command(bin, extra_args)?;
-    cmd.current_dir(dir)
-        .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+    let command = |args: &[&str]| -> Result<Command> {
+        let mut cmd = cli_command(bin, args)?;
+        if own_sign_in {
+            use_own_sign_in(&mut cmd);
+        }
+        cmd.current_dir(dir)
+            .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+        Ok(cmd)
+    };
+    let cmd = command(extra_args)?;
     let mut out =
         run_cli_with_timeout(cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI").await?;
     let mut stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1962,10 +1868,7 @@ async fn run_gemini_print(
         && permission_mode != mirk_core::PermissionMode::Ask
         && is_unknown_cli_flag_error(&stderr, &stdout)
     {
-        let mut retry_cmd = cli_command(bin, &["--prompt= ", "-m", model_id])?;
-        retry_cmd
-            .current_dir(dir)
-            .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+        let retry_cmd = command(&["--prompt= ", "-m", model_id])?;
         out = run_cli_with_timeout(retry_cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI")
             .await?;
         stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1976,6 +1879,66 @@ async fn run_gemini_print(
         anyhow::bail!("Gemini rejected the sign-in. Press Reconnect to sign in again.");
     }
     checked_cli_reply("Gemini", out.status.success(), stdout, &stderr)
+}
+
+/// Stops a turn whose result nobody waits for any more, such as after Stop.
+struct StopOnDrop(TurnHandle);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let turn = self.0.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { turn.stop().await });
+        }
+    }
+}
+
+/// One answer of Antigravity through `agy`. Nobody can be asked during it, so what needs an approval
+/// is denied. `None` when `agy` is missing or too old; nothing was sent then.
+async fn run_agy_turn(request: TurnRequest, limit: Duration) -> Result<Option<TurnOutcome>> {
+    let answer = async {
+        let started = agents::start_turn(AgentKind::Antigravity, request).await;
+        let (turn, mut events, result) = match started {
+            Ok(started) => started,
+            Err(AgentError::NotInstalled | AgentError::TooOld(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let turn = StopOnDrop(turn);
+        while let Some(event) = events.recv().await {
+            if let AgentEvent::Approval(approval) = event {
+                // It may just have been withdrawn.
+                let _ = turn.0.decide(&approval.id, Decision::Deny).await;
+            }
+        }
+        let outcome = result.await.context("The Antigravity chat broke off")??;
+        if outcome.status == TurnStatus::Stopped {
+            anyhow::bail!("Antigravity stopped before it was done.");
+        }
+        Ok(Some(outcome))
+    };
+    tokio::time::timeout(limit, answer)
+        .await
+        .context("Antigravity did not finish in time")?
+}
+
+/// Arguments of one non-interactive Codex turn; the prompt goes through stdin.
+fn codex_exec_args(
+    model_id: &str,
+    effort: Option<&str>,
+    permission_mode: mirk_core::PermissionMode,
+) -> Vec<String> {
+    let mut args = vec!["exec"];
+    if permission_mode != mirk_core::PermissionMode::Ask {
+        args.extend(["--sandbox", "workspace-write"]);
+    }
+    args.extend(["--skip-git-repo-check", "-m", model_id]);
+    // Single quotes are TOML too, and `codex.cmd` cannot be given a `"`.
+    let effort = effort.map(|level| format!("model_reasoning_effort='{level}'"));
+    if let Some(setting) = &effort {
+        args.extend(["-c", setting]);
+    }
+    args.push("-");
+    args.into_iter().map(str::to_string).collect()
 }
 
 /// Line a CLI ends its reply with for each checklist step it finished.
@@ -2019,9 +1982,47 @@ fn clip_middle(text: &str, max: usize) -> String {
     format!("{head}\n[… {} characters left out …]\n{tail}", count - max)
 }
 
+/// The effort in the words of the tool, or `None` for its own default.
+pub fn native_effort(model: &ProviderModelSpec, effort: &str) -> Result<Option<&'static str>> {
+    if effort.eq_ignore_ascii_case("Provider default") || effort.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let requested = EffortLevel::ALL
+        .into_iter()
+        .find(|level| level.label().eq_ignore_ascii_case(effort))
+        .context("Unrecognized chat effort")?;
+    let level = model.chat_effort(Some(requested), None)?;
+    Ok(level.map(|level| match level {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Max if model.provider_id == ProviderId::OpenAiCodex => "xhigh",
+        EffortLevel::Max => "max",
+    }))
+}
+
+/// The request with the open checklist and how to report its finished steps, which
+/// [`take_finished_steps`] reads again.
+pub fn prompt_with_checklist(
+    tasks: &[crate::morse_agent::MorseTaskStep],
+    user_prompt: &str,
+) -> String {
+    if tasks.is_empty() {
+        return user_prompt.to_string();
+    }
+    let mut block = String::from("[ACTIVE PROJECT TASK CHECKLIST]\n");
+    for (idx, t) in tasks.iter().enumerate() {
+        block.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
+    }
+    block.push_str(&format!(
+        "For every step that is really finished, end your reply with its own line `{FINISHED_STEP_MARK} <number>`.\n\n{user_prompt}"
+    ));
+    block
+}
+
 /// Compiles multi-turn thread history so multiple connected company SDKs can work together seamlessly
 /// on the exact same conversation without losing prior decisions or edits.
-fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> String {
+pub fn build_contextual_prompt(history: &[(String, String)], user_prompt: &str) -> String {
     if history.is_empty() {
         return user_prompt.to_string();
     }
@@ -2060,6 +2061,17 @@ pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
     parse_git_diff_output(&raw)
 }
 
+/// What a turn changed in `working_dir`; everything uncommitted when the state before is unknown.
+pub async fn changes_of_turn(
+    before: Option<WorkingTreeSnapshot>,
+    working_dir: &Path,
+) -> Option<RealGitDiff> {
+    match before {
+        Some(before) => before.changes_since(working_dir).await,
+        None => extract_real_git_diff(working_dir).await,
+    }
+}
+
 /// Most new files looked at per turn; a folder with more (for example `node_modules` without a
 /// `.gitignore`) is not listed at all.
 const MAX_UNTRACKED_FILES: usize = 3_000;
@@ -2071,14 +2083,14 @@ type UntrackedStamp = (u64, Option<std::time::SystemTime>);
 
 /// The uncommitted state of a folder before a turn. `git diff` leaves out files git does not
 /// track yet, so new files are remembered separately by size and time.
-struct WorkingTreeSnapshot {
+pub struct WorkingTreeSnapshot {
     tracked: String,
     /// `None` when they could not be listed; then no file is called new.
     untracked: Option<HashMap<String, UntrackedStamp>>,
 }
 
 impl WorkingTreeSnapshot {
-    async fn take(working_dir: &Path) -> Option<Self> {
+    pub async fn take(working_dir: &Path) -> Option<Self> {
         let (tracked, untracked) =
             tokio::join!(raw_git_diff(working_dir), untracked_files(working_dir));
         Some(Self {
@@ -2559,39 +2571,11 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
         );
     }
     let safe_dir = working_dir.to_path_buf();
-    let level =
-        if effort.eq_ignore_ascii_case("Provider default") || effort.eq_ignore_ascii_case("auto") {
-            None
-        } else {
-            let requested = EffortLevel::ALL
-                .into_iter()
-                .find(|level| level.label().eq_ignore_ascii_case(effort))
-                .context("Unrecognized chat effort")?;
-            model.chat_effort(Some(requested), None)?
-        };
-    let native_effort = level.map(|level| match level {
-        EffortLevel::Low => "low",
-        EffortLevel::Medium => "medium",
-        EffortLevel::High => "high",
-        EffortLevel::Max if report.provider_id == ProviderId::OpenAiCodex => "xhigh",
-        EffortLevel::Max => "max",
-    });
-
-    let prompt_with_checklist = if !initial_tasks.is_empty()
-        && report.provider_id != ProviderId::MorseApi
-    {
-        let mut block = String::from("[ACTIVE PROJECT TASK CHECKLIST]\n");
-        for (idx, t) in initial_tasks.iter().enumerate() {
-            block.push_str(&format!("{}. [{}] {}\n", idx + 1, t.status, t.title));
-        }
-        block.push_str(&format!(
-                "For every step that is really finished, end your reply with its own line `{FINISHED_STEP_MARK} <number>`.\n"
-            ));
-        block.push('\n');
-        block.push_str(user_prompt);
-        block
-    } else {
+    let native_effort = native_effort(model, effort)?;
+    let prompt_with_checklist = if report.provider_id == ProviderId::MorseApi {
         user_prompt.to_string()
+    } else {
+        prompt_with_checklist(initial_tasks, user_prompt)
     };
 
     let mut contextual_prompt = build_contextual_prompt(history, &prompt_with_checklist);
@@ -2736,55 +2720,29 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .context("Codex is still being set up. Try again in a moment.")?;
 
             ensure_safe_model_id(&model.api_model_id)?;
-            let build_codex_args = |include_full_auto: bool| -> Vec<String> {
-                let mut a: Vec<String> = vec!["exec".into()];
-                if include_full_auto {
-                    a.push("--full-auto".into());
-                }
-                a.extend([
-                    "--skip-git-repo-check".into(),
-                    "-m".into(),
-                    model.api_model_id.clone(),
-                ]);
-                if let Some(level) = native_effort {
-                    // Single quotes are TOML too, and `codex.cmd` cannot be given a `"`.
-                    a.extend(["-c".into(), format!("model_reasoning_effort='{level}'")]);
-                }
-                a.push("-".into());
-                a
-            };
-            let want_full_auto = permission_mode != mirk_core::PermissionMode::Ask;
-            let args_owned = build_codex_args(want_full_auto);
-            let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            let args = codex_exec_args(&model.api_model_id, native_effort, permission_mode);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let mut cmd = cli_command(&bin, &args)?;
+            use_own_sign_in(&mut cmd);
             cmd.current_dir(&safe_dir);
 
-            let mut out = run_cli_with_timeout(
+            let out = run_cli_with_timeout(
                 cmd,
                 Some(&contextual_prompt),
                 CLI_TURN_TIMEOUT,
                 "the Codex SDK",
             )
             .await?;
-            let mut stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Without the flag the turn would run, but not with the access the person chose.
             if !out.status.success()
-                && want_full_auto
-                && is_unknown_cli_flag_error(&stderr, &stdout)
+                && stderr.contains("--sandbox")
+                && is_unknown_cli_flag_error(&stderr, "")
             {
-                let retry_owned = build_codex_args(false);
-                let retry_refs: Vec<&str> = retry_owned.iter().map(String::as_str).collect();
-                let mut retry_cmd = cli_command(&bin, &retry_refs)?;
-                retry_cmd.current_dir(&safe_dir);
-                out = run_cli_with_timeout(
-                    retry_cmd,
-                    Some(&contextual_prompt),
-                    CLI_TURN_TIMEOUT,
-                    "the Codex SDK",
-                )
-                .await?;
-                stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                anyhow::bail!(
+                    "This version of Codex cannot be given permission to edit files. Update Codex, or choose Ask."
+                );
             }
             checked_cli_reply("Codex", out.status.success(), stdout, &stderr)?
         }
@@ -2806,6 +2764,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 &model.api_model_id,
                 &contextual_prompt,
                 permission_mode,
+                false,
             )
             .await?
         }
@@ -2835,10 +2794,25 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
             outcome.content
         }
         ProviderId::Antigravity => {
-            // Route Antigravity models strictly to the matching local CLI family so a Claude model
-            // id is never sent to `gemini` CLI (and vice versa).
-            let is_claude_model = model.api_model_id.contains("claude");
-            if is_claude_model {
+            let request = TurnRequest {
+                program: None,
+                cwd: safe_dir.clone(),
+                prompt: contextual_prompt.clone(),
+                model: Some(model.api_model_id.clone()),
+                effort: native_effort.map(str::to_string),
+                access: permission_mode.into(),
+                session_id: None,
+                fork: false,
+                client_id: String::new(),
+                images: Vec::new(),
+            };
+            // Only when `agy` is missing or too old, the program of the model's family answers. A
+            // Claude model id is never sent to the `gemini` CLI (and vice versa).
+            if let Some(turn) = run_agy_turn(request, CLI_TURN_TIMEOUT).await? {
+                provider_session_id = turn.session_id;
+                usage = turn.usage;
+                turn.reply
+            } else if model.api_model_id.contains("claude") {
                 let mut extra = Vec::new();
                 if let Ok(c) = std::env::var("MIRK_CLAUDE_BIN") {
                     extra.push(PathBuf::from(c));
@@ -2870,6 +2844,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                     &model.api_model_id,
                     &contextual_prompt,
                     permission_mode,
+                    true,
                 )
                 .await?
             }
@@ -2881,10 +2856,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     }
     let git_diff = match verified_turn_diff {
         Some(d) => Some(d),
-        None => match diff_baseline {
-            Some(before) => before.changes_since(&safe_dir).await,
-            None => extract_real_git_diff(&safe_dir).await,
-        },
+        None => changes_of_turn(diff_baseline, &safe_dir).await,
     };
 
     Ok(ProviderTurnOutput {
@@ -3361,6 +3333,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
                     "json",
                 ],
             )?;
+            use_own_sign_in(&mut cmd);
             cmd.current_dir(&sandbox_dir)
                 .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
             let out = run_cli_with_timeout(
@@ -3396,6 +3369,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
                     "-",
                 ],
             )?;
+            use_own_sign_in(&mut cmd);
             cmd.current_dir(&sandbox_dir);
             let out = run_cli_with_timeout(
                 cmd,
@@ -3451,8 +3425,21 @@ pub async fn execute_arbiter_review_turn_with_creds(
             .await?
         }
         ProviderId::Antigravity => {
-            let is_claude = model.api_model_id.contains("claude");
-            if is_claude {
+            let request = TurnRequest {
+                program: None,
+                cwd: sandbox_dir.clone(),
+                prompt: review_prompt.clone(),
+                model: Some(model.api_model_id.clone()),
+                effort: None,
+                access: Access::ReadOnly,
+                session_id: None,
+                fork: false,
+                client_id: String::new(),
+                images: Vec::new(),
+            };
+            if let Some(turn) = run_agy_turn(request, ARBITER_REVIEW_TIMEOUT).await? {
+                turn.reply
+            } else if model.api_model_id.contains("claude") {
                 let bin = locate_sdk_binary(&["claude"], &[])
                     .context("Claude CLI not found for Antigravity Arbiter review")?;
                 ensure_safe_model_id(&model.api_model_id)?;
@@ -3466,6 +3453,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
                         "json",
                     ],
                 )?;
+                use_own_sign_in(&mut cmd);
                 cmd.current_dir(&sandbox_dir)
                     .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
                 let out = run_cli_with_timeout(
@@ -3483,6 +3471,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
                     .context("Gemini CLI not found for Antigravity Arbiter review")?;
                 ensure_safe_model_id(&model.api_model_id)?;
                 let mut cmd = cli_command(&gemini_bin, &["--prompt= ", "-m", &model.api_model_id])?;
+                use_own_sign_in(&mut cmd);
                 cmd.current_dir(&sandbox_dir)
                     .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
                 let out = run_cli_with_timeout(
@@ -3843,6 +3832,33 @@ echo '{"type":"result","result":"fresh reply"}'
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn the_gemini_version_is_read_without_starting_it() {
+        let dir = std::env::temp_dir().join(format!("mirk-gem-ver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("gemini.cmd");
+        std::fs::write(&bin, "not a program").unwrap();
+        assert_eq!(gemini_package_version(&bin), None);
+
+        let package = dir.join("node_modules/@google/gemini-cli");
+        std::fs::create_dir_all(&package).unwrap();
+        let write = |text: &str| std::fs::write(package.join("package.json"), text).unwrap();
+        write(r#"{"name":"@google/gemini-cli","version":"0.72.1"}"#);
+        assert_eq!(
+            read_quick_version(&bin, "--version").as_deref(),
+            Some("0.72.1")
+        );
+        // An update changes only the package, not the launcher.
+        write(r#"{"name":"@google/gemini-cli","version":"0.73.0"}"#);
+        assert_eq!(
+            read_quick_version(&bin, "--version").as_deref(),
+            Some("0.73.0")
+        );
+        write(r#"{"name":"something-else","version":"9.9.9"}"#);
+        assert_eq!(gemini_package_version(&bin), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn version_cache_serves_an_unchanged_tool_until_it_changes_or_expires() {
@@ -4219,7 +4235,31 @@ mod discovery_integration_tests {
 
     #[tokio::test]
     async fn probe_without_discovery_uses_offline_lists_and_reports_no_key_material() {
-        let reports = probe_all_providers(&HashMap::new()).await;
+        // Not the person's own: the real `agy` would find their sign-in in the system's key store.
+        let agy = crate::agents::fake_agent::FakeAgent::new(&[
+            serde_json::json!({"args": ["--version"]}),
+            serde_json::json!({"raw": "1.6.2"}),
+            serde_json::json!({"exit": 0}),
+            serde_json::json!({"args": ["login", "--status"]}),
+            serde_json::json!({"exit": 1}),
+        ]);
+        std::env::set_var("MIRK_AGY_BIN", agy.program());
+        let details = probe_all_providers_detailed_with(
+            &HashMap::new(),
+            &HashMap::new(),
+            &ProviderCredentials::default(),
+            agy.dir(),
+        )
+        .await;
+        std::env::remove_var("MIRK_AGY_BIN");
+        let reports: Vec<ProviderProbeReport> = details.into_iter().map(|d| d.report).collect();
+        let antigravity = reports
+            .iter()
+            .find(|r| r.provider_id == ProviderId::Antigravity)
+            .unwrap();
+        assert_eq!(antigravity.binary_path.as_deref(), agy.program().to_str());
+        assert!(antigravity.installed && !antigravity.authenticated);
+        assert_eq!(antigravity.models[0].api_model_id, "auto");
         for r in &reports {
             assert!(r
                 .models
@@ -4394,13 +4434,120 @@ mod arbiter_review_tests {
     }
 
     #[test]
-    fn codex_effort_can_pass_through_a_cmd_launcher() {
+    fn codex_gets_write_access_only_when_the_person_chose_it() {
+        use mirk_core::PermissionMode::{Ask, AutoEdit, FullAuto};
+        let args = |mode| codex_exec_args("gpt-5", Some("high"), mode);
+        for mode in [AutoEdit, FullAuto] {
+            assert_eq!(args(mode)[..3], ["exec", "--sandbox", "workspace-write"]);
+        }
+        assert!(!args(Ask).contains(&"--sandbox".to_string()));
+        let effort = "model_reasoning_effort='high'";
+        assert_eq!(args(Ask)[4..], ["-c", effort, "-"]);
         crate::sdk_bin::check_launch_args(
             Path::new("codex.cmd"),
-            &["exec", "-c", "model_reasoning_effort='high'", "-"],
+            &args(FullAuto)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             crate::sdk_bin::Platform::Windows,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_answers_through_agy_unless_it_is_too_old() {
+        use crate::agents::fake_agent::FakeAgent;
+        use serde_json::json;
+        let request = |fake: &FakeAgent| TurnRequest {
+            program: Some(fake.program()),
+            cwd: fake.dir().to_path_buf(),
+            prompt: "hello".to_string(),
+            model: Some("auto".to_string()),
+            effort: None,
+            access: Access::Ask,
+            session_id: None,
+            fork: false,
+            client_id: String::new(),
+            images: Vec::new(),
+        };
+        let answer =
+            |result: serde_json::Value| json!({"send": {"id": "$last/id", "result": result}});
+        let hello = |version: &str| {
+            [
+                json!({"expect": {"method": "initialize"}}),
+                answer(json!({"agentInfo": {"version": version}})),
+            ]
+        };
+        let limit = Duration::from_secs(60);
+        let old = FakeAgent::new(&hello("1.5.2"));
+        assert!(run_agy_turn(request(&old), limit).await.unwrap().is_none());
+
+        let mut steps = hello("1.6.2").to_vec();
+        steps.extend([
+            json!({"expect": {"method": "session/new"}}),
+            answer(json!({"sessionId": "s1"})),
+            json!({"expect": {"method": "session/set_mode"}}),
+            answer(json!({})),
+            json!({"expect": {"method": "session/prompt"}, "as": "prompt"}),
+            json!({"send": {"id": 901, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": {"toolCallId": "c1"},
+                "options": [{"optionId": "no", "name": "Deny", "kind": "reject_once"}]}}}),
+            // Nobody sees the question, so it must not wait for ever.
+            json!({"expect": {"id": 901, "result": {"outcome": {"optionId": "no"}}}}),
+            json!({"send": {"method": "session/update", "params": {"sessionId": "s1", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}}}}),
+            json!({"send": {"id": "$prompt/id", "result": {"stopReason": "end_turn"}}}),
+        ]);
+        let fake = FakeAgent::new(&steps);
+        let turn = run_agy_turn(request(&fake), limit).await.unwrap().unwrap();
+        assert_eq!(turn.reply, "hi");
+        assert_eq!(fake.off_script(), Vec::<String>::new());
+    }
+
+    /// An old Codex must not run without the access the person chose.
+    #[tokio::test]
+    async fn codex_is_not_started_again_without_write_access() {
+        let fake = crate::agents::fake_agent::FakeAgent::new(&[
+            serde_json::json!({"stderr": "error: unexpected argument '--sandbox' found\n"}),
+            serde_json::json!({"exit": 2}),
+        ]);
+        let report = ProviderProbeReport {
+            provider_id: ProviderId::OpenAiCodex,
+            company_name: "OpenAI".into(),
+            sdk_label: "Codex".into(),
+            installed: true,
+            authenticated: true,
+            enabled: true,
+            ready: true,
+            binary_path: Some(fake.program().to_string_lossy().into_owned()),
+            version: None,
+            auth_detail: String::new(),
+            install_hint: String::new(),
+            login_hint: String::new(),
+            models: vec![],
+            desktop_app: None,
+            discovery: None,
+            has_api_key: false,
+            api_key_prefix: None,
+        };
+        let error = execute_provider_chat_turn_streaming_with_perms(
+            &report,
+            &judge_spec(),
+            "auto",
+            fake.dir(),
+            &[],
+            "hello",
+            None,
+            &ProviderCredentials::default(),
+            &[],
+            false,
+            mirk_core::PermissionMode::AutoEdit,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Update Codex"), "{error:#}");
+        assert_eq!(fake.starts().len(), 1);
     }
 
     /// A dev server the agent left running must not hold back the answer, or lose it.
