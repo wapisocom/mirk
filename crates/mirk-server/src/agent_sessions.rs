@@ -7,8 +7,9 @@ use super::*;
 use mirk_bridge::agents::{self, AgentKind, SessionInfo};
 use mirk_store::RemoteMark;
 
-/// A tool is asked at most this often, and only when a page wants the list.
-const PAUSE: Duration = Duration::from_secs(20);
+/// A tool is asked at most this often, and only when a page wants the list. Pages ask every 60
+/// seconds; with the same time here, about every second question would come a moment too early.
+const PAUSE: Duration = Duration::from_secs(55);
 const LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -20,6 +21,7 @@ pub(crate) struct AgentSessions {
 struct Known {
     sessions: Vec<SessionInfo>,
     error: Option<String>,
+    /// When `sessions` came from the tool. A failure does not make an old list newer.
     checked_at: Option<String>,
     /// The tool has answered with a list at least once.
     listed: bool,
@@ -58,17 +60,10 @@ pub(crate) fn tool_of_source(source: ExternalAgentSource) -> Option<&'static str
 
 /// The program of every tool that is installed and switched on.
 async fn usable_tools(state: &AppState) -> HashMap<AgentKind, Option<PathBuf>> {
-    let list = match state.known_provider_list() {
-        Some(list) => Some(list),
-        None => state.provider_list().await,
-    };
-    let reports = list.iter().flat_map(|list| &list.reports);
-    reports
-        .filter(|r| r.installed && r.enabled)
-        .filter_map(|r| {
-            let program = r.binary_path.as_ref().map(PathBuf::from);
-            Some((AgentKind::from_provider(r.provider_id)?, program))
-        })
+    let tools = state.tools().await.unwrap_or_default().into_iter();
+    tools
+        .filter(|tool| tool.installed && tool.enabled)
+        .filter_map(|tool| Some((AgentKind::from_provider(tool.provider)?, tool.program)))
         .collect()
 }
 
@@ -133,9 +128,11 @@ impl AppState {
             let changed = {
                 let mut tools = state.agent_sessions.tools();
                 let known = tools.entry(kind).or_default();
-                let first = known.checked_at.is_none();
+                let first = !known.listed && known.error.is_none();
                 known.running = false;
-                known.checked_at = Some(Utc::now().to_rfc3339());
+                if answer.is_ok() {
+                    known.checked_at = Some(Utc::now().to_rfc3339());
+                }
                 let (sessions, error) = match answer {
                     Ok(mut sessions) => {
                         // Once remote, a session stays so, also when it is not open that way now.
@@ -183,17 +180,18 @@ pub(crate) async fn list_handler(State(state): State<AppState>) -> axum::respons
             let Some(known) = tools.get(&kind).filter(|_| usable.contains_key(&kind)) else {
                 continue;
             };
-            sessions.extend(known.sessions.iter().cloned());
+            let listed = known.sessions.iter().cloned();
+            sessions.extend(listed.map(|session| (session, known.checked_at.clone())));
             if let Some(why) = &known.error {
                 errors.push(serde_json::json!({ "kind": kind, "message": why }));
             }
             checked_at = checked_at.max(known.checked_at.clone());
         }
     }
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+    sessions.sort_by_key(|(s, _)| std::cmp::Reverse(s.updated_at_ms));
     let sessions: Vec<_> = sessions
         .into_iter()
-        .map(|session| {
+        .map(|(session, checked_at)| {
             let store = &state.store;
             let thread = store.thread_of_agent_session(&session.id);
             // Its transcript may have told more than the tool does.
@@ -204,6 +202,7 @@ pub(crate) async fn list_handler(State(state): State<AppState>) -> axum::respons
             row["thread_id"] = serde_json::json!(thread.ok().flatten());
             row["remote"] = (session.remote || marked.unwrap_or(false)).into();
             row["deleted"] = deleted.unwrap_or(false).into();
+            row["checked_at"] = serde_json::json!(checked_at);
             row
         })
         .collect();

@@ -34,6 +34,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use transcript::SignsOfLife;
 use words::{activity, blocks, one_line, Answer};
 
 /// Starting takes a second or two, but a virus scanner or a busy computer can make it far longer.
@@ -44,6 +45,14 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(15);
 const LIST_LIMIT: Duration = Duration::from_secs(3);
 /// A list this new is not asked for again.
 const LIST_FRESH: Duration = Duration::from_secs(5);
+/// While no session shows a sign of life, a page gets the last list again for this long.
+const LIST_QUIET: Duration = Duration::from_secs(5 * 60);
+/// The same while a session works or waits for the person: a permission that is asked for or given
+/// leaves no sign. A little less than two of the minutes after which a page asks again.
+const LIST_QUIET_BUSY: Duration = Duration::from_secs(110);
+/// So many times a page's question goes to Claude again after a change: a session that begins to
+/// wait writes nothing at that moment.
+const ASK_AGAIN: u8 = 2;
 /// How long the program waits for the next message.
 const IDLE_TIME: Duration = Duration::from_secs(120);
 /// After Stop, Claude gets this long to end its work properly.
@@ -259,8 +268,10 @@ async fn start_if_free(
         .unwrap_or_default()
         .as_millis();
     let program = launch.program.clone();
+    let config = launch.config.clone();
     // A task of its own: a list that comes too late is still good for others.
-    let mut list = tokio::spawn(async move { read_sessions(&program, since).await });
+    let mut list =
+        tokio::spawn(async move { read_sessions(&program, &config, Wish::Now(since)).await });
     // The list may already have the program that is started below.
     let is_older = |at: i64| u128::try_from(at).unwrap_or_default() < now;
     let is_open = |list: &List| {
@@ -807,22 +818,42 @@ pub(super) async fn live_sessions(
     program: Option<PathBuf>,
 ) -> Result<Vec<SessionInfo>, AgentError> {
     let program = find_program(AgentKind::Claude, program).await?;
+    let config = transcript::config_dir(program.parent().unwrap_or(&program));
     let List {
         began,
         mut sessions,
         ..
-    } = read_sessions(&program, None).await?;
+    } = read_sessions(&program, &config, Wish::News).await?;
     for session in &mut sessions {
-        let was_ours = pool::is_held(&session.id)
-            || pool::free_since(&session.id).is_some_and(|since| since > began);
+        let was_ours = pool::is_held(&session.id) || went_free_after(&session.id, began);
         session.open_elsewhere &= !was_ours;
     }
     Ok(sessions)
 }
 
+/// Whether Mirk let this session go after that moment. A list from then may still have Mirk's own
+/// program.
+fn went_free_after(id: &str, moment: Instant) -> bool {
+    pool::free_since(id).is_some_and(|since| since > moment)
+}
+
 /// Ends what waits for the next message; see [`super::restart`].
 pub(super) async fn restart(program: &Path) {
     pool::restart(program).await;
+    // Another version or sign-in may answer where this one did not.
+    let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    lists.remove(program);
+}
+
+/// What each program said last. Held while the program is asked.
+type LastList = Arc<tokio::sync::Mutex<Last>>;
+static LISTS: LazyLock<Mutex<BTreeMap<PathBuf, LastList>>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct Last {
+    list: Option<List>,
+    /// When the program gave no list, and why, if that was the last time it was asked.
+    failed: Option<(Instant, AgentError)>,
 }
 
 #[derive(Clone)]
@@ -830,14 +861,59 @@ struct List {
     began: Instant,
     ended: Instant,
     sessions: Vec<SessionInfo>,
+    /// The files as they were just before the question.
+    signs: SignsOfLife,
+    /// How many more questions go to Claude although nothing changes.
+    again: u8,
+}
+
+impl List {
+    fn open_sessions(&self) -> Vec<String> {
+        let open = self.sessions.iter().filter(|s| s.open_elsewhere);
+        open.map(|s| s.id.clone()).collect()
+    }
+
+    /// Whether it is unclear who has a session open that Mirk let go since: Mirk may only have
+    /// looked, because another program has it.
+    fn is_unclear(&self) -> bool {
+        let mut open = self.sessions.iter().filter(|s| s.open_elsewhere);
+        open.any(|s| went_free_after(&s.id, self.began))
+    }
+
+    /// How long it is good while the files stay the same.
+    fn quiet_time(&self) -> Duration {
+        let is_idle = |s: &SessionInfo| s.state == SessionState::Idle;
+        if self.sessions.iter().all(is_idle) {
+            LIST_QUIET
+        } else {
+            LIST_QUIET_BUSY
+        }
+    }
+}
+
+/// How long a page does not ask again after a failure. An older version fails every time; a busy
+/// computer only now and then.
+fn failure_time(why: &AgentError) -> Duration {
+    match why {
+        AgentError::TooOld(_) => LIST_QUIET,
+        _ => LIST_QUIET_BUSY,
+    }
+}
+
+/// What a list of sessions is for.
+#[derive(Clone, Copy)]
+enum Wish {
+    /// A page shows it: the program starts only when something may have changed.
+    News,
+    /// A session is about to go on: the list may not be from before this moment.
+    Now(Option<Instant>),
 }
 
 /// The sessions of this computer that have a program, and background sessions that wait. Mirk's own
 /// programs count as open too. Asking starts the whole program, so whoever comes meanwhile or right
-/// after gets the same answer, unless it is from before `since`.
-async fn read_sessions(program: &Path, since: Option<Instant>) -> Result<List, AgentError> {
-    type Last = Arc<tokio::sync::Mutex<Option<List>>>;
-    static LISTS: LazyLock<Mutex<BTreeMap<PathBuf, Last>>> = LazyLock::new(Mutex::default);
+/// after gets the same answer, unless it is from before the wished moment. Where it gave no list, a
+/// page does not start it again for a while: on a busy computer that would only make it worse.
+async fn read_sessions(program: &Path, config: &Path, wish: Wish) -> Result<List, AgentError> {
     let list = LISTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -845,20 +921,56 @@ async fn read_sessions(program: &Path, since: Option<Instant>) -> Result<List, A
         .or_default()
         .clone();
     let mut last = list.lock().await;
-    let is_new = |list: &&List| {
-        list.ended.elapsed() < LIST_FRESH && since.is_none_or(|since| list.began >= since)
+    let is_good = |list: &List| match wish {
+        Wish::News => !list.is_unclear(),
+        Wish::Now(since) => since.is_none_or(|since| list.began >= since),
     };
-    if let Some(list) = last.as_ref().filter(is_new) {
+    let is_new = |list: &&List| list.ended.elapsed() < LIST_FRESH && is_good(list);
+    if let Some(list) = last.list.as_ref().filter(is_new) {
         return Ok(list.clone());
     }
+    let is_news = matches!(wish, Wish::News);
+    match &last.failed {
+        Some((at, why)) if is_news && at.elapsed() < failure_time(why) => return Err(why.clone()),
+        _ => {}
+    }
+    let open = last.list.as_ref().map(List::open_sessions);
+    let open = open.unwrap_or_default();
+    let mut signs = SignsOfLife::look(config, open).await;
+    let mut again = 0;
+    if let Some(list) = &last.list {
+        let changed = list.signs != signs;
+        let is_quiet = !changed && list.again == 0 && list.ended.elapsed() < list.quiet_time();
+        if is_news && is_quiet && is_good(list) {
+            return Ok(list.clone());
+        }
+        again = if changed {
+            ASK_AGAIN
+        } else {
+            list.again.saturating_sub(1)
+        };
+    }
     let began = Instant::now();
-    let sessions = ask_for_sessions(program).await?;
-    let list = List {
+    let sessions = match ask_for_sessions(program).await {
+        Ok(sessions) => sessions,
+        Err(why) => {
+            last.failed = Some((Instant::now(), why.clone()));
+            return Err(why);
+        }
+    };
+    let mut list = List {
         began,
         ended: Instant::now(),
         sessions,
+        signs: SignsOfLife::default(),
+        again,
     };
-    *last = Some(list.clone());
+    signs.add_new(SignsOfLife::look(config, list.open_sessions()).await);
+    list.signs = signs;
+    *last = Last {
+        list: Some(list.clone()),
+        failed: None,
+    };
     Ok(list)
 }
 

@@ -523,6 +523,37 @@ async fn an_unused_program_ends() {
 }
 
 #[tokio::test]
+async fn a_list_neither_keeps_nor_often_starts_the_program() {
+    let part = |id: &str| {
+        let mut steps = greeting("1.6.2");
+        steps[0]["once"] = true.into();
+        let sessions = json!({"sessions": [{"sessionId": id, "cwd": "/x"}]});
+        steps.extend([expect("session/list"), answer(sessions)]);
+        steps
+    };
+    let fake = script(&[part("a"), part("b")]);
+    let idle = Duration::from_secs(2);
+    let (server, _) = server::connect_with(&fake.program(), idle).await.unwrap();
+    let gone = Arc::downgrade(&server);
+    drop(server);
+    let ask = || async {
+        let sessions = live_sessions(Some(fake.program())).await.unwrap();
+        sessions[0].id.clone()
+    };
+    assert_eq!(ask().await, "a");
+    until(|| gone.strong_count() == 0).await;
+    assert_eq!(ask().await, "a");
+    assert_eq!(fake.starts().len(), 1);
+    let chats = fake.dir().join("conversations");
+    std::fs::create_dir_all(&chats).unwrap();
+    std::fs::write(chats.join("b.db"), "").unwrap();
+    assert_eq!(ask().await, "a", "too early for the next start");
+    super::last_list::age(&fake.program(), Duration::from_secs(6 * 60));
+    assert_eq!(ask().await, "b");
+    assert_eq!(fake.starts().len(), 2);
+}
+
+#[tokio::test]
 async fn sessions_are_listed_from_all_pages() {
     let fake = script(&[
         greeting("1.6.2"),

@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <a class="skip-link" href="#composer-input">Skip to message input</a>
+  <a id="skip-link" class="skip-link" href="#composer-input">Skip to message input</a>
   <h1 class="sr-only">Mirk</h1>
   <div id="sr-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <!-- Frameless Native Window Edge/Corner Resize Grips (Active in Desktop WebView2) -->
@@ -70,6 +70,14 @@
       </div>
 
       <div class="titlebar-right">
+        <span id="session-page-tools" class="session-tools" hidden>
+          <button type="button" class="tb-icon-btn" data-session-act="reload" title="Reload" aria-label="Reload">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><polyline points="20 4 20 11 13 11"/></svg>
+          </button>
+          <button type="button" class="tb-icon-btn" data-session-act="browser" title="Open in your browser" aria-label="Open in your browser">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3h7v7"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>
+          </button>
+        </span>
         <button id="open-in-claude-btn" type="button" class="open-claude-btn" style="display:none;" title="Continue this chat in the Claude desktop app (same session)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 3h7v7"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>
@@ -167,6 +175,7 @@
               <svg class="sync-status-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
             <div id="history-sources-panel" class="history-sources-panel" hidden></div>
+            <p id="sync-reading-hint" class="sync-reading-hint" hidden></p>
             <div id="history-panel" role="tabpanel" aria-labelledby="history-tab-local">
               <section id="running-now" class="running-now" aria-labelledby="running-now-title" hidden></section>
               <div id="folder-tree-container"></div>
@@ -325,6 +334,16 @@
               </div>
             </div>
           </div>
+
+          <!-- Desktop window: Claude's own page of a session on another computer, in place of the chat -->
+          <section id="session-page" class="session-page" aria-label="Claude session" hidden>
+            <div id="session-page-bar" class="session-bar" hidden>
+              <span id="session-page-state" class="session-state"></span>
+              <span id="session-page-hint" class="session-hint"></span>
+              <span id="session-page-host" class="session-host"></span>
+            </div>
+            <div id="session-page-area" class="session-area"><div id="session-page-note" class="session-note" role="status"></div></div>
+          </section>
 
           <!-- INTEGRATED AI-SYNCED WORKSPACE TERMINAL DOCK -->
           <section id="workspace-terminal-dock" class="terminal-dock" aria-label="AI-synced workspace terminal" hidden>

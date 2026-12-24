@@ -73,8 +73,7 @@ struct Running {
 }
 
 impl Drop for AgentChild {
-    /// Stopping a tree waits for a system command, which can take many seconds on a busy computer
-    /// and must not hold up other chats.
+    /// Stopping a tree takes a moment, longer on a busy computer, and must not hold up other chats.
     fn drop(&mut self) {
         let running = self.running.take();
         match tokio::runtime::Handle::try_current() {

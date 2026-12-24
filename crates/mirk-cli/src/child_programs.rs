@@ -3,20 +3,10 @@
 //! Mirk's terminal. A browser or an editor that Mirk opened for the person is not a helper: Mirk
 //! does not stop it, and so nothing below it is touched either.
 
-use mirk_bridge::sdk_bin::kill_process_tree;
-use winsafe::{co, HPROCESS, HPROCESSLIST};
+use mirk_bridge::processes::{list, stop_tree_of, Program};
 
 /// The browser parts of the window end together with it.
 const BROWSER: &str = "msedgewebview2.exe";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Program {
-    pid: u32,
-    parent: u32,
-    name: String,
-    /// `None` when Windows does not tell, which it does for all programs of the same user.
-    started: Option<u64>,
-}
 
 /// A program below one of the programs that Mirk started directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +26,7 @@ impl ChildPrograms {
     /// Ends the programs whose helper was stopped in the meantime.
     pub fn stop_leftovers(&self) {
         for program in leftovers(&self.0, &list()) {
-            kill_process_tree(program.pid);
+            stop_tree_of(program);
         }
     }
 }
@@ -46,29 +36,6 @@ fn leftovers<'a>(before: &'a [Grandchild], now: &[Program]) -> Vec<&'a Program> 
         .iter()
         .filter(|entry| !now.contains(&entry.helper) && now.contains(&entry.program))
         .map(|entry| &entry.program)
-        .collect()
-}
-
-fn started(pid: u32) -> Option<u64> {
-    let access = co::PROCESS::QUERY_LIMITED_INFORMATION;
-    let process = HPROCESS::OpenProcess(access, false, pid).ok()?;
-    let (created, ..) = process.GetProcessTimes().ok()?;
-    Some(created.into())
-}
-
-fn list() -> Vec<Program> {
-    let Ok(mut snapshot) = HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
-    else {
-        return Vec::new();
-    };
-    let programs = snapshot.iter_processes().map_while(Result::ok);
-    programs
-        .map(|entry| Program {
-            pid: entry.th32ProcessID,
-            parent: entry.th32ParentProcessID,
-            name: entry.szExeFile(),
-            started: started(entry.th32ProcessID),
-        })
         .collect()
 }
 
@@ -115,6 +82,7 @@ mod tests {
             parent,
             name: name.to_string(),
             started: Some(started),
+            has_ended: false,
         }
     }
 
@@ -168,13 +136,5 @@ mod tests {
         let before = grandchildren(&machine(), 10);
         let now = [program(13, 4, "node.exe", 900)];
         assert!(leftovers(&before, &now).is_empty());
-    }
-
-    #[test]
-    fn windows_lists_this_process_with_its_start() {
-        let me = std::process::id();
-        let all = list();
-        let found = all.iter().find(|p| p.pid == me).unwrap();
-        assert!(found.started.is_some());
     }
 }

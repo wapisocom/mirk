@@ -154,8 +154,8 @@ pub async fn list(program: &Path, for_person: bool) -> Result<Vec<CloudSession>,
     Ok(sessions)
 }
 
-/// The conversation of a cloud session, oldest first. Empty for a session on a computer: Claude
-/// gives out only those that run in the cloud.
+/// The conversation of a cloud session, oldest first. Of a session on a computer Claude gives out
+/// only a small recent part, or nothing.
 ///
 /// Each message has the key that a transcript on this computer would give it (`cc:<id>`). The last
 /// answer can grow under its key while Claude works.

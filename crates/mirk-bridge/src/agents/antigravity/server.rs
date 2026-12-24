@@ -11,6 +11,7 @@ use crate::model_discovery::parse_semver;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -58,6 +59,61 @@ pub(super) struct Server {
     /// The running turns by their session.
     turns: Mutex<HashMap<String, Turn>>,
     marks: mpsc::UnboundedSender<String>,
+    /// How many [`Listing`]s there are.
+    listings: AtomicUsize,
+}
+
+/// A user of the server that only reads its list of sessions. That does not count as use: a page
+/// that shows the list for hours must not keep the program in memory.
+pub(super) struct Listing(Arc<Server>);
+
+impl Listing {
+    pub(super) fn new(server: Arc<Server>) -> Self {
+        server.listings.fetch_add(1, Ordering::SeqCst);
+        Self(server)
+    }
+}
+
+impl std::ops::Deref for Listing {
+    type Target = Server;
+
+    fn deref(&self) -> &Server {
+        &self.0
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.0.listings.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Besides the slot, only a user of the server holds on to it.
+fn is_used(server: &Weak<Server>) -> bool {
+    server.upgrade().is_some_and(|server| {
+        let idle = 2 + server.listings.load(Ordering::SeqCst);
+        Arc::strong_count(&server) > idle
+    })
+}
+
+/// The server of `program`, if it runs already.
+pub(super) async fn running(program: &Path) -> Option<Arc<Server>> {
+    let slot = lock(&SLOTS).get(program).cloned()?;
+    let place = slot.lock().await;
+    let server = place.as_ref().filter(|server| !server.rpc.is_closed());
+    server.cloned()
+}
+
+/// The chats of the command line, as files.
+#[cfg(not(test))]
+pub(super) fn chats_folder(_program: &Path) -> PathBuf {
+    crate::sdk_bin::user_home_dir().join(".gemini/antigravity-cli/conversations")
+}
+
+/// Tests never look at the real ones.
+#[cfg(test)]
+pub(super) fn chats_folder(program: &Path) -> PathBuf {
+    program.with_file_name("conversations")
 }
 
 /// The running server of `program`, or a new one. `true` when it was just started.
@@ -150,6 +206,7 @@ impl Server {
             rpc,
             turns: Mutex::default(),
             marks,
+            listings: AtomicUsize::new(0),
         });
         tokio::spawn(serve(
             Arc::downgrade(&server),
@@ -304,8 +361,7 @@ async fn serve(
                 }
             }
             _ = check.tick() => {
-                // Besides the slot, only a user of the server holds on to it.
-                if server.strong_count() > 1 {
+                if is_used(&server) {
                     used_at = Instant::now();
                 } else if used_at.elapsed() >= idle {
                     let Some(slot) = slot.upgrade() else { continue };

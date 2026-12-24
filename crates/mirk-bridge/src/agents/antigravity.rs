@@ -13,6 +13,7 @@ use self::approvals::{one_line, Open, ToolCall};
 use self::options::SessionOptions;
 use self::server::{plain_error, Message, Server, Session};
 use super::child::find_program;
+use super::last_list::{self, FolderStamp};
 use super::rpc::{Incoming, RpcError};
 use super::{
     Access, AgentError, AgentEvent, AgentKind, Decision, LiveText, SessionInfo, SessionState, Turn,
@@ -89,14 +90,32 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     Ok((handle, receiver, task))
 }
 
-/// The sessions of the Antigravity command line. Starts `agy` when it does not run, so ask only
-/// while somebody looks at the list. The protocol does not tell which of them another program has
-/// open.
+/// The sessions of the Antigravity command line. When `agy` does not run, this starts it now and
+/// then, so ask only while somebody looks at the list. The protocol does not tell which of them
+/// another program has open.
 pub(super) async fn live_sessions(
     program: Option<PathBuf>,
 ) -> Result<Vec<SessionInfo>, AgentError> {
     let program = find_program(AgentKind::Antigravity, program).await?;
-    let (server, _) = server::connect(&program).await?;
+    let chats = FolderStamp::of(server::chats_folder(&program)).await;
+    let running = server::running(&program).await;
+    if running.is_none() {
+        if let Some(answer) = last_list::still_good(&program, chats) {
+            return answer;
+        }
+    }
+    let answer = read_sessions(&program, running).await;
+    last_list::keep(&program, chats, &answer);
+    answer
+}
+
+/// Starts `agy` when it is not `running`.
+async fn read_sessions(program: &Path, running: Option<Arc<Server>>) -> last_list::Answer {
+    let server = match running {
+        Some(server) => server,
+        None => server::connect(program).await?.0,
+    };
+    let server = server::Listing::new(server);
     let sessions = server::list_sessions(&server).await?;
     let info = |session: &Value| {
         let id = session["sessionId"]
@@ -131,6 +150,7 @@ pub(super) async fn live_sessions(
 /// New chats get a new `agy`; turns that still run end normally.
 pub(super) async fn restart(program: &Path) {
     server::forget_program(program).await;
+    last_list::forget(program);
 }
 
 /// The images as parts of the message.

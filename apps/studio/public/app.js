@@ -1322,6 +1322,7 @@ function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.setAttribute("data-theme", theme);
   localStorage.setItem("mirk-ide-theme", theme);
+  if (sessionPage.session) sendSessionPage({ action: "theme", dark: theme === "dark" });
 }
 
 function applyLeftRailState(collapsed) {
@@ -1600,6 +1601,7 @@ function applyProvidersPayload(data) {
   if (data.tool_setup && typeof data.tool_setup === "object") state.toolSetup = data.tool_setup;
   // The very first check still runs: an empty list then does not mean that nothing is installed.
   if (data.checking) return;
+  const before = routingInputs();
   let toolsChanged = false;
   if (Array.isArray(data.providers)) {
     state.providers = data.providers;
@@ -1638,7 +1640,7 @@ function applyProvidersPayload(data) {
   renderConnectedDock();
   renderRemotePanel();
   // The sessions of a tool go with its sign-in, and come back with it.
-  if (toolsChanged) loadRemoteSessions();
+  if (toolsChanged && (remoteList.tools || needsRemoteList())) loadRemoteSessions();
   renderMiniRail();
   renderModelPopover();
   renderConnectionsModal();
@@ -1647,7 +1649,14 @@ function applyProvidersPayload(data) {
   refreshStageIdleChrome();
   // The routing preview was computed against the previous model list (on a cold start that is
   // the cached subset): ask again so the composer names the model that would really run.
-  scheduleLivePreview();
+  if (!state.livePreviewRouting || routingInputs() !== before) scheduleLivePreview();
+}
+
+/** What of the providers and models decides who answers. */
+function routingInputs() {
+  const models = state.activeModels.map((m) => m.slug).sort();
+  const providers = state.providers.map((p) => [p.provider_id, Boolean(p.ready), Boolean(p.installed)]);
+  return JSON.stringify([models, providers, state.modelOverride]);
 }
 
 function showSdkBanner(text, isError = false) {
@@ -1788,6 +1797,9 @@ function bindRailTooltips() {
     current = el;
     const title = el.getAttribute("data-rail-tip") || "";
     const sub = el.getAttribute("data-rail-tip-sub") || "";
+    // The page of a session lies over ours: only a tooltip of the system can be seen there.
+    el.title = sessionPage.shown ? [title, sub].filter(Boolean).join(" · ") : "";
+    if (el.title) return;
     tip.innerHTML = `<div class="rail-tip-title">${escapeHtml(title)}</div>${sub ? `<div class="rail-tip-sub">${escapeHtml(sub)}</div>` : ""}`;
     tip.hidden = false;
     const r = el.getBoundingClientRect();
@@ -3499,6 +3511,7 @@ function renderHistoryTabs(rows) {
   // A search is about the chats, so the rest of the tab makes way.
   // It counts the chats of this computer, which says nothing about the list of Remote.
   document.getElementById("sync-status-line").hidden = isRemote;
+  document.getElementById("sync-reading-hint").hidden = isRemote || !stillReading.count;
   if (isRemote) toggleSourcesPanel(false);
   document.getElementById("remote-panel").hidden = !isRemote || Boolean(state.searchQuery.trim());
   document
@@ -3821,7 +3834,8 @@ function renderApprovals() {
 
 /* Sessions of the tools on this computer, also those that run in a terminal or another app. */
 const toolSessions = { list: [], errors: [], byThread: new Map(), askedAt: 0, asking: false, askAgain: false };
-const SESSION_POLL_MS = 20000;
+const SESSION_POLL_MS = 60000;
+const SESSION_POLL_AWAY_MS = 120000;
 /** What this page saw itself: chat id -> {state, at}. The list can be older than that. */
 const seenToolStates = new Map();
 
@@ -3831,6 +3845,22 @@ function noteToolState(threadId, toolState) {
   if (session) session.state = toolState;
 }
 
+/** Whether the person is at this window. It can also be seen while another one is in front. */
+const isInFront = () => !document.hidden && document.hasFocus();
+
+/** Questions that only look for news come less often while the person is somewhere else. */
+const paced = (ms, awayMs) => (isInFront() ? ms : awayMs);
+
+/** Endless animations stand still while the person is somewhere else: each of them keeps the
+    graphics card busy. */
+function initAwayMark() {
+  const paint = () => document.documentElement.classList.toggle("is-away", !isInFront());
+  window.addEventListener("focus", paint);
+  window.addEventListener("blur", paint);
+  document.addEventListener("visibilitychange", paint);
+  paint();
+}
+
 /** Asking makes the daemon look at the tools, so it is done only while the list can be seen. */
 function toolSessionsInView() {
   return !document.hidden && !state.isBooting && sidebarIsOpen();
@@ -3838,7 +3868,7 @@ function toolSessionsInView() {
 
 /** The list has come into view: what is shown must not be old. */
 function lookAtSessions() {
-  loadToolSessions(5000);
+  loadToolSessions(20000);
   loadRemoteSessions(REMOTE_POLL_MS - 5000);
 }
 
@@ -3860,6 +3890,8 @@ function matchToolSessions() {
   });
 }
 
+/** Without an age this loads what the daemon has found meanwhile. That is no new look at the tools, so
+    it does not put off the next one. */
 async function loadToolSessions(maxAgeMs = 0) {
   if (toolSessions.asking) {
     // News: the answer that is on its way may be older.
@@ -3868,7 +3900,7 @@ async function loadToolSessions(maxAgeMs = 0) {
   }
   if (!toolSessionsInView() || Date.now() - toolSessions.askedAt < maxAgeMs) return;
   toolSessions.asking = true;
-  toolSessions.askedAt = Date.now();
+  if (maxAgeMs) toolSessions.askedAt = Date.now();
   try {
     const res = await fetch("/api/v1/agent-sessions");
     if (!res.ok) return;
@@ -3876,10 +3908,9 @@ async function loadToolSessions(maxAgeMs = 0) {
     toolSessions.list = Array.isArray(data.sessions) ? data.sessions : [];
     toolSessions.errors = Array.isArray(data.errors) ? data.errors : [];
     matchToolSessions();
-    const checkedAt = Date.parse(data.checked_at) || 0;
     toolSessions.list.forEach((s) => {
       const seen = seenToolStates.get(s.thread_id);
-      if (seen && seen.at > checkedAt) s.state = seen.state;
+      if (seen && seen.at > (Date.parse(s.checked_at) || 0)) s.state = seen.state;
       else if (seen) seenToolStates.delete(s.thread_id);
     });
     if (state.historyTab === "remote") renderFolderTree();
@@ -4160,15 +4191,21 @@ function initAttention() {
     const btn = ev.target.closest("[data-run-id]");
     if (btn) openToolSession(btn);
   });
-  setInterval(() => loadToolSessions(SESSION_POLL_MS - 1000), SESSION_POLL_MS);
+  // Looks often whether it is time: a question in between would otherwise cost a whole round.
+  setInterval(() => loadToolSessions(paced(SESSION_POLL_MS, SESSION_POLL_AWAY_MS)), 5000);
   setInterval(() => {
-    if (state.historyTab === "remote" || isRemoteCopy(state.activeThread)) loadRemoteSessions(REMOTE_POLL_MS - 1000);
+    if (needsRemoteList()) loadRemoteSessions(REMOTE_POLL_MS - 1000);
   }, REMOTE_POLL_MS);
-  setInterval(refreshRemoteChat, WORKING_REFRESH_MS);
+  // It knows itself when the next look is due.
+  setInterval(refreshRemoteChat, 5000);
   // Also while the window is in the background: its title in the taskbar calls the person.
   setInterval(checkOpenApprovals, 5000);
   document.addEventListener("visibilitychange", () => {
     lookAtSessions();
+    refreshRemoteChat();
+  });
+  window.addEventListener("focus", () => {
+    loadToolSessions(SESSION_POLL_MS - 1000);
     refreshRemoteChat();
   });
 }
@@ -4245,6 +4282,9 @@ const claudePageOf = (session) => (/^https:\/\/claude\.ai\//.test(session?.url |
 function claudePageLink(url, look) {
   return `<a class="${look}" data-remote-page href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open on claude.ai</a>`;
 }
+
+/** Whether what is open now lives from the list. Else it only gives the number on the tab. */
+const needsRemoteList = () => state.historyTab === "remote" || isRemoteCopy(state.activeThread);
 
 /** Whether somebody can see what the list is for. */
 function remoteListInView() {
@@ -4323,6 +4363,7 @@ function showOpenRemoteSession() {
   if (!isRemoteCopy(state.activeThread)) return;
   syncCloudComposer();
   renderRemoteCard();
+  updateSessionPage();
 }
 
 /** What a row says under its title. */
@@ -4531,6 +4572,7 @@ async function openRemoteSession(id) {
   if (!session || openingRemote.has(id)) return;
   if (session.thread_id) return showThread(session.thread_id);
   const navigation = openThreadSeq;
+  sessionPage.picked = true;
   openingRemote.add(id);
   drawRemoteList();
   announce("Opening the session.");
@@ -4554,7 +4596,10 @@ async function openRemoteSession(id) {
     remoteChat.at = Date.now();
     await loadFoldersAndThreads(false);
     // Whoever opened another chat meanwhile stays there.
-    if (navigation === openThreadSeq) await showThread(threadId);
+    if (navigation === openThreadSeq) {
+      setNavOpen(false);
+      await openThread(threadId);
+    }
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
   } finally {
@@ -4572,20 +4617,23 @@ function forgetRemoteCopy(threadId) {
   if (remoteList.asking) remoteList.again ||= { refresh: false };
 }
 
-const WORKING_REFRESH_MS = 5000;
+const WORKING_REFRESH_MS = 15000;
 const IDLE_REFRESH_MS = 30000;
+const AWAY_REFRESH_MS = 60000;
 /** The last look at the messages of the open session. */
 const remoteChat = { threadId: null, at: 0, asking: false, failed: false };
 
-/** Fetches new messages of the open session, often while it works. */
+/** Fetches new messages of the open session when it is time for that: sooner while it works. */
 async function refreshRemoteChat() {
   const threadId = state.activeThreadId;
+  // The page of the session brings its messages itself.
+  if (sessionPage.shown) return;
   // While Mirk waits for an answer in this chat, the daemon looks itself.
   if (!isRemoteCopy(state.activeThread) || document.hidden || state.isBooting || remoteChat.asking || isSessionWorking()) return;
   if (remoteChat.threadId === threadId) {
     const now = openRemoteSessionOfChat()?.state;
     if (now === "archived") return;
-    const pause = now === "working" && !remoteChat.failed ? WORKING_REFRESH_MS : IDLE_REFRESH_MS;
+    const pause = paced(now === "working" && !remoteChat.failed ? WORKING_REFRESH_MS : IDLE_REFRESH_MS, AWAY_REFRESH_MS);
     // A timer can come a little early.
     if (Date.now() - remoteChat.at < pause - 500) return;
   }
@@ -4611,15 +4659,20 @@ async function refreshRemoteChat() {
   }
 }
 
+/** Whether the list can still name the session of the open chat. */
+function isLookingForSession() {
+  if (!isRemoteCopy(state.activeThread) || openRemoteSessionOfChat() || remoteList.problem) return false;
+  return !remoteList.tools || remoteList.tools.some((tool) => tool.kind === "claude" && tool.state === "loading");
+}
+
 /** What stands in the place of the messages when Mirk has none of a session. */
 function remoteCardHtml() {
   const session = openRemoteSessionOfChat();
   const title = `<h2 class="welcome-title">${escapeHtml(tidyThreadTitle(state.activeThread.title))}</h2>`;
   const icon = `<span class="remote-card-icon" aria-hidden="true">${providerBrand("claude").svg}</span>`;
   if (!session) {
-    const looking = !remoteList.tools && !remoteList.problem;
     return `${icon}${title}<p class="welcome-sub">${
-      looking ? "Looking for this session…" : "Mirk has no messages of this session."
+      isLookingForSession() ? "Looking for this session…" : "Mirk has no messages of this session."
     }</p>`;
   }
   const group = REMOTE_GROUPS.find((g) => g.id === session.state) || REMOTE_GROUPS[2];
@@ -4629,7 +4682,7 @@ function remoteCardHtml() {
     <p class="remote-card-state" data-state="${group.mark}"><span class="thread-state" aria-hidden="true"></span>${escapeHtml(does)}</p>
     ${session.detail ? `<p class="remote-card-detail">${escapeHtml(session.detail)}</p>` : ""}
     <p class="welcome-sub">${
-      session.place === "cloud" ? "There are no messages yet." : "The messages stay on that computer."
+      session.place === "computer" ? "Claude shows the messages of this session on its own page." : "There are no messages yet."
     }</p>
     ${page ? claudePageLink(page, "quiet-btn") : ""}`;
 }
@@ -4649,6 +4702,277 @@ function renderRemoteCard() {
   const restoreFocus = keepFocus(card);
   card.innerHTML = html;
   restoreFocus();
+}
+
+/* ---------- The page of a Claude session on another computer ---------- */
+
+/** Claude gives other programs only a part of such a conversation, or nothing. Its own page shows all of
+    it, so the desktop window lays that page over the place of the messages and the message box. A plain
+    browser cannot do that and keeps the card. */
+const remotePagesInside = window.__MIRK_REMOTE_PAGES__ === true;
+
+const sessionPage = {
+  /** The session the page is for, as the list named it last. */
+  session: null,
+  /** Its chat is open; menus and dialogs may still cover the page for a moment. */
+  shown: false,
+  /** The window holds the page (also while it is hidden). */
+  open: false,
+  /** What the window was told last. */
+  visible: false,
+  area: "",
+  /** What the window told last. */
+  page: null,
+  /** The person clicked or typed in Mirk since the page was covered. */
+  mirkUsed: false,
+  /** The person chose this chat and did nothing else in Mirk since: only then the page takes the keyboard. */
+  picked: false,
+  openedAt: 0,
+  frame: 0,
+  showTimer: null,
+};
+
+const sendSessionPage = (message) => sendDesktopIpc(`remote:${JSON.stringify(message)}`);
+
+/** Shows the page while its chat is open, and brings it up to date with the list. */
+function updateSessionPage() {
+  if (!remotePagesInside) return;
+  const session = openRemoteSessionOfChat();
+  const before = sessionPage.session;
+  // Only a complete list can say that a session is gone. The page has a sign-in of its own.
+  const isComplete = remoteList.tools?.some((tool) => tool.kind === "claude" && tool.state === "ok");
+  const isSameChat = state.activeThreadId && before?.thread_id === state.activeThreadId;
+  if (!session && !isComplete && sessionPage.shown && isSameChat) return;
+  const shown = session?.place === "computer";
+  const isOther = shown && session.id !== before?.id;
+  const isNews = isOther || shown !== sessionPage.shown;
+  if (shown) sessionPage.session = session;
+  if (isNews) {
+    sessionPage.shown = shown;
+    // Asked for again also when it is still there: that gives it the keyboard.
+    if (shown) sessionPage.open = false;
+    if (isOther || sessionPage.page?.error) sessionPage.page = null;
+    document.body.classList.toggle("is-session-page", shown);
+    document.getElementById("session-page").hidden = !shown;
+    document.getElementById("session-page-tools").hidden = !shown;
+    document.getElementById("chat-scroller").inert = shown;
+    const skip = document.getElementById("skip-link");
+    skip.textContent = shown ? "Skip to the session" : "Skip to message input";
+    skip.setAttribute("href", shown ? "#session-page" : "#composer-input");
+  }
+  // Nobody should begin a message in a box that the page is about to replace.
+  document.querySelector(".composer-zone").inert = shown || (!state.messages.length && isLookingForSession());
+  renderSessionPage();
+  if (isNews) syncSessionPage();
+}
+
+function sessionPageArea() {
+  const r = document.getElementById("session-page-area").getBoundingClientRect();
+  return {
+    x: r.x,
+    y: r.y,
+    width: r.width,
+    height: r.height,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    scale: window.devicePixelRatio || 1,
+  };
+}
+
+/** Something of Mirk lies where the page is: the page would hide it. */
+function sessionPageIsCovered() {
+  if (state.stageTakeover || document.getElementById("ide-root").classList.contains("nav-open")) return true;
+  if (document.querySelector(".modal-backdrop.is-open")) return true;
+  const area = document.getElementById("session-page-area").getBoundingClientRect();
+  return [...document.querySelectorAll(".popover-menu.is-open")].some((el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
+  });
+}
+
+/** Tells the window where the page belongs, or to uncover the place. Hiding never waits. */
+function syncSessionPage() {
+  const isWanted = () => sessionPage.shown && !sessionPage.page?.error && !sessionPageIsCovered();
+  if (!isWanted()) {
+    clearTimeout(sessionPage.showTimer);
+    sessionPage.showTimer = null;
+    if (sessionPage.visible) {
+      sessionPage.visible = false;
+      sessionPage.mirkUsed = false;
+      sendSessionPage({ action: "hide" });
+    }
+    return;
+  }
+  const area = sessionPageArea();
+  const key = JSON.stringify(area);
+  if (!sessionPage.open) {
+    // A late "show" would take the keyboard back from the page that is opened now.
+    clearTimeout(sessionPage.showTimer);
+    sessionPage.showTimer = null;
+    Object.assign(sessionPage, { open: true, visible: true, openedAt: Date.now(), area: key });
+    if (sessionPage.page && !sessionPage.page.open) {
+      sessionPage.page = null;
+      renderSessionPage();
+    }
+    sendSessionPage({
+      action: "open",
+      session: sessionPage.session.id,
+      dark: state.theme === "dark",
+      keyboard: sessionPage.picked,
+      area,
+    });
+    return;
+  }
+  if (key !== sessionPage.area) {
+    sessionPage.area = key;
+    sendSessionPage({ action: "bounds", area });
+  }
+  // A moment later: from one menu to the next the page must not flash in between.
+  if (!sessionPage.visible && !sessionPage.showTimer) {
+    sessionPage.showTimer = setTimeout(() => {
+      sessionPage.showTimer = null;
+      if (!isWanted()) return;
+      sessionPage.visible = true;
+      // Whoever types in Mirk by now keeps the keyboard.
+      sendSessionPage({ action: "show", keyboard: !sessionPage.mirkUsed });
+    }, 90);
+  }
+}
+
+/** Follows sidebars, panels and the window edge, at most once per frame. */
+function scheduleSessionPageBounds() {
+  if (!sessionPage.shown || sessionPage.frame) return;
+  sessionPage.frame = requestAnimationFrame(() => {
+    sessionPage.frame = 0;
+    syncSessionPage();
+  });
+}
+
+/** News from the window about the page. */
+function onSessionPageState(page) {
+  if (!page || page.session !== sessionPage.session?.id) return;
+  sessionPage.page = page;
+  sessionPage.open = page.open;
+  if (!page.open) sessionPage.visible = false;
+  else if (page.visible) sessionPage.visible = true;
+  renderSessionPage();
+  // Not after a page has gone: that waits until the person comes back.
+  if (page.open || page.error) syncSessionPage();
+}
+
+/** The person asks for the page: after an error, when it has ended, or to come back to the session
+    and to its keyboard. */
+function openSessionPageAgain() {
+  sessionPage.picked = true;
+  sessionPage.page = null;
+  sessionPage.open = false;
+  renderSessionPage();
+  syncSessionPage();
+}
+
+/** The window ends a page nobody saw for a long time, also while it is in the tray. */
+function reviveSessionPage() {
+  // Not at once again, should a page end by itself.
+  if (document.hidden || sessionPage.open || Date.now() - sessionPage.openedAt < 60000) return;
+  syncSessionPage();
+}
+
+const SESSION_PAGE_PROBLEMS = {
+  network: ["The session did not load", "Check your internet connection, then try again."],
+  unavailable: ["This page cannot be shown here", "Mirk could not start the page view. You can use the session in your browser instead."],
+  closed: ["The page was closed", "Mirk closes a page that was not used for a long time. You stay signed in."],
+};
+
+function renderSessionPage() {
+  const { session, page, shown } = sessionPage;
+  if (!shown) return;
+  const text = (id, value) => {
+    const el = document.getElementById(id);
+    if (el.textContent !== value) el.textContent = value;
+  };
+  const group = REMOTE_GROUPS.find((g) => g.id === session.state) || REMOTE_GROUPS[2];
+  const isOffline = session.online === false && group.id !== "archived";
+  document.getElementById("session-page-state").dataset.state = isOffline ? "offline" : group.mark;
+  text("session-page-state", isOffline ? "Offline" : group.id === "idle" ? "Idle" : group.name);
+  // Signing in can lead to other sites. Whose page it is matters most when a password is typed.
+  const host = (page?.open && !page.error && page.host) || "";
+  const isElsewhere = Boolean(host) && host !== "claude.ai";
+  const hasLeft = Boolean(host) && !page.onSession && !page.loading;
+  const hint =
+    page?.signIn && host
+      ? "Sign in to Claude once. Mirk keeps the sign-in."
+      : hasLeft
+        ? "This is another page. Reload brings the session back."
+        : "";
+  text("session-page-host", isElsewhere ? host : "");
+  const hintElement = document.getElementById("session-page-hint");
+  if (hint && hintElement.textContent !== hint) announce(hint);
+  hintElement.textContent = hint;
+  // The page looks like a chat on this computer, which has no bar either, unless there is something to say.
+  document.getElementById("session-page-bar").hidden = !(isElsewhere || hint || isOffline);
+
+  const kind = page?.error || (!page || page.loading ? "loading" : page.open ? "ready" : "closed");
+  document.getElementById("session-page-area").setAttribute("aria-busy", kind === "loading" ? "true" : "false");
+  const note = document.getElementById("session-page-note");
+  if (note.dataset.kind === kind) return;
+  note.dataset.kind = kind;
+  const mark = `<span class="session-note-icon" aria-hidden="true">${providerBrand("claude").svg}</span>`;
+  const problem = SESSION_PAGE_PROBLEMS[kind];
+  note.innerHTML = problem
+    ? `${mark}<strong>${problem[0]}</strong><p>${problem[1]}</p>
+      <div class="session-note-actions">
+        <button type="button" class="quiet-btn is-solid" data-session-act="again">${kind === "closed" ? "Open again" : "Try again"}</button>
+        <button type="button" class="quiet-btn" data-session-act="browser">Open in your browser</button>
+      </div>`
+    : `${mark}${kind === "loading" ? "<p>Opening the session…</p>" : ""}`;
+}
+
+function onSessionPageAction(act) {
+  if (act === "browser") sendSessionPage({ action: "browser" });
+  else if (act === "reload" && sessionPage.open && !sessionPage.page?.error) sendSessionPage({ action: "reload" });
+  else {
+    // The button in the note goes with the note; the one in the title bar does the same.
+    document.querySelector('[data-session-act="reload"]').focus();
+    openSessionPageAgain();
+  }
+}
+
+/** The person clicked or typed in Mirk. */
+function onMirkUsed() {
+  sessionPage.mirkUsed = true;
+  sessionPage.picked = false;
+  // The page is still on its way and must not take the keyboard when it comes.
+  if (sessionPage.visible && !sessionPage.page?.visible) sendSessionPage({ action: "used" });
+}
+
+function initSessionPage() {
+  if (!remotePagesInside) return;
+  window.__mirkRemote = onSessionPageState;
+  // After Mirk's own page was loaded again, a page of before can still lie over it.
+  sendSessionPage({ action: "hide" });
+  document.getElementById("skip-link").addEventListener("click", (ev) => {
+    if (!sessionPage.shown) return;
+    ev.preventDefault();
+    openSessionPageAgain();
+  });
+  ["session-page", "session-page-tools"].forEach((id) =>
+    document.getElementById(id).addEventListener("click", (ev) => {
+      const act = ev.target.closest("[data-session-act]")?.dataset.sessionAct;
+      if (act) onSessionPageAction(act);
+    })
+  );
+  new ResizeObserver(scheduleSessionPageBounds).observe(document.getElementById("session-page-area"));
+  window.addEventListener("resize", scheduleSessionPageBounds);
+  window.addEventListener("focus", reviveSessionPage);
+  document.addEventListener("visibilitychange", reviveSessionPage);
+  ["pointerdown", "keydown"].forEach((type) => window.addEventListener(type, onMirkUsed, true));
+  // Moving without a new size, as at the end of leaving the live stage.
+  document.getElementById("ide-root").addEventListener("transitionend", scheduleSessionPageBounds);
+  // Whatever can lie over the page opens and closes by a class.
+  const covers = new MutationObserver(syncSessionPage);
+  document
+    .querySelectorAll("#ide-root, .modal-backdrop, .popover-menu")
+    .forEach((el) => covers.observe(el, { attributes: true, attributeFilter: ["class"] }));
 }
 
 let lastRemoteSetupHtml = "";
@@ -5138,6 +5462,20 @@ function shortHomePath(p) {
   return m ? `~${m[2]}${m[3]}` : path;
 }
 
+/** Long chats that the daemon reads after the answer of a sync. */
+const stillReading = { count: 0, timer: 0 };
+
+/** Nobody tells when they are through. So the line goes with the answer of the next sync, or after two
+    minutes in which no chat changed. */
+function showStillReading(count) {
+  clearTimeout(stillReading.timer);
+  stillReading.count = count;
+  const hint = document.getElementById("sync-reading-hint");
+  hint.hidden = !count || state.historyTab === "remote";
+  hint.textContent = count === 1 ? "1 long chat is still being read" : `${count} long chats are still being read`;
+  if (count) stillReading.timer = setTimeout(() => showStillReading(0), 120000);
+}
+
 function renderSourcesPanel() {
   const panel = document.getElementById("history-sources-panel");
   if (!panel) return;
@@ -5233,6 +5571,8 @@ function applyThreadPayload(data) {
     state.messages = nextMsgs;
   }
   syncCloudComposer();
+  updateSessionPage();
+  if (isLookingForSession()) loadRemoteSessions(5000);
   state.tasks = data.tasks || [];
   state.sessionState = data.session?.state || "IDLE";
   state.pendingQueue = nextQueue;
@@ -5356,8 +5696,12 @@ async function openThread(threadId) {
 }
 
 /** A chat the person picked: it takes the place of the narrow sidebar. */
+/** The person chose this chat. */
 function showThread(threadId) {
   setNavOpen(false);
+  sessionPage.picked = true;
+  // Also when it is open: inside the page one can go on to other places.
+  if (sessionPage.shown && threadId === state.activeThreadId) openSessionPageAgain();
   return openThread(threadId);
 }
 
@@ -7156,6 +7500,13 @@ function messageArrived(prompt, messages = state.messages, queue = state.pending
   );
 }
 
+/** Mirk sends nothing to a session whose page is shown: the answer, or the message if Claude refuses
+    it, would end up out of sight. */
+function isWrittenOnItsPage() {
+  if (sessionPage.shown) showToast("Write to this session on Claude's page.");
+  return sessionPage.shown;
+}
+
 /**
  * Sends the message box, or `opts.prompt` from a button: that one leaves what is typed in the
  * box, and the skills picked for it, alone.
@@ -7165,6 +7516,7 @@ async function sendPrompt(opts = {}) {
   const fromBox = !opts.prompt;
   const prompt = (opts.prompt || input?.value || "").trim();
   if (!prompt) return;
+  if (isWrittenOnItsPage()) return;
 
   const alreadyBusy = isSessionWorking();
   let key = state.activeThreadId || "";
@@ -7820,6 +8172,7 @@ function connectWebSocket() {
         // Written in a terminal, or the part of an answer that was kept after Stop.
         if (msg.thread_id === state.activeThreadId) refreshActiveChat(msg.session_id);
         refreshChatListSoon();
+        if (stillReading.count) showStillReading(stillReading.count);
         return;
       }
       if (msg.event === "agent_sessions_updated") {
@@ -8282,45 +8635,70 @@ function escapeHtml(str) {
 }
 
 let historySyncInFlight = false;
+/** The person asked for a sync while a quiet one was running. */
+let manualSyncWaits = false;
 // Until the first scan is through, an empty list does not mean that there is nothing.
 let firstScanOver = false;
-// Each scan re-reads every agent transcript (gigabytes for a heavy user), so idle scans back
-// off while nothing changes: every 85 s, then 170 s, then 340 s. Coming back to the window or a
-// scan that finds something restores the quick pace.
-let idleSyncRuns = 0;
+// Each scan walks through the folders of all tools. What Mirk does itself comes with events, so this
+// is only for chats that began somewhere else.
+const QUIET_SYNC_MS = 5 * 60000;
+const QUIET_SYNC_AWAY_MS = 15 * 60000;
+
+/** Looks for such chats, if the last look is long enough ago. */
+function quietHistorySync() {
+  if (state.isBooting || document.hidden || state.inFlight.size > 0 || historySyncInFlight) return;
+  if (Date.now() - state.lastAutoSyncAt < paced(QUIET_SYNC_MS, QUIET_SYNC_AWAY_MS)) return;
+  performExternalHistorySync({ quiet: true });
+}
+
+/** Whether a scan names chats that are not in the list like this. The daemon also looks by itself, and
+    then the scan of the page finds nothing new. */
+function listIsBehind(threads) {
+  const known = new Map(state.threads.map((t) => [t.thread_id, t.updated_at]));
+  return threads.some((t) => known.get(t.thread_id) !== t.updated_at);
+}
+
+function setSyncButtonBusy(busy) {
+  const btn = document.getElementById("sync-external-btn");
+  if (!btn) return;
+  btn.disabled = busy;
+  btn.classList.toggle("is-busy", busy);
+  if (busy) btn.setAttribute("aria-busy", "true");
+  else btn.removeAttribute("aria-busy");
+}
+
 function openThreadUpdatedAt() {
   return state.threads.find((t) => t.thread_id === state.activeThreadId)?.updated_at || "";
 }
 
-async function performExternalHistorySync({ quiet = false, duringBoot = false, keepView = false } = {}) {
-  if (historySyncInFlight) return;
-  historySyncInFlight = true;
-  state.lastAutoSyncAt = Date.now();
-  const btn = document.getElementById("sync-external-btn");
-  if (!quiet && btn) {
-    btn.disabled = true;
-    btn.classList.add("is-busy");
-    btn.setAttribute("aria-busy", "true");
-  }
+/** `quiet` is a light look for what is new. Without it the person asked: the daemon reads every chat
+    again, which is a lot of work, so nothing else may ask like that. */
+async function performExternalHistorySync({ quiet = false, keepView = false } = {}) {
+  if (!quiet) setSyncButtonBusy(true);
   // On the very first start the list is empty until this scan is through: say what is going on.
   if (!quiet || state.threads.length === 0) renderSyncStatus("busy");
+  if (historySyncInFlight) {
+    manualSyncWaits ||= !quiet;
+    return;
+  }
+  historySyncInFlight = true;
   const done = () => {
     historySyncInFlight = false;
+    state.lastAutoSyncAt = Date.now();
     if (!firstScanOver) {
       firstScanOver = true;
       renderFolderTree();
     }
-    if (!quiet && btn) {
-      btn.disabled = false;
-      btn.classList.remove("is-busy");
-      btn.removeAttribute("aria-busy");
-    }
+    if (manualSyncWaits) {
+      manualSyncWaits = false;
+      performExternalHistorySync();
+    } else setSyncButtonBusy(false);
   };
   try {
     const res = await fetch("/api/v1/external-sessions/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify(quiet ? {} : { cloud: true }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -8335,14 +8713,13 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false, k
     const updated = Number(data.updated_count) || 0;
     // A session can become remote without a new message.
     const remoteChanged = "remote_total" in data && Number(data.remote_total) !== state.remoteTotal;
-    // Quiet scans that find nothing slow the idle loop down; anything new restores its pace.
-    if (quiet) idleSyncRuns = added || updated ? 0 : Math.min(idleSyncRuns + 1, 2);
     const skipped =
       (Number(data.skipped_deleted_count) || 0) + (Number(data.skipped_disconnected_count) || 0);
 
-    // During boot, bootstrapStudioBeforeReveal loads folders & threads once right after scan.
-    // On post-boot quiet polls, only touch the DOM when something actually changed.
-    if (!duringBoot && (!quiet || added > 0 || updated > 0 || remoteChanged || (state.threads.length === 0 && data.threads?.length > 0))) {
+    showStillReading(Number(data.still_reading) || 0);
+
+    // A quiet scan only touches the DOM when something actually changed.
+    if (!quiet || added > 0 || updated > 0 || remoteChanged || listIsBehind(data.threads || [])) {
       const seen = openThreadUpdatedAt();
       await loadFoldersAndThreads(false);
       const openChatChanged = openThreadUpdatedAt() !== seen;
@@ -8350,7 +8727,7 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false, k
         // Asked for by a provider switch: the person stays where they are.
       } else if (data.threads?.length > 0 && !state.activeThreadId) {
         await openThread(data.threads[0].thread_id);
-      } else if (updated > 0 && openChatChanged && !isSessionWorking()) {
+      } else if (openChatChanged && !isSessionWorking()) {
         // Another chat that grew leaves this one alone; its own news are added in place.
         await refreshActiveChat(state.activeSessionId);
       }
@@ -8376,7 +8753,7 @@ async function performExternalHistorySync({ quiet = false, duringBoot = false, k
         toggleSourcesPanel(true);
         showToast("No chat history folders were found on this computer. See History sources.", true);
       }
-    } else if (quiet && added && !duringBoot) {
+    } else if (quiet && added) {
       // Background polls: a chat that grew is already updated in place, so only new chats
       // are worth a toast.
       showToast(`Synced: ${added} new chat${added === 1 ? "" : "s"}.`);
@@ -8594,24 +8971,13 @@ function bindEvents() {
     }
   });
 
-  // Sync: initial scan runs inside bootstrapStudioBeforeReveal behind the boot loader.
-  // Subsequent quiet background checks run without spinning icons or re-rendering unchanged trees.
+  // Sync: scheduleFirstSync does the first scan. The quiet ones after it run without spinning icons or
+  // re-rendering unchanged trees.
   document.getElementById("sync-status-line")?.addEventListener("click", () => toggleSourcesPanel());
   renderSyncStatus();
-  const triggerQuietAutoSync = (minIntervalMs = 60000) => {
-    if (state.isBooting || document.hidden || state.inFlight.size > 0 || historySyncInFlight) return;
-    if (Date.now() - state.lastAutoSyncAt < minIntervalMs) return;
-    performExternalHistorySync({ quiet: true, duringBoot: false });
-  };
-  const wakeAutoSync = () => {
-    idleSyncRuns = 0;
-    triggerQuietAutoSync(60000);
-  };
-  window.addEventListener("focus", wakeAutoSync);
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) wakeAutoSync();
-  });
-  setInterval(() => triggerQuietAutoSync(85000 * 2 ** idleSyncRuns), 90000);
+  window.addEventListener("focus", quietHistorySync);
+  document.addEventListener("visibilitychange", quietHistorySync);
+  setInterval(quietHistorySync, 60000);
 
   document.querySelectorAll("[data-history-tab]").forEach((btn) =>
     btn.addEventListener("click", () => setHistoryTab(btn.dataset.historyTab))
@@ -8619,12 +8985,10 @@ function bindEvents() {
   renderHistoryTabs();
 
   document.getElementById("sync-external-btn")?.addEventListener("click", async () => {
-    const btn = document.getElementById("sync-external-btn");
-    if (!btn || btn.disabled) return;
-    const quiet = btn.dataset.quiet === "1";
-    delete btn.dataset.quiet;
-    if (!quiet) loadRemoteSessions(0, { refresh: true });
-    await performExternalHistorySync({ quiet, duringBoot: false });
+    // Only a click of the person comes here, also the ones on "Sync now" and "Sync chat history".
+    if (document.getElementById("sync-external-btn").disabled) return;
+    loadRemoteSessions(0, { refresh: true });
+    await performExternalHistorySync();
   });
 
   document.getElementById("open-in-claude-btn")?.addEventListener("click", async (ev) => {
@@ -8697,6 +9061,7 @@ function bindEvents() {
         state.activeThreadId = null;
         state.activeThread = null;
         syncCloudComposer();
+        updateSessionPage();
         state.activeSessionId = null;
         state.messages = [];
         state.tasks = [];
@@ -9046,6 +9411,7 @@ function bindEvents() {
       openBrainModal("companies");
       return;
     }
+    if (isWrittenOnItsPage()) return;
     const target = state.activeFolder || "the project";
     document.getElementById("drawer-tab-tasks")?.click();
     await sendPrompt({
@@ -9718,9 +10084,10 @@ async function bootstrapStudioBeforeReveal() {
   const safetyTimer = setTimeout(() => {
     if (state.isBooting) finishBootCurtain(bootStartedAt);
   }, 3500);
-  let providersReady = Promise.resolve(null);
+  let chatsReady = Promise.resolve(null);
 
   try {
+    initAwayMark();
     applyTheme(state.theme);
     initDesktopWindowChrome();
     initAriaSync();
@@ -9731,17 +10098,16 @@ async function bootstrapStudioBeforeReveal() {
     bindTerminalDockEvents();
     bindChatCopyControls();
     initRemotePanel();
+    initSessionPage();
     initAttention();
     syncWorkingChrome();
     connectWebSocket();
 
     setBootProgress(40, "Opening conversations…");
-    providersReady = loadProviders().catch(() => null);
-    await Promise.allSettled([
-      withBootTimeout(loadFoldersAndThreads(true), 2500),
-      // A short head start: with a warm daemon the model picker is right on first paint.
-      withBootTimeout(providersReady, 1200),
-    ]);
+    chatsReady = loadFoldersAndThreads(true).catch(() => null);
+    await withBootTimeout(chatsReady, 2500);
+    // The list of the last time starts no tool, and with it the model picker is right on first paint.
+    await withBootTimeout(loadProviders({ knownOnly: true }), 800);
     setBootProgress(90, "Ready");
     syncWorkingChrome();
   } finally {
@@ -9750,22 +10116,38 @@ async function bootstrapStudioBeforeReveal() {
       await finishBootCurtain(bootStartedAt);
     }
   }
-  continueBootInBackground(providersReady);
+  continueBootInBackground(chatsReady);
+}
+
+/** After the start, in ms: each of these is work for the whole computer, so they come one by one. */
+const START_DELAYS = { history: 20000, models: 30000, remote: 40000 };
+
+/** The first look for chats of other tools. Without any chat there is nothing better to do. */
+function scheduleFirstSync() {
+  const sync = () => {
+    // The person can have asked for one meanwhile.
+    if (!firstScanOver) performExternalHistorySync({ quiet: true });
+  };
+  if (state.threads.length === 0) sync();
+  else setTimeout(sync, START_DELAYS.history);
 }
 
 /** Work that used to hold the boot curtain; it now runs after the window is usable. */
-async function continueBootInBackground(providersReady) {
-  loadWorkflowDrawer().catch(() => {});
+async function continueBootInBackground(chatsReady) {
+  chatsReady.then(scheduleFirstSync);
   // Also starts the DevSly skills catalog download so suggestions are ready when typing.
   loadDevslyStatus();
-  Promise.resolve(updateLivePreview()).catch(() => {});
-  Promise.resolve(loadUsage(true)).catch(() => {});
   if (state.historyTab === "remote") loadRemoteStatus();
-  loadToolSessions();
-  // Also for the number on the tab.
-  loadRemoteSessions();
-  await providersReady;
-  catchUpWithDiscovery();
+  if (needsRemoteList()) loadRemoteSessions();
+  // For the number on the tab.
+  else setTimeout(() => loadRemoteSessions(REMOTE_POLL_MS - 5000), START_DELAYS.remote);
+  // Asked at the same time, these two share one check of the tools.
+  await Promise.allSettled([loadProviders(), loadWorkflowDrawer()]);
+  await loadToolSessions(SESSION_POLL_MS);
+  loadUsage();
+  // `providers_updated` tells when a slow check of the tools is over. Their model lists can come later
+  // still (for example 47 models, then 166), and nobody tells that.
+  setTimeout(() => loadProviders({ knownOnly: true }).catch(() => {}), START_DELAYS.models);
   if (state.benchlmCatalog.length < 100) {
     try {
       const r = await fetch("/api/v1/models/sync", { method: "POST" });
@@ -9774,41 +10156,6 @@ async function continueBootInBackground(providersReady) {
       /* the scores load on the next provider refresh */
     }
   }
-  // Quiet: the chat list only re-renders when the scan found something new.
-  performExternalHistorySync({ quiet: true, duringBoot: false });
-}
-
-/**
- * The first /providers answer on a cold daemon comes from the cache while model discovery still
- * runs in the background (for example 47 models, then 166). Ask again a few times so the picker
- * catches up on its own; identical answers are ignored.
- */
-function catchUpWithDiscovery(delaysMs = [4000, 10000, 25000]) {
-  let seen = providersSignature();
-  delaysMs.forEach((delay) => {
-    setTimeout(async () => {
-      try {
-        const res = await fetch("/api/v1/providers");
-        if (!res.ok) return;
-        const data = await res.json();
-        const sig = providersSignature(data);
-        if (sig === seen) return;
-        seen = sig;
-        applyProvidersPayload(data);
-      } catch (_) {
-        /* offline or restarting: a later attempt or a user action refreshes */
-      }
-    }, delay);
-  });
-}
-
-/** Short fingerprint of what the pickers show (defaults to the current state). */
-function providersSignature(data = null) {
-  const models = data ? data.active_models || [] : state.activeModels;
-  const providers = data ? data.providers || [] : state.providers;
-  const slugs = models.map((m) => m.slug).sort().join(",");
-  const ready = providers.map((p) => `${p.provider_id}:${p.ready ? 1 : 0}${p.installed ? 1 : 0}`).join(",");
-  return `${slugs}|${ready}`;
 }
 
 await bootstrapStudioBeforeReveal();

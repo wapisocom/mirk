@@ -273,24 +273,46 @@ fn collect_rollout_files(
     }
 }
 
-fn fetch_codex_usage(home: &Path) -> ProviderUsage {
+/// The limits stand after every answer, so the end of a chat has them. A chat can have over 100 MB.
+const CHAT_END: u64 = 256 * 1024;
+/// The second try, when a very long output of a command came last. Only for the newest chat.
+const LONG_CHAT_END: u64 = 4 * 1024 * 1024;
+
+/// The last whole lines of a file, up to `limit` bytes.
+fn read_end(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let begin = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(begin))?;
+    let mut end = Vec::new();
+    file.take(limit).read_to_end(&mut end)?;
+    if begin > 0 {
+        let first_line = end.iter().position(|b| *b == b'\n');
+        end.drain(..first_line.map_or(end.len(), |at| at + 1));
+    }
+    Ok(String::from_utf8_lossy(&end).into_owned())
+}
+
+fn codex_limits(path: &Path, limit: u64, now: i64) -> Option<Vec<UsageWindow>> {
+    let end = read_end(path, limit).ok()?;
+    end.lines()
+        .rev()
+        .filter(|line| line.contains("rate_limits"))
+        .find_map(|line| parse_codex_rate_limits_line(line, now))
+}
+
+fn fetch_codex_usage(codex_home: &Path) -> ProviderUsage {
     let mut usage = ProviderUsage::empty(ProviderId::OpenAiCodex, "codex_rollout");
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
     let mut files = Vec::new();
     collect_rollout_files(&codex_home.join("sessions"), 4, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let now = Utc::now().timestamp();
-    for (_, path) in files.into_iter().take(10) {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Some(windows) = raw
-            .lines()
-            .rev()
-            .find_map(|l| parse_codex_rate_limits_line(l, now))
-        {
+    for (place, (_, path)) in files.into_iter().take(10).enumerate() {
+        let mut found = codex_limits(&path, CHAT_END, now);
+        if found.is_none() && place == 0 {
+            found = codex_limits(&path, LONG_CHAT_END, now);
+        }
+        if let Some(windows) = found {
             usage.windows = windows;
             return usage;
         }
@@ -520,7 +542,9 @@ pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<Provid
             }),
             ProviderId::OpenAiCodex => {
                 let home = home.to_path_buf();
-                tokio::task::spawn_blocking(move || fetch_codex_usage(&home))
+                let codex_home = std::env::var_os("CODEX_HOME")
+                    .map_or_else(|| home.join(".codex"), PathBuf::from);
+                tokio::task::spawn_blocking(move || fetch_codex_usage(&codex_home))
                     .await
                     .unwrap_or_else(|_| {
                         ProviderUsage::empty(ProviderId::OpenAiCodex, "codex_rollout")
@@ -900,6 +924,48 @@ mod tests {
         // expired window resets to 0
         let w2 = parse_codex_rate_limits_line(line, 1_900_003_700).expect("windows");
         assert!(w2[0].used_percent.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn codex_limits_come_from_the_end_of_the_newest_chat() {
+        let dir = std::env::temp_dir().join(format!("mirk-usage-{}", uuid::Uuid::new_v4()));
+        let day = dir.join("sessions/2026/12/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let limits = |used: f64| {
+            let window = serde_json::json!({"used_percent": used, "window_minutes": 300,
+                "resets_at": 4_000_000_000_i64});
+            let payload = serde_json::json!({"type": "token_count",
+                "rate_limits": {"primary": window}});
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "event_msg", "payload": payload})
+            )
+        };
+        let output =
+            |kilobytes: usize| format!("{{\"output\": \"{}\"}}\n", "ü".repeat(kilobytes * 512));
+        let write = |name: &str, age: u64, text: String| {
+            let mut file = std::fs::File::create(day.join(name)).unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            let time = std::time::SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(time).unwrap();
+        };
+        let used = || {
+            let windows = fetch_codex_usage(&dir).windows;
+            windows.first().map(|window| window.used_percent)
+        };
+        assert_eq!(used(), None);
+        write("rollout-old.jsonl", 60, limits(10.0));
+        let text = [limits(1.0), output(300), limits(20.0), output(100)].concat();
+        write("rollout-new.jsonl", 0, text);
+        assert_eq!(used(), Some(20.0));
+        write("rollout-new.jsonl", 0, limits(30.0) + &output(1000));
+        assert_eq!(used(), Some(30.0));
+        // Too far from the end: the chat before has to do.
+        write("rollout-new.jsonl", 0, limits(40.0) + &output(5000));
+        assert_eq!(used(), Some(10.0));
+        write("rollout-old.jsonl", 60, limits(50.0) + &output(300));
+        assert_eq!(used(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

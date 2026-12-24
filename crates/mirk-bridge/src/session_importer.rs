@@ -1,5 +1,10 @@
 use crate::agents::{add_claude_bridges, antigravity_chat_of, claude_cloud::bare_id};
 use crate::claude_rows::{self, Rows, TooLarge};
+use crate::gentle_reading;
+use crate::known_transcripts::{
+    without_messages, FileStamp, KnownTranscripts, NoSession, Recalled, StoredAs, TranscriptParser,
+    LONG_TRANSCRIPT,
+};
 use anyhow::{Context, Result};
 use mirk_core::estimate_tokens;
 use serde::{Deserialize, Serialize};
@@ -7,6 +12,7 @@ use serde_json::Value;
 use sha2::Digest;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// External AI coding tools whose local and cloud transcripts Mirk can discover, index, and hand off across.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -121,19 +127,17 @@ pub const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024 * 1024;
 /// byte must not make the whole transcript unreadable).
 fn read_transcript_lossy(path: &Path) -> Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let file = gentle_reading::open(path)?;
+    let len = file.len()?;
     if len > MAX_TRANSCRIPT_BYTES as u64 {
-        anyhow::bail!(
-            "transcript is {len} bytes, larger than the {MAX_TRANSCRIPT_BYTES} byte import limit"
-        );
+        return Err(TooLarge.into());
     }
     // Re-check while reading: the file may grow between `metadata` and the read.
     let mut buf = Vec::new();
     file.take(MAX_TRANSCRIPT_BYTES as u64 + 1)
         .read_to_end(&mut buf)?;
     if buf.len() > MAX_TRANSCRIPT_BYTES {
-        anyhow::bail!("transcript exceeds the {MAX_TRANSCRIPT_BYTES} byte import limit");
+        return Err(TooLarge.into());
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -760,10 +764,57 @@ fn is_new_conversation(session: &ImportedAgentSession) -> bool {
 /// messages. Only a file that cannot be read is an error.
 pub fn read_claude_code_jsonl_file(path: &Path) -> Result<ImportedAgentSession> {
     let failed = || format!("Failed reading Claude Code transcript {path:?}");
-    let file = std::fs::File::open(path).with_context(failed)?;
+    let file = gentle_reading::open(path).with_context(failed)?;
     let file = std::io::BufReader::with_capacity(1 << 20, file);
     let rows = claude_rows::read(file, MAX_TRANSCRIPT_BYTES).with_context(failed)?;
     Ok(claude_code_session(path, rows, true))
+}
+
+/// How much is read to find the last messages of a long transcript: the second part if the first one
+/// has none, because a tool printed so much.
+const END_BYTES: [u64; 2] = [256 << 10, 2 << 20];
+/// How much of a transcript is read in a second, as long as nobody has measured it.
+const USUAL_SPEED: u64 = 32 << 20;
+
+/// How long reading a transcript of this size probably takes.
+fn usual_cost(len: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(len) / USUAL_SPEED as u32
+}
+
+/// The last messages of a Claude Code transcript, to compare them with those that are stored. The
+/// rest of the file is not read, so the title is empty unless the end tells it. `None`: this part
+/// holds no message that can be recognized.
+pub fn read_claude_code_end(path: &Path) -> Result<Option<ImportedAgentSession>> {
+    use std::io::Read;
+    for length in END_BYTES {
+        let mut file = gentle_reading::open(path)?;
+        let is_cut = file.skip_to_end(length)?;
+        let mut text = Vec::new();
+        file.take(length).read_to_end(&mut text)?;
+        let first_line = match text.iter().position(|b| *b == b'\n') {
+            _ if !is_cut => 0,
+            Some(end) => end + 1,
+            None => continue,
+        };
+        let rows = claude_rows::read(&text[first_line..], MAX_TRANSCRIPT_BYTES)?;
+        let is_title = |row: &Value| matches!(row["type"].as_str(), Some("ai-title" | "summary"));
+        let has_title = rows.rows.iter().any(is_title);
+        let mut session = claude_code_session(path, rows, true);
+        // An answer stands in several rows, and some of them may be before the cut.
+        if is_cut && session.turns.first().is_some_and(|t| t.role != "user") {
+            session.turns.remove(0);
+        }
+        if session.turns.iter().any(|turn| turn.key.is_none()) {
+            return Ok(None);
+        }
+        if !has_title {
+            session.title.clear();
+        }
+        if !session.turns.is_empty() {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
 }
 
 /// Number of JSONL files in the sibling `<session-uuid>/subagents/` directory, if present.
@@ -771,12 +822,26 @@ fn claude_subagent_files(path: &Path) -> usize {
     let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) else {
         return 0;
     };
-    std::fs::read_dir(parent.join(stem).join("subagents")).map_or(0, |entries| {
-        entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
-            .count()
-    })
+    count_jsonl_files(&parent.join(stem).join("subagents"))
+}
+
+fn is_jsonl(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|end| end == "jsonl")
+}
+
+fn count_jsonl_files(dir: &Path) -> usize {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter(|e| is_jsonl(&e.file_name())).count()
+}
+
+/// What reading the parent folder told, so that no file has to be asked. A link says only that it
+/// is one.
+fn is_folder(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .file_type()
+        .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()))
 }
 
 /// Parses Claude Code JSONL `raw` content. No file is touched: `path` only provides the name, so
@@ -2439,61 +2504,96 @@ impl ImportedAgentSession {
     }
 }
 
-/// Which reader a transcript file needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TranscriptParser {
-    Jsonl(ExternalAgentSource),
-    /// Claude Desktop Cowork log. It only holds the messages: the manifest names the session.
-    CoworkAudit,
-}
-
-/// Tells whether a transcript changed since it was read, without opening it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    mtime: std::time::SystemTime,
-    len: u64,
-    parser: TranscriptParser,
-    /// What shapes the result from outside the file (sub-agent count, project folder, manifest).
-    context: String,
-}
-
 /// A transcript file as one scan saw it.
 #[derive(Debug, Clone)]
 struct TranscriptFile {
     path: PathBuf,
     /// Taken BEFORE reading: a file that grows meanwhile no longer matches it and is read again
-    /// by the next scan. `None` when the file could not be looked at.
+    /// by a later scan. `None` when the file could not be looked at.
     stamp: Option<FileStamp>,
     parser: TranscriptParser,
-    /// Given to turns without a time / a model of their own.
+    context: String,
+    /// Given to turns without a time / a model of their own. The time of the file if there is none.
     fallback_time: Option<String>,
     fallback_model: Option<String>,
+    gemini_projects: Option<Arc<HashMap<String, String>>>,
 }
 
 impl TranscriptFile {
     fn new(path: PathBuf, parser: TranscriptParser, context: String) -> Self {
-        let stamp = std::fs::metadata(&path).ok().and_then(|m| {
+        let mut file = Self {
+            path,
+            stamp: None,
+            parser,
+            context,
+            fallback_time: None,
+            fallback_model: None,
+            gemini_projects: None,
+        };
+        file.look();
+        file
+    }
+
+    /// Notes the size and time that the file has now.
+    fn look(&mut self) {
+        let file = std::fs::metadata(&self.path).ok();
+        self.stamp = file.and_then(|m| {
             Some(FileStamp {
                 mtime: m.modified().ok()?,
                 len: m.len(),
-                parser,
-                context,
+                parser: self.parser,
+                context: self.context.clone(),
             })
         });
-        Self {
-            fallback_time: stamp.as_ref().and_then(|s| mtime_rfc3339(s.mtime)),
-            fallback_model: None,
-            path,
-            stamp,
-            parser,
+    }
+
+    fn is_long(&self) -> bool {
+        // Only for Claude Code the size of the file does not matter. The others are refused at once
+        // when they are too large, which is no work.
+        let is_claude = self.parser == TranscriptParser::Jsonl(ExternalAgentSource::ClaudeCode);
+        let is_long =
+            |len| len >= LONG_TRANSCRIPT && (is_claude || len <= MAX_TRANSCRIPT_BYTES as u64);
+        self.stamp.as_ref().is_some_and(|s| is_long(s.len))
+    }
+
+    /// The session's id as far as the name of the file tells it, or an empty text.
+    fn id_by_name(&self) -> String {
+        if self.parser == TranscriptParser::Jsonl(ExternalAgentSource::Antigravity) {
+            let id = antigravity_chat_id(&self.path);
+            return id.unwrap_or_default().to_string();
+        }
+        let name = self.path.file_stem().and_then(|s| s.to_str());
+        let end = name.and_then(|name| name.get(name.len().checked_sub(36)?..));
+        end.filter(|id| looks_like_uuid(id))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// What can be said about the session without opening the file.
+    fn unread_session(&self) -> ImportedAgentSession {
+        let source = match self.parser {
+            TranscriptParser::Jsonl(source) => source,
+            TranscriptParser::CoworkAudit => ExternalAgentSource::ClaudeApp,
+        };
+        ImportedAgentSession {
+            source,
+            external_session_id: self.id_by_name(),
+            folder: String::new(),
+            working_dir: None,
+            title: String::new(),
+            resume_cmd: None,
+            subagent_count: 0,
+            touched_files: Vec::new(),
+            turns: Vec::new(),
+            transcript_path: self.path.to_string_lossy().to_string(),
+            bad_lines: 0,
+            remote: false,
+            remote_ids: Vec::new(),
         }
     }
 
     /// Reads and parses the whole file. `Ok(None)`: it holds no conversation.
-    fn read(
-        &self,
-        gemini_projects: Option<&HashMap<String, String>>,
-    ) -> Result<Option<ImportedAgentSession>> {
+    fn read(&self) -> Result<Option<ImportedAgentSession>> {
         let path = &self.path;
         let parsed = match self.parser {
             TranscriptParser::Jsonl(ExternalAgentSource::ClaudeCode) => {
@@ -2503,7 +2603,8 @@ impl TranscriptFile {
                 let raw = read_transcript_lossy(path)
                     .with_context(|| format!("Failed reading {src:?} transcript {path:?}"))?;
                 let gemini = if src == ExternalAgentSource::GeminiCli {
-                    parse_gemini_cli_jsonl_str(path, &raw, gemini_projects, true)
+                    let projects = self.gemini_projects.as_deref();
+                    parse_gemini_cli_jsonl_str(path, &raw, projects, true)
                         .ok()
                         .flatten()
                 } else {
@@ -2541,6 +2642,11 @@ impl TranscriptFile {
                 })
             }
         };
+        if gentle_reading::is_stopped() {
+            anyhow::bail!("the reading was broken off, so a part may be missing");
+        }
+        let time_of_file = || mtime_rfc3339(self.stamp.as_ref()?.mtime);
+        let fallback_time = self.fallback_time.clone().or_else(time_of_file);
         Ok(parsed.map(|mut sess| {
             if let Some(model) = &self.fallback_model {
                 for turn in &mut sess.turns {
@@ -2549,20 +2655,15 @@ impl TranscriptFile {
                     }
                 }
             }
-            sess.fill_missing_timestamps(self.fallback_time.as_deref());
+            sess.fill_missing_timestamps(fallback_time.as_deref());
             sess
         }))
     }
-}
 
-impl TranscriptFile {
     /// For a scan: a conversation that was read almost to its end and is too large counts as none,
     /// because the next scan would do all that work again.
-    fn read_once(
-        &self,
-        gemini_projects: Option<&HashMap<String, String>>,
-    ) -> Result<Result<ImportedAgentSession, NoSession>> {
-        match self.read(gemini_projects) {
+    fn read_once(&self) -> Result<Result<ImportedAgentSession, NoSession>> {
+        match self.read() {
             Ok(session) => Ok(session.ok_or(NoSession::Empty)),
             Err(err) if err.is::<TooLarge>() => Ok(Err(NoSession::Empty)),
             Err(err) if err.is::<SubagentTranscript>() => Ok(Err(NoSession::Subagent)),
@@ -2571,79 +2672,15 @@ impl TranscriptFile {
     }
 }
 
-/// Why a transcript is not a chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoSession {
-    /// It holds no conversation, or cannot be read.
-    Empty,
-    Subagent,
-}
-
-/// What is remembered of a transcript that was read before.
-struct KnownTranscript {
-    stamp: FileStamp,
-    /// The session without its turns and touched files.
-    session: Result<ImportedAgentSession, NoSession>,
-    stored: Option<StoredAs>,
-}
-
-/// How a session was last stored. Titles and directories can also come from other files (the
-/// Codex database), so they are compared on their own.
-#[derive(Clone)]
-struct StoredAs {
-    mark: Option<u64>,
-    title: String,
-    folder: String,
-    working_dir: Option<String>,
-}
-
-/// Transcripts read by this process. Heavy users have gigabytes of them and a scan runs every
-/// minute or two, so an unchanged file must not be read again.
-fn known_transcripts() -> std::sync::MutexGuard<'static, HashMap<PathBuf, KnownTranscript>> {
-    static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, KnownTranscript>>> =
-        std::sync::OnceLock::new();
-    KNOWN
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-/// Makes the next scan read every transcript again; with `sources`, only those of these agents.
-pub fn forget_known_transcripts(sources: Option<&[&str]>) {
-    known_transcripts().retain(|_, known| match (sources, &known.session) {
-        (Some(sources), Ok(sess)) => !sources.contains(&sess.source.as_str()),
-        (Some(_), Err(_)) => true,
-        (None, _) => false,
-    });
-}
-
-/// One conversation found by [`discover_local_sessions_incrementally`]. For a transcript that did
-/// not change since an earlier scan, everything but the messages is known without reading it.
+/// A conversation that a scan found, as far as it is known without reading it.
 pub struct FoundSession {
+    /// Without its messages, unless it does not come from a transcript.
     session: ImportedAgentSession,
-    file: Option<TranscriptFile>,
-    unread: bool,
     stored: Option<StoredAs>,
-}
-
-/// Confirms that a session read from a transcript was stored.
-pub struct ImportReceipt {
-    path: PathBuf,
-    stamp: FileStamp,
-    title: String,
-    folder: String,
-    working_dir: Option<String>,
-}
-
-impl From<ImportedAgentSession> for FoundSession {
-    fn from(session: ImportedAgentSession) -> Self {
-        Self {
-            session,
-            file: None,
-            unread: false,
-            stored: None,
-        }
-    }
+    /// See [`KnownTranscript::title`].
+    title: Option<String>,
+    is_new: bool,
+    is_long: bool,
 }
 
 impl std::ops::Deref for FoundSession {
@@ -2653,174 +2690,316 @@ impl std::ops::Deref for FoundSession {
     }
 }
 
-impl std::ops::DerefMut for FoundSession {
-    fn deref_mut(&mut self) -> &mut ImportedAgentSession {
-        &mut self.session
-    }
-}
-
 impl FoundSession {
-    /// The messages were not read: they must never be stored as they are (there are none).
-    pub fn is_unread(&self) -> bool {
-        self.unread
+    /// Never read, or changed since then. All that is sure is the source; the id can be empty.
+    pub fn is_new(&self) -> bool {
+        self.is_new
     }
 
-    /// The mark given to [`ImportReceipt::stored`], when nothing changed since then.
+    /// Reading it is a lot of work.
+    pub fn is_long(&self) -> bool {
+        self.is_long
+    }
+
+    /// The mark that [`SessionSink::store`] gave, when nothing changed since then.
     pub fn stored_mark(&self) -> Option<u64> {
-        self.stored
-            .as_ref()
-            .filter(|s| {
-                s.title == self.session.title
-                    && s.folder == self.session.folder
-                    && s.working_dir == self.session.working_dir
-            })
-            .and_then(|s| s.mark)
+        let stored = self.stored.as_ref()?;
+        stored
+            .is_as(&self.session, self.title.as_ref())
+            .then_some(stored.mark)
+            .flatten()
+    }
+}
+
+/// Takes the conversations that a scan finds, one at a time: they can be gigabytes together.
+pub trait SessionSink {
+    /// Whether the messages are needed. Asked before the transcript is opened.
+    fn needs(&mut self, found: &FoundSession) -> bool;
+
+    /// `None`: it could not be stored. Otherwise the mark of what is stored now, if there is one.
+    fn store(&mut self, session: ImportedAgentSession) -> Option<Option<u64>>;
+
+    /// Whether there is something stored of this session. Then [`Self::has_end`] is asked too.
+    fn has_some(&mut self, _found: &FoundSession) -> bool {
+        false
     }
 
-    /// The whole conversation, read now if it was not yet. `None`: its file is gone or empty.
-    pub fn into_session(self) -> Option<(ImportedAgentSession, Option<ImportReceipt>)> {
-        let Self {
-            mut session,
-            file,
-            unread,
-            ..
-        } = self;
-        if unread {
-            let full = file.as_ref()?.read(None).ok().flatten()?;
-            session.turns = full.turns;
-            session.touched_files = full.touched_files;
-            session.remote |= full.remote;
-            add_remote_ids(&mut session.remote_ids, full.remote_ids);
+    /// Whether these last messages of a session are stored as they are, so that the rest does not
+    /// have to be read. The title can be empty: it is not known then. Returns the mark for it.
+    fn has_end(&mut self, _end: ImportedAgentSession) -> Option<u64> {
+        None
+    }
+}
+
+/// Keeps everything in memory.
+#[derive(Default)]
+struct Collect(Vec<ImportedAgentSession>);
+
+impl SessionSink for Collect {
+    fn needs(&mut self, _: &FoundSession) -> bool {
+        true
+    }
+
+    fn store(&mut self, session: ImportedAgentSession) -> Option<Option<u64>> {
+        self.0.push(session);
+        None
+    }
+}
+
+/// Adds to a session what other files than its transcript say. They change on their own.
+type Shape = Arc<dyn Fn(&mut ImportedAgentSession) + Send + Sync>;
+
+/// A transcript to read. A scan returns the long ones, see [`read_long_transcript`].
+#[derive(Clone)]
+pub struct Transcript {
+    file: TranscriptFile,
+    shape: Shape,
+}
+
+impl Transcript {
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+
+    /// The session in it, as far as the name of the file tells that, or an empty text.
+    pub fn session_id(&self) -> String {
+        self.file.id_by_name()
+    }
+}
+
+/// One pass over the histories.
+struct Scan<'a> {
+    /// Transcripts that need not be read again. `None`: read all.
+    known: Option<&'a KnownTranscripts>,
+    /// Takes the long transcripts that have to be read. `None`: read them at once too.
+    later: Option<Vec<Transcript>>,
+    /// Agents of which a transcript is left for later whose session is not known.
+    nameless: HashSet<ExternalAgentSource>,
+    /// Open every transcript, whatever the store has.
+    reads_all: bool,
+    /// The same session can be in several places. The first one counts.
+    seen: HashSet<(ExternalAgentSource, String)>,
+    sink: &'a mut dyn SessionSink,
+}
+
+impl<'a> Scan<'a> {
+    fn new(known: Option<&'a KnownTranscripts>, sink: &'a mut dyn SessionSink) -> Self {
+        Self {
+            known,
+            later: None,
+            nameless: HashSet::new(),
+            reads_all: false,
+            seen: HashSet::new(),
+            sink,
         }
-        let receipt = file.and_then(|f| {
-            Some(ImportReceipt {
-                path: f.path,
-                stamp: f.stamp?,
-                title: session.title.clone(),
-                folder: session.folder.clone(),
-                working_dir: session.working_dir.clone(),
-            })
-        });
-        Some((session, receipt))
     }
-}
 
-impl ImportReceipt {
-    /// Call only after the session is in the store; `mark` identifies what was stored there.
-    pub fn stored(self, mark: Option<u64>) {
-        if let Some(known) = known_transcripts().get_mut(&self.path) {
-            // Another scan may have read a newer version meanwhile.
-            if known.stamp == self.stamp {
-                known.stored = Some(StoredAs {
-                    mark,
-                    title: self.title,
-                    folder: self.folder,
-                    working_dir: self.working_dir,
-                });
-            }
+    fn has(&self, source: ExternalAgentSource, id: &str) -> bool {
+        self.seen.contains(&(source, id.to_string()))
+    }
+
+    /// Whether the prompt history of this agent can be used for sessions without a transcript. Their
+    /// prompts have other keys there, so a chat that has both would show them twice.
+    fn knows_all(&self, source: ExternalAgentSource) -> bool {
+        !self.nameless.contains(&source)
+    }
+
+    fn ids_of(&self, source: ExternalAgentSource) -> HashSet<String> {
+        let ids = self.seen.iter().filter(|(of, _)| *of == source);
+        ids.map(|(_, id)| id.clone()).collect()
+    }
+
+    fn is_double(&self, session: &ImportedAgentSession) -> bool {
+        let id = &session.external_session_id;
+        self.has(session.source, id)
+            // Claude Code keeps the sessions of the desktop app too.
+            || (session.source == ExternalAgentSource::ClaudeApp
+                && self.has(ExternalAgentSource::ClaudeCode, id))
+    }
+
+    fn note(&mut self, session: &ImportedAgentSession) {
+        if !session.external_session_id.is_empty() {
+            let id = session.external_session_id.clone();
+            self.seen.insert((session.source, id));
         }
     }
-}
 
-/// What an earlier scan learned from `file`: `None` when it has to be read.
-fn recall_transcript(file: &TranscriptFile) -> Option<Result<FoundSession, NoSession>> {
-    let map = known_transcripts();
-    let known = map.get(&file.path)?;
-    if file.stamp.as_ref() != Some(&known.stamp) {
-        return None;
-    }
-    Some(known.session.clone().map(|session| FoundSession {
-        session,
-        file: Some(file.clone()),
-        unread: true,
-        stored: known.stored.clone(),
-    }))
-}
-
-fn remember_transcript(file: &TranscriptFile, session: Result<&ImportedAgentSession, NoSession>) {
-    let Some(stamp) = file.stamp.clone() else {
-        return;
-    };
-    let session = session.map(|s| ImportedAgentSession {
-        source: s.source,
-        external_session_id: s.external_session_id.clone(),
-        folder: s.folder.clone(),
-        working_dir: s.working_dir.clone(),
-        title: s.title.clone(),
-        resume_cmd: s.resume_cmd.clone(),
-        subagent_count: s.subagent_count,
-        touched_files: Vec::new(),
-        turns: Vec::new(),
-        transcript_path: s.transcript_path.clone(),
-        bad_lines: s.bad_lines,
-        remote: s.remote,
-        remote_ids: s.remote_ids.clone(),
-    });
-    known_transcripts().insert(
-        file.path.clone(),
-        KnownTranscript {
-            stamp,
+    /// A session that is no transcript, with its messages. Returns whether it is the first one.
+    fn offer_whole(&mut self, session: ImportedAgentSession) -> bool {
+        if self.is_double(&session) {
+            return false;
+        }
+        self.note(&session);
+        let found = FoundSession {
             session,
             stored: None,
-        },
-    );
-}
-
-/// The conversation in a JSONL transcript; with `incremental`, an unchanged file is not read.
-fn find_in_transcript(
-    path: PathBuf,
-    source: ExternalAgentSource,
-    gemini_projects: Option<&HashMap<String, String>>,
-    incremental: bool,
-) -> Result<FoundSession, NoSession> {
-    let is_antigravity = source == ExternalAgentSource::Antigravity;
-    let transcript = is_antigravity.then(|| path.clone());
-    let mut found = find_in_file(path, source, gemini_projects, incremental)?;
-    if let Some(transcript) = transcript {
-        // Antigravity notes this in another file, which changes on its own.
-        let chat = antigravity_chat_of(&transcript);
-        found.remote |= chat.remote;
-        found.use_folder(chat.folder);
+            title: None,
+            is_new: true,
+            is_long: false,
+        };
+        if self.sink.needs(&found) {
+            self.sink.store(found.session);
+        }
+        true
     }
-    Ok(found)
+
+    /// Reads the transcript if somebody needs it. Returns how many of its lines are no JSON.
+    fn offer(&mut self, transcript: Transcript) -> Result<usize, NoSession> {
+        let Transcript { file, shape } = &transcript;
+        if gentle_reading::is_stopped() {
+            return Err(NoSession::Empty);
+        }
+        let known = self.known.map_or(Recalled::Unknown, |known| {
+            known.recall(&file.path, file.stamp.as_ref())
+        });
+        let is_outdated = matches!(known, Recalled::Outdated(_));
+        let (session, stored, title, is_new) = match known {
+            Recalled::Known(known) => (known.session?, known.stored, known.title, false),
+            Recalled::Outdated(known) => {
+                let before = known.session.unwrap_or_else(|_| file.unread_session());
+                (before, None, None, true)
+            }
+            Recalled::Unknown => (file.unread_session(), None, None, true),
+        };
+        let mut found = FoundSession {
+            session,
+            stored,
+            title,
+            is_new,
+            is_long: file.is_long(),
+        };
+        shape(&mut found.session);
+        let bad_lines = found.bad_lines;
+        if self.is_double(&found) {
+            return Ok(bad_lines);
+        }
+        let is_needed = self.sink.needs(&found);
+        if is_needed && !is_outdated && self.is_stored_to_its_end(&transcript, &found) {
+            self.note(&found);
+            return Ok(bad_lines);
+        }
+        if !is_needed || (found.is_long && self.later.is_some()) {
+            self.note(&found);
+            if is_needed && found.external_session_id.is_empty() {
+                self.nameless.insert(found.source);
+            }
+            if let Some(later) = self.later.as_mut().filter(|_| is_needed) {
+                later.push(transcript);
+            }
+            return Ok(bad_lines);
+        }
+        self.read(&transcript)
+    }
+
+    /// A long transcript of which nothing is noted can still be in the store, from an earlier version
+    /// of Mirk. Its last messages show that: a session is always stored as a whole.
+    fn is_stored_to_its_end(&mut self, transcript: &Transcript, found: &FoundSession) -> bool {
+        let Transcript { file, shape } = transcript;
+        let (Some(known), Some(stamp)) = (self.known, &file.stamp) else {
+            return false;
+        };
+        let is_claude = file.parser == TranscriptParser::Jsonl(ExternalAgentSource::ClaudeCode);
+        let is_asked = is_claude && found.is_long && found.stored.is_none();
+        if !is_asked || self.reads_all || !known.trusts_ends() || !self.sink.has_some(found) {
+            return false;
+        }
+        let Ok(Some(end)) = read_claude_code_end(&file.path) else {
+            return false;
+        };
+        let session = without_messages(&end);
+        let mut end = end;
+        shape(&mut end);
+        let mut stored = StoredAs::new(&end, None);
+        stored.mark = self.sink.has_end(end);
+        if stored.mark.is_none() {
+            return false;
+        }
+        // The time for the end tells little about the whole file: most of it is for opening it.
+        known.remember(&file.path, stamp, Ok(&session), usual_cost(stamp.len));
+        known.note_stored(&file.path, stamp, stored);
+        true
+    }
+
+    fn read(&mut self, Transcript { file, shape }: &Transcript) -> Result<usize, NoSession> {
+        let known = self.known.zip(file.stamp.as_ref());
+        if let Some((known, _)) = known {
+            known.count_read();
+        }
+        let begin = std::time::SystemTime::now();
+        let (read, cost) = gentle_reading::timed(|| file.read_once());
+        // A file that could not be read (in use, too large) is not remembered as empty.
+        let read = read.map_err(|_| NoSession::Empty)?;
+        if let Some((known, stamp)) = known {
+            if known.has_newer(&file.path, stamp, begin) {
+                return read.map(|session| session.bad_lines);
+            }
+            let session = read.as_ref().map_err(|why| *why);
+            known.remember(&file.path, stamp, session, cost);
+        }
+        let mut session = read?;
+        let bad_lines = session.bad_lines;
+        shape(&mut session);
+        if !self.is_double(&session) {
+            self.note(&session);
+            let mut stored = StoredAs::new(&session, None);
+            if let Some(mark) = self.sink.store(session) {
+                stored.mark = mark;
+                if let Some((known, stamp)) = known {
+                    known.note_stored(&file.path, stamp, stored);
+                }
+            }
+        }
+        Ok(bad_lines)
+    }
 }
 
-fn find_in_file(
+/// Reads one of the long transcripts that [`discover_local_sessions`] left for later, unless it is
+/// not needed any more.
+pub fn read_long_transcript(
+    mut transcript: Transcript,
+    known: &KnownTranscripts,
+    sink: &mut dyn SessionSink,
+) {
+    // It may have grown meanwhile.
+    transcript.file.look();
+    let _ = Scan::new(Some(known), sink).offer(transcript);
+}
+
+/// The JSONL transcript of this agent at `path`. `subagents`: how many a Claude Code session has.
+fn transcript_at(
     path: PathBuf,
     source: ExternalAgentSource,
-    gemini_projects: Option<&HashMap<String, String>>,
-    incremental: bool,
-) -> Result<FoundSession, NoSession> {
+    subagents: usize,
+    gemini_projects: Option<Arc<HashMap<String, String>>>,
+    shape: &Shape,
+) -> Transcript {
     let context = match source {
-        _ if !incremental => String::new(),
-        ExternalAgentSource::ClaudeCode => claude_subagent_files(&path).to_string(),
+        ExternalAgentSource::ClaudeCode => subagents.to_string(),
         ExternalAgentSource::GeminiCli => {
-            format!(
-                "{:?}",
-                resolve_gemini_project_context(&path, gemini_projects)
-            )
+            let projects = gemini_projects.as_deref();
+            format!("{:?}", resolve_gemini_project_context(&path, projects))
         }
         _ => String::new(),
     };
-    let file = TranscriptFile::new(path, TranscriptParser::Jsonl(source), context);
-    if incremental {
-        if let Some(known) = recall_transcript(&file) {
-            return known;
-        }
-    }
-    // A file that could not be read (in use, too large) is not remembered as empty.
-    let parsed = file
-        .read_once(gemini_projects)
-        .map_err(|_| NoSession::Empty)?;
-    if incremental {
-        remember_transcript(&file, parsed.as_ref().map_err(|why| *why));
-    }
-    parsed.map(|session| FoundSession {
-        session,
-        file: Some(file),
-        unread: false,
-        stored: None,
-    })
+    let shape = if source == ExternalAgentSource::Antigravity {
+        let path = path.clone();
+        let shape: Shape = Arc::new(move |session| {
+            // Antigravity notes this in another file, which changes on its own.
+            let chat = antigravity_chat_of(&path);
+            session.remote |= chat.remote;
+            session.use_folder(chat.folder);
+        });
+        shape
+    } else {
+        Arc::clone(shape)
+    };
+    let mut file = TranscriptFile::new(path, TranscriptParser::Jsonl(source), context);
+    file.gemini_projects = gemini_projects;
+    Transcript { file, shape }
+}
+
+fn unshaped() -> Shape {
+    Arc::new(|_| {})
 }
 
 fn default_folder_for(source: ExternalAgentSource) -> &'static str {
@@ -2849,37 +3028,46 @@ pub fn scan_external_transcript_directory_with_report(
     source_hint: ExternalAgentSource,
     max_files: usize,
 ) -> (Vec<ImportedAgentSession>, ScanReport) {
-    let (found, report) = scan_transcript_directory(root, source_hint, max_files, false);
-    (found.into_iter().map(|f| f.session).collect(), report)
+    let mut found = Collect::default();
+    let mut scan = Scan::new(None, &mut found);
+    let (_, report) =
+        scan_transcript_directory(root, source_hint, max_files, &unshaped(), &mut scan);
+    (found.0, report)
 }
 
+/// The same without a limit, for conversations that are not to be in memory all at once.
+pub fn read_transcript_directory(
+    root: &Path,
+    source_hint: ExternalAgentSource,
+    sink: &mut dyn SessionSink,
+) -> ScanReport {
+    let mut scan = Scan::new(None, sink);
+    scan_transcript_directory(root, source_hint, usize::MAX, &unshaped(), &mut scan).1
+}
+
+/// Returns how many conversations there are, and the report.
 fn scan_transcript_directory(
     root: &Path,
     source_hint: ExternalAgentSource,
     max_files: usize,
-    incremental: bool,
-) -> (Vec<FoundSession>, ScanReport) {
+    shape: &Shape,
+    scan: &mut Scan<'_>,
+) -> (usize, ScanReport) {
     let mut report = ScanReport::default();
-    let mut all = Vec::new();
-    collect_jsonl_files(root, 0, 5, &mut all);
-
-    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-    for file in all {
-        let is_subagent = file
-            .components()
-            .any(|c| c.as_os_str().to_str() == Some("subagents"));
+    let mut found = TranscriptFiles::default();
+    collect_jsonl_files(root, 0, 5, &mut found);
+    let TranscriptFiles {
+        mut files,
+        subagents,
+    } = found;
+    report.skipped_subagent_files = subagents.values().sum();
+    files.retain(|(file, _)| {
         let is_full_dump = file
             .file_name()
-            .and_then(|s| s.to_str())
-            .map(|n| n == "transcript_full.jsonl")
-            .unwrap_or(false);
-        if is_subagent || is_full_dump {
-            report.skipped_subagent_files += 1;
-            continue;
-        }
-        let mtime = file_mtime(&file);
-        files.push((file, mtime));
-    }
+            .is_some_and(|name| name == "transcript_full.jsonl");
+        report.skipped_subagent_files += usize::from(is_full_dump);
+        !is_full_dump
+    });
     sort_newest_first(&mut files);
     if files.len() > max_files {
         report.truncated_by_limit = files.len() - max_files;
@@ -2887,18 +3075,26 @@ fn scan_transcript_directory(
     }
     report.scanned_files = files.len();
 
-    let gemini_projects_map = if source_hint == ExternalAgentSource::GeminiCli {
-        root.parent().map(load_gemini_projects_map)
+    let gemini_projects = if source_hint == ExternalAgentSource::GeminiCli {
+        root.parent().map(load_gemini_projects_map).map(Arc::new)
     } else {
         None
     };
 
-    let mut sessions = Vec::new();
+    let mut sessions = 0;
     for (file, _) in files {
-        match find_in_transcript(file, source_hint, gemini_projects_map.as_ref(), incremental) {
-            Ok(found) => {
-                report.bad_lines += found.bad_lines;
-                sessions.push(found);
+        let helpers = subagents.get(&file.with_extension("")).copied();
+        let transcript = transcript_at(
+            file,
+            source_hint,
+            helpers.unwrap_or(0),
+            gemini_projects.clone(),
+            shape,
+        );
+        match scan.offer(transcript) {
+            Ok(bad_lines) => {
+                report.bad_lines += bad_lines;
+                sessions += 1;
             }
             // Only its content shows this, so it was not left out before.
             Err(NoSession::Subagent) => {
@@ -2912,7 +3108,7 @@ fn scan_transcript_directory(
 }
 
 fn collect_json_chat_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > max_depth || !dir.exists() {
+    if depth > max_depth {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2920,7 +3116,7 @@ fn collect_json_chat_files(dir: &Path, depth: usize, max_depth: usize, out: &mut
     };
     for entry in entries.filter_map(|e| e.ok()) {
         let p = entry.path();
-        if p.is_dir() {
+        if is_folder(&entry) {
             collect_json_chat_files(&p, depth + 1, max_depth, out);
         } else if p.extension().and_then(|x| x.to_str()) == Some("json") {
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
@@ -3066,7 +3262,7 @@ fn collect_claude_desktop_manifests(
     max_depth: usize,
     out: &mut Vec<PathBuf>,
 ) {
-    if depth > max_depth || !dir.is_dir() {
+    if depth > max_depth {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -3074,7 +3270,7 @@ fn collect_claude_desktop_manifests(
     };
     for e in entries.filter_map(|e| e.ok()) {
         let p = e.path();
-        if p.is_dir() {
+        if is_folder(&e) {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             // Do not recurse into `<session>/uploads`, `outputs`, `.claude`, or `subagents` when hunting manifests
             if matches!(
@@ -3165,16 +3361,50 @@ pub fn discover_claude_desktop_sessions(
     claude_app_root: &Path,
     max_files: usize,
 ) -> (Vec<ImportedAgentSession>, ScanReport) {
-    let (found, report) = scan_claude_desktop(claude_app_root, max_files, false);
-    (found.into_iter().map(|f| f.session).collect(), report)
+    let mut found = Collect::default();
+    let mut scan = Scan::new(None, &mut found);
+    let report = scan_claude_desktop(claude_app_root, max_files, &unshaped(), &mut scan);
+    (found.0, report)
+}
+
+/// What the manifest of a Claude Desktop session says about it.
+struct DesktopManifest {
+    title: Option<String>,
+    cwd: Option<String>,
+    cli_session_id: Option<String>,
+    session_id: String,
+    is_cowork: bool,
+}
+
+impl DesktopManifest {
+    fn shape(&self, session: &mut ImportedAgentSession, is_audit: bool) {
+        session.source = ExternalAgentSource::ClaudeApp;
+        if is_audit {
+            let id = self.cli_session_id.as_ref().unwrap_or(&self.session_id);
+            session.external_session_id.clone_from(id);
+            session.folder = if self.is_cowork {
+                "Claude Desktop (Cowork)".to_string()
+            } else {
+                "Claude Desktop".to_string()
+            };
+        }
+        session.use_folder(self.cwd.clone());
+        if let Some(title) = &self.title {
+            session.title.clone_from(title);
+        }
+        let id = self.cli_session_id.as_ref();
+        if let Some(id) = id.filter(|id| is_safe_resume_id(id)) {
+            session.resume_cmd = Some(format!("claude --resume {id}"));
+        }
+    }
 }
 
 fn scan_claude_desktop(
     claude_app_root: &Path,
     max_files: usize,
-    incremental: bool,
-) -> (Vec<FoundSession>, ScanReport) {
-    let mut sessions = Vec::new();
+    shape: &Shape,
+    scan: &mut Scan<'_>,
+) -> ScanReport {
     let mut report = ScanReport::default();
 
     for tab_dir_name in ["claude-code-sessions", "local-agent-mode-sessions"] {
@@ -3292,110 +3522,65 @@ fn scan_claude_desktop(
                 "{mtime:?} {}",
                 hex::encode(sha2::Sha256::digest(trimmed_manifest.as_bytes()))
             );
+            let manifest = Arc::new(DesktopManifest {
+                title: manifest_title,
+                cwd: manifest_cwd,
+                cli_session_id: cli_sid,
+                session_id,
+                is_cowork,
+            });
             let transcript = |path: PathBuf, parser: TranscriptParser| {
                 let context = format!("{} {manifest_stamp}", claude_subagent_files(&path));
                 let mut file = TranscriptFile::new(path, parser, context);
                 file.fallback_time = manifest_ts.clone();
                 file.fallback_model = manifest_model.clone();
-                file
-            };
-            // `None`: no conversation there.
-            let load = |file: TranscriptFile| -> Option<FoundSession> {
-                if incremental {
-                    if let Some(known) = recall_transcript(&file) {
-                        return known.ok();
-                    }
+                let (manifest, shape) = (Arc::clone(&manifest), Arc::clone(shape));
+                let is_audit = parser == TranscriptParser::CoworkAudit;
+                Transcript {
+                    file,
+                    shape: Arc::new(move |session| {
+                        manifest.shape(session, is_audit);
+                        shape(session);
+                    }),
                 }
-                let parsed = file.read_once(None).ok()?;
-                if let Err(why) = parsed.as_ref().map_err(|why| *why) {
-                    if incremental {
-                        remember_transcript(&file, Err(why));
-                    }
-                }
-                parsed.ok().map(|session| FoundSession {
-                    session,
-                    file: Some(file),
-                    unread: false,
-                    stored: None,
-                })
             };
 
-            let mut loaded_session: Option<FoundSession> = None;
+            let mut bad_lines = None;
             for sdir in candidate_dirs {
                 if !sdir.is_dir() {
                     continue;
                 }
-                let nested_projects = sdir.join(".claude").join("projects");
-                if nested_projects.is_dir() {
-                    let mut jsonls = Vec::new();
-                    collect_jsonl_files(&nested_projects, 0, 3, &mut jsonls);
-                    jsonls.retain(|p| {
-                        !p.components()
-                            .any(|c| c.as_os_str().to_str() == Some("subagents"))
-                    });
-                    if let Some(best_jsonl) = jsonls.into_iter().max_by_key(|p| file_mtime(p)) {
-                        let parser = TranscriptParser::Jsonl(ExternalAgentSource::ClaudeCode);
-                        loaded_session = load(transcript(best_jsonl, parser));
-                        if loaded_session.is_some() {
-                            break;
-                        }
+                let mut nested = TranscriptFiles::default();
+                collect_jsonl_files(&sdir.join(".claude/projects"), 0, 3, &mut nested);
+                let newest = nested.files.into_iter().map(|(path, _)| path);
+                if let Some(path) = newest.max_by_key(|p| file_mtime(p)) {
+                    let parser = TranscriptParser::Jsonl(ExternalAgentSource::ClaudeCode);
+                    bad_lines = scan.offer(transcript(path, parser)).ok();
+                    if bad_lines.is_some() {
+                        break;
                     }
                 }
                 let audit = sdir.join("audit.jsonl");
                 if audit.is_file() {
-                    if let Some(mut found) = load(transcript(audit, TranscriptParser::CoworkAudit))
-                    {
-                        found.external_session_id =
-                            cli_sid.clone().unwrap_or_else(|| session_id.clone());
-                        found.folder = manifest_cwd
-                            .as_deref()
-                            .and_then(last_path_segment)
-                            .unwrap_or_else(|| {
-                                if is_cowork {
-                                    "Claude Desktop (Cowork)".to_string()
-                                } else {
-                                    "Claude Desktop".to_string()
-                                }
-                            });
-                        found.working_dir = manifest_cwd.clone();
-                        loaded_session = Some(found);
+                    let audit = transcript(audit, TranscriptParser::CoworkAudit);
+                    bad_lines = scan.offer(audit).ok();
+                    if bad_lines.is_some() {
                         break;
                     }
                 }
             }
-
-            if let Some(mut sess) = loaded_session {
-                sess.source = ExternalAgentSource::ClaudeApp;
-                if let Some(t) = manifest_title {
-                    sess.title = t;
+            match bad_lines {
+                Some(bad_lines) => {
+                    report.bad_lines += bad_lines;
+                    tab_count += 1;
                 }
-                if sess.working_dir.is_none() {
-                    if let Some(ref cwd) = manifest_cwd {
-                        sess.working_dir = Some(cwd.clone());
-                        if let Some(seg) = last_path_segment(cwd) {
-                            sess.folder = seg;
-                        }
-                    }
-                }
-                if let Some(ref c_id) = cli_sid {
-                    if is_safe_resume_id(c_id) {
-                        sess.resume_cmd = Some(format!("claude --resume {c_id}"));
-                    }
-                }
-                if let Some(file) = sess.file.as_ref().filter(|_| incremental && !sess.unread) {
-                    remember_transcript(file, Ok(&sess.session));
-                }
-                report.bad_lines += sess.bad_lines;
-                sessions.push(sess);
-                tab_count += 1;
-            } else {
-                report.unreadable_or_empty_files += 1;
+                None => report.unreadable_or_empty_files += 1,
             }
         }
         report.note_source(ExternalAgentSource::ClaudeApp, &tab_root, true, tab_count);
     }
 
-    (sessions, report)
+    report
 }
 
 /// Fallback recovery from `~/.claude/history.jsonl` for Claude Code sessions whose `projects/`
@@ -3515,21 +3700,19 @@ fn sqlite_table_columns(conn: &rusqlite::Connection, table: &str) -> HashSet<Str
     rows.filter_map(|r| r.ok()).collect()
 }
 
-/// Enriches discovered Codex sessions with thread titles/cwds from `~/.codex/state_*.sqlite` /
-/// `thread_history_*.sqlite` (read-only) and recovers any threads whose rollout file moved or was
-/// recorded only in SQLite / `history.jsonl`.
-fn discover_codex_sqlite_and_history_fallback(
-    codex_base: &Path,
-    discovered: &mut Vec<FoundSession>,
-    report: &mut ScanReport,
-    incremental: bool,
-) {
-    let mut existing_ids: HashSet<String> = discovered
-        .iter()
-        .filter(|s| s.source == ExternalAgentSource::CodexCli)
-        .map(|s| s.external_session_id.clone())
-        .collect();
+/// What Codex's own database says about a session.
+#[derive(Default)]
+struct CodexThread {
+    title: Option<String>,
+    cwd: Option<String>,
+    transcript: Option<PathBuf>,
+    /// The database that has it.
+    db: PathBuf,
+}
 
+/// Read-only, from `state_*.sqlite` and `thread_history_*.sqlite`.
+fn codex_threads(codex_base: &Path) -> HashMap<String, CodexThread> {
+    let mut threads: HashMap<String, CodexThread> = HashMap::new();
     for db_name in ["state_5.sqlite", "state.sqlite", "thread_history_1.sqlite"] {
         let db_path = codex_base.join(db_name);
         if !db_path.is_file() {
@@ -3541,89 +3724,92 @@ fn discover_codex_sqlite_and_history_fallback(
         ) else {
             continue;
         };
+        if !sqlite_has_table(&conn, "threads") {
+            continue;
+        }
+        let cols = sqlite_table_columns(&conn, "threads");
+        if !cols.contains("id") {
+            continue;
+        }
+        let or_null = |column: &'static str| {
+            if cols.contains(column) {
+                column
+            } else {
+                "NULL"
+            }
+        };
+        let sql = format!(
+            "SELECT id, {}, {}, {} FROM threads LIMIT 500",
+            or_null("title"),
+            or_null("cwd"),
+            or_null("rollout_path")
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let text = |r: &rusqlite::Row<'_>, n: usize| {
+            let text = r.get::<_, Option<String>>(n).ok().flatten()?;
+            Some(text.trim().to_string()).filter(|text| !text.is_empty())
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, text(r, 1), text(r, 2), text(r, 3)))
+        });
+        for (id, title, cwd, transcript) in rows.into_iter().flatten().filter_map(|r| r.ok()) {
+            let thread = threads.entry(id).or_default();
+            if let Some(title) = title {
+                thread.title = Some(title.chars().take(80).collect());
+            }
+            thread.cwd = thread.cwd.take().or(cwd);
+            if let Some(path) = transcript.filter(|_| thread.transcript.is_none()) {
+                thread.transcript = Some(path.into());
+                thread.db.clone_from(&db_path);
+            }
+        }
+    }
+    threads
+}
 
-        if sqlite_has_table(&conn, "threads") {
-            let cols = sqlite_table_columns(&conn, "threads");
-            if cols.contains("id") {
-                let title_expr = if cols.contains("title") {
-                    "title"
-                } else {
-                    "NULL"
-                };
-                let cwd_expr = if cols.contains("cwd") { "cwd" } else { "NULL" };
-                let rollout_expr = if cols.contains("rollout_path") {
-                    "rollout_path"
-                } else {
-                    "NULL"
-                };
-                let sql = format!(
-                    "SELECT id, {title_expr}, {cwd_expr}, {rollout_expr} FROM threads LIMIT 500"
-                );
-                if let Ok(mut stmt) = conn.prepare(&sql) {
-                    if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1).ok().flatten(),
-                            r.get::<_, Option<String>>(2).ok().flatten(),
-                            r.get::<_, Option<String>>(3).ok().flatten(),
-                        ))
-                    }) {
-                        for (tid, t_title, t_cwd, rollout_opt) in rows.filter_map(|r| r.ok()) {
-                            if let Some(existing) = discovered.iter_mut().find(|s| {
-                                s.source == ExternalAgentSource::CodexCli
-                                    && s.external_session_id == tid
-                            }) {
-                                if let Some(t) =
-                                    t_title.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                                {
-                                    existing.title = t.chars().take(80).collect();
-                                }
-                                if existing.working_dir.is_none() {
-                                    if let Some(c) =
-                                        t_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                                    {
-                                        existing.working_dir = Some(c.to_string());
-                                        if let Some(seg) = last_path_segment(c) {
-                                            existing.folder = seg;
-                                        }
-                                    }
-                                }
-                            } else if let Some(rp) = rollout_opt {
-                                let p = PathBuf::from(&rp);
-                                if p.is_file() {
-                                    if let Ok(mut sess) = find_in_transcript(
-                                        p,
-                                        ExternalAgentSource::CodexCli,
-                                        None,
-                                        incremental,
-                                    ) {
-                                        if let Some(t) = t_title
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            sess.title = t.chars().take(80).collect();
-                                        }
-                                        existing_ids.insert(sess.external_session_id.clone());
-                                        report.note_source(
-                                            ExternalAgentSource::CodexCli,
-                                            &db_path,
-                                            true,
-                                            1,
-                                        );
-                                        discovered.push(sess);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+/// Gives the Codex sessions what the database says about them.
+fn codex_shape(threads: &Arc<HashMap<String, CodexThread>>) -> Shape {
+    let threads = Arc::clone(threads);
+    Arc::new(move |session| {
+        if let Some(thread) = threads.get(&session.external_session_id) {
+            if let Some(title) = &thread.title {
+                session.title.clone_from(title);
+            }
+            session.use_folder(thread.cwd.clone());
+        }
+    })
+}
+
+/// The Codex sessions that are not in its folders: transcripts that only the database names, and
+/// what is left of others in the prompt history.
+fn scan_codex_leftovers(
+    codex_base: &Path,
+    threads: &HashMap<String, CodexThread>,
+    shape: &Shape,
+    scan: &mut Scan<'_>,
+    report: &mut ScanReport,
+) {
+    let source = ExternalAgentSource::CodexCli;
+    let mut elsewhere: Vec<_> = threads
+        .iter()
+        .filter(|(id, _)| !scan.has(source, id))
+        .filter_map(|(id, thread)| Some((id, thread, thread.transcript.as_ref()?)))
+        .collect();
+    elsewhere.sort_by_key(|(id, _, _)| *id);
+    for (_, thread, path) in elsewhere {
+        if path.is_file() {
+            let transcript = transcript_at(path.clone(), source, 0, None, shape);
+            if scan.offer(transcript).is_ok() {
+                report.note_source(source, &thread.db, true, 1);
             }
         }
     }
 
+    let existing_ids = scan.ids_of(source);
     let hist = codex_base.join("history.jsonl");
-    if hist.is_file() {
+    if hist.is_file() && scan.knows_all(source) {
         if let Ok(raw) = read_transcript_lossy(&hist) {
             let mut grouped: Vec<(String, Vec<ImportedTurn>)> = Vec::new();
             let mut idx_map: HashMap<String, usize> = HashMap::new();
@@ -3677,7 +3863,6 @@ fn discover_codex_sqlite_and_history_fallback(
                     continue;
                 }
                 let title = title_from_text(&turns[0].content);
-                existing_ids.insert(sid.clone());
                 let sess = ImportedAgentSession {
                     source: ExternalAgentSource::CodexCli,
                     resume_cmd: is_safe_resume_id(&sid).then(|| format!("codex resume {sid}")),
@@ -3697,7 +3882,7 @@ fn discover_codex_sqlite_and_history_fallback(
                     remote: false,
                     remote_ids: Vec::new(),
                 };
-                discovered.push(sess.into());
+                scan.offer_whole(sess);
                 report.note_source(ExternalAgentSource::CodexCli, &hist, true, 1);
             }
         }
@@ -4387,18 +4572,28 @@ pub fn discover_default_local_agent_sessions() -> Vec<ImportedAgentSession> {
 /// Like [`discover_default_local_agent_sessions`], also returning the scan report.
 pub fn discover_default_local_agent_sessions_with_report() -> (Vec<ImportedAgentSession>, ScanReport)
 {
-    let (found, report) = discover_local_sessions(false);
-    (found.into_iter().map(|f| f.session).collect(), report)
+    let mut found = Collect::default();
+    let (report, _) = discover_local_sessions(None, false, &mut found);
+    (found.0, report)
 }
 
-/// The same sessions and report for scans that repeat: JSONL transcripts that did not change since
-/// this process last read them are listed without being opened (see [`FoundSession::is_unread`]).
-pub fn discover_local_sessions_incrementally() -> (Vec<FoundSession>, ScanReport) {
-    discover_local_sessions(true)
+/// Gives `sink` the sessions of all tools on this computer, one after another. With `known`,
+/// transcripts that did not change since they were read are listed without being opened. With
+/// `leave_long`, the long ones that have to be read are returned instead, the newest of each folder
+/// first.
+pub fn discover_local_sessions(
+    known: Option<&KnownTranscripts>,
+    leave_long: bool,
+    sink: &mut dyn SessionSink,
+) -> (ScanReport, Vec<Transcript>) {
+    let mut scan = Scan::new(known, sink);
+    scan.later = leave_long.then(Vec::new);
+    scan.reads_all = !leave_long;
+    let report = scan_local_sessions(&mut scan);
+    (report, scan.later.unwrap_or_default())
 }
 
-fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport) {
-    let mut discovered: Vec<FoundSession> = Vec::new();
+fn scan_local_sessions(scan: &mut Scan<'_>) -> ScanReport {
     let mut report = ScanReport::default();
     let max_files = max_files_per_root();
     let home = std::env::var_os("USERPROFILE")
@@ -4406,26 +4601,22 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
         .map(PathBuf::from);
 
     let Some(home_dir) = home else {
-        return (discovered, report);
+        return report;
     };
     let homes = candidate_user_homes(&home_dir);
     let roaming_appdatas = candidate_roaming_appdatas(&homes);
     let local_appdatas = candidate_local_appdatas(&homes);
     let in_cloud_sandbox = Path::new("/opt/antigravity/tokens").exists();
 
-    fn scan_into(
-        dir: &Path,
-        src: ExternalAgentSource,
-        max_files: usize,
-        incremental: bool,
-        discovered: &mut Vec<FoundSession>,
-        report: &mut ScanReport,
-    ) {
-        let (sessions, rep) = scan_transcript_directory(dir, src, max_files, incremental);
+    let scan_into = |dir: &Path,
+                     src: ExternalAgentSource,
+                     shape: &Shape,
+                     scan: &mut Scan<'_>,
+                     report: &mut ScanReport| {
+        let (sessions, rep) = scan_transcript_directory(dir, src, max_files, shape, scan);
         report.merge(&rep);
-        report.note_source(src, dir, true, sessions.len());
-        discovered.extend(sessions);
-    }
+        report.note_source(src, dir, true, sessions);
+    };
 
     // 1. Claude Code CLI (`$CLAUDE_CONFIG_DIR/projects` + `~/.claude/projects` + `history.jsonl` fallback)
     let mut claude_bases: Vec<PathBuf> = Vec::new();
@@ -4435,6 +4626,17 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
     for h in &homes {
         push_unique_dir(&mut claude_bases, h.join(".claude"));
     }
+    // A running session is open to another device before its transcript says so.
+    let mut running = HashMap::new();
+    for base in &claude_bases {
+        add_claude_bridges(base, &mut running);
+    }
+    let claude_shape: Shape = Arc::new(move |session: &mut ImportedAgentSession| {
+        if let Some(ids) = running.get(&session.external_session_id) {
+            session.remote = true;
+            add_remote_ids(&mut session.remote_ids, ids.iter().cloned());
+        }
+    });
     let mut claude_cli_seen = false;
     for base in &claude_bases {
         let projects = base.join("projects");
@@ -4443,19 +4645,14 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
             scan_into(
                 &projects,
                 ExternalAgentSource::ClaudeCode,
-                max_files,
-                incremental,
-                &mut discovered,
+                &claude_shape,
+                scan,
                 &mut report,
             );
         }
         let hist = base.join("history.jsonl");
         if hist.is_file() {
-            let existing: HashSet<String> = discovered
-                .iter()
-                .filter(|s| s.source == ExternalAgentSource::ClaudeCode)
-                .map(|s| s.external_session_id.clone())
-                .collect();
+            let existing = scan.ids_of(ExternalAgentSource::ClaudeCode);
             let recovered = parse_claude_history_jsonl_fallback(&hist, &existing);
             if !recovered.is_empty() {
                 claude_cli_seen = true;
@@ -4465,7 +4662,10 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                     true,
                     recovered.len(),
                 );
-                discovered.extend(recovered.into_iter().map(FoundSession::from));
+                for mut session in recovered {
+                    claude_shape(&mut session);
+                    scan.offer_whole(session);
+                }
             }
         }
     }
@@ -4486,32 +4686,14 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
     for msix_root in expand_msix_roaming_roots(&local_appdatas, "Claude_", "Claude") {
         push_unique_dir(&mut claude_desktop_roots, msix_root);
     }
-    let claude_cli_ids: HashSet<String> = discovered
-        .iter()
-        .filter(|s| s.source == ExternalAgentSource::ClaudeCode)
-        .map(|s| s.external_session_id.clone())
-        .collect();
     for app_root in claude_desktop_roots {
         if app_root.is_dir() {
-            let (desk_sessions, desk_rep) = scan_claude_desktop(&app_root, max_files, incremental);
-            report.merge(&desk_rep);
-            for s in desk_sessions {
-                if !claude_cli_ids.contains(&s.external_session_id) {
-                    discovered.push(s);
-                }
-            }
-        }
-    }
-
-    // A running session is open to another device before its transcript says so.
-    let mut running = HashMap::new();
-    for base in &claude_bases {
-        add_claude_bridges(base, &mut running);
-    }
-    for sess in &mut discovered {
-        if let Some(ids) = running.get(&sess.external_session_id) {
-            sess.remote = true;
-            add_remote_ids(&mut sess.remote_ids, ids.iter().cloned());
+            report.merge(&scan_claude_desktop(
+                &app_root,
+                max_files,
+                &claude_shape,
+                scan,
+            ));
         }
     }
 
@@ -4528,6 +4710,8 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
     }
     let mut codex_seen = false;
     for codex_base in &codex_bases {
+        let threads = Arc::new(codex_threads(codex_base));
+        let shape = codex_shape(&threads);
         for sub in ["sessions", "archived_sessions"] {
             let dir = codex_base.join(sub);
             if dir.is_dir() {
@@ -4535,27 +4719,17 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                 scan_into(
                     &dir,
                     ExternalAgentSource::CodexCli,
-                    max_files,
-                    incremental,
-                    &mut discovered,
+                    &shape,
+                    scan,
                     &mut report,
                 );
             }
         }
         if codex_base.is_dir() {
-            discover_codex_sqlite_and_history_fallback(
-                codex_base,
-                &mut discovered,
-                &mut report,
-                incremental,
-            );
+            scan_codex_leftovers(codex_base, &threads, &shape, scan, &mut report);
         }
     }
-    if !codex_seen
-        && !discovered
-            .iter()
-            .any(|s| s.source == ExternalAgentSource::CodexCli)
-    {
+    if !codex_seen && scan.ids_of(ExternalAgentSource::CodexCli).is_empty() {
         report.note_source(
             ExternalAgentSource::CodexCli,
             &home_dir.join(".codex/sessions"),
@@ -4599,9 +4773,8 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
             scan_into(
                 &g_root,
                 ExternalAgentSource::GeminiCli,
-                max_files,
-                incremental,
-                &mut discovered,
+                &unshaped(),
+                scan,
                 &mut report,
             );
 
@@ -4619,18 +4792,12 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                 report.truncated_by_limit += gemini_json.len() - max_files;
                 gemini_json.truncate(max_files);
             }
-            let existing_gm: HashSet<String> = discovered
-                .iter()
-                .filter(|s| s.source == ExternalAgentSource::GeminiCli)
-                .map(|s| s.external_session_id.clone())
-                .collect();
             for (jf, mtime) in gemini_json {
                 report.scanned_files += 1;
                 match parse_gemini_cli_json_file_with_map(&jf, Some(&proj_map)) {
                     Some(mut sess) => {
-                        if !existing_gm.contains(&sess.external_session_id) {
-                            sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
-                            discovered.push(sess.into());
+                        sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
+                        if scan.offer_whole(sess) {
                             report.note_source(ExternalAgentSource::GeminiCli, &g_root, true, 1);
                         }
                     }
@@ -4638,13 +4805,12 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                 }
             }
 
-            let existing_after: HashSet<String> = discovered
-                .iter()
-                .filter(|s| s.source == ExternalAgentSource::GeminiCli)
-                .map(|s| s.external_session_id.clone())
-                .collect();
-            let logs_recovered =
-                parse_gemini_logs_json_fallback(&g_root, &proj_map, &existing_after);
+            let gemini = ExternalAgentSource::GeminiCli;
+            let logs_recovered = match scan.knows_all(gemini) {
+                true => parse_gemini_logs_json_fallback(&g_root, &proj_map, &scan.ids_of(gemini)),
+                // The next scan does it.
+                false => Vec::new(),
+            };
             if !logs_recovered.is_empty() {
                 report.note_source(
                     ExternalAgentSource::GeminiCli,
@@ -4652,7 +4818,9 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                     true,
                     logs_recovered.len(),
                 );
-                discovered.extend(logs_recovered.into_iter().map(FoundSession::from));
+                for session in logs_recovered {
+                    scan.offer_whole(session);
+                }
             }
         }
         if !gemini_seen {
@@ -4674,9 +4842,8 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                     scan_into(
                         &ag_dir,
                         ExternalAgentSource::Antigravity,
-                        max_files,
-                        incremental,
-                        &mut discovered,
+                        &unshaped(),
+                        scan,
                         &mut report,
                     );
                 }
@@ -4684,6 +4851,10 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
         }
     }
 
+    // What follows has no part that could be broken off.
+    if gentle_reading::is_stopped() {
+        return report;
+    }
     // 4. Antigravity Desktop & Cursor IDE read-only SQLite (`globalStorage/state.vscdb` cursorDiskKV + `workspaceStorage/*/state.vscdb`)
     let mut ide_seen: Vec<ExternalAgentSource> = Vec::new();
     for r in &roaming_appdatas {
@@ -4700,7 +4871,7 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                 report.note_source(src, &global_db, true, found.len());
                 for mut sess in found {
                     sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
-                    discovered.push(sess.into());
+                    scan.offer_whole(sess);
                 }
             }
 
@@ -4735,7 +4906,7 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
                 report.note_source(src, &ws_root, true, found.len());
                 for mut sess in found {
                     sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
-                    discovered.push(sess.into());
+                    scan.offer_whole(sess);
                 }
             }
             report.note_source(src, &ws_root, true, 0);
@@ -4770,7 +4941,7 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
             report.note_source(ExternalAgentSource::OllamaApp, &db, true, found.len());
             for mut sess in found {
                 sess.fill_missing_timestamps(mtime_rfc3339(mtime).as_deref());
-                discovered.push(sess.into());
+                scan.offer_whole(sess);
             }
         }
     }
@@ -4785,15 +4956,13 @@ fn discover_local_sessions(incremental: bool) -> (Vec<FoundSession>, ScanReport)
             let found = crate::morse_agent::parse_morse_sessions_dir(&mdir, max_files);
             report.scanned_files += found.len();
             report.note_source(ExternalAgentSource::MorseApi, &mdir, true, found.len());
-            discovered.extend(found.into_iter().map(FoundSession::from));
+            for session in found {
+                scan.offer_whole(session);
+            }
         }
     }
 
-    // Final deduplication by `(source, external_session_id)` keeping the richest transcript first
-    let mut seen_keys: HashSet<(ExternalAgentSource, String)> = HashSet::new();
-    discovered.retain(|s| seen_keys.insert((s.source, s.external_session_id.clone())));
-
-    (discovered, report)
+    report
 }
 
 /// Reads Cursor IDE's local `state.vscdb` in strict `SQLITE_OPEN_READ_ONLY` mode to extract recent Composer prompts.
@@ -5336,19 +5505,38 @@ fn decode_claude_project_slug(slug: &str) -> String {
         .to_string()
 }
 
-fn collect_jsonl_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > max_depth || !dir.exists() {
+/// The transcripts below a folder.
+#[derive(Default)]
+struct TranscriptFiles {
+    /// With the time of the last change, as the folder tells it.
+    files: Vec<(PathBuf, std::time::SystemTime)>,
+    /// How many transcripts of subagents a session has, by the folder of the session.
+    subagents: HashMap<PathBuf, usize>,
+}
+
+fn collect_jsonl_files(dir: &Path, depth: usize, max_depth: usize, out: &mut TranscriptFiles) {
+    if depth > max_depth {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_jsonl_files(&p, depth + 1, max_depth, out);
-        } else if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
-            out.push(p);
+        let name = entry.file_name();
+        if is_folder(&entry) {
+            match name.to_str() {
+                Some("subagents") => {
+                    let count = count_jsonl_files(&entry.path());
+                    out.subagents.insert(dir.to_path_buf(), count);
+                }
+                // What tools printed.
+                Some("tool-results") => {}
+                _ => collect_jsonl_files(&entry.path(), depth + 1, max_depth, out),
+            }
+        } else if is_jsonl(&name) {
+            let changed = entry.metadata().and_then(|m| m.modified());
+            let changed = changed.unwrap_or(std::time::UNIX_EPOCH);
+            out.files.push((entry.path(), changed));
         }
     }
 }
@@ -5405,6 +5593,58 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// What a scan told about a session. The messages are there only if it was read.
+    struct Listed {
+        session: ImportedAgentSession,
+        is_read: bool,
+    }
+
+    impl std::ops::Deref for Listed {
+        type Target = ImportedAgentSession;
+        fn deref(&self) -> &ImportedAgentSession {
+            &self.session
+        }
+    }
+
+    /// Stands for a store that has every session it was given, unless it `refuses` them.
+    #[derive(Default)]
+    struct Store {
+        listed: Vec<Listed>,
+        refuses: bool,
+    }
+
+    impl SessionSink for Store {
+        fn needs(&mut self, found: &FoundSession) -> bool {
+            let is_needed = found.stored_mark().is_none();
+            if !is_needed {
+                self.listed.push(Listed {
+                    session: found.session.clone(),
+                    is_read: false,
+                });
+            }
+            is_needed
+        }
+
+        fn store(&mut self, session: ImportedAgentSession) -> Option<Option<u64>> {
+            self.listed.push(Listed {
+                session,
+                is_read: true,
+            });
+            (!self.refuses).then_some(Some(1))
+        }
+    }
+
+    fn scan_folder(
+        root: &Path,
+        source: ExternalAgentSource,
+        known: &KnownTranscripts,
+    ) -> (Vec<Listed>, ScanReport) {
+        let mut store = Store::default();
+        let mut scan = Scan::new(Some(known), &mut store);
+        let (_, report) = scan_transcript_directory(root, source, 100, &unshaped(), &mut scan);
+        (store.listed, report)
     }
 
     fn set_mtime(path: &Path, secs_after_epoch: u64) {
@@ -5496,10 +5736,11 @@ mod tests {
         for (file, at) in [(&a, 3_000), (&b, 2_000), (&empty, 1_000)] {
             set_mtime(file, at);
         }
-        let scan = || scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 100, true);
+        let known = KnownTranscripts::default();
+        let scan = || scan_folder(&root, ExternalAgentSource::ClaudeCode, &known);
 
         let (first, report) = scan();
-        assert!(first.iter().all(|f| !f.is_unread()));
+        assert!(first.iter().all(|f| f.is_read));
         assert_eq!((report.scanned_files, report.bad_lines), (3, 1));
         assert_eq!(report.unreadable_or_empty_files, 1);
 
@@ -5511,7 +5752,8 @@ mod tests {
             again, report,
             "an unchanged folder reports the same numbers"
         );
-        assert!(second.iter().all(|f| f.is_unread() && f.turns.is_empty()));
+        assert!(second.iter().all(|f| !f.is_read && f.turns.is_empty()));
+        assert_eq!(known.reads(), 3);
         for (old, new) in first.iter().zip(&second) {
             assert_eq!(old.external_session_id, new.external_session_id);
             assert_eq!((&old.title, &old.folder), (&new.title, &new.folder));
@@ -5520,12 +5762,12 @@ mod tests {
         append(&a, &claude_line("u3", "second"));
         std::fs::create_dir_all(b.with_extension("").join("subagents")).unwrap();
         let (third, _) = scan();
-        assert!(!third[0].is_unread());
+        assert!(third[0].is_read);
         assert_eq!(third[0].turns.len(), 2);
-        assert!(third[1].is_unread(), "b did not change");
+        assert!(!third[1].is_read, "b did not change");
         std::fs::write(b.with_extension("").join("subagents/agent-1.jsonl"), "{}\n").unwrap();
         let (fourth, _) = scan();
-        assert!(fourth[0].is_unread());
+        assert!(!fourth[0].is_read);
         assert_eq!(fourth[1].subagent_count, 1, "a new sub-agent counts too");
         // The scan a person points at a folder always reads.
         let (plain, _) = scan_external_transcript_directory_with_report(
@@ -5562,17 +5804,14 @@ mod tests {
         session(3, &[("own", "".into())]);
         session(4, &[("own", Value::Null), ("own", 7.into())]);
         let grows = session(5, &[]);
-        let scan = || {
-            let (found, _) =
-                scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true);
-            found
-        };
-        let marks = |found: &[FoundSession]| found.iter().map(|f| f.remote).collect::<Vec<_>>();
+        let known = KnownTranscripts::default();
+        let scan = || scan_folder(&root, ExternalAgentSource::ClaudeCode, &known).0;
+        let marks = |found: &[Listed]| found.iter().map(|f| f.remote).collect::<Vec<_>>();
         let first = scan();
         assert_eq!(marks(&first), [true, false, false, false, false]);
         assert!(!serde_json::to_string(&*first[0]).unwrap().contains("cse_"));
         let second = scan();
-        assert!(second.iter().all(FoundSession::is_unread));
+        assert!(second.iter().all(|f| !f.is_read));
         assert_eq!(marks(&second), marks(&first), "known without reading again");
 
         append(
@@ -5608,19 +5847,15 @@ mod tests {
             note(id, "not a name"),
         ];
         std::fs::write(&path, text.concat()).unwrap();
+        let known = KnownTranscripts::default();
         let scan = || {
-            scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true)
-                .0
-                .remove(0)
+            let (mut found, _) = scan_folder(&root, ExternalAgentSource::ClaudeCode, &known);
+            found.remove(0)
         };
         assert_eq!(scan().remote_ids, ["01Ab", "02Cd"]);
-        let mut again = scan();
-        assert!(again.is_unread());
+        let again = scan();
+        assert!(!again.is_read);
         assert_eq!(again.remote_ids, ["01Ab", "02Cd"]);
-        // The running program says it first; reading the messages later must not double it.
-        again.remote_ids = vec!["03Ef".into(), "01Ab".into()];
-        let (session, _) = again.into_session().unwrap();
-        assert_eq!(session.remote_ids, ["03Ef", "01Ab", "02Cd"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5831,9 +6066,9 @@ mod tests {
         write_antigravity_chat(&brain, "ours", &[ours, plans(1, "Fine", &[])]);
         let db = root.join("conversations");
         std::fs::create_dir_all(&db).unwrap();
+        let known = KnownTranscripts::default();
         let scan = || {
-            let (found, report) =
-                scan_transcript_directory(&brain, ExternalAgentSource::Antigravity, 9, true);
+            let (found, report) = scan_folder(&brain, ExternalAgentSource::Antigravity, &known);
             let mut ids: Vec<_> = found
                 .iter()
                 .map(|f| (f.external_session_id.clone(), f.working_dir.clone()))
@@ -5999,52 +6234,67 @@ mod tests {
             .unwrap()
             .set_len(MAX_TRANSCRIPT_BYTES as u64 + 1)
             .unwrap();
-        let (found, report) =
-            scan_transcript_directory(&root, ExternalAgentSource::ClaudeCode, 9, true);
-        assert_eq!((found.len(), report.unreadable_or_empty_files), (0, 1));
-        assert!(known_transcripts()[&path].session.is_err());
+        let known = KnownTranscripts::default();
+        for _ in 0..2 {
+            let (found, report) = scan_folder(&root, ExternalAgentSource::ClaudeCode, &known);
+            assert_eq!((found.len(), report.unreadable_or_empty_files), (0, 1));
+        }
+        assert_eq!(known.reads(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_session_is_skipped_only_after_that_version_was_stored() {
+        /// Another program writes while the session is stored.
+        struct Busy(PathBuf);
+        impl SessionSink for Busy {
+            fn needs(&mut self, found: &FoundSession) -> bool {
+                found.stored_mark().is_none()
+            }
+            fn store(&mut self, session: ImportedAgentSession) -> Option<Option<u64>> {
+                assert_eq!(session.turns.len(), 2);
+                append(&self.0, "{\"role\":\"user\",\"content\":\"three\"}\n");
+                Some(Some(8))
+            }
+        }
+
         let root = tmp_dir("receipt");
         let file = root.join("rollout-1.jsonl");
         std::fs::write(&file, "{\"role\":\"user\",\"content\":\"one\"}\n").unwrap();
-        let scan = || {
-            let (mut found, _) =
-                scan_transcript_directory(&root, ExternalAgentSource::CodexCli, 9, true);
-            found.remove(0)
+        let known = KnownTranscripts::default();
+        let codex = ExternalAgentSource::CodexCli;
+        let scan = |sink: &mut dyn SessionSink, shape: &Shape| {
+            let mut scan = Scan::new(Some(&known), sink);
+            scan_transcript_directory(&root, codex, 9, shape, &mut scan);
         };
-        drop(scan());
-        // Read before, but never stored (its provider was off): the messages can still be had.
-        let found = scan();
-        assert!(found.is_unread());
-        assert_eq!(found.stored_mark(), None);
-        let (session, receipt) = found.into_session().unwrap();
-        assert_eq!(session.turns[0].content, "one");
-        assert!(session.turns[0].timestamp.is_some());
-
-        receipt.unwrap().stored(Some(7));
-        assert_eq!(scan().stored_mark(), Some(7));
+        // Read before, but never stored: the messages can still be had.
+        for _ in 0..2 {
+            let mut full = Store {
+                refuses: true,
+                ..Store::default()
+            };
+            scan(&mut full, &unshaped());
+            assert_eq!(full.listed[0].turns[0].content, "one");
+            assert!(full.listed[0].turns[0].timestamp.is_some());
+        }
+        let is_read = |shape: &Shape| {
+            let mut store = Store::default();
+            scan(&mut store, shape);
+            store.listed[0].is_read
+        };
+        assert!(is_read(&unshaped()));
+        assert!(!is_read(&unshaped()));
         // A new title or directory from the Codex database has to be stored as well.
-        let mut retitled = scan();
-        retitled.title = "From the database".into();
-        assert_eq!(retitled.stored_mark(), None);
+        let titled: Shape = Arc::new(|session| session.title = "From the database".into());
+        assert!(is_read(&titled));
+        assert!(!is_read(&titled));
 
         // The file grew after it was read: storing the old version must not hide the new line.
         append(&file, "{\"role\":\"assistant\",\"content\":\"two\"}\n");
-        let (_, late) = scan().into_session().unwrap();
-        append(&file, "{\"role\":\"user\",\"content\":\"three\"}\n");
-        assert!(!scan().is_unread());
-        late.unwrap().stored(Some(8));
-        assert_eq!(scan().stored_mark(), None);
-        assert_eq!(scan().into_session().unwrap().0.turns.len(), 3);
-
-        // Gone between the scan and the import: nothing to store.
-        let found = scan();
-        std::fs::remove_file(&file).unwrap();
-        assert!(found.into_session().is_none());
+        scan(&mut Busy(file.clone()), &titled);
+        let mut store = Store::default();
+        scan(&mut store, &titled);
+        assert_eq!(store.listed[0].turns.len(), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6056,16 +6306,355 @@ mod tests {
             "{\"role\":\"user\",\"content\":\"hi\"}\n",
         )
         .unwrap();
-        let unread = || {
-            let (found, _) =
-                scan_transcript_directory(&root, ExternalAgentSource::Antigravity, 9, true);
-            found[0].is_unread()
+        let known = KnownTranscripts::default();
+        let is_read = || scan_folder(&root, ExternalAgentSource::Antigravity, &known).0[0].is_read;
+        assert!(is_read());
+        known.forget(Some(&["ollama_app"]));
+        assert!(!is_read());
+        known.forget(Some(&["antigravity"]));
+        assert!(is_read());
+        known.forget(None);
+        assert!(is_read());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const LONG: usize = LONG_TRANSCRIPT as usize;
+
+    /// A row of so many bytes, as tools print them. It is no part of the conversation.
+    fn printed(bytes: usize) -> String {
+        format!(
+            "{{\"type\":\"user\",\"toolUseResult\":\"{}\"}}\n",
+            "x".repeat(bytes)
+        )
+    }
+
+    fn claude_file(root: &Path, n: u8) -> PathBuf {
+        root.join(format!("aaaaaaaa-0000-4000-8000-00000000000{n}.jsonl"))
+    }
+
+    #[test]
+    fn long_transcripts_are_left_for_later() {
+        let root = tmp_dir("long");
+        let long = claude_file(&root, 1);
+        std::fs::write(&long, claude_line("u1", "long") + &printed(LONG)).unwrap();
+        std::fs::write(claude_file(&root, 2), claude_line("u2", "small")).unwrap();
+        set_mtime(&claude_file(&root, 2), 1_000);
+        let known = KnownTranscripts::default();
+        let scan = |store: &mut Store| {
+            let mut scan = Scan::new(Some(&known), store);
+            scan.later = Some(Vec::new());
+            let claude = ExternalAgentSource::ClaudeCode;
+            let (sessions, _) = scan_transcript_directory(&root, claude, 9, &unshaped(), &mut scan);
+            assert_eq!(sessions, 2);
+            assert!(scan.has(claude, "aaaaaaaa-0000-4000-8000-000000000001"));
+            scan.later.unwrap()
         };
-        assert!(!unread());
-        forget_known_transcripts(Some(&["ollama_app"]));
-        assert!(unread());
-        forget_known_transcripts(Some(&["antigravity"]));
-        assert!(!unread());
+        let mut store = Store::default();
+        let mut later = scan(&mut store);
+        assert_eq!(store.listed.len(), 1);
+        assert_eq!(store.listed[0].title, "small");
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].path(), long);
+
+        // Broken off: nothing is stored, and nothing counts as read.
+        let mut store = Store::default();
+        let stop = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = Arc::clone(&stop);
+        let stop = move || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 2;
+        let transcript = later.remove(0);
+        gentle_reading::run(true, Arc::new(stop), || {
+            read_long_transcript(transcript.clone(), &known, &mut store);
+        });
+        assert_eq!((store.listed.len(), known.reads()), (0, 2));
+        assert_eq!(scan(&mut store).len(), 1);
+
+        let mut store = Store::default();
+        for _ in 0..2 {
+            read_long_transcript(transcript.clone(), &known, &mut store);
+        }
+        assert_eq!(known.reads(), 3, "the second time it is known");
+        assert_eq!(store.listed[0].title, "long");
+        assert!(scan(&mut store).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slow_read_does_not_undo_a_newer_one() {
+        let root = tmp_dir("overtaken");
+        let file = claude_file(&root, 1);
+        std::fs::write(&file, claude_line("u1", "old") + &printed(LONG)).unwrap();
+        set_mtime(&file, 1_000);
+        let known = Arc::new(KnownTranscripts::default());
+        let claude = ExternalAgentSource::ClaudeCode;
+        let (mut found, _) = scan_folder(&root, claude, &known);
+        let session = found.remove(0).session;
+        append(&file, &claude_line("u2", "more"));
+        set_mtime(&file, 2_000);
+
+        let mut store = Store::default();
+        let mut scan = Scan::new(Some(&known), &mut store);
+        scan.later = Some(Vec::new());
+        scan_transcript_directory(&root, claude, 9, &unshaped(), &mut scan);
+        let transcript = scan.later.unwrap().remove(0);
+        // The person opens the chat while the file is read, and there is more in it by then. The
+        // second time nothing is known of the file, as at the first start after an update.
+        for is_known in [true, false] {
+            if !is_known {
+                known.forget(None);
+            }
+            let reads = known.reads();
+            let (asked, opened) = (std::sync::atomic::AtomicUsize::new(0), Arc::clone(&known));
+            let (path, session) = (file.clone(), session.clone());
+            let stop = move || {
+                if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3 {
+                    let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3_000);
+                    let cost = std::time::Duration::ZERO;
+                    opened.stored_elsewhere(&path, (now, 1), session.clone(), Some(7), cost);
+                }
+                false
+            };
+            gentle_reading::run(true, Arc::new(stop), || {
+                read_long_transcript(transcript.clone(), &known, &mut store);
+            });
+            assert_eq!(known.reads(), reads + 1);
+            assert!(store.listed.is_empty(), "the older text is not stored");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_transcript_is_read_for_its_last_messages() {
+        let root = tmp_dir("end");
+        let file = claude_file(&root, 1);
+        let answer = |id: &str, text: &str| {
+            let message =
+                serde_json::json!({"id": id, "content": [{"type": "text", "text": text}]});
+            let row = serde_json::json!({"type": "assistant", "uuid": text, "message": message});
+            format!("{row}\n")
+        };
+        let end = |parts: &[String]| {
+            std::fs::write(&file, parts.concat()).unwrap();
+            let end = read_claude_code_end(&file).unwrap()?;
+            assert_eq!(
+                end.external_session_id,
+                "aaaaaaaa-0000-4000-8000-000000000001"
+            );
+            let texts = end.turns.into_iter().map(|t| t.content);
+            Some((texts.collect::<Vec<_>>().join("|"), end.title))
+        };
+        let long = printed(LONG);
+        let is = |texts: &str, title: &str| Some((texts.to_string(), title.to_string()));
+        // The first line that is read is cut off, and it is a message.
+        let cut = claude_line("u0", &"x".repeat(LONG));
+        let last = claude_line("u2", "last");
+        assert_eq!(end(&[cut.clone(), last.clone()]), is("last", ""));
+        // Another part of the first answer may be before the cut.
+        let parts = [answer("m1", "one"), long.clone(), answer("m1", "two")];
+        assert_eq!(end(&parts), None);
+        let more = [&parts[..], &[answer("m2", "three"), last.clone()]].concat();
+        assert_eq!(end(&more), is("three|last", ""));
+        // A tool printed a lot after it. The second part is larger, and the whole is never read.
+        let much = printed(1 << 20);
+        assert_eq!(end(&[long.clone(), last.clone(), much]), is("last", ""));
+        assert_eq!(end(&[last.clone(), long.clone()]), None);
+        let title = "{\"type\":\"ai-title\",\"aiTitle\":\"Shop\"}\n".to_string();
+        assert_eq!(end(&[long, last.clone(), title]), is("last", "Shop"));
+        // Without an id of its own the message could be another one with the same text.
+        assert_eq!(
+            end(&[cut, "{\"type\":\"user\",\"content\":\"ok\"}\n".into()]),
+            None
+        );
+        assert_eq!(end(&[last]), is("last", ""), "a short one is read whole");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_long_transcript_that_is_stored_to_its_end_is_not_read() {
+        /// Has the chat up to this message.
+        struct Filled(&'static str, usize);
+        impl SessionSink for Filled {
+            fn needs(&mut self, found: &FoundSession) -> bool {
+                found.stored_mark().is_none()
+            }
+            fn store(&mut self, _: ImportedAgentSession) -> Option<Option<u64>> {
+                self.1 += 1;
+                Some(Some(8))
+            }
+            fn has_some(&mut self, found: &FoundSession) -> bool {
+                found.external_session_id == "aaaaaaaa-0000-4000-8000-000000000001"
+            }
+            fn has_end(&mut self, end: ImportedAgentSession) -> Option<u64> {
+                (end.turns.last()?.content == self.0).then_some(7)
+            }
+        }
+
+        let root = tmp_dir("stored-end");
+        let file = claude_file(&root, 1);
+        let last = claude_line("u2", "last");
+        std::fs::write(&file, claude_line("u1", "first") + &printed(LONG) + &last).unwrap();
+        let scan = |known: &KnownTranscripts, store: &mut Filled, reads_all: bool| {
+            let mut scan = Scan::new(Some(known), store);
+            scan.later = Some(Vec::new());
+            scan.reads_all = reads_all;
+            let claude = ExternalAgentSource::ClaudeCode;
+            scan_transcript_directory(&root, claude, 9, &unshaped(), &mut scan);
+            scan.later.unwrap().len()
+        };
+        let known = KnownTranscripts::default();
+        assert_eq!(scan(&known, &mut Filled("last", 0), true), 1);
+        assert_eq!(scan(&known, &mut Filled("first", 0), false), 1);
+        assert_eq!(scan(&known, &mut Filled("last", 0), false), 0);
+        // From then on it is known.
+        assert_eq!(scan(&known, &mut Filled("", 0), false), 0);
+        assert_eq!(known.reads(), 0);
+        let len = std::fs::metadata(&file).unwrap().len();
+        assert_eq!(known.last_read(&file).unwrap().1, usual_cost(len));
+        assert_eq!(usual_cost(64 << 20), std::time::Duration::from_secs(2));
+        append(&file, &claude_line("u3", "more"));
+        assert_eq!(scan(&known, &mut Filled("more", 0), false), 1);
+        // An older Mirk filled the store.
+        let known = KnownTranscripts::default();
+        known.distrust_ends();
+        assert_eq!(scan(&known, &mut Filled("more", 0), false), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_prompt_history_waits_for_transcripts_whose_session_is_not_known() {
+        let base = tmp_dir("nameless");
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let prompt = format!("{{\"session_id\":\"{id}\",\"text\":\"hello\"}}\n");
+        std::fs::write(base.join("history.jsonl"), prompt).unwrap();
+        let known = KnownTranscripts::default();
+        let scan = |store: &mut Store| {
+            let mut scan = Scan::new(Some(&known), store);
+            scan.later = Some(Vec::new());
+            let threads = Arc::new(HashMap::new());
+            let codex = ExternalAgentSource::CodexCli;
+            let (_, mut report) =
+                scan_transcript_directory(&sessions, codex, 9, &unshaped(), &mut scan);
+            scan_codex_leftovers(&base, &threads, &unshaped(), &mut scan, &mut report);
+            scan.later.unwrap()
+        };
+        let meta = format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n");
+        let file = sessions.join("r1.jsonl");
+        let hello = "{\"role\":\"user\",\"content\":\"hello\"}\n";
+        std::fs::write(&file, meta + hello + &printed(LONG)).unwrap();
+        let mut store = Store::default();
+        let mut later = scan(&mut store);
+        assert_eq!((later.len(), store.listed.len()), (1, 0));
+        read_long_transcript(later.remove(0), &known, &mut store);
+        assert!(scan(&mut store).is_empty());
+        assert_eq!(store.listed[0].external_session_id, id);
+        assert!(store.listed[1..].iter().all(|again| !again.is_read));
+
+        // One that is too large tells nothing, now and later, so its prompts are all there is.
+        std::fs::remove_file(&file).unwrap();
+        let file = std::fs::File::create(sessions.join(format!("rollout-1-{id}.jsonl"))).unwrap();
+        file.set_len(MAX_TRANSCRIPT_BYTES as u64 + 1).unwrap();
+        drop(file);
+        for _ in 0..2 {
+            let mut store = Store::default();
+            assert!(scan(&mut store).is_empty());
+            assert_eq!(store.listed.len(), 1);
+            assert_eq!(store.listed[0].turns[0].content, "hello");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_long_transcript_in_use_is_not_read_every_time() {
+        let root = tmp_dir("in-use");
+        let file = claude_file(&root, 1);
+        // Reading a megabyte takes some milliseconds at least, which counts a hundredfold.
+        std::fs::write(&file, claude_line("u1", "first") + &printed(32 << 20)).unwrap();
+        let known = KnownTranscripts::default();
+        let scan = || {
+            let (mut found, _) = scan_folder(&root, ExternalAgentSource::ClaudeCode, &known);
+            found.remove(0)
+        };
+        assert!(scan().is_read);
+        append(&file, &claude_line("u2", "second"));
+        let held = scan();
+        assert!(!held.is_read);
+        assert_eq!(held.title, "first");
+        // Nobody has written for a while.
+        set_mtime(&file, 1_000_000);
+        let quiet = scan();
+        assert!(quiet.is_read);
+        assert_eq!(quiet.turns.len(), 2);
+        assert!(!scan().is_read);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_known_survives_a_restart() {
+        let root = tmp_dir("saved");
+        std::fs::write(claude_file(&root, 1), claude_line("u1", "one")).unwrap();
+        std::fs::write(claude_file(&root, 2), "{\"type\":\"summary\"}\n").unwrap();
+        let claude = ExternalAgentSource::ClaudeCode;
+        let known = KnownTranscripts::default();
+        let (_, report) = scan_folder(&root, claude, &known);
+        assert!(known.take_changed() && !known.take_changed());
+        let saved = known.save(|source, id, mark| {
+            assert!(source == "claude_code" && id.starts_with("aaaaaaaa") && mark == 1);
+            Some("proof".into())
+        });
+        let saved = serde_json::to_string(&saved).unwrap();
+        assert!(!saved.contains("\"content\"") && !saved.contains("\"one\""));
+        let restart = |holds: bool| {
+            let known = KnownTranscripts::default();
+            known.restore(serde_json::from_str(&saved).unwrap(), |_, _, proof| {
+                assert_eq!(proof, "proof");
+                holds
+            });
+            assert!(!known.take_changed(), "nothing to save");
+            let (found, again) = scan_folder(&root, claude, &known);
+            assert_eq!(again, report);
+            assert_eq!(found[0].title, if holds { "" } else { "one" });
+            // Saved again, it is the same.
+            let again = known.save(|_, _, _| Some("proof".into()));
+            let again = serde_json::to_value(again).unwrap();
+            let title = |saved: &Value| saved[0]["title"].clone();
+            assert!(title(&again).is_string());
+            assert_eq!(title(&again), title(&serde_json::from_str(&saved).unwrap()));
+            known.reads()
+        };
+        assert_eq!(restart(true), 0);
+        // The store has the chat no more. That the other file holds none is still true.
+        assert_eq!(restart(false), 1);
+
+        // Files that are gone are forgotten.
+        std::fs::remove_file(claude_file(&root, 1)).unwrap();
+        known.begin_scan();
+        scan_folder(&root, claude, &known);
+        known.drop_missing();
+        assert_eq!(known.save(|_, _, _| None).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_without_conversations_are_not_searched() {
+        let root = tmp_dir("folders");
+        let session = root.join("project/aaaaaaaa-0000-4000-8000-000000000001");
+        for folder in ["subagents/deeper", "tool-results"] {
+            std::fs::create_dir_all(session.join(folder)).unwrap();
+        }
+        for file in [
+            "subagents/a.jsonl",
+            "subagents/a.json",
+            "tool-results/b.jsonl",
+        ] {
+            std::fs::write(session.join(file), "{}\n").unwrap();
+        }
+        std::fs::write(session.with_extension("jsonl"), "{}\n").unwrap();
+        let mut found = TranscriptFiles::default();
+        collect_jsonl_files(&root, 0, 5, &mut found);
+        let files: Vec<_> = found.files.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(files, [session.with_extension("jsonl")]);
+        assert_eq!(found.subagents, HashMap::from([(session, 1)]));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6095,33 +6684,31 @@ mod tests {
             [moved.to_string_lossy()],
         )
         .unwrap();
+        let known = KnownTranscripts::default();
         let scan = || {
-            let (mut found, mut report) =
-                scan_transcript_directory(&sessions, ExternalAgentSource::CodexCli, 9, true);
-            discover_codex_sqlite_and_history_fallback(&base, &mut found, &mut report, true);
-            (found, report)
+            let mut store = Store::default();
+            let mut scan = Scan::new(Some(&known), &mut store);
+            let threads = Arc::new(codex_threads(&base));
+            let shape = codex_shape(&threads);
+            let codex = ExternalAgentSource::CodexCli;
+            let (_, mut report) = scan_transcript_directory(&sessions, codex, 9, &shape, &mut scan);
+            scan_codex_leftovers(&base, &threads, &shape, &mut scan, &mut report);
+            (store.listed, report)
         };
         let (first, report) = scan();
         assert_eq!(first.len(), 2);
-        for f in first {
-            let (_, receipt) = f.into_session().unwrap();
-            receipt.unwrap().stored(Some(1));
-        }
+        assert!(first.iter().all(|f| f.is_read));
         let (second, again) = scan();
         assert_eq!(again, report);
-        for f in &second {
-            assert!(f.is_unread());
-            assert_eq!(f.stored_mark(), Some(1));
-        }
+        assert!(second.iter().all(|f| !f.is_read));
         assert_eq!(second[0].title, "First");
         assert_eq!(second[0].folder, "app");
 
         db.execute("UPDATE threads SET title = 'Renamed' WHERE id = 't1'", [])
             .unwrap();
         let (mut third, _) = scan();
-        let renamed = third.remove(0);
-        assert_eq!(renamed.stored_mark(), None);
-        let (session, _) = renamed.into_session().unwrap();
+        let session = third.remove(0);
+        assert!(session.is_read && !third[0].is_read);
         assert_eq!(session.title, "Renamed");
         assert_eq!(session.working_dir.as_deref(), Some("/w/app"));
         assert_eq!(session.turns.len(), 1);
@@ -6154,30 +6741,36 @@ mod tests {
             "{\"role\":\"user\",\"content\":\"please\"}\n",
         )
         .unwrap();
+        let known = KnownTranscripts::default();
         let scan = || {
-            let (mut found, report) = scan_claude_desktop(&root, 9, true);
-            found.sort_by(|a, b| a.title.cmp(&b.title));
-            (found, report)
+            let mut store = Store::default();
+            let mut scan = Scan::new(Some(&known), &mut store);
+            let report = scan_claude_desktop(&root, 9, &unshaped(), &mut scan);
+            store.listed.sort_by(|a, b| a.title.cmp(&b.title));
+            (store.listed, report)
         };
         let (first, report) = scan();
         assert_eq!(first.len(), 2);
-        assert!(first.iter().all(|f| !f.is_unread()));
+        assert!(first.iter().all(|f| f.is_read));
+        assert_eq!(first[0].turns[0].content, "hello");
+        assert_eq!(first[1].turns[0].content, "please");
+        assert_eq!(
+            (first[0].folder.as_str(), first[1].folder.as_str()),
+            ("s1", "s2")
+        );
+        assert!(first.iter().all(|f| f.turns[0].timestamp.is_some()));
         let (second, again) = scan();
         assert_eq!(again, report);
         for (old, new) in first.iter().zip(second) {
-            assert!(new.is_unread());
-            let (session, _) = new.into_session().unwrap();
-            assert_eq!(session.source, ExternalAgentSource::ClaudeApp);
-            assert_eq!(session.external_session_id, old.external_session_id);
-            assert_eq!((&session.title, &session.folder), (&old.title, &old.folder));
-            assert_eq!(session.turns.len(), old.turns.len());
-            assert_eq!(session.turns[0].content, old.turns[0].content);
-            assert_eq!(session.turns[0].timestamp, old.turns[0].timestamp);
+            assert!(!new.is_read);
+            assert_eq!(new.source, ExternalAgentSource::ClaudeApp);
+            assert_eq!(new.external_session_id, old.external_session_id);
+            assert_eq!((&new.title, &new.folder), (&old.title, &old.folder));
         }
         manifest("s2", "Work renamed");
         let (third, _) = scan();
-        assert!(third[0].is_unread());
-        assert!(!third[1].is_unread());
+        assert!(!third[0].is_read);
+        assert!(third[1].is_read);
         assert_eq!(third[1].title, "Work renamed");
         let _ = std::fs::remove_dir_all(&root);
     }

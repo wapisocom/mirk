@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::router::{
     count_prompt_keywords, has_math_expression, EngineId, RoutingMode, TaskCategory, TaskProfile,
@@ -488,6 +490,59 @@ pub fn normalize_model_id(id: &str) -> String {
         .collect()
 }
 
+/// The normalised names of a catalogue, each with the place of its first entry.
+struct CatalogIndex {
+    /// Slug, API id and name of every entry: what the index was made from.
+    entries: Vec<[String; 3]>,
+    by_slug: HashMap<String, usize>,
+    by_api_id: HashMap<String, usize>,
+    by_name: HashMap<String, usize>,
+}
+
+impl CatalogIndex {
+    /// The index of `catalog`, made once per catalogue: it takes far longer than a search in it.
+    /// Two are kept, for the built-in and the downloaded one.
+    fn of(catalog: &[BenchLmModelProfile]) -> Arc<Self> {
+        const KEPT: usize = 2;
+        static LAST: Mutex<Vec<Arc<CatalogIndex>>> = Mutex::new(Vec::new());
+        let last = || LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = last().iter().find(|index| index.is_of(catalog)) {
+            return index.clone();
+        }
+        let index = Arc::new(Self::new(catalog));
+        let mut last = last();
+        last.insert(0, index.clone());
+        last.truncate(KEPT);
+        index
+    }
+
+    fn new(catalog: &[BenchLmModelProfile]) -> Self {
+        let names = |name: fn(&BenchLmModelProfile) -> String| {
+            let mut places = HashMap::new();
+            for (place, entry) in catalog.iter().enumerate() {
+                places.entry(name(entry)).or_insert(place);
+            }
+            places
+        };
+        Self {
+            entries: catalog
+                .iter()
+                .map(|m| [m.slug.clone(), m.api_model_id.clone(), m.name.clone()])
+                .collect(),
+            by_slug: names(|m| normalize_model_id(&m.slug)),
+            by_api_id: names(|m| normalize_model_id(&m.api_model_id)),
+            by_name: names(|m| slugify_model_name(&m.name)),
+        }
+    }
+
+    fn is_of(&self, catalog: &[BenchLmModelProfile]) -> bool {
+        let same = |([slug, api_id, name], m): (&[String; 3], &BenchLmModelProfile)| {
+            *slug == m.slug && *api_id == m.api_model_id && *name == m.name
+        };
+        self.entries.len() == catalog.len() && self.entries.iter().zip(catalog).all(same)
+    }
+}
+
 /// Finds the BenchLM entry for a live model by EXACT normalised identity only (no fuzzy matching:
 /// a false positive would give a model somebody else's score, which is worse than no score):
 /// 1. `norm(api_id) == norm(slug)`  2. `norm(api_id) == slugify(name)`
@@ -506,32 +561,21 @@ pub fn match_live_model<'a>(
     if id.is_empty() {
         return None;
     }
-    catalog
-        .iter()
-        .find(|m| normalize_model_id(&m.slug) == id)
+    let index = CatalogIndex::of(catalog);
+    let slug = |name: &str| index.by_slug.get(name);
+    let api_id = |name: &str| index.by_api_id.get(name);
+    let name = |name: &str| index.by_name.get(name);
+    let place = slug(&id)
+        .or_else(|| api_id(&id))
         .or_else(|| {
-            catalog
-                .iter()
-                .find(|m| normalize_model_id(&m.api_model_id) == id)
+            let tail = tail_id.as_deref()?;
+            // Whichever comes first in the catalogue.
+            slug(tail).into_iter().chain(api_id(tail)).min()
         })
-        .or_else(|| {
-            let t = tail_id.as_deref()?;
-            catalog.iter().find(|m| {
-                normalize_model_id(&m.slug) == t || normalize_model_id(&m.api_model_id) == t
-            })
-        })
-        .or_else(|| catalog.iter().find(|m| slugify_model_name(&m.name) == id))
-        .or_else(|| {
-            let t = tail_id.as_deref()?;
-            catalog.iter().find(|m| slugify_model_name(&m.name) == t)
-        })
-        .or_else(|| {
-            if disp.is_empty() {
-                None
-            } else {
-                catalog.iter().find(|m| slugify_model_name(&m.name) == disp)
-            }
-        })
+        .or_else(|| name(&id))
+        .or_else(|| name(tail_id.as_deref()?))
+        .or_else(|| name(&disp).filter(|_| !disp.is_empty()))?;
+    catalog.get(*place)
 }
 
 /// Parsed structural & generational signature of a model identifier (e.g. `claude-opus-6-2` ->
@@ -805,7 +849,17 @@ pub fn build_routing_profile(
     unrated_prior: f64,
     unrated_prices: (f64, f64),
 ) -> BenchLmModelProfile {
-    if let Some(m) = match_live_model(&spec.api_model_id, &spec.name, catalog) {
+    let matched = match_live_model(&spec.api_model_id, &spec.name, catalog);
+    routing_profile(spec, matched, unrated_prior, unrated_prices)
+}
+
+fn routing_profile(
+    spec: &LiveModelSpec,
+    matched: Option<&BenchLmModelProfile>,
+    unrated_prior: f64,
+    unrated_prices: (f64, f64),
+) -> BenchLmModelProfile {
+    if let Some(m) = matched {
         let mut p = m.clone();
         p.slug = spec.slug.clone();
         p.api_model_id = spec.api_model_id.clone();
@@ -893,7 +947,7 @@ pub fn build_routing_profiles(
                 .collect();
             let prices = (median(ins).unwrap_or(3.0), median(outs).unwrap_or(15.0));
             (
-                build_routing_profile(spec, catalog, prior, prices),
+                routing_profile(spec, *m, prior, prices),
                 m.map(|p| p.slug.clone()),
             )
         })

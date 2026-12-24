@@ -3,11 +3,10 @@
 //!
 //! Mirk uses this to refuse actions that would disrupt such a session while it runs:
 //! reinstalling the CLI underneath it or forcing a fresh sign-in, which rewrites the
-//! credentials the running tool is using.
+//! credentials the running tool is using. On Windows a tool that runs in Node, such as the Gemini
+//! CLI, cannot be told from other Node programs and is not found.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::time::Duration;
 
 use crate::providers::ProviderId;
 
@@ -179,27 +178,37 @@ pub fn match_running_agents(provider: ProviderId, rows: &str, own_pid: u32) -> V
     found
 }
 
-/// Lists the process table as `pid|ppid|name|command line` rows. `None` when it can't be read.
+/// The process list as `pid|ppid|name|command line` rows. Windows gives other programs no command
+/// lines, so the path of the program stands there: a tool that runs in Node is not recognized.
+#[cfg(windows)]
 fn process_rows() -> Option<String> {
-    let timeout = Duration::from_secs(8);
-    if cfg!(target_os = "windows") {
-        let run = crate::sdk_bin::run_blocking(
-            Path::new("powershell.exe"),
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-CimInstance Win32_Process | ForEach-Object { [string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + $_.Name + '|' + $_.CommandLine }",
-            ],
-            timeout,
-            None,
+    use crate::processes;
+    let running = processes::list().into_iter().filter(|p| !p.has_ended);
+    let row = |p: processes::Program| {
+        let path = processes::path(p.pid).map(|path| format!("\"{path}\""));
+        format!(
+            "{}|{}|{}|{}",
+            p.pid,
+            p.parent,
+            p.name,
+            path.unwrap_or_default()
         )
-        .ok()?;
-        return (run.code == Some(0)).then_some(run.stdout);
-    }
-    let run =
-        crate::sdk_bin::run_blocking(Path::new("ps"), &["-Ao", "pid=,ppid=,args="], timeout, None)
-            .ok()?;
+    };
+    let rows: Vec<String> = running.map(row).collect();
+    (!rows.is_empty()).then(|| rows.join("\n"))
+}
+
+/// The process list as `pid|ppid|name|command line` rows. `None` when it can't be read.
+#[cfg(not(windows))]
+fn process_rows() -> Option<String> {
+    let timeout = std::time::Duration::from_secs(8);
+    let run = crate::sdk_bin::run_blocking(
+        std::path::Path::new("ps"),
+        &["-Ao", "pid=,ppid=,args="],
+        timeout,
+        None,
+    )
+    .ok()?;
     if run.code != Some(0) {
         return None;
     }

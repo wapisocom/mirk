@@ -11,8 +11,8 @@
 //! * nothing here ever reports an account identity (no e-mail, no account id).
 
 use super::{
-    import_allowed_local_sessions, json_error, origin_from_headers, AppState, DaemonMode, Json,
-    ProviderActionRunner, ProviderOpGuard,
+    json_error, origin_from_headers, AppState, DaemonMode, Json, ProviderActionRunner,
+    ProviderOpGuard,
 };
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -256,7 +256,9 @@ async fn run_connect_job(
 ) {
     let name = provider_name(pid);
 
-    // 1. installed?
+    // 1. installed? Also where npm installs now, which is asked only once otherwise.
+    let forget = mirk_bridge::sdk_bin::forget_lookup_caches;
+    let _ = tokio::task::spawn_blocking(forget).await;
     let mut st = provider_auth_status(pid, true).await;
     // Antigravity counts as installed with its desktop app alone; its command-line tool is set up
     // too, but signing in does not depend on it.
@@ -349,8 +351,7 @@ async fn run_connect_job(
     );
     let _ = state.store.set_provider_enabled(pid.as_str(), true);
     // Reading its chat history can take minutes; nobody should wait for that to use it.
-    let store = state.store.clone();
-    tokio::task::spawn_blocking(move || import_allowed_local_sessions(&store, Some(pid)));
+    state.import_history_of(pid);
     let refreshed = state.refresh_provider_system_forced(pid).await;
     let Some(d) = refreshed
         .details

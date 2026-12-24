@@ -1204,7 +1204,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 /// Detailed probe (additive): the report plus `auth_state`, `auth_source`, `needs_setup` and
-/// `model_hint`. The providers are checked concurrently.
+/// `model_hint`.
 pub async fn probe_all_providers_detailed(
     saved_prefs: &std::collections::HashMap<String, bool>,
     discovered: &HashMap<ProviderId, DiscoveryOutcome>,
@@ -1457,7 +1457,9 @@ pub async fn probe_all_providers_detailed_with(
         }
     };
 
-    let (claude, codex, gemini, ollama) = tokio::join!(claude, codex, gemini, ollama);
+    // One after the other, because each may start a large program. Ollama is mostly a web request.
+    let tools = async { (claude.await, codex.await, gemini.await) };
+    let ((claude, codex, gemini), ollama) = tokio::join!(tools, ollama);
 
     // Antigravity is its command-line tool `agy`; the desktop app is a separate fact.
     let agy = {
@@ -4231,6 +4233,98 @@ mod discovery_integration_tests {
         let profiles = build_provider_routing_profiles(&specs, &cat);
         assert_eq!(profiles[0].evidence, first.evidence);
         assert_eq!(profiles[1].evidence, EvidenceConfidence::Unrated);
+    }
+
+    /// How the match was made before there was an index: entry by entry, one rule after the other.
+    fn match_by_search<'a>(
+        api_id: &str,
+        name: &str,
+        catalog: &'a [BenchLmModelProfile],
+    ) -> Option<&'a BenchLmModelProfile> {
+        use mirk_core::{benchlm::slugify_model_name, normalize_model_id};
+        let id = normalize_model_id(api_id);
+        if id.is_empty() {
+            return None;
+        }
+        let tail = api_id.split_once('/').map(|(_, t)| normalize_model_id(t));
+        let tail = tail.filter(|t| !t.is_empty());
+        let shown = Some(slugify_model_name(name)).filter(|n| !n.is_empty());
+        let slug = |m: &BenchLmModelProfile| normalize_model_id(&m.slug);
+        let own_id = |m: &BenchLmModelProfile| normalize_model_id(&m.api_model_id);
+        let title = |m: &BenchLmModelProfile| slugify_model_name(&m.name);
+        let first = |is: &dyn Fn(&BenchLmModelProfile) -> bool| catalog.iter().find(|m| is(m));
+        first(&|m| slug(m) == id)
+            .or_else(|| first(&|m| own_id(m) == id))
+            .or_else(|| {
+                first(&|m| {
+                    tail.as_ref()
+                        .is_some_and(|t| slug(m) == *t || own_id(m) == *t)
+                })
+            })
+            .or_else(|| first(&|m| title(m) == id))
+            .or_else(|| first(&|m| tail.as_ref().is_some_and(|t| title(m) == *t)))
+            .or_else(|| first(&|m| shown.as_ref().is_some_and(|n| title(m) == *n)))
+    }
+
+    #[test]
+    fn the_index_of_scores_finds_what_a_search_finds() {
+        use crate::model_discovery as lists;
+        let catalog = embedded_benchlm_catalog();
+        let mut known: Vec<(String, String)> = [
+            lists::claude_known_catalog_models(),
+            lists::codex_fallback_models(),
+            lists::gemini_fallback_models(),
+            lists::antigravity_fallback_models(),
+            lists::morse_fallback_models(),
+        ]
+        .concat()
+        .into_iter()
+        .map(|m| (m.api_model_id, m.display_name))
+        .collect();
+        for m in &catalog {
+            known.push((m.slug.clone(), String::new()));
+            known.push((m.api_model_id.clone(), m.name.clone()));
+            known.push((m.name.clone(), "x".to_string()));
+            known.push(("unknown".to_string(), m.name.clone()));
+        }
+        for (id, _) in known.clone() {
+            for id in [
+                format!("models/{id}"),
+                format!("vendor/{id}"),
+                format!("{id}-20261224"),
+                format!("{id}-latest"),
+                format!("{id}-mini"),
+            ] {
+                known.push((id, String::new()));
+            }
+        }
+        for id in ["", "/", "a/", "/a"] {
+            known.push((id.to_string(), String::new()));
+        }
+        // The same names twice, and in other places: the first entry of the first rule counts.
+        let mut mixed = catalog.clone();
+        mixed.reverse();
+        mixed.extend(catalog.clone());
+        for (i, m) in mixed.iter_mut().enumerate() {
+            m.overall_score = i as f64;
+            if i % 3 == 0 {
+                m.api_model_id = catalog[i % catalog.len()].slug.clone();
+            }
+            if i % 5 == 0 {
+                m.slug = format!("other-{i}");
+            }
+        }
+        for catalog in [&catalog, &mixed, &Vec::new()] {
+            let mut found = 0;
+            for (id, name) in &known {
+                let place = |m: Option<&BenchLmModelProfile>| m.map(std::ptr::from_ref);
+                let now = match_live_model(id, name, catalog);
+                let before = match_by_search(id, name, catalog);
+                assert_eq!(place(now), place(before), "{id} / {name}");
+                found += usize::from(now.is_some());
+            }
+            assert_eq!(found > known.len() / 3, !catalog.is_empty(), "{found}");
+        }
     }
 
     #[tokio::test]

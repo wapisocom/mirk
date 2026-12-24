@@ -420,7 +420,7 @@ pub fn locate_in(
 
 type Cached<T> = Mutex<Option<(Instant, T)>>;
 
-static NPM_PREFIX_CACHE: Cached<Option<PathBuf>> = Mutex::new(None);
+static NPM_PREFIX_CACHE: Cached<NpmPrefix> = Mutex::new(None);
 static REFRESHED_PATH_CACHE: Cached<Option<String>> = Mutex::new(None);
 
 /// Returns the cached value while fresh; otherwise computes it **while holding the lock**, so
@@ -441,7 +441,8 @@ fn cached_or<T: Clone>(
     v
 }
 
-/// Forgets the cached slow lookups (after an install: a new prefix / PATH may exist).
+/// Forgets the cached slow lookups: after an install or a change by the person, a new prefix / PATH
+/// may exist.
 pub fn forget_lookup_caches() {
     if let Ok(mut g) = NPM_PREFIX_CACHE.lock() {
         *g = None;
@@ -471,6 +472,8 @@ fn run_capture(mut cmd: std::process::Command, timeout: Duration) -> Option<Stri
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
+                // npm is `cmd.exe` with Node below it.
+                kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -504,29 +507,57 @@ pub fn apply_no_window_tokio(cmd: &mut tokio::process::Command) {
     let _ = cmd;
 }
 
+/// What npm said about its global prefix.
+#[derive(Debug, Clone, PartialEq)]
+enum NpmPrefix {
+    Folder(PathBuf),
+    /// It named no folder that is there.
+    Unusable,
+    /// It did not start, failed or took too long.
+    NoAnswer,
+}
+
+impl NpmPrefix {
+    fn read(said: Option<String>) -> Self {
+        let Some(said) = said else {
+            return Self::NoAnswer;
+        };
+        let line = said.lines().map(str::trim).find(|l| !l.is_empty());
+        let folder = line.map(PathBuf::from).filter(|folder| folder.is_dir());
+        folder.map_or(Self::Unusable, Self::Folder)
+    }
+
+    /// After which time npm is asked again.
+    fn good_for(&self) -> Duration {
+        match self {
+            Self::Folder(_) => Duration::MAX,
+            Self::Unusable => Duration::from_secs(30 * 60),
+            // Often only because the computer is busy, as it is when Mirk starts with it. A tool
+            // must not count as missing for that until the setup installs it a second time.
+            Self::NoAnswer => Duration::from_secs(60),
+        }
+    }
+}
+
 /// Global npm prefix (`npm prefix -g`): covers custom prefixes, nvm-windows, Volta, ... that are
-/// not on Mirk's (possibly stale) `PATH`. Cached for a few minutes.
+/// not on Mirk's (possibly stale) `PATH`. Asked once, because that starts `cmd` and Node; without
+/// a folder again after a while. Connect, Verify and an install ask anew, see
+/// [`forget_lookup_caches`].
 pub fn npm_global_prefix() -> Option<PathBuf> {
-    cached_or(
-        &NPM_PREFIX_CACHE,
-        |v| {
-            // After an install `forget_lookup_caches` starts over at once.
-            if v.is_some() {
-                Duration::from_secs(600)
-            } else {
-                Duration::from_secs(300)
-            }
-        },
-        || {
-            let npm = locate_sdk_binary_quick(&["npm"], &[])?;
-            let mut cmd = cli_std_command(&npm, &["prefix", "-g"]).ok()?;
-            cmd.current_dir(user_home_dir());
-            let out = run_capture(cmd, Duration::from_secs(6))?;
-            let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
-            let p = PathBuf::from(line);
-            p.is_dir().then_some(p)
-        },
-    )
+    // Only looks at files, so npm is found soon after it was installed.
+    let npm = locate_sdk_binary_quick(&["npm"], &[])?;
+    let ask = || {
+        let mut cmd = cli_std_command(&npm, &["prefix", "-g"]).ok()?;
+        cmd.current_dir(user_home_dir());
+        run_capture(cmd, Duration::from_secs(6))
+    };
+    let prefix = cached_or(&NPM_PREFIX_CACHE, NpmPrefix::good_for, || {
+        NpmPrefix::read(ask())
+    });
+    match prefix {
+        NpmPrefix::Folder(folder) => Some(folder),
+        NpmPrefix::Unusable | NpmPrefix::NoAnswer => None,
+    }
 }
 
 /// The machine and user `PATH` saved in the Windows registry, read directly: starting a hidden
@@ -606,8 +637,9 @@ pub fn locate_sdk_binary(names: &[&str], extra_paths: &[PathBuf]) -> Option<Path
     let plat = Platform::current();
     let home = user_home_dir();
     let pathext = pathext_from(real_env("PATHEXT").as_deref());
-    // Pass 2: the npm global prefix (not needed to find npm itself).
-    if !names.iter().any(|n| matches!(*n, "npm" | "node" | "npx")) {
+    // Pass 2: the npm global prefix (not needed to find npm itself, or what npm does not have).
+    let others = ["npm", "node", "npx", "ollama", "agy"];
+    if !names.iter().any(|n| others.contains(n)) {
         if let Some(prefix) = npm_global_prefix() {
             let dirs = candidate_dirs(plat, &real_env, &home, Some(&prefix), names);
             if let Some(p) = locate_in(names, &[], plat, &pathext, &dirs) {
@@ -777,94 +809,19 @@ impl Drop for ProcessTreeGuard {
     }
 }
 
-/// Stops process `pid` and, on Windows, its descendants.
+/// Stops process `pid` and, on Windows, everything below it.
 pub fn kill_process_tree(pid: u32) {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let said = kill_known_tree(pid);
-    if cfg!(target_os = "windows") {
-        let stopped = pids_in_taskkill_output(&said, std::process::id());
-        // One process alone was not waiting for another one, so nothing can have followed it.
-        if stopped.len() > 1 {
-            std::thread::spawn(move || stop_late_starters(&stopped, since));
-        }
-    }
-}
-
-/// Runs the system's own stop command and returns what it printed.
-fn kill_known_tree(pid: u32) -> String {
-    let pid = pid.to_string();
-    let mut cmd;
-    if cfg!(target_os = "windows") {
-        cmd = std::process::Command::new("taskkill");
-        cmd.args(["/F", "/T", "/PID", &pid]);
-    } else {
-        cmd = std::process::Command::new("kill");
-        cmd.args(["-9", &pid]);
-    }
-    apply_no_window_std(&mut cmd);
-    cmd.stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
-}
-
-/// The process ids `taskkill` names. Its sentences are translated, the numbers are not. It also
-/// names the parent of the first process, which is Mirk (`own_pid`).
-fn pids_in_taskkill_output(said: &str, own_pid: u32) -> std::collections::BTreeSet<u32> {
-    said.split(|c: char| !c.is_ascii_digit())
-        .filter_map(|n| n.parse().ok())
-        .filter(|&n| n != own_pid && n != 0)
-        .collect()
-}
-
-/// Stops, from the outside in, every program that a process in `PARENTS` started after `SINCE`. The
-/// order matters: a shell whose current command is ended first goes on with its next one.
-/// Each round works on one list of all processes, so parents and children are from the same moment.
-/// A program without threads has ended and is only still listed.
-const STOP_LATE_STARTERS: &str = r"
-$since = [DateTimeOffset]::FromUnixTimeMilliseconds(SINCE).LocalDateTime
-$stopped = @{}
-foreach ($id in @(PARENTS)) { $stopped[[int]$id] = $true }
-for ($round = 0; $round -lt 5; $round++) {
-  $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ThreadCount |
-    Where-Object { $_.ThreadCount -gt 0 })
-  $running = @{}
-  foreach ($p in $all) { $running[[int]$p.ProcessId] = $p }
-  $found = @(foreach ($c in $all) {
-    if (-not $stopped[[int]$c.ParentProcessId] -or -not ($c.CreationDate -ge $since)) { continue }
-    $p = $running[[int]$c.ParentProcessId]
-    if ($p -and -not ($p.CreationDate -gt $c.CreationDate)) { continue }
-    $c
-  })
-  if ($found.Count -eq 0) { break }
-  for ($i = 0; $i -lt $found.Count; $i++) {
-    $c = $found[$i]
-    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
-    $stopped[[int]$c.ProcessId] = $true
-    $found += @($all | Where-Object {
-      $_.ParentProcessId -eq $c.ProcessId -and $_.CreationDate -ge $c.CreationDate })
-  }
-}
-";
-
-/// `taskkill /T` ends the innermost program first. A shell that was waiting for it goes on for a
-/// moment and may start its next command, which is not on taskkill's list. This finds and stops
-/// such programs. Windows reuses process ids, so only a program that started after `since` (Unix
-/// milliseconds) and whose parent is really gone is stopped. A process that now has the parent's
-/// id but is younger than the program is not its parent.
-fn stop_late_starters(stopped: &std::collections::BTreeSet<u32>, since: u128) {
-    let parents: Vec<String> = stopped.iter().map(u32::to_string).collect();
-    let script = STOP_LATE_STARTERS
-        .replace("SINCE", &since.to_string())
-        .replace("PARENTS", &parents.join(","));
-    let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
-    // PowerShell can take long to start on a busy computer; nobody waits for this.
-    let limit = Duration::from_secs(60);
-    if let Err(err) = run_blocking(Path::new("powershell.exe"), &args, limit, None) {
-        tracing::warn!("Looking for programs started during a stop: {err}");
+    #[cfg(windows)]
+    crate::processes::stop_tree(pid);
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("kill");
+        cmd.args(["-9", &pid.to_string()]);
+        let _ = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -1279,62 +1236,20 @@ mod tests {
     }
 
     #[test]
-    fn stopped_processes_are_read_in_any_language() {
-        let said = "SUCCESS: The process with PID 22328 (child process of PID 17928) has been terminated.\r\n\
-                    BAŞARILI: PID 17928 işlemi (PID 99 alt işlemi) sonlandırıldı.\r\n";
-        let pids: Vec<u32> = pids_in_taskkill_output(said, 99).into_iter().collect();
-        assert_eq!(pids, [17928, 22328], "Mirk itself (99) is not one of them");
-        assert!(pids_in_taskkill_output("", 99).is_empty());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn only_a_program_started_after_the_stop_is_a_late_starter() {
-        let wait_until = |done: &dyn Fn() -> bool| {
-            (0..100).any(|_| {
-                let is_done = done();
-                if !is_done {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                is_done
-            })
-        };
-        let dir = std::env::temp_dir().join(format!("mirk-late-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let now = || {
-            let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            since_epoch.unwrap().as_millis()
-        };
-        // A launcher that ends at once and leaves a program behind, which keeps a file open.
-        let leave_behind = |file: &str| {
-            let script = dir.join(format!("{file}.cmd"));
-            let line = format!("ping -n 900 127.0.0.1 > {file}.txt");
-            std::fs::write(&script, format!("@start \"\" /b cmd /c \"{line}\"\r\n")).unwrap();
-            let mut cmd = std::process::Command::new("cmd.exe");
-            cmd.arg("/c").arg(&script).current_dir(&dir);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_no_window_std(&mut cmd);
-            let mut launcher = cmd.spawn().unwrap();
-            let _ = launcher.wait();
-            wait_until(&|| dir.join(format!("{file}.txt")).exists());
-            launcher.id()
-        };
-        // Windows does not delete a file that a running program keeps open.
-        let has_ended = |file: &str| std::fs::remove_file(dir.join(format!("{file}.txt"))).is_ok();
-        let before = now();
-        let older = leave_behind("older");
-        std::thread::sleep(Duration::from_millis(50));
-        let since = now();
-        let late = leave_behind("late");
-        assert!(before < since);
-        stop_late_starters(&[older, late].into(), since);
-        assert!(wait_until(&|| has_ended("late")), "the late one is stopped");
-        assert!(!has_ended("older"), "the older one is not ours");
-        stop_late_starters(&[older].into(), before);
-        assert!(wait_until(&|| has_ended("older")), "nothing stays behind");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn npm_that_does_not_answer_is_soon_asked_again() {
+        let folder = std::env::temp_dir();
+        let said = format!("\r\n{}\r\n", folder.display());
+        let found = NpmPrefix::read(Some(said));
+        assert_eq!(found, NpmPrefix::Folder(folder.clone()));
+        let missing = folder.join("mirk-no-such-folder").display().to_string();
+        let unusable = NpmPrefix::read(Some(missing));
+        assert_eq!(unusable, NpmPrefix::Unusable);
+        assert_eq!(NpmPrefix::read(Some("\n".into())), NpmPrefix::Unusable);
+        let silent = NpmPrefix::read(None);
+        assert_eq!(silent, NpmPrefix::NoAnswer);
+        assert!(silent.good_for() <= Duration::from_secs(60));
+        assert!(silent.good_for() < unusable.good_for());
+        assert!(unusable.good_for() < found.good_for());
     }
 
     #[cfg(unix)]

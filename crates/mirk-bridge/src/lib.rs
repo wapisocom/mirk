@@ -5,9 +5,13 @@ mod claude_rows;
 pub mod cloud;
 pub mod devsly;
 pub mod executor;
+pub mod gentle_reading;
+pub mod known_transcripts;
 pub mod model_discovery;
 pub mod morse_agent;
 pub mod path_norm;
+#[cfg(windows)]
+pub mod processes;
 pub mod provider_setup;
 pub mod providers;
 pub mod running_agents;

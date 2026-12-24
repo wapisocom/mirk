@@ -52,7 +52,8 @@ pub(crate) struct ToolSetupHooks {
         Arc<dyn Fn(Tool) -> BoxFuture<'static, Result<(), ToolInstallError>> + Send + Sync>,
     /// Whether a tool that is there also starts.
     pub answers: Arc<dyn Fn(Tool) -> BoxFuture<'static, bool> + Send + Sync>,
-    /// Time for Mirk's own start to finish before the first download.
+    /// Time for Mirk's own start, and the first reading of the chats, to finish before the first
+    /// download. Connect does not wait for it.
     pub start_delay: Duration,
     /// Pause between two looks at whether another Mirk is done.
     pub lock_pause: Duration,
@@ -80,7 +81,7 @@ impl ToolSetupHooks {
                     }
                 })
             }),
-            start_delay: Duration::from_secs(12),
+            start_delay: Duration::from_secs(90),
             lock_pause: Duration::from_secs(5),
         }
     }
@@ -261,6 +262,11 @@ impl AppState {
 
     fn tool_is_ready(&self, tool: Tool) {
         self.tool_setup.save_failure(tool, None);
+        let before = self.tool_setup.view(tool.program());
+        if before.is_some_and(|view| view.state != "ready") {
+            // The pages that hear of it now ask for the providers.
+            self.discovery.known.expire();
+        }
         self.set_tool_view(tool, "ready", format!("{} is ready.", name(tool)));
     }
 
@@ -581,6 +587,46 @@ mod tests {
             assert_eq!(shown(&s, tool), "ready");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_automatic_setup_waits_for_the_start_but_connect_does_not() {
+        let (pc, dir) = (Arc::new(Computer::default()), folder());
+        pc.online.store(true, Ordering::SeqCst);
+        let slow = ToolSetupHooks {
+            start_delay: Duration::from_secs(3600),
+            ..hooks(&pc)
+        };
+        let s = AppState::new(DaemonMode::Local, MirkStore::open_in_memory().unwrap())
+            .with_tool_setup(slow, dir.clone());
+        s.spawn_tool_setup();
+        s.ensure_tool(Tool::Claude).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*pc.installs.lock().unwrap(), ["claude"]);
+        s.request_shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_check_from_before_an_install_is_not_good_any_more() {
+        let (pc, dir) = (Arc::new(Computer::default()), folder());
+        pc.online.store(true, Ordering::SeqCst);
+        let s = state(&pc, &dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = &s.discovery.known;
+        let end = |check| known.finish_check(check, Vec::new(), &dir);
+        end(known.begin_check());
+        assert!(known.is_newer_than(Duration::MAX));
+        let running = known.begin_check();
+        s.ensure_tool(Tool::Claude).await.unwrap();
+        assert!(!known.is_newer_than(Duration::MAX));
+        end(running);
+        assert!(!known.is_newer_than(Duration::MAX));
+        end(known.begin_check());
+        // It is still there, so nothing has changed.
+        s.ensure_tool(Tool::Claude).await.unwrap();
+        assert!(known.is_newer_than(Duration::MAX));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

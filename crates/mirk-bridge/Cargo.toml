@@ -28,6 +28,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.10"
+winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [lints]
 workspace = true

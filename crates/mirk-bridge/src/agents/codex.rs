@@ -3,6 +3,7 @@
 
 use super::codex_approvals::{self as approvals, short_path, Ask};
 use super::codex_server::{self as server, Server, QUICK};
+use super::last_list::{self, FolderStamp};
 use super::rpc::{Incoming, RpcError};
 use super::{child, LiveText, TurnCommand, EVENT_BUFFER};
 use super::{
@@ -70,7 +71,25 @@ pub(super) async fn live_sessions(
     program: Option<PathBuf>,
 ) -> Result<Vec<SessionInfo>, AgentError> {
     let program = child::find_program(AgentKind::Codex, program).await?;
-    let (server, _) = server::connect(&program).await?;
+    let chats = FolderStamp::of(server::chats_folder(&program)).await;
+    let running = server::running(&program).await;
+    if running.is_none() {
+        if let Some(answer) = last_list::still_good(&program, chats) {
+            return answer;
+        }
+    }
+    let answer = read_sessions(&program, running).await;
+    last_list::keep(&program, chats, &answer);
+    answer
+}
+
+/// Starts the server when none is `running`.
+async fn read_sessions(program: &Path, running: Option<Arc<Server>>) -> last_list::Answer {
+    let server = match running {
+        Some(server) => server,
+        None => server::connect(program).await?.0,
+    };
+    let server = server::Listing::new(server);
     let mut sessions = Vec::new();
     let mut cursor = Value::Null;
     loop {
@@ -98,6 +117,7 @@ pub(super) async fn live_sessions(
 /// The next chat starts a fresh app-server; see [`super::restart`].
 pub(super) async fn restart(program: &Path) {
     server::forget_program(program).await;
+    last_list::forget(program);
 }
 
 fn session_info(thread: &Value) -> Option<SessionInfo> {
@@ -1492,6 +1512,44 @@ mod tests {
             matches!(&error, AgentError::NotSignedIn(why) if why.contains("ChatGPT")),
             "{error:?}"
         );
+        assert_eq!(fake.starts().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_list_starts_codex_rarely() {
+        let list = |id: &str| {
+            vec![
+                json!({"args": ["app-server"], "once": true}),
+                json!({"expect": {"method": "initialize"}}),
+                reply(json!({})),
+                json!({"expect": {"method": "thread/list"}, "skip_others": true}),
+                reply(json!({"data": [{"id": id}], "nextCursor": null})),
+            ]
+        };
+        let fake = fake(&[list("a"), list("b"), list("c")]);
+        let program = fake.program();
+        let ask = || async {
+            let sessions = live_sessions(Some(fake.program())).await.unwrap();
+            sessions[0].id.clone()
+        };
+        let minutes = |n: u64| last_list::age(&fake.program(), Duration::from_secs(n * 60));
+        assert_eq!(ask().await, "a");
+        // As if nobody had used it for a while.
+        server::forget_program(&program).await;
+        assert_eq!(ask().await, "a");
+        minutes(6);
+        assert_eq!(ask().await, "a", "no chat has changed");
+        let day = fake.dir().join("sessions/2026/12/24");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-1.jsonl"), "{}").unwrap();
+        assert_eq!(ask().await, "b");
+        server::forget_program(&program).await;
+        std::fs::write(day.join("rollout-2.jsonl"), "{}").unwrap();
+        assert_eq!(ask().await, "b", "too early for the next start");
+        assert_eq!(fake.starts().len(), 2);
+        // After a sign-in the next question is a real one.
+        restart(&program).await;
+        assert_eq!(ask().await, "c");
         assert_eq!(fake.starts().len(), 3);
     }
 

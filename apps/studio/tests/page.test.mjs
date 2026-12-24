@@ -157,9 +157,10 @@ function withContents(box, document) {
 
 /**
  * The page with two chats, "a" is open. `answer(method, path, body)` plays the daemon: it returns the
- * body of the answer, or [status, body].
+ * body of the answer, or [status, body]. With `desktop` it runs in the window of Mirk, which can show
+ * the page of a session; `sent` is what that window was told about it.
  */
-function openPage(answer) {
+function openPage(answer, { desktop = false } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, fakeElement());
@@ -168,6 +169,7 @@ function openPage(answer) {
   const document = Object.assign(fakeElement(), {
     title: "Mirk",
     hidden: false,
+    hasFocus: () => window.focused,
     body: fakeElement(),
     documentElement: fakeElement(),
     activeElement: null,
@@ -186,6 +188,8 @@ function openPage(answer) {
     return new Response(JSON.stringify(data), { status });
   };
   const stored = new Map();
+  const sent = [];
+  const listeners = new Map();
   const window = {
     document,
     fetch,
@@ -202,15 +206,26 @@ function openPage(answer) {
       setItem: (key, value) => stored.set(key, value),
       removeItem: (key) => stored.delete(key),
     },
+    innerWidth: 1200,
+    innerHeight: 800,
     narrow: false,
+    focused: true,
     matchMedia: () => ({
       get matches() {
         return window.narrow;
       },
       addEventListener() {},
     }),
-    addEventListener() {},
+    addEventListener: (type, listener) => listeners.set(type, [...(listeners.get(type) || []), listener]),
+    fire: (type) => (listeners.get(type) || []).forEach((listener) => listener({ type })),
+    ...(desktop && {
+      __MIRK_REMOTE_PAGES__: true,
+      ipc: { postMessage: (message) => sent.push(JSON.parse(message.replace("remote:", ""))) },
+    }),
     MutationObserver: class {
+      observe() {}
+    },
+    ResizeObserver: class {
       observe() {}
     },
     CSS: { escape: String },
@@ -233,7 +248,7 @@ function openPage(answer) {
   run(`state.isBooting = false; state.threads = ${JSON.stringify(THREADS)}`);
   const show = (id) => run(`applyThreadPayload(${JSON.stringify(chat(id, "IDLE"))})`);
   show("a");
-  return { window, document, element, run, show, requests };
+  return { window, document, element, run, show, requests, sent };
 }
 
 const chat = (id, sessionState, status) => ({
@@ -353,6 +368,24 @@ test("the tools are asked about their sessions only while the list can be seen",
   assert.equal(await asked(), false, "wide window, sidebar closed");
 });
 
+test("an old list of a tool never beats what the page saw itself", async () => {
+  let checked = "2020-01-01T00:00:00Z";
+  const page = openPage((_, path) => {
+    if (path !== "/api/v1/agent-sessions") return undefined;
+    // Another tool was asked just now.
+    const row = { kind: "claude", id: "s", title: "Shop", thread_id: "a", state: "working", checked_at: checked };
+    return { sessions: [row], errors: [], checked_at: "2999-01-01T00:00:00Z" };
+  });
+  const seen = async () => {
+    await page.run("loadToolSessions()");
+    return page.run("toolSessions.byThread.get('a').state");
+  };
+  page.run('noteToolState("a", "idle")');
+  assert.equal(await seen(), "idle");
+  checked = "2999-01-01T00:00:00Z";
+  assert.equal(await seen(), "working");
+});
+
 test("news about sessions during a request leads to one more request", async () => {
   const page = openPage();
   const first = page.run("loadToolSessions()");
@@ -392,8 +425,8 @@ const listed = (sessions, more) => ({
 });
 
 /** The page with the chats above; `tree(tab)` is the HTML of the list in that tab. */
-function openRemotePage(answer) {
-  const page = openPage(answer);
+function openRemotePage(answer, options) {
+  const page = openPage(answer, options);
   page.run(`state.threads = ${JSON.stringify(REMOTE_THREADS)}; state.folders = [{ folder_name: "demo", working_dir: "C:\\\\work\\\\demo" }];
     state.threadsTotal = 3; state.cloudTotal = 1; state.remoteTotal = 2`);
   page.tree = (tab) => {
@@ -405,8 +438,8 @@ function openRemotePage(answer) {
 }
 
 /** The same with a list that can be clicked. */
-function openLivePage(answer) {
-  const page = openRemotePage(answer);
+function openLivePage(answer, options) {
+  const page = openRemotePage(answer, options);
   const list = withContents(page.element("folder-tree-container"), page.document);
   const { querySelectorAll } = page.document;
   page.document.querySelectorAll = (selector) =>
@@ -774,7 +807,7 @@ test("a remote chat that began in Mirk belongs to the tool it runs in", () => {
 });
 
 /** The page with the Remote tab open and Claude's list loaded; `sessions` can be changed later. */
-async function openListedPage(sessions, answer) {
+async function openListedPage(sessions, answer, options) {
   const list = { sessions, more: {} };
   const page = openLivePage((method, path, body) => {
     const own = answer?.(method, path, body);
@@ -782,7 +815,7 @@ async function openListedPage(sessions, answer) {
     if (path.startsWith(LIST)) return listed(list.sessions, list.more);
     if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
     if (path.startsWith("/api/v1/threads?")) return { threads: REMOTE_THREADS, total: 3, cloud_total: 1, remote_total: 2 };
-  });
+  }, options);
   page.run('state.historyTab = "remote"');
   page.load = (next = list.sessions, more = {}) => {
     Object.assign(list, { sessions: next, more });
@@ -1019,11 +1052,11 @@ test("news about the list during a request leads to one more request", async () 
 });
 
 /** The open chat is the copy of a session. */
-const showCopy = (page, messages = []) =>
+const showCopy = (page, messages = [], id = "copy") =>
   page.run(`applyThreadPayload(${JSON.stringify({
-    ...chat("copy", "IDLE"),
+    ...chat(id, "IDLE"),
     messages,
-    thread: { ...chat("copy").thread, title: "Weekly <report>", source_agent: "claude_remote" },
+    thread: { ...chat(id).thread, title: "Weekly <report>", source_agent: "claude_remote" },
   })})`);
 
 test("a session on another computer shows a card instead of an empty chat", async () => {
@@ -1031,7 +1064,7 @@ test("a session on another computer shows a card instead of an empty chat", asyn
   const page = await openListedPage([session()]);
   const column = withContents(page.element("chat-messages-column"), page.document);
   showCopy(page);
-  assert.match(column.innerHTML, /Weekly &lt;report&gt;[^]*Working[^]*Reads &lt;files&gt;[^]*The messages stay on that computer\./);
+  assert.match(column.innerHTML, /Weekly &lt;report&gt;[^]*Working[^]*Reads &lt;files&gt;[^]*Claude shows the messages of this session on its own page\./);
   assert.match(column.innerHTML, /href="https:\/\/claude\.ai\/code\/session_x" target="_blank" rel="noopener noreferrer">Open on claude\.ai</);
   const input = page.element("composer-input");
   assert.equal(input.placeholder, "Message Claude on the other computer…");
@@ -1041,6 +1074,392 @@ test("a session on another computer shows a card instead of an empty chat", asyn
   await page.load([session({ state: "archived" })]);
   assert.equal(page.document.querySelector(".composer-box").hidden, true);
   assert.match(page.element("readonly-banner").innerHTML, /This session is archived/);
+  assert.equal(page.document.body.classList.has("is-session-page"), false, "a browser has only the card");
+});
+
+const elsewhere = (id, more) => cloudSession(id, { place: "computer", thread_id: `copy-${id}`, ...more });
+
+/** The window of Mirk with these sessions. `open` shows the chat of one, `tell` is news of its page. */
+async function openDesktopPage(sessions, answer) {
+  const page = await openListedPage(sessions, answer, { desktop: true });
+  // The timer that avoids flashing is called at once.
+  page.window.setTimeout = (callback, ms) => (ms === 90 ? void callback() : 0);
+  page.run("initSessionPage()");
+  assert.deepEqual(page.sent.splice(0), [{ action: "hide" }], "a page from before Mirk's own page was loaded again");
+  page.open = (id) => showCopy(page, [], `copy-${id}`);
+  page.tell = (session, more) =>
+    page.window.__mirkRemote({
+      session, open: true, visible: true, loading: false, host: "claude.ai", onSession: true, signIn: false, error: null, ...more,
+    });
+  /** What the window was told since the last call. */
+  page.news = () => page.sent.splice(0);
+  page.actions = () => page.news().map((m) => m.action);
+  page.text = (part) => page.element(`session-page-${part}`).textContent;
+  page.note = () => page.element("session-page-note").innerHTML;
+  page.press = (act, place = "session-page") =>
+    page.element(place).fire("click", { closest: () => ({ dataset: { sessionAct: act } }) });
+  page.isShown = () => page.element("session-page").hidden === false;
+  return page;
+}
+
+test("everything the page of a session needs is in index.html", () => {
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const ids = new Set(fs.readFileSync(SCRIPT, "utf8").match(/(?<=")session-page[\w-]*(?=")/g));
+  assert.ok(ids.size >= 8);
+  ids.forEach((id) => assert.ok(html.includes(`id="${id}"`), id));
+  assert.match(html, /<section id="session-page"[^>]* hidden>/);
+  assert.match(html, /<div id="session-page-bar"[^>]* hidden>/);
+  const tools = html.match(/<span id="session-page-tools"[^>]* hidden>[^]*?<\/span>/)[0];
+  assert.match(tools, /data-session-act="reload" title="Reload" aria-label="Reload"/);
+  assert.match(tools, /data-session-act="browser" title="Open in your browser" aria-label="Open in your browser"/);
+});
+
+test("a click on a session of another computer shows its page in place of the chat", async () => {
+  const page = await openDesktopPage([cloudSession("A1", { place: "computer", state: "working" })], (_, path) => {
+    if (path === "/api/v1/remote/claude/open") return { thread_id: "copy" };
+    if (path === "/api/v1/threads/copy")
+      return { ...chat("copy", "IDLE"), thread: { ...chat("copy").thread, title: "Listed A1", source_agent: "claude_remote" } };
+  });
+  await page.click('[data-remote-id="A1"]');
+  const [message, ...more] = page.news();
+  assert.deepEqual(more, []);
+  assert.deepEqual(Object.keys(message).sort(), ["action", "area", "dark", "keyboard", "session"]);
+  assert.deepEqual([message.action, message.session, message.dark, message.keyboard], ["open", "A1", true, true]);
+  assert.deepEqual(
+    Object.keys(message.area).sort(),
+    ["height", "scale", "viewportHeight", "viewportWidth", "width", "x", "y"]
+  );
+  assert.ok(page.isShown());
+  assert.equal(page.element("chat-scroller").inert, true);
+  assert.equal(page.document.querySelector(".composer-zone").inert, true);
+  assert.equal(page.element("crumb-thread-text").textContent, "Listed A1");
+  assert.match(page.note(), /Opening the session…/);
+  assert.equal(page.text("state"), "Working");
+  page.tell("A1");
+  assert.doesNotMatch(page.note(), /Opening/);
+  assert.deepEqual([page.text("hint"), page.text("host")], ["", ""]);
+  assert.deepEqual(page.actions(), []);
+});
+
+test("the bar says what the session does, as the list knows it", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  const word = async (more) => {
+    await page.load([elsewhere("A", more)]);
+    return [page.text("state"), page.element("session-page-state").dataset.state];
+  };
+  assert.deepEqual(await word({ state: "needs_you" }), ["Needs you", "needs"]);
+  assert.deepEqual(await word({ state: "working" }), ["Working", "working"]);
+  assert.deepEqual(await word({ state: "idle" }), ["Idle", ""]);
+  assert.deepEqual(await word({ state: "idle", online: false }), ["Offline", "offline"]);
+  assert.deepEqual(await word({ state: "archived", online: false }), ["Archived", ""]);
+  const bar = page.element("session-page-bar");
+  const tools = page.element("session-page-tools");
+  assert.deepEqual([bar.hidden, tools.hidden], [true, false], "as in a chat on this computer");
+  await word({ state: "idle", online: false });
+  assert.equal(bar.hidden, false, "nobody answers now");
+  await word({ state: "idle" });
+  page.tell("A", { signIn: true, onSession: false });
+  assert.equal(bar.hidden, false);
+  page.tell("A", { host: "accounts.example.com", signIn: true, onSession: false });
+  assert.equal(page.text("host"), "accounts.example.com");
+  page.tell("A");
+  assert.equal(bar.hidden, true);
+  assert.ok(page.isShown());
+  assert.deepEqual(page.actions(), ["open"], "news of the list is no news for the window");
+});
+
+test("only a session on another computer is shown as a page", async () => {
+  const page = await openDesktopPage([elsewhere("A", { place: "cloud" }), elsewhere("B", { place: "this_computer" })]);
+  page.open("A");
+  page.open("B");
+  page.open("unknown");
+  page.show("a");
+  assert.deepEqual(page.actions(), []);
+  assert.notEqual(page.isShown(), true);
+  assert.notEqual(page.element("chat-scroller").inert, true);
+});
+
+test("the next session takes the place at once, and late news of the one before changes nothing", async () => {
+  const page = await openDesktopPage([elsewhere("A"), elsewhere("B")]);
+  page.open("A");
+  page.tell("A");
+  page.news();
+  page.open("B");
+  assert.deepEqual(page.news().map((m) => [m.action, m.session]), [["open", "B"]]);
+  assert.match(page.note(), /Opening the session…/);
+  page.tell("A", { error: "network" });
+  assert.match(page.note(), /Opening the session…/);
+  assert.deepEqual(page.actions(), []);
+});
+
+test("leaving the chat uncovers it and keeps the page, coming back asks for the same one", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  page.tell("A");
+  page.news();
+  page.show("a");
+  assert.deepEqual(page.actions(), ["hide"]);
+  assert.equal(page.isShown(), false);
+  assert.equal(page.element("chat-scroller").inert, false);
+  assert.equal(page.document.querySelector(".composer-zone").inert, false);
+  page.tell("A", { visible: false });
+  page.window.fire("focus");
+  assert.deepEqual(page.actions(), [], "it stays away");
+  page.open("A");
+  assert.deepEqual(page.news().map((m) => [m.action, m.session]), [["open", "A"]]);
+  assert.doesNotMatch(page.note(), /Opening/, "it is still there");
+  page.run('applyThreadPayload._fp = ""; state.activeThreadId = null; state.activeThread = null; updateSessionPage()');
+  assert.deepEqual(page.actions(), ["hide"], "the copy was deleted");
+});
+
+test("menus, dialogs, the stage and the narrow sidebar cover the page", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  page.tell("A");
+  page.news();
+  const covers = (on, off) => {
+    on();
+    page.run("syncSessionPage()");
+    const covered = page.actions();
+    off();
+    page.run("syncSessionPage()");
+    return [...covered, ...page.actions()];
+  };
+  const box = (left, top) => ({ x: left, y: top, left, top, width: 100, height: 100, right: left + 100, bottom: top + 100 });
+  const root = page.element("ide-root").classList;
+  assert.deepEqual(covers(() => page.run("state.stageTakeover = true"), () => page.run("state.stageTakeover = false")), ["hide", "show"]);
+  assert.deepEqual(covers(() => root.add("nav-open"), () => root.remove("nav-open")), ["hide", "show"]);
+  const { querySelector } = page.document;
+  const dialog = (selector) => (selector === ".modal-backdrop.is-open" ? fakeElement() : querySelector(selector));
+  assert.deepEqual(
+    covers(() => (page.document.querySelector = dialog), () => (page.document.querySelector = querySelector)),
+    ["hide", "show"]
+  );
+  page.element("session-page-area").getBoundingClientRect = () => box(300, 100);
+  page.run("syncSessionPage()");
+  assert.deepEqual(page.news().map((m) => [m.action, m.area.x, m.area.y]), [["bounds", 300, 100]]);
+  const { querySelectorAll } = page.document;
+  const lies = (left) => () => {
+    page.document.querySelectorAll = (selector) =>
+      selector === ".popover-menu.is-open"
+        ? [Object.assign(fakeElement(), { getBoundingClientRect: () => box(left, 150) })]
+        : querySelectorAll(selector);
+  };
+  const away = () => (page.document.querySelectorAll = querySelectorAll);
+  assert.deepEqual(covers(lies(350), away), ["hide", "show"], "over the page");
+  assert.deepEqual(covers(lies(0), away), [], "beside the page");
+  assert.deepEqual(covers(() => page.run('showToast("Synced")'), () => {}), [], "a message has its place above the page");
+});
+
+test("two lines of a message end above the page, which starts right under the title bar", () => {
+  const css = fs.readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const rule = css.match(/body\.is-session-page \.mirk-toast \{([^}]*)\}/)[1];
+  const px = (name) => Number(rule.match(new RegExp(`\\b${name}: (\\d+)px`))[1]);
+  const titleBar = Number(css.match(/--titlebar-h(?:eight)?: (\d+)px/)?.[1] ?? 38);
+  assert.ok(px("top") + 2 + 2 * px("padding") + 2 * px("line-height") <= titleBar);
+});
+
+test("a session that is opened under a dialog waits until the dialog is gone", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.run("state.stageTakeover = true");
+  page.open("A");
+  assert.deepEqual(page.actions(), []);
+  page.run("state.stageTakeover = false; syncSessionPage()");
+  assert.deepEqual(page.actions(), ["open"]);
+});
+
+test("the page gets the keyboard back only while nobody uses Mirk", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  const cover = (on) => {
+    page.run(`state.stageTakeover = ${on}; syncSessionPage()`);
+    return page.sent.at(-1);
+  };
+  assert.deepEqual(cover(true), { action: "hide" });
+  assert.deepEqual(cover(false), { action: "show", keyboard: true });
+  cover(true);
+  page.window.fire("keydown");
+  assert.deepEqual(cover(false), { action: "show", keyboard: false });
+});
+
+test("a page that is still loading never takes the keyboard from someone who uses Mirk", async () => {
+  const page = await openDesktopPage([elsewhere("A"), elsewhere("B")], (_, path) => {
+    const id = path.match(/^\/api\/v1\/threads\/(copy-[AB])$/)?.[1];
+    if (id) return { ...chat(id, "IDLE"), thread: { ...chat(id).thread, source_agent: "claude_remote" } };
+  });
+  const told = () => page.news().map((m) => (m.action === "open" ? [m.session, m.keyboard] : m.action));
+  page.open("A");
+  assert.deepEqual(told(), [["A", false]], "nobody chose it, as when Mirk starts");
+  page.window.fire("keydown");
+  assert.deepEqual(told(), ["used"]);
+  await page.run('showThread("copy-B")');
+  assert.deepEqual(told(), [["B", true]]);
+  page.tell("B", { visible: false, loading: true });
+  page.window.fire("pointerdown");
+  assert.deepEqual(told(), ["used"]);
+  page.tell("B");
+  page.window.fire("keydown");
+  assert.deepEqual(told(), [], "a page in sight and Mirk settle that themselves");
+  await page.run('showThread("copy-B")');
+  assert.deepEqual(told(), [["B", true]], "a click on the open session leads back to it");
+  page.tell("B");
+});
+
+test("a session chosen right after a menu closed keeps the keyboard", async () => {
+  const page = await openDesktopPage([elsewhere("A"), elsewhere("B")], (_, path) => {
+    if (path === "/api/v1/threads/copy-B") return { ...chat("copy-B", "IDLE"), thread: { ...chat("copy-B").thread, source_agent: "claude_remote" } };
+  });
+  page.open("A");
+  page.tell("A");
+  const waiting = new Map();
+  page.window.setTimeout = (callback, ms) => (ms === 90 ? (waiting.set(waiting.size + 1, callback), waiting.size) : 0);
+  page.window.clearTimeout = (id) => waiting.delete(id);
+  page.run("state.stageTakeover = true; syncSessionPage(); state.stageTakeover = false; syncSessionPage()");
+  assert.equal(waiting.size, 1);
+  page.news();
+  page.window.fire("pointerdown");
+  await page.run('showThread("copy-B")');
+  waiting.forEach((callback) => callback());
+  assert.deepEqual(page.news().map((m) => [m.action, m.keyboard]), [["open", true]]);
+});
+
+test("a chat of another computer has no message box while its session is looked for", async () => {
+  const page = await openDesktopPage([], undefined);
+  const box = page.document.querySelector(".composer-zone");
+  await page.load([], { state: "loading" });
+  page.open("A");
+  assert.equal(box.inert, true);
+  await page.load([elsewhere("A")]);
+  assert.ok(page.isShown());
+  await page.load([]);
+  assert.equal(box.inert, false);
+});
+
+test("a remote chat asks for the list when nobody did before", async () => {
+  const page = await openDesktopPage([]);
+  page.run("remoteList.tools = null; remoteList.askedAt = 0");
+  page.requests.length = 0;
+  page.open("A");
+  assert.ok(page.requests.some(({ path }) => path.startsWith("/api/v1/remote/sessions")));
+});
+
+test("nothing is sent from Mirk while the page is shown", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  page.requests.length = 0;
+  await page.run('sendPrompt({ prompt: "Run everything" })');
+  assert.deepEqual(page.requests, []);
+});
+
+test("the link past the lists leads to the page while it is shown", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  const link = page.element("skip-link");
+  page.open("A");
+  assert.equal(link.textContent, "Skip to the session");
+  page.news();
+  await link.fire("click");
+  assert.deepEqual(page.news().map((m) => [m.action, m.keyboard]), [["open", true]]);
+  page.show("a");
+  assert.equal(link.textContent, "Skip to message input");
+});
+
+test("at a sign-in the bar says so, and names a site that is not Claude's", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  const bar = (more) => {
+    page.tell("A", more);
+    return [/^Sign in to Claude once\. Mirk keeps the sign-in\.$/.test(page.text("hint")), page.text("host")];
+  };
+  assert.deepEqual(bar({ onSession: false, loading: true }), [false, ""], "not known yet");
+  assert.deepEqual(bar({ onSession: false, signIn: true }), [true, ""]);
+  assert.deepEqual(bar({ onSession: false, signIn: true, loading: true, host: "accounts.google.com" }), [true, "accounts.google.com"]);
+  assert.deepEqual(bar({ onSession: false }), [false, ""]);
+  assert.match(page.text("hint"), /^This is another page\./);
+  assert.deepEqual(bar({}), [false, ""]);
+});
+
+test("an error says what is wrong, and Try again opens the session again", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  page.news();
+  page.tell("A", { visible: false, error: "network" });
+  assert.match(page.note(), /The session did not load[^]*data-session-act="again">Try again<[^]*data-session-act="browser">Open in your browser</);
+  assert.deepEqual(page.actions(), ["hide"]);
+  await page.load();
+  assert.match(page.note(), /The session did not load/, "news of the list does not take it away");
+  await page.press("browser");
+  await page.press("again");
+  assert.deepEqual(page.news().map((m) => [m.action, m.session]), [["browser", undefined], ["open", "A"]]);
+  assert.match(page.note(), /Opening the session…/);
+  page.tell("A", { open: false, visible: false, error: "unavailable" });
+  assert.match(page.note(), /This page cannot be shown here/);
+  page.news();
+  await page.press("reload", "session-page-tools");
+  assert.deepEqual(page.actions(), ["open"], "there is nothing to load again");
+  page.tell("A");
+  await page.press("reload", "session-page-tools");
+  await page.press("browser", "session-page-tools");
+  assert.deepEqual(page.news(), [{ action: "reload" }, { action: "browser" }]);
+});
+
+test("a page that was closed in the background comes back with the window", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  page.tell("A", { open: false, visible: false, host: "", onSession: false });
+  assert.match(page.note(), /The page was closed[^]*Open again/);
+  page.news();
+  await page.load();
+  page.window.fire("focus");
+  assert.deepEqual(page.actions(), [], "never at once, should a page end by itself");
+  page.run("sessionPage.openedAt -= 30 * 60000");
+  page.window.fire("focus");
+  assert.deepEqual(page.actions(), ["open"]);
+  assert.match(page.note(), /Opening the session…/);
+});
+
+test("the page follows light and dark, also while it is out of sight", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.run('applyTheme("light")');
+  assert.deepEqual(page.news(), [], "there is no page yet");
+  page.open("A");
+  assert.equal(page.news()[0].dark, false);
+  page.run('applyTheme("dark")');
+  assert.deepEqual(page.news(), [{ action: "theme", dark: true }]);
+  page.show("a");
+  page.news();
+  page.run('applyTheme("light")');
+  assert.deepEqual(page.news(), [{ action: "theme", dark: false }]);
+});
+
+test("Mirk does not ask for messages that the page shows itself", async () => {
+  const page = await openDesktopPage([elsewhere("A", { state: "working" }), elsewhere("C", { place: "cloud" })]);
+  const asked = async (id) => {
+    page.requests.length = 0;
+    page.open(id);
+    page.run("remoteChat.at -= 600000");
+    await page.run("refreshRemoteChat()");
+    return page.requests.filter(({ path }) => path.endsWith("/refresh")).length;
+  };
+  assert.equal(await asked("A"), 0);
+  assert.ok((await asked("C")) > 0, "a cloud session is still looked at");
+});
+
+test("a service that reads the list anew does not take the page away", async () => {
+  const page = await openDesktopPage([elsewhere("A")]);
+  page.open("A");
+  page.news();
+  await page.load([], { state: "loading" });
+  assert.ok(page.isShown());
+  await page.load([elsewhere("A")]);
+  assert.deepEqual(page.actions(), []);
+  await page.load([], { state: "setup" });
+  await page.load([], { state: "error" });
+  assert.ok(page.isShown(), "the page has a sign-in of its own");
+  assert.deepEqual(page.actions(), []);
+  await page.load([]);
+  assert.deepEqual(page.actions(), ["hide"], "the list is complete and has no such session");
+  assert.equal(page.isShown(), false);
 });
 
 test("the title bar names an opened session as the list does, and only there", async () => {
@@ -1068,12 +1487,17 @@ test("the open session is looked at often while it works, and never when nobody 
   };
   showCopy(page);
   await new Promise((done) => setTimeout(done, 20));
-  assert.deepEqual(await looks(3), []);
+  assert.deepEqual(await looks(10), []);
   page.document.hidden = true;
   assert.deepEqual(await looks(60), []);
   page.document.hidden = false;
+  assert.deepEqual(await looks(0), ["copy/refresh"]);
+  page.window.focused = false;
+  assert.deepEqual(await looks(40), [], "another window is in front");
+  assert.deepEqual(await looks(20), ["copy/refresh"], "then once a minute");
+  page.window.focused = true;
   news = { added: 0, state: "idle" };
-  assert.deepEqual(await looks(5), ["copy/refresh"]);
+  assert.deepEqual(await looks(15), ["copy/refresh"]);
   assert.deepEqual(page.groups().working, undefined);
   assert.ok(page.groups().idle.includes("x"), "the row moves at once");
   assert.deepEqual(await looks(10), []);
@@ -1132,4 +1556,218 @@ test("what is written in a terminal shows in the open chat", async () => {
   await new Promise((done) => setTimeout(done, 20));
   assert.equal(loaded(), 1);
   assert.match(page.run("applyThreadPayload._fp"), /^a:1:m1/);
+});
+
+const SCAN = "/api/v1/external-sessions/scan";
+const scansOf = (page) => page.requests.filter(({ path }) => path === SCAN).map(({ body }) => body);
+const settled = () => new Promise((done) => setTimeout(done, 20));
+
+test("only a click makes the daemon read every chat again, and it is not lost during a quiet look", async () => {
+  let answerScan = [];
+  const page = openPage((_, path) => path === SCAN && new Promise((done) => answerScan.push(() => done({ scan: { sources: [] } }))));
+  page.run("bindEvents()");
+  const button = page.element("sync-external-btn");
+  const answer = async () => {
+    answerScan.shift()();
+    await settled();
+  };
+  page.run("performExternalHistorySync({ quiet: true })");
+  await settled();
+  assert.deepEqual(scansOf(page), [{}]);
+  assert.ok(!button.disabled);
+  button.fire("click");
+  await settled();
+  assert.equal(button.disabled, true, "the click is noticed at once");
+  assert.equal(scansOf(page).length, 1, "one after the other");
+  await answer();
+  assert.deepEqual(scansOf(page), [{}, { cloud: true }]);
+  assert.equal(button.disabled, true);
+  await answer();
+  assert.equal(button.disabled, false);
+  assert.equal(scansOf(page).length, 2);
+  page.run("syncHistoryAfterConnect()");
+  await settled();
+  assert.deepEqual(scansOf(page).at(-1), {}, "a switch in Providers is no wish to read everything");
+});
+
+test("a hint says how many long chats are still being read, and goes away", async () => {
+  let left = 3;
+  const page = openPage((_, path) => path === SCAN && { scan: { sources: [] }, still_reading: left });
+  const timers = [];
+  page.window.setTimeout = (callback, ms) => timers.push({ callback, ms });
+  const hint = page.element("sync-reading-hint");
+  const sync = () => page.run("performExternalHistorySync({ quiet: true })");
+  await sync();
+  assert.deepEqual([hint.hidden, hint.textContent], [false, "3 long chats are still being read"]);
+  page.run('state.historyTab = "remote"; renderHistoryTabs()');
+  assert.equal(hint.hidden, true, "it belongs to the chats of this computer");
+  page.run('state.historyTab = "local"; renderHistoryTabs()');
+  assert.equal(hint.hidden, false);
+  left = 1;
+  await sync();
+  assert.equal(hint.textContent, "1 long chat is still being read");
+  timers.filter(({ ms }) => ms === 120000).at(-1).callback();
+  assert.equal(hint.hidden, true, "nothing was heard for a while");
+  await sync();
+  assert.equal(hint.hidden, false);
+  left = 0;
+  await sync();
+  assert.equal(hint.hidden, true);
+});
+
+test("a scan shows what the daemon found before by itself", async () => {
+  const chats = [{ ...THREADS[0], updated_at: "2026-12-24T10:00:00Z" }, THREADS[1]];
+  const page = openPage((_, path) => path === SCAN && { scan: { sources: [] }, threads: chats });
+  page.run(`state.threads = ${JSON.stringify(chats)}`);
+  const loads = async () => {
+    page.requests.length = 0;
+    await page.run("performExternalHistorySync({ quiet: true })");
+    return page.requests.some(({ path }) => path.startsWith("/api/v1/threads?"));
+  };
+  assert.equal(await loads(), false);
+  chats[1] = { ...chats[1], updated_at: "2026-12-24T11:00:00Z" };
+  assert.equal(await loads(), true);
+});
+
+/** The page with its timers and listeners; `later(ms, seconds)` runs the timer of that length as if the
+    last questions were so long ago. */
+function openIdlePage(answer) {
+  const page = openPage(answer);
+  const timers = [];
+  page.window.setInterval = (callback, ms) => timers.push({ callback, ms });
+  page.run("bindEvents(); initAttention()");
+  const ago = (seconds) =>
+    page.run(`toolSessions.askedAt = state.lastAutoSyncAt = Date.now() - ${seconds * 1000}; remoteList.askedAt = Date.now()`);
+  page.asked = async (seconds, act) => {
+    page.requests.length = 0;
+    ago(seconds);
+    act();
+    await settled();
+    return page.requests.map(({ path }) => path.split("/").at(-1)).sort();
+  };
+  page.tick = () => timers.filter(({ ms }) => ms === 60000 || ms === 5000).forEach(({ callback }) => callback());
+  return page;
+}
+
+test("an open window asks seldom, and less while another one is in front", async () => {
+  const page = openIdlePage();
+  assert.deepEqual(await page.asked(30, page.tick), []);
+  assert.deepEqual(await page.asked(60, page.tick), ["agent-sessions"]);
+  assert.deepEqual(await page.asked(300, page.tick), ["agent-sessions", "scan"]);
+  page.window.focused = false;
+  assert.deepEqual(await page.asked(60, page.tick), []);
+  assert.deepEqual(await page.asked(300, page.tick), ["agent-sessions"]);
+  page.document.hidden = true;
+  assert.deepEqual(await page.asked(9000, page.tick), []);
+});
+
+test("news about the sessions does not put off the next look at them", async () => {
+  const page = openIdlePage();
+  const news = () => void page.run("loadToolSessions()");
+  assert.deepEqual(await page.asked(57, news), ["agent-sessions"]);
+  assert.ok(page.run("Date.now() - toolSessions.askedAt") >= 57000);
+});
+
+test("coming back to the window asks only for what is old", async () => {
+  const page = openIdlePage();
+  const comeBack = () => page.window.fire("focus");
+  assert.deepEqual(await page.asked(30, comeBack), []);
+  assert.deepEqual(await page.asked(120, comeBack), ["agent-sessions"]);
+  assert.deepEqual(await page.asked(300, comeBack), ["agent-sessions", "scan"]);
+  assert.deepEqual(await page.asked(120, comeBack), ["agent-sessions"], "the last scan keeps its pace");
+});
+
+/** Starts the page as the browser does. Timers of half a second and more only wait in `timers`. */
+async function startPage({ chats = THREADS, tab = "local", scan = { scan: { sources: [] } } } = {}) {
+  const page = openPage((_, path) => {
+    if (path === "/api/v1/folders") return { folders: chats.length ? [{ folder_name: "demo" }] : [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: chats, total: chats.length };
+    if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+    if (path.startsWith("/api/v1/providers")) {
+      return { providers: [provider("claude_code", "Claude")], active_models: [], benchlm_catalog: Array(100).fill({}) };
+    }
+    if (path === LIST) return listed([]);
+    if (path === SCAN) return scan;
+  });
+  const timers = new Map();
+  page.window.setTimeout = (callback, ms = 0) => {
+    if (ms < 500) setTimeout(callback, 0);
+    else timers.set(ms, callback);
+    return 0;
+  };
+  page.window.WebSocket = class {
+    addEventListener() {}
+  };
+  page.requests.length = 0;
+  page.run(`Object.assign(state, { isBooting: true, threads: [], activeThread: null, activeThreadId: null, historyTab: "${tab}" })`);
+  await page.run("bootstrapStudioBeforeReveal()");
+  await settled();
+  page.paths = () => page.requests.map(({ path }) => path);
+  page.after = async (ms) => {
+    page.requests.length = 0;
+    timers.get(ms)();
+    await settled();
+    return page.paths().filter((path) => path !== "/api/v1/route/preview");
+  };
+  return page;
+}
+
+test("the start brings the chats first and the heavy work one by one", async () => {
+  const page = await startPage();
+  const paths = page.paths();
+  const at = (path) => {
+    assert.ok(paths.includes(path), path);
+    return paths.indexOf(path);
+  };
+  const order = ["/api/v1/threads/a", "/api/v1/providers?known=1", "/api/v1/providers", "/api/v1/agent-sessions", "/api/v1/providers/usage"];
+  assert.deepEqual(order.map(at), order.map(at).sort((x, y) => x - y), paths.join("\n"));
+  assert.equal(paths.filter((path) => path === "/api/v1/providers").length, 1);
+  assert.ok(!paths.includes(SCAN) && !paths.includes(LIST));
+  assert.deepEqual(await page.after(20000), [SCAN]);
+  assert.deepEqual(await page.after(30000), ["/api/v1/providers?known=1"]);
+  assert.deepEqual(await page.after(40000), [LIST]);
+});
+
+test("a sync of the person makes the one after the start needless", async () => {
+  const page = await startPage();
+  await page.element("sync-external-btn").fire("click");
+  assert.deepEqual(await page.after(20000), []);
+});
+
+test("without chats the start looks for them at once, and says so until the answer", async () => {
+  let answer;
+  const page = await startPage({ chats: [], scan: new Promise((done) => (answer = done)) });
+  assert.deepEqual(scansOf(page), [{}]);
+  assert.match(page.element("folder-tree-container").innerHTML, /Looking for your chats/);
+  answer({ scan: { sources: [] } });
+  await settled();
+  assert.match(page.element("folder-tree-container").innerHTML, /No chats yet/);
+});
+
+test("the start asks for the remote sessions at once when their tab is open", async () => {
+  const page = await startPage({ tab: "remote" });
+  assert.equal(page.paths().filter((path) => path === LIST).length, 1);
+});
+
+test("every endless animation stands still while the person is in another window", () => {
+  const css = fs.readFileSync(new URL("../public/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => [selector.trim(), body]);
+  const paused = rules.find(([, body]) => body.includes("animation-play-state: paused"))[0].replace(/\s+/g, " ");
+  const endless = rules.filter(([, body]) => /animation:[^;]*infinite/.test(body)).flatMap(([selector]) => selector.split(","));
+  assert.ok(endless.length > 15);
+  for (const selector of endless) {
+    const part = selector.trim().split(/\s+(?!>|span$)/).at(-1);
+    assert.ok(paused.includes(part), `${selector.trim()} goes on`);
+  }
+
+  const page = openPage();
+  const root = page.document.documentElement;
+  page.run("initAwayMark()");
+  assert.ok(!root.classList.contains("is-away"));
+  page.window.focused = false;
+  page.window.fire("blur");
+  assert.ok(root.classList.contains("is-away"));
+  page.window.focused = true;
+  page.window.fire("focus");
+  assert.ok(!root.classList.contains("is-away"));
 });

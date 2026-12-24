@@ -127,8 +127,10 @@ imported from a small sample Claude Code transcript.
 
   - A Claude session in the cloud opens in Mirk with its messages, and you can answer there.
   - A session on this computer opens as the local chat that it is.
-  - Claude gives out no messages of a session on another computer. Mirk shows its state and what it does, and
-    links to its page on claude.ai.
+  - A session on another computer opens in the Windows app like a chat on this computer: only the conversation
+    and the message box. Claude gives other apps only a recent part of such messages, or none, so what you see
+    is Claude's own page of the session without its menus, in the look of Mirk. You sign in to claude.ai there
+    once, and Mirk keeps this sign-in. In a browser, Mirk shows the session's state and links to its page.
 
   Mirk asks the installed Claude Code for the list, which uses its own sign-in. The requests for the list and
   the messages are not documented, so an update of Claude Code can break them; the tab then says so. Codex and

@@ -84,7 +84,7 @@ pub fn default_agent_id_path() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new()
@@ -101,7 +101,7 @@ fn write_private_file(path: &Path, contents: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, contents: &str) -> Result<()> {
     // On Windows the file lives in the user profile, which is protected by per-user ACLs.
     std::fs::write(path, contents).with_context(|| format!("Cannot write {}", path.display()))
 }

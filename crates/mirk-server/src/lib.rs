@@ -4,6 +4,7 @@ pub mod auth;
 mod cloud;
 mod discovery;
 mod drafts;
+mod history_import;
 mod known_providers;
 pub mod measure;
 pub mod paths;
@@ -15,6 +16,8 @@ mod tool_setup;
 mod turn_checks;
 
 use crate::agent_turns::{Call, Place, Resume, TurnScope};
+use crate::history_import::{HistoryImport, ImportScope, ImportSink, ImportTally};
+use crate::session_sync::Reading;
 use anyhow::Result;
 use axum::{
     extract::{
@@ -30,17 +33,15 @@ use chrono::Utc;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use mirk_adapters::{build_dynamic_schemas_for_selection, BenchLmSyncClient, BENCHLM_ATTRIBUTION};
 use mirk_bridge::agents::AgentKind;
-use mirk_bridge::session_importer::{
-    discover_local_sessions_incrementally, forget_known_transcripts,
-};
+use mirk_bridge::session_importer::read_transcript_directory;
 use mirk_bridge::{
     clear_provider_api_key, compile_handoff_capsule, delete_morse_session_jsonl,
     execute_arbiter_review_turn_with_creds, masked_key_prefix, normalize_morse_base_url,
     normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
     parse_raw_transcript_payload_all, persist_morse_session_jsonl, redact_sensitive_text,
-    save_provider_api_key, scan_external_transcript_directory_with_report, validate_api_key_input,
-    verify_morse_api_key, ExternalAgentSource, ImportedAgentSession, MorsePersistedTurn,
-    ProviderId, ProviderModelSpec, ProviderProbeReport, RealGitDiff, ScanReport,
+    save_provider_api_key, validate_api_key_input, verify_morse_api_key, ExternalAgentSource,
+    ImportedAgentSession, MorsePersistedTurn, ProviderId, ProviderModelSpec, ProviderProbeReport,
+    RealGitDiff, ScanReport,
 };
 use mirk_bridge::{
     compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
@@ -241,6 +242,7 @@ pub struct AppState {
     /// What the running answers have shown so far.
     drafts: Arc<drafts::Drafts>,
     session_sync: Arc<session_sync::SessionSync>,
+    history: Arc<HistoryImport>,
 }
 
 /// Tells the desktop window to `open`, start a `new_chat` or `quit`.
@@ -293,6 +295,7 @@ impl AppState {
 
     fn build(mode: DaemonMode, store: MirkStore, token: String) -> Self {
         register_boot_folder(&store);
+        let history = Arc::new(HistoryImport::new(&store));
         // headroom for bursts; terminal output is batched so it cannot crowd out chat events
         let (events_tx, _) = broadcast::channel(4096);
         let (shutdown_tx, _) = watch::channel(false);
@@ -348,6 +351,7 @@ impl AppState {
             remote_sessions: Arc::default(),
             drafts: Arc::default(),
             session_sync: Arc::default(),
+            history,
         }
     }
 
@@ -364,6 +368,7 @@ impl AppState {
     pub fn with_user_integrations(mut self) -> Self {
         let hub = Arc::new(mirk_bridge::DevslyHub::for_user(&self.discovery.home()));
         self.devsly = hub;
+        self.discovery.known.use_file();
         self.enable_tool_setup();
         self
     }
@@ -443,7 +448,8 @@ impl AppState {
 
     /// Asks every WebSocket handler and the HTTP server to wind down.
     pub fn request_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        // Work that asks later has to hear it too, also when nobody listens now.
+        self.shutdown_tx.send_replace(true);
     }
 
     fn token_matches(&self, presented: &str) -> bool {
@@ -1485,162 +1491,6 @@ fn history_source_allowed(source_agent: &str, prefs: &HashMap<String, bool>) -> 
         .unwrap_or(true)
 }
 
-/// Imports real local sessions whose company is connected (also refreshing threads whose
-/// transcript grew). Returns the number of threads created or changed.
-/// Blocks: call it from the blocking pool.
-fn import_allowed_local_sessions(store: &MirkStore, only: Option<ProviderId>) -> usize {
-    let _one_at_a_time = HISTORY_IMPORT.blocking_lock();
-    import_local_sessions_report(store, only).changed()
-}
-
-/// What one history import pass did.
-#[derive(Debug, Default, Clone, Serialize)]
-struct ImportTally {
-    /// New threads.
-    created: usize,
-    /// Existing threads that received new or changed messages.
-    updated: usize,
-    /// Existing threads that were already up to date.
-    unchanged: usize,
-    /// Sessions skipped because the user deleted them earlier or Mirk owns them.
-    skipped_deleted_or_linked: usize,
-    /// Sessions of providers whose connection is switched off.
-    skipped_disconnected: usize,
-    messages_added: usize,
-    scan: ScanReport,
-}
-
-impl ImportTally {
-    fn changed(&self) -> usize {
-        self.created + self.updated
-    }
-}
-
-fn import_local_sessions_report(store: &MirkStore, only: Option<ProviderId>) -> ImportTally {
-    let prefs = store.provider_preferences().unwrap_or_default();
-    let (sessions, scan) = discover_local_sessions_incrementally();
-    let mut tally = ImportTally {
-        scan,
-        ..Default::default()
-    };
-    let mut remote = Vec::new();
-    for found in sessions {
-        let src = found.source.as_str();
-        if let Some(pid) = only {
-            if !pid.history_sources().contains(&src) {
-                continue;
-            }
-        }
-        if !history_source_allowed(src, &prefs) {
-            tally.skipped_disconnected += 1;
-            continue;
-        }
-        if found.is_unread() {
-            // Its transcript did not change, so there are no messages here to store.
-            let id = &found.external_session_id;
-            if let Ok(Some(same)) = store.unchanged_import(src, id, found.stored_mark()) {
-                // Its chat may be newer than what is known of the file.
-                let tool = agent_sessions::tool_of_source(found.source).filter(|_| found.remote);
-                remote.extend(tool.map(|tool| RemoteMark {
-                    tool: tool.into(),
-                    id: id.clone(),
-                    names: found.remote_ids.clone(),
-                }));
-                tally.record(Some(same));
-                continue;
-            }
-        }
-        let Some((sess, receipt)) = found.into_session() else {
-            continue;
-        };
-        let outcome = persist_imported_session(store, sess, false);
-        if let (Some(done), Some(receipt)) = (&outcome, receipt) {
-            receipt.stored(done.mark);
-        }
-        tally.record(outcome);
-        // One database connection serves everybody: let a waiting request go first.
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    agent_sessions::mark_remote(store, &remote);
-    tally
-}
-
-/// What one import pass covers.
-#[derive(Clone, Copy)]
-struct ImportScope {
-    only: Option<ProviderId>,
-    /// Open every transcript again, also those that did not change.
-    reread: bool,
-}
-
-/// The last pass of [`import_local_sessions`], for callers that waited for it.
-struct FinishedImport {
-    at: Instant,
-    store: usize,
-    scope: ImportScope,
-    prefs: HashMap<String, bool>,
-    tally: ImportTally,
-}
-
-/// Held during an import: two scans of the same folders at once only slow each other down.
-static HISTORY_IMPORT: tokio::sync::Mutex<Option<FinishedImport>> =
-    tokio::sync::Mutex::const_new(None);
-
-/// Imports the history of the tools on this computer, one pass at a time. A caller that had to wait gets the result
-/// of the pass that ended meanwhile when it covers the same: running it again would find nothing
-/// new and the caller would not learn about the chats that just arrived.
-async fn import_local_sessions(store: MirkStore, scope: ImportScope) -> ImportTally {
-    let arrived = Instant::now();
-    // A task of its own: when the page reloads its request is dropped, but the lock has to be
-    // held until the pass really ends.
-    let pass = tokio::spawn(async move {
-        let mut last = HISTORY_IMPORT.lock().await;
-        let prefs = store.provider_preferences().unwrap_or_default();
-        if let Some(done) = last.as_ref().filter(|done| {
-            done.at >= arrived
-                && done.store == store.handle_id()
-                && done.scope.only == scope.only
-                && (done.scope.reread || !scope.reread)
-                // A provider switched on meanwhile was skipped by that pass.
-                && done.prefs == prefs
-        }) {
-            return done.tally.clone();
-        }
-        let tally = run_history_import(&store, scope).await;
-        *last = Some(FinishedImport {
-            at: Instant::now(),
-            store: store.handle_id(),
-            scope,
-            prefs,
-            tally: tally.clone(),
-        });
-        tally
-    });
-    pass.await.unwrap_or_default()
-}
-
-/// Reads the history of the tools on this computer.
-async fn run_history_import(store: &MirkStore, scope: ImportScope) -> ImportTally {
-    let ImportScope { only, reread } = scope;
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        if reread {
-            forget_known_transcripts(None);
-        }
-        import_local_sessions_report(&store, only)
-    })
-    .await
-    .unwrap_or_default()
-}
-
-async fn import_allowed_sessions(store: MirkStore, only: Option<ProviderId>) -> usize {
-    let scope = ImportScope {
-        only,
-        reread: false,
-    };
-    import_local_sessions(store, scope).await.changed()
-}
-
 /// If launched inside a real git repository on disk, registers that real folder without fake
 /// threads.
 fn register_boot_folder(store: &MirkStore) {
@@ -1654,49 +1504,6 @@ fn register_boot_folder(store: &MirkStore) {
         if matches!(store.get_folder_working_dir(name), Ok(None)) {
             let _ = store.upsert_project_folder(name, cwd.to_str());
         }
-    }
-}
-
-/// How long a starting daemon leaves the first history import to the studio page, which asks for
-/// one as soon as it is shown and then refreshes its list.
-const BOOT_IMPORT_DELAY: Duration = Duration::from_secs(20);
-
-/// Only a real Mirk does: tests and embedders never read the user's history by themselves.
-fn reads_user_history(state: &AppState) -> bool {
-    state.devsly.is_enabled() && state.discovery.creds_override.is_none()
-}
-
-/// The first history import of a daemon that no page talks to. It runs beside the server, which
-/// answers from the start.
-fn spawn_boot_history_import(state: &AppState) {
-    if !reads_user_history(state) {
-        return;
-    }
-    let stop = state.shutdown_tx.subscribe();
-    let state = state.clone();
-    tokio::spawn(async move {
-        let import = boot_history_import(state.store.clone(), BOOT_IMPORT_DELAY, stop);
-        state.noting_remote_names(import).await;
-    });
-}
-
-async fn boot_history_import(store: MirkStore, delay: Duration, mut stop: watch::Receiver<bool>) {
-    tokio::select! {
-        _ = stop.wait_for(|stop| *stop) => return,
-        () = tokio::time::sleep(delay) => {}
-    }
-    // Waits for a pass that is running; a full one for this database makes another pointless.
-    let done = HISTORY_IMPORT
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|last| last.store == store.handle_id() && last.scope.only.is_none());
-    if !done {
-        let scope = ImportScope {
-            only: None,
-            reread: false,
-        };
-        import_local_sessions(store, scope).await;
     }
 }
 
@@ -2234,7 +2041,7 @@ where
         drop(state.spawn_chat_turn(session_id, task_id));
     }
     state.settle_cloud_runs();
-    spawn_boot_history_import(&state);
+    state.import_history_without_a_page();
     let mut watcher = state.shutdown_tx.subscribe();
     let mut watcher_graceful = state.shutdown_tx.subscribe();
     let trigger = state.clone();
@@ -2431,6 +2238,8 @@ struct HealthResponse {
     status: &'static str,
     app: &'static str,
     version: &'static str,
+    /// For a newer Mirk that takes the place of this one.
+    pid: u32,
     mode: DaemonMode,
     min_arbiter_score: f64,
     connected_agents: Vec<ConnectedAgentInfo>,
@@ -2447,6 +2256,7 @@ async fn health_handler(State(state): State<AppState>, headers: HeaderMap) -> Js
         status: "ok",
         app: "mirk",
         version: env!("CARGO_PKG_VERSION"),
+        pid: std::process::id(),
         mode: state.mode,
         min_arbiter_score: MIN_ARBITER_SCORE,
         connected_agents,
@@ -2519,7 +2329,7 @@ async fn get_providers_handler(
 
 async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResponse {
     // Also re-scan the local agent transcripts whenever the user verifies SDK connections
-    let imported_sessions = import_allowed_sessions(state.store.clone(), None).await;
+    let imported_sessions = state.import_history(ImportScope::default()).await.changed();
     // Explicit user action: force live discovery (the bridge rate-limits it to 1 per 10 s).
     let refreshed = state.refresh_providers_forced().await;
     let discovery = discovery_summary(&refreshed.reports);
@@ -2769,9 +2579,20 @@ async fn delete_provider_history_handler(
             state.stop_running_turn(&session_id, true);
         }
     }
-    match state.store.delete_threads_by_sources(pid.history_sources()) {
+    // What is read right now must not come back into the list afterwards.
+    state.history.break_off();
+    let deleted = {
+        let _nothing_is_stored = state.history.storing();
+        let deleted = state.store.delete_threads_by_sources(pid.history_sources());
+        if deleted.is_ok() {
+            state.history.known.forget(Some(pid.history_sources()));
+        }
+        deleted
+    };
+    match deleted {
         Ok(n) => {
-            forget_known_transcripts(Some(pid.history_sources()));
+            let reader = state.clone();
+            let _ = tokio::task::spawn_blocking(move || reader.save_known()).await;
             info!(
                 target: "mirk::audit",
                 "provider history deleted: provider={} threads={n}",
@@ -2930,8 +2751,7 @@ async fn login_provider_handler(
     if detail.outcome.ok {
         if let Some(pid) = ProviderId::from_slug(&provider_id) {
             let _ = state.store.set_provider_enabled(pid.as_str(), true);
-            let store = state.store.clone();
-            tokio::spawn(import_allowed_sessions(store, Some(pid)));
+            state.import_history_of(pid);
         }
     }
     provider_setup_response(&state, &detail).await
@@ -3231,7 +3051,13 @@ async fn route_preview_handler(
     let budget = body.budget_usd.unwrap_or(CHAT_TURN_BUDGET_USD);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
-    let (providers, active_models) = refresh_live_providers_and_router(&state).await;
+    // Asked at every pause in typing, so the last known list has to do. Only while nothing is known
+    // at all, this waits for the first check.
+    let list = match state.known_provider_list() {
+        Some(list) => list,
+        None => state.provider_list_or_wait().await,
+    };
+    let (providers, active_models) = (list.reports.clone(), list.active_models.clone());
     let ready_provider_count = providers.iter().filter(|p| p.ready).count();
 
     let skills = state
@@ -7195,30 +7021,7 @@ const CLAUDE_EXPORT_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// is >1 MB; the generic 2 MiB limit rejected real files).
 const IMPORT_RAW_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-impl ImportTally {
-    fn record(&mut self, outcome: Option<ImportOutcome>) {
-        let Some(o) = outcome else { return };
-        if o.skipped_reason.is_some() {
-            self.skipped_deleted_or_linked += 1;
-        } else if o.created {
-            self.created += 1;
-            self.messages_added += o.appended;
-        } else if o.appended + o.updated > 0 {
-            self.updated += 1;
-            self.messages_added += o.appended;
-        } else {
-            self.unchanged += 1;
-        }
-    }
-}
-
-/// Creates or refreshes the thread of an imported provider session (idempotent, atomic).
-/// `force` is for explicit user uploads: it also revives sessions the user deleted before.
-fn persist_imported_session(
-    store: &MirkStore,
-    mut sess: ImportedAgentSession,
-    force: bool,
-) -> Option<ImportOutcome> {
+fn import_input(mut sess: ImportedAgentSession, force: bool) -> ImportedThreadInput {
     sess.assign_missing_keys();
     let reason = imported_from(sess.source);
     let messages = sess
@@ -7237,35 +7040,51 @@ fn persist_imported_session(
             created_at: turn.timestamp.as_deref().and_then(normalize_timestamp),
         })
         .collect();
-    let input = ImportedThreadInput {
+    ImportedThreadInput {
         thread_id: sess.stable_thread_id(),
-        folder: sess.folder.clone(),
-        working_dir: sess.working_dir.clone(),
-        title: sess.title.clone(),
         source_agent: sess.source.as_str().to_string(),
-        external_session_id: sess.external_session_id.clone(),
-        resume_cmd: sess.resume_cmd.clone(),
+        default_model_name: sess.source.display_name().to_string(),
+        folder: sess.folder,
+        working_dir: sess.working_dir,
+        title: sess.title,
+        external_session_id: sess.external_session_id,
+        resume_cmd: sess.resume_cmd,
         subagent_count: sess.subagent_count,
         selection_reason: reason,
-        default_model_name: sess.source.display_name().to_string(),
         messages,
         touched_files: sess.touched_files,
         force,
-    };
+    }
+}
+
+/// `None` when the session was not opened for another device.
+fn remote_mark_of(sess: &ImportedAgentSession) -> Option<RemoteMark> {
+    let tool = agent_sessions::tool_of_source(sess.source).filter(|_| sess.remote);
+    tool.map(|tool| RemoteMark {
+        tool: tool.into(),
+        id: sess.external_session_id.clone(),
+        names: sess.remote_ids.clone(),
+    })
+}
+
+/// Creates or refreshes the thread of an imported provider session (idempotent, atomic).
+/// `force` is for explicit user uploads: it also revives sessions the user deleted before.
+fn persist_imported_session(
+    store: &MirkStore,
+    sess: ImportedAgentSession,
+    force: bool,
+) -> Option<ImportOutcome> {
+    let remote = remote_mark_of(&sess);
+    let input = import_input(sess, force);
     let stored = store.upsert_imported_session(&input);
     // Also when the import left the session out because a chat of Mirk goes on in it.
-    if let Some(tool) = agent_sessions::tool_of_source(sess.source).filter(|_| sess.remote) {
-        let mark = RemoteMark {
-            tool: tool.into(),
-            id: input.external_session_id.clone(),
-            names: sess.remote_ids,
-        };
+    if let Some(mark) = remote {
         agent_sessions::mark_remote(store, &[mark]);
     }
     match stored {
         Ok(o) => Some(o),
         Err(err) => {
-            warn!(session = %sess.external_session_id, error = %err, "importing a session failed");
+            warn!(session = %input.external_session_id, error = %err, "importing a session failed");
             None
         }
     }
@@ -7300,18 +7119,15 @@ async fn scan_external_sessions_handler(
         // directory walking, parsing and storing are blocking work
         tokio::task::spawn_blocking(move || {
             let prefs = store.provider_preferences().unwrap_or_default();
-            let mut tally = ImportTally::default();
             if !history_source_allowed(src.as_str(), &prefs) {
-                tally.skipped_disconnected += 1;
-                return tally;
+                return ImportTally {
+                    skipped_disconnected: 1,
+                    ..Default::default()
+                };
             }
-            let (found, scan) =
-                scan_external_transcript_directory_with_report(&canon, src, usize::MAX);
-            tally.scan = scan;
-            for sess in found {
-                tally.record(persist_imported_session(&store, sess, false));
-            }
-            tally
+            let mut sink = ImportSink::new(&store, None);
+            let scan = read_transcript_directory(&canon, src, &mut sink);
+            sink.finish(scan)
         })
         .await
     } else {
@@ -7321,9 +7137,14 @@ async fn scan_external_sessions_handler(
             only: None,
             reread: body.cloud,
         };
-        let import = import_local_sessions(store.clone(), scope);
-        let tally = state.noting_remote_names(import).await;
-        state.sync_all_threads().await;
+        let tally = state.noting_remote_names(state.import_history(scope)).await;
+        state
+            .sync_all_threads(match body.cloud {
+                true => Reading::Now,
+                false => Reading::InPassing,
+            })
+            .await;
+        state.wait_for_a_chat().await;
         Ok(tally)
     };
     let Ok(tally) = tally else {
@@ -7356,6 +7177,9 @@ async fn scan_external_sessions_handler(
             "skipped_disconnected_count": tally.skipped_disconnected,
             "messages_added": tally.messages_added,
             "scan": tally.scan,
+            // Long transcripts that are read after this answer. A `chat_changed` event tells about
+            // each chat that got something new from them.
+            "still_reading": state.history.still_reading(),
             "threads": threads,
             "total_threads": total,
             "cloud_total": cloud_total,
@@ -9194,223 +9018,5 @@ mod history_import_tests {
         assert!(store.list_threads().unwrap().is_empty());
         let forced = persist_imported_session(&store, s, true).unwrap();
         assert!(forced.created);
-    }
-
-    /// Synthetic home with one Claude Code chat: never read the developer's real histories.
-    struct FakeHome {
-        home: PathBuf,
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _env: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl FakeHome {
-        fn new() -> Self {
-            static ENV: Mutex<()> = Mutex::new(());
-            let env = ENV.lock().unwrap_or_else(|e| e.into_inner());
-            let home = std::env::temp_dir().join(format!("mirk-sync-{}", Uuid::new_v4().simple()));
-            std::fs::create_dir_all(home.join(".claude/projects/-w-app")).unwrap();
-            let saved = [
-                "HOME",
-                "USERPROFILE",
-                "APPDATA",
-                "LOCALAPPDATA",
-                "CLAUDE_CONFIG_DIR",
-                "CODEX_HOME",
-            ]
-            .map(|k| (k, std::env::var_os(k)))
-            .to_vec();
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            // Windows keeps Antigravity / Cursor / Ollama histories under these two.
-            std::env::set_var("APPDATA", home.join("AppData/Roaming"));
-            std::env::set_var("LOCALAPPDATA", home.join("AppData/Local"));
-            std::env::remove_var("CLAUDE_CONFIG_DIR");
-            std::env::set_var("CODEX_HOME", home.join(".codex"));
-            let fake = Self {
-                home,
-                saved,
-                _env: env,
-            };
-            std::fs::write(fake.chat(), Self::line("u1", "hello")).unwrap();
-            fake
-        }
-
-        fn chat(&self) -> PathBuf {
-            self.home
-                .join(".claude/projects/-w-app/11111111-2222-4333-8444-555555555555.jsonl")
-        }
-
-        fn line(uuid: &str, text: &str) -> String {
-            format!(
-                "{{\"type\":\"user\",\"uuid\":\"{uuid}\",\"cwd\":\"/w/app\",\"message\":{{\"content\":\"{text}\"}}}}\n"
-            )
-        }
-
-        /// A database whose imports never start the Codex CLI of this computer.
-        fn store() -> MirkStore {
-            let store = MirkStore::open_in_memory().unwrap();
-            store
-                .set_provider_enabled(ProviderId::OpenAiCodex.as_str(), false)
-                .unwrap();
-            store
-        }
-    }
-
-    impl Drop for FakeHome {
-        fn drop(&mut self) {
-            for (k, v) in self.saved.drain(..) {
-                match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&self.home);
-        }
-    }
-
-    const QUIET: ImportScope = ImportScope {
-        only: None,
-        reread: false,
-    };
-
-    #[test]
-    fn sync_respects_disconnected_providers() {
-        let _home = FakeHome::new();
-        let store = MirkStore::open_in_memory().unwrap();
-        store.set_provider_enabled("claude_code", false).unwrap();
-        let off = import_local_sessions_report(&store, None);
-        let off_threads = store.list_threads().unwrap().len();
-        store.set_provider_enabled("claude_code", true).unwrap();
-        let on = import_local_sessions_report(&store, None);
-        let on_threads = store.list_threads().unwrap().len();
-        let again = import_local_sessions_report(&store, None);
-
-        assert_eq!(off.created, 0);
-        assert_eq!(off.skipped_disconnected, 1);
-        assert_eq!(off_threads, 0);
-        assert_eq!(on.created, 1);
-        assert_eq!(on_threads, 1);
-        assert_eq!((again.created, again.unchanged), (0, 1));
-    }
-
-    fn texts(store: &MirkStore) -> Vec<String> {
-        let threads = store.list_threads().unwrap();
-        assert_eq!(threads.len(), 1);
-        let messages = store.list_messages(&threads[0].thread_id).unwrap();
-        messages.into_iter().map(|m| m.content).collect()
-    }
-
-    #[test]
-    fn a_rescan_reads_only_what_changed_and_reports_the_same() {
-        let home = FakeHome::new();
-        let store = MirkStore::open_in_memory().unwrap();
-        let first = import_local_sessions_report(&store, None);
-        assert_eq!(first.created, 1);
-
-        // Other text, same size and time: shows whether the file is opened.
-        let written = std::fs::metadata(home.chat()).unwrap().modified().unwrap();
-        let put = |text: String| {
-            std::fs::write(home.chat(), text).unwrap();
-            let file = std::fs::OpenOptions::new().write(true).open(home.chat());
-            file.unwrap().set_modified(written).unwrap();
-        };
-        put(FakeHome::line("u1", "HELLO"));
-        let second = import_local_sessions_report(&store, None);
-        assert_eq!((second.unchanged, second.changed()), (1, 0));
-        assert_eq!(second.scan, first.scan);
-        assert_eq!(texts(&store), ["hello"]);
-
-        // Another database was never given this chat, so it is read for it.
-        let other = MirkStore::open_in_memory().unwrap();
-        assert_eq!(import_local_sessions_report(&other, None).created, 1);
-        assert_eq!(texts(&other), ["HELLO"]);
-
-        put(FakeHome::line("u1", "hello") + &FakeHome::line("u2", "more"));
-        let grown = import_local_sessions_report(&store, None);
-        assert_eq!((grown.updated, grown.messages_added), (1, 1));
-        assert_eq!(texts(&store), ["hello", "more"]);
-    }
-
-    #[test]
-    fn deleted_chats_and_histories_behave_the_same_when_nothing_is_read() {
-        let _home = FakeHome::new();
-        let store = MirkStore::open_in_memory().unwrap();
-        let import = || import_local_sessions_report(&store, None);
-        import();
-        assert_eq!(import().unchanged, 1);
-        // Switched off and on again: nothing was lost, nothing comes twice.
-        store.set_provider_enabled("claude_code", false).unwrap();
-        assert_eq!(import().skipped_disconnected, 1);
-        store.set_provider_enabled("claude_code", true).unwrap();
-        assert_eq!(import().unchanged, 1);
-        // The whole history of the provider removed: the next import brings it back.
-        store.delete_threads_by_sources(&["claude_code"]).unwrap();
-        assert_eq!(import().created, 1);
-        assert_eq!(texts(&store), ["hello"]);
-        // One chat deleted by the user: it stays away.
-        let tid = store.list_threads().unwrap()[0].thread_id.clone();
-        store.delete_thread(&tid).unwrap();
-        for _ in 0..2 {
-            let tally = import();
-            assert_eq!((tally.skipped_deleted_or_linked, tally.changed()), (1, 0));
-        }
-        assert!(store.list_threads().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_caller_that_waited_shares_the_result_of_the_running_import() {
-        let _home = FakeHome::new();
-        let store = FakeHome::store();
-        let running = HISTORY_IMPORT.lock().await;
-        let ask = |scope| tokio::spawn(import_local_sessions(store.clone(), scope));
-        let (a, b) = (ask(QUIET), ask(QUIET));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!a.is_finished() && !b.is_finished(), "one at a time");
-        drop(running);
-        // Both learn about the new chat; a second pass would have reported it as unchanged.
-        assert_eq!(a.await.unwrap().created, 1);
-        assert_eq!(b.await.unwrap().created, 1);
-        // Asked after the pass ended: looks again.
-        let later = import_local_sessions(store.clone(), QUIET).await;
-        assert_eq!((later.created, later.unchanged), (0, 1));
-
-        // A sync that wants more than the running one covers does its own pass.
-        let running = HISTORY_IMPORT.lock().await;
-        let quiet = ask(QUIET);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let full = ask(ImportScope {
-            reread: true,
-            ..QUIET
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        drop(running);
-        assert_eq!(quiet.await.unwrap().unchanged, 1);
-        assert_eq!(full.await.unwrap().unchanged, 1);
-        let last = HISTORY_IMPORT.lock().await;
-        assert!(last.as_ref().unwrap().scope.reread);
-    }
-
-    #[tokio::test]
-    async fn starting_does_not_import_but_a_daemon_without_a_page_does_so_later() {
-        let _home = FakeHome::new();
-        let store = FakeHome::store();
-        let state = AppState::new(DaemonMode::Local, store.clone());
-        assert!(store.list_threads().unwrap().is_empty());
-
-        let stop = || state.shutdown_tx.subscribe();
-        boot_history_import(store.clone(), Duration::ZERO, stop()).await;
-        assert_eq!(texts(&store), ["hello"]);
-        // Someone already had everything imported: no second pass.
-        let ended = |last: &Option<FinishedImport>| last.as_ref().unwrap().at;
-        let at = ended(&*HISTORY_IMPORT.lock().await);
-        boot_history_import(store.clone(), Duration::ZERO, stop()).await;
-        assert_eq!(ended(&*HISTORY_IMPORT.lock().await), at);
-
-        // Stopped before its time came.
-        let unused = FakeHome::store();
-        let stopping = stop();
-        state.request_shutdown();
-        boot_history_import(unused.clone(), Duration::from_secs(600), stopping).await;
-        assert!(unused.list_threads().unwrap().is_empty());
     }
 }

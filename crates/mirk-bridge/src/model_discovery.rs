@@ -3363,17 +3363,26 @@ impl DiscoveryService {
         outcome
     }
 
-    /// Discovers all five providers in parallel.
+    /// Discovers all providers. With `force` somebody waits, so all at once; else one after the
+    /// other, because many of them start a large program.
     pub async fn discover_all(
         &self,
         creds: &ProviderCredentials,
         home: &Path,
         force: bool,
     ) -> HashMap<ProviderId, DiscoveryOutcome> {
-        let futs = ProviderId::ALL.into_iter().map(|p| async move {
+        let discover = |p| async move {
             let d = discoverer_for(p, creds);
             (p, self.discover(d.as_ref(), home, force).await)
-        });
+        };
+        if !force {
+            let mut found = HashMap::new();
+            for p in ProviderId::ALL {
+                found.extend([discover(p).await]);
+            }
+            return found;
+        }
+        let futs = ProviderId::ALL.into_iter().map(discover);
         futures_util::future::join_all(futs)
             .await
             .into_iter()

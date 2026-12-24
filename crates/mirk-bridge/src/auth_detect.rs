@@ -111,18 +111,33 @@ fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 // ---------------------------------------------------------------------------------------------
 
 type CacheKey = (PathBuf, PathBuf);
-static CLAUDE_STATUS_CACHE: Mutex<Option<HashMap<CacheKey, (Instant, AuthReport)>>> =
-    Mutex::new(None);
-const CLAUDE_POSITIVE_TTL: Duration = Duration::from_secs(60);
-const CLAUDE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
-const CLI_STATUS_TIMEOUT: Duration = Duration::from_secs(8);
 
-fn claude_cache() -> &'static Mutex<Option<HashMap<CacheKey, (Instant, AuthReport)>>> {
-    &CLAUDE_STATUS_CACHE
+/// Size and time of a file that a sign-in changes. The file is not opened.
+type SignInStamp = Option<(std::time::SystemTime, u64)>;
+
+fn sign_in_stamp(file: &Path) -> SignInStamp {
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
-/// What a cached Codex answer was based on: size and time of the files a sign-in changes.
-type CodexStamp = [Option<(std::time::SystemTime, u64)>; 2];
+struct ClaudeEntry {
+    at: Instant,
+    credentials: SignInStamp,
+    report: AuthReport,
+}
+
+static CLAUDE_STATUS_CACHE: Mutex<Option<HashMap<CacheKey, ClaudeEntry>>> = Mutex::new(None);
+/// `claude` has 250 MB, and a sign-in or sign-out changes the credentials file.
+const CLAUDE_POSITIVE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Without that file, as on a Mac, which keeps the sign-in in its keychain, nothing tells of a
+/// sign-out.
+const CLAUDE_NO_FILE_TTL: Duration = Duration::from_secs(60);
+const CODEX_POSITIVE_TTL: Duration = Duration::from_secs(60);
+const NEGATIVE_TTL: Duration = Duration::from_secs(15);
+const CLI_STATUS_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// What a cached Codex answer was based on.
+type CodexStamp = [SignInStamp; 2];
 
 struct CodexEntry {
     at: Instant,
@@ -150,7 +165,7 @@ pub(crate) const ANTIGRAVITY_TOO_OLD: &str =
 
 /// Forgets cached CLI answers (call after a sign-in attempt so the next check is real).
 pub fn invalidate_auth_cache() {
-    if let Ok(mut g) = claude_cache().lock() {
+    if let Ok(mut g) = CLAUDE_STATUS_CACHE.lock() {
         *g = None;
     }
     if let Ok(mut g) = CODEX_STATUS_CACHE.lock() {
@@ -233,25 +248,31 @@ fn run_pinned(
 
 fn claude_status_via_cli(env: &AuthEnv, bin: &Path, fresh: bool) -> Option<AuthReport> {
     let key: CacheKey = (bin.to_path_buf(), env.home.to_path_buf());
+    // From before the question: a change during it counts as a new one.
+    let credentials = sign_in_stamp(&claude_config_dir(env).join(".credentials.json"));
     if !fresh {
-        if let Ok(g) = claude_cache().lock() {
-            if let Some((at, rep)) = g.as_ref().and_then(|m| m.get(&key)) {
-                let ttl = if rep.state == AuthState::Authenticated {
-                    CLAUDE_POSITIVE_TTL
-                } else {
-                    CLAUDE_NEGATIVE_TTL
+        if let Ok(g) = CLAUDE_STATUS_CACHE.lock() {
+            if let Some(known) = g.as_ref().and_then(|m| m.get(&key)) {
+                let ttl = match known.report.state {
+                    AuthState::Authenticated if credentials.is_some() => CLAUDE_POSITIVE_TTL,
+                    AuthState::Authenticated => CLAUDE_NO_FILE_TTL,
+                    _ => NEGATIVE_TTL,
                 };
-                if at.elapsed() < ttl {
-                    return Some(rep.clone());
+                if known.credentials == credentials && known.at.elapsed() < ttl {
+                    return Some(known.report.clone());
                 }
             }
         }
     }
     let run = run_pinned(env, bin, &["auth", "status"], CLI_STATUS_TIMEOUT).ok()?;
     let rep = parse_claude_auth_status(&run.stdout, run.code == Some(0))?;
-    if let Ok(mut g) = claude_cache().lock() {
-        g.get_or_insert_with(HashMap::new)
-            .insert(key, (Instant::now(), rep.clone()));
+    if let Ok(mut g) = CLAUDE_STATUS_CACHE.lock() {
+        let known = ClaudeEntry {
+            at: Instant::now(),
+            credentials,
+            report: rep.clone(),
+        };
+        g.get_or_insert_with(HashMap::new).insert(key, known);
     }
     Some(rep)
 }
@@ -432,19 +453,16 @@ pub fn detect_codex_auth(env: &AuthEnv, bin: Option<&Path>, fresh: bool) -> Auth
         return codex_auth_from_files(env);
     };
     let dir = codex_home_dir(env);
-    let stamp: CodexStamp = ["auth.json", "config.toml"].map(|f| {
-        let meta = std::fs::metadata(dir.join(f)).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
-    });
+    let stamp: CodexStamp = ["auth.json", "config.toml"].map(|f| sign_in_stamp(&dir.join(f)));
     let key = (b.to_path_buf(), env.home.to_path_buf(), dir);
     // Held while the CLI runs: callers that ask at the same time share one answer.
     let mut cache = CODEX_STATUS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if !fresh {
         if let Some(e) = cache.as_ref().and_then(|m| m.get(&key)) {
             let ttl = if e.report.state == AuthState::Authenticated {
-                CLAUDE_POSITIVE_TTL
+                CODEX_POSITIVE_TTL
             } else {
-                CLAUDE_NEGATIVE_TTL
+                NEGATIVE_TTL
             };
             if e.stamp == stamp && e.at.elapsed() < ttl {
                 return e.report.clone();
@@ -1154,6 +1172,50 @@ mod tests {
         let v = detect_gemini_auth(&env_with(&empty, &m4, &g4, Platform::Linux));
         assert_eq!(v.kind, GeminiAuthKind::Vertex);
         assert_eq!(v.report.state, AuthState::Authenticated);
+    }
+
+    #[test]
+    fn a_claude_sign_in_is_known_until_its_file_changes() {
+        use crate::agents::fake_agent::FakeAgent;
+        let signed_in = r#"{"loggedIn": true, "authMethod": "claude.ai"}"#;
+        let fake = FakeAgent::new(&[
+            serde_json::json!({"args": ["auth", "status"]}),
+            serde_json::json!({"raw": signed_in}),
+            serde_json::json!({"exit": 0}),
+        ]);
+        let map = HashMap::new();
+        let get = env_from_map(&map);
+        let env = env_with(fake.dir(), &map, &get, Platform::current());
+        let program = fake.program();
+        let make_older = |minutes: u64| {
+            let mut cache = CLAUDE_STATUS_CACHE.lock().unwrap();
+            let key = (program.clone(), fake.dir().to_path_buf());
+            let known = cache.as_mut().unwrap().get_mut(&key).unwrap();
+            let age = Duration::from_secs(minutes * 60);
+            known.at = known.at.checked_sub(age).unwrap();
+        };
+        let ask = |fresh| {
+            let report = detect_claude_auth(&env, Some(&program), fresh);
+            assert_eq!(report.state, AuthState::Authenticated);
+            fake.starts().len()
+        };
+        let file = fake.dir().join(".claude/.credentials.json");
+        write(&file, "{}");
+        assert_eq!(ask(false), 1);
+        make_older(9);
+        assert_eq!(ask(false), 1);
+        make_older(2);
+        assert_eq!(ask(false), 2);
+        write(&file, "{ }");
+        assert_eq!(ask(false), 3);
+        assert_eq!(ask(false), 3);
+        assert_eq!(ask(true), 4);
+        // A Mac has no such file.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(ask(false), 5);
+        assert_eq!(ask(false), 5);
+        make_older(2);
+        assert_eq!(ask(false), 6);
     }
 
     #[test]

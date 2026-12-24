@@ -19,6 +19,7 @@ use mirk_bridge::{
     probe_all_providers_detailed_with, DiscoveredModel, DiscoveryOutcome, DiscoveryService,
     ModelSource, ProviderCredentials, ProviderId, ProviderProbeDetail, RunnableVia,
 };
+use mirk_core::protocol::ServerWsEvent;
 use mirk_store::DiscoveredModelInput;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{info, warn};
 
-use crate::known_providers::{KnownProviders, FRESH_WAIT};
+use crate::known_providers::{KnownProviders, CHECK_GOOD_FOR, FRESH_WAIT};
 
 /// Minimum spacing of background refresh attempts triggered by passive reads.
 const BG_REFRESH_SPACING: Duration = Duration::from_secs(20);
@@ -56,6 +57,8 @@ pub(crate) struct DiscoveryRuntime {
     pub known: KnownProviders,
     /// How long a page waits for a fresh check (without limit when a service is injected).
     pub fresh_wait: Duration,
+    /// How long pages share the result of a check (not at all when a service is injected).
+    pub check_good_for: Duration,
 }
 
 impl DiscoveryRuntime {
@@ -69,6 +72,7 @@ impl DiscoveryRuntime {
         );
         rt.user_force_spacing = USER_FORCE_SPACING;
         rt.fresh_wait = FRESH_WAIT;
+        rt.check_good_for = CHECK_GOOD_FOR;
         rt
     }
 
@@ -77,6 +81,10 @@ impl DiscoveryRuntime {
         creds_override: Option<ProviderCredentials>,
         home_override: Option<PathBuf>,
     ) -> Self {
+        let known = KnownProviders::default();
+        if home_override.is_some() {
+            known.use_file();
+        }
         Self {
             service,
             creds_override,
@@ -87,8 +95,9 @@ impl DiscoveryRuntime {
             seeded: AtomicBool::new(false),
             user_force_spacing: Duration::ZERO,
             last_user_force: Mutex::new(None),
-            known: KnownProviders::default(),
+            known,
             fresh_wait: Duration::from_secs(3600),
+            check_good_for: Duration::ZERO,
         }
     }
 
@@ -120,6 +129,12 @@ pub struct ProviderRefresh {
 /// A model can be routed only if a chat can really run through a connected path and is not gated.
 pub fn router_runnable(m: &ProviderModelSpec) -> bool {
     m.runnable_via != RunnableVia::Api && !m.restricted
+}
+
+/// The person's switch for a provider; without one, what can be used is on.
+pub(crate) fn is_switched_on(switches: &HashMap<String, bool>, r: &ProviderProbeReport) -> bool {
+    let switch = switches.get(r.provider_id.as_str()).copied();
+    switch.unwrap_or(r.installed && r.authenticated)
 }
 
 fn model_input(m: &ProviderModelSpec) -> DiscoveredModelInput {
@@ -214,6 +229,7 @@ impl AppState {
             state.seed_discovery_from_store();
             let creds = state.discovery.creds();
             let home = state.discovery.home();
+            let before = state.discovery.known.shown(&home);
             let outcomes = state
                 .discovery
                 .service
@@ -223,6 +239,9 @@ impl AppState {
             let reports: Vec<ProviderProbeReport> =
                 details.iter().map(|d| d.report.clone()).collect();
             state.apply_provider_reports(&reports, &outcomes);
+            if state.discovery.known.shown(&home) != before {
+                let _ = state.events_tx.send(ServerWsEvent::ProvidersUpdated);
+            }
             if state.discovery.creds_override.is_none() {
                 state.refresh_and_broadcast_usage(&reports, false).await;
             }
@@ -273,6 +292,14 @@ impl AppState {
             }
             allowed
         };
+        if force {
+            // Off the async threads: this waits for a tool that is answering right now.
+            let forget = || {
+                mirk_bridge::sdk_bin::forget_lookup_caches();
+                mirk_bridge::auth_detect::invalidate_auth_cache();
+            };
+            let _ = tokio::task::spawn_blocking(forget).await;
+        }
         let creds = self.discovery.creds();
         let home = self.discovery.home();
         let outcomes = self
@@ -333,9 +360,8 @@ impl AppState {
         let now = self.store.provider_preferences().unwrap_or_default();
         for d in details.iter_mut() {
             let r = &mut d.report;
-            let usable = r.installed && r.authenticated;
-            r.enabled = now.get(r.provider_id.as_str()).copied().unwrap_or(usable);
-            r.ready = r.enabled && usable;
+            r.enabled = is_switched_on(&now, r);
+            r.ready = r.enabled && r.installed && r.authenticated;
         }
         self.mark_api_keys(details);
     }
@@ -494,9 +520,11 @@ impl AppState {
         set
     }
 
-    /// Starts the startup refresh, background 200-model BenchLM leaderboard sync, and daily prune.
+    /// Starts the startup check with the refresh after it, background 200-model BenchLM
+    /// leaderboard sync, and daily prune.
     pub(crate) fn spawn_discovery_maintenance(&self) {
-        self.spawn_background_discovery();
+        // First the check that the first page waits for, then the model lists.
+        drop(self.shared_provider_check());
         if self.discovery.creds_override.is_none() {
             let state = self.clone();
             let mut stop_bench = self.shutdown_tx.subscribe();

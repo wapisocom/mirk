@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-adapters"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-bridge"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -1803,12 +1803,13 @@ dependencies = [
  "tracing",
  "uuid",
  "winreg",
+ "winsafe",
  "zip",
 ]
 
 [[package]]
 name = "mirk-cli"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -1819,6 +1820,7 @@ dependencies = [
  "mirk-server",
  "mirk-store",
  "reqwest",
+ "serde",
  "serde_json",
  "tao",
  "tokio",
@@ -1832,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-core"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "chrono",
  "hex",
@@ -1844,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-server"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -1868,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-store"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "chrono",

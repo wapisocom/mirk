@@ -575,7 +575,7 @@ mod tests {
         let fake = FakeAgent::new(&[json!({"wait_ms": 60_000})]);
         let (rpc, mut incoming) = connect(&fake, Dialect::Codex).await;
         rpc.stop();
-        // `taskkill` usually needs a second, but much longer on a busy computer.
+        // Usually at once, but a busy computer can take long.
         let reason = tokio::time::timeout(Duration::from_secs(120), closed(&mut incoming))
             .await
             .unwrap();

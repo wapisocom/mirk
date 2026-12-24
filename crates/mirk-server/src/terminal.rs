@@ -476,8 +476,9 @@ impl WorkspaceTerminalHub {
                 .map(|a| (Arc::clone(&a.cancel), a.pid))
         };
         if let Some((notify, pid)) = proc_opt {
-            kill_process_tree(pid);
+            // First, or the end of the command looks like one of its own.
             notify.notify_waiters();
+            kill_process_tree(pid);
             true
         } else {
             false
@@ -980,6 +981,13 @@ impl WorkspaceTerminalHub {
 
             let mut trailing_note: Option<String> = None;
             let exit_code = tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => {
+                    kill_process_tree(pid);
+                    let _ = child.kill().await;
+                    trailing_note = Some("\n[Process terminated by user]\n".to_string());
+                    130
+                }
                 res = tokio::time::timeout(USER_CMD_MAX_WALL_TIME, child.wait()) => {
                     match res {
                         Ok(Ok(status)) => status.code().unwrap_or(-1),
@@ -994,12 +1002,6 @@ impl WorkspaceTerminalHub {
                             -1
                         }
                     }
-                }
-                _ = cancel_notify.notified() => {
-                    kill_process_tree(pid);
-                    let _ = child.kill().await;
-                    trailing_note = Some("\n[Process terminated by user]\n".to_string());
-                    130
                 }
             };
 
@@ -1119,5 +1121,41 @@ mod tests {
         tokio::time::sleep(STREAM_FLUSH_EVERY * 3).await;
         let (events, later, exited) = sent_output(&mut rx);
         assert_eq!((events, later.as_str(), exited), (1, "two\n", false));
+    }
+
+    #[tokio::test]
+    async fn a_command_the_person_stops_has_not_failed() {
+        let hub = WorkspaceTerminalHub::new();
+        let (tx, _rx) = broadcast::channel(64);
+        let root = std::env::temp_dir();
+        let (command, shell) = if cfg!(windows) {
+            ("echo up& ping -n 900 127.0.0.1", "cmd")
+        } else {
+            ("echo up; exec sleep 900", "sh")
+        };
+        let started = hub.spawn_user_command(
+            "t".into(),
+            "s".into(),
+            root.clone(),
+            Arc::new(vec![root.clone()]),
+            command.into(),
+            Some(shell.into()),
+            tx,
+        );
+        started.unwrap();
+        let entry = || hub.snapshot("t", &root).entries.into_iter().next().unwrap();
+        let wait_for = |done: &'static dyn Fn(&TerminalHistoryEntry) -> bool| async move {
+            for _ in 0..600 {
+                if done(&entry()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{:?}", entry().output);
+        };
+        wait_for(&|entry| entry.output.contains("up")).await;
+        assert!(hub.kill_active("t"));
+        wait_for(&|entry| entry.exit_code.is_some()).await;
+        assert_eq!(entry().exit_code, Some(130));
     }
 }

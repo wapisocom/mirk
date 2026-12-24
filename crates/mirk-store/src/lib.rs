@@ -8,8 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod agent_sessions;
@@ -254,11 +253,20 @@ fn is_claude_history(input: &ImportedThreadInput) -> bool {
 }
 
 /// What this process last stored for an imported session, and how its chat looked then.
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ImportMark {
     digest: u64,
     keyed_messages: i64,
     updated_at: String,
+}
+
+/// An [`ImportMark`] that outlives the process.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportProof {
+    mark: ImportMark,
+    /// When the chat was last written from its source. No other database has the same time, not even
+    /// an older copy of this one, unless the chat is the same there.
+    imported_at: String,
 }
 
 /// By `(source_agent, external_session_id)`.
@@ -379,7 +387,6 @@ pub struct MirkStore {
     conn: Arc<Mutex<Connection>>,
     /// Only used while `conn` is locked.
     import_marks: Arc<Mutex<ImportMarks>>,
-    id: usize,
 }
 
 /// After deleting chat history, make sure the removed content does not linger on
@@ -706,9 +713,7 @@ impl MirkStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         migrate(&mut conn)?;
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         Ok(Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             conn: Arc::new(Mutex::new(conn)),
             import_marks: Arc::default(),
         })
@@ -730,9 +735,11 @@ impl MirkStore {
         self.import_marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Same value for all clones of this store, different from any other opened by this process.
-    pub fn handle_id(&self) -> usize {
-        self.id
+    /// The file of the database. `None` when it is in memory only.
+    pub fn path(&self) -> Option<PathBuf> {
+        let guard = self.lock();
+        let path = guard.path().filter(|path| !path.is_empty())?;
+        Some(PathBuf::from(path))
     }
 
     pub fn provider_preferences(&self) -> Result<HashMap<String, bool>> {
@@ -1556,6 +1563,137 @@ impl MirkStore {
         Ok(Some(ImportOutcome {
             thread_id: Some(tid),
             mark,
+            ..Default::default()
+        }))
+    }
+
+    fn import_proof_in(
+        conn: &Connection,
+        source_agent: &str,
+        external_session_id: &str,
+        digest: u64,
+    ) -> Result<Option<ImportProof>> {
+        let stored: Option<(String, String)> = conn
+            .query_row(
+                "SELECT t.thread_id, s.last_imported_at
+                   FROM chat_threads t JOIN imported_sources s
+                     ON s.external_session_id = ?1 AND s.thread_id = t.thread_id
+                  WHERE t.external_session_id = ?1 AND t.source_agent = ?2
+                  ORDER BY t.created_at ASC LIMIT 1",
+                params![external_session_id, source_agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((thread_id, imported_at)) = stored else {
+            return Ok(None);
+        };
+        Ok(Some(ImportProof {
+            mark: Self::import_mark_in(conn, &thread_id, digest)?,
+            imported_at,
+        }))
+    }
+
+    /// With this the next run of Mirk knows the session again, see [`Self::restore_import`]. `None`:
+    /// its chat is not as it was stored with `mark` ([`ImportOutcome::mark`]) any more.
+    pub fn import_proof(
+        &self,
+        source_agent: &str,
+        external_session_id: &str,
+        mark: u64,
+    ) -> Result<Option<ImportProof>> {
+        let guard = self.lock();
+        let proof = Self::import_proof_in(&guard, source_agent, external_session_id, mark)?;
+        let key = (source_agent.to_string(), external_session_id.to_string());
+        let marks = self.lock_import_marks();
+        Ok(proof.filter(|proof| marks.get(&key) == Some(&proof.mark)))
+    }
+
+    /// Lets [`Self::unchanged_import`] accept what an earlier run of Mirk stored. Returns whether
+    /// this database still has it.
+    pub fn restore_import(
+        &self,
+        source_agent: &str,
+        external_session_id: &str,
+        proof: &ImportProof,
+    ) -> Result<bool> {
+        let guard = self.lock();
+        let digest = proof.mark.digest;
+        let now = Self::import_proof_in(&guard, source_agent, external_session_id, digest)?;
+        if now.as_ref() != Some(proof) {
+            return Ok(false);
+        }
+        let key = (source_agent.to_string(), external_session_id.to_string());
+        self.lock_import_marks()
+            .entry(key)
+            .or_insert_with(|| proof.mark.clone());
+        Ok(true)
+    }
+
+    /// Whether the chat has all these messages with the same text. `messages`: key and text.
+    pub fn has_messages<'a>(
+        &self,
+        thread_id: &str,
+        messages: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<bool> {
+        Self::has_messages_in(&self.lock(), thread_id, messages)
+    }
+
+    fn has_messages_in<'a>(
+        conn: &Connection,
+        thread_id: &str,
+        messages: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<bool> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key = ?2 AND content = ?3)",
+        )?;
+        for (key, content) in messages {
+            if !stmt.query_row(params![thread_id, key, content], |r| r.get(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// What importing a session again would answer, when only its last messages were read. `None`: its
+    /// chat does not have them as they are in `end`, so the whole source has to be read. An empty
+    /// title is not compared. Afterwards [`Self::unchanged_import`] knows the session by the mark.
+    pub fn unchanged_end(&self, end: &ImportedThreadInput) -> Result<Option<ImportOutcome>> {
+        let guard = self.lock();
+        let ext = end.external_session_id.as_str();
+        if let Some(skipped) = Self::skipped_import_in(&guard, ext)? {
+            return Ok(Some(skipped));
+        }
+        let chat: Option<(String, i64, String)> = guard
+            .query_row(
+                "SELECT t.thread_id, t.subagent_count, s.imported_title
+                   FROM chat_threads t JOIN imported_sources s
+                     ON s.external_session_id = ?1 AND s.thread_id = t.thread_id
+                  WHERE t.external_session_id = ?1 AND t.source_agent = ?2
+                  ORDER BY t.created_at ASC LIMIT 1",
+                params![ext, end.source_agent],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((thread_id, subagents, title)) = chat else {
+            return Ok(None);
+        };
+        let messages = end.messages.iter();
+        let messages = messages.map(|m| (m.key.as_str(), m.content.as_str()));
+        if end.messages.is_empty()
+            || subagents != end.subagent_count as i64
+            || !(end.title.is_empty() || end.title == title)
+            || !Self::has_messages_in(&guard, &thread_id, messages)?
+        {
+            return Ok(None);
+        }
+        let digest = end.source_digest();
+        let mark = Self::import_mark_in(&guard, &thread_id, digest)?;
+        self.lock_import_marks()
+            .insert((end.source_agent.clone(), ext.to_string()), mark);
+        Ok(Some(ImportOutcome {
+            thread_id: Some(thread_id),
+            mark: Some(digest),
             ..Default::default()
         }))
     }
@@ -3677,6 +3815,93 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_session_is_known_after_a_restart_but_not_in_another_database() {
+        let path = temp_db_path("import-proof");
+        let copy = temp_db_path("import-proof-copy");
+        let mut a = imp_input("th", "s", &[("u1", "user", "x", None)]);
+        let open = || MirkStore::open(&path).unwrap();
+        let store = open();
+        assert_eq!(store.path().unwrap().file_name(), path.file_name());
+        assert!(MirkStore::open_in_memory().unwrap().path().is_none());
+        store.upsert_imported_session(&a).unwrap();
+        let into = copy.to_string_lossy().to_string();
+        store.lock().execute("VACUUM INTO ?1", [into]).unwrap();
+        a.messages[0].content = "y".into();
+        let mark = store.upsert_imported_session(&a).unwrap().mark.unwrap();
+        let proof = |mark| store.import_proof("claude_code", "s", mark).unwrap();
+        assert!(proof(mark + 1).is_none());
+        let proof = proof(mark).unwrap();
+        let json = serde_json::to_string(&proof).unwrap();
+        let proof: ImportProof = serde_json::from_str(&json).unwrap();
+        drop(store);
+
+        let ask = |store: &MirkStore| {
+            let holds = store.restore_import("claude_code", "s", &proof).unwrap();
+            let same = store.unchanged_import("claude_code", "s", Some(mark));
+            assert_eq!(same.unwrap().is_some(), holds);
+            holds
+        };
+        assert!(ask(&open()));
+        assert!(!ask(&MirkStore::open_in_memory().unwrap()));
+        // The copy has the same chat with as many messages and the same time, but an older text.
+        assert!(!ask(&MirkStore::open(&copy).unwrap()));
+        let store = open();
+        store.update_thread_title("th", "Mine").unwrap();
+        assert!(!ask(&store));
+        drop(store);
+        for file in [path, copy] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_last_messages_show_that_a_session_is_stored() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let whole = [
+            ("u1", "user", "hello", None),
+            ("a1", "assistant", "hi", None),
+            ("u2", "user", "more", None),
+            ("a2", "assistant", "done", None),
+        ];
+        let mut end = imp_input("th", "s", &whole[2..]);
+        assert!(store.unchanged_end(&end).unwrap().is_none(), "no chat");
+        store
+            .upsert_imported_session(&imp_input("th", "s", &whole))
+            .unwrap();
+        let before = total_changes(&store);
+        let title = std::mem::take(&mut end.title);
+        let same = store.unchanged_end(&end).unwrap().unwrap();
+        assert_eq!((same.appended, same.updated), (0, 0));
+        let known = || store.unchanged_import("claude_code", "s", same.mark);
+        assert_eq!(known().unwrap().unwrap().thread_id.as_deref(), Some("th"));
+        assert!(store
+            .import_proof("claude_code", "s", same.mark.unwrap())
+            .unwrap()
+            .is_some());
+        end.title = title;
+        assert!(store.unchanged_end(&end).unwrap().is_some());
+        assert_eq!(total_changes(&store), before);
+
+        type Edit = fn(&mut ImportedThreadInput);
+        let edits: [Edit; 6] = [
+            |i| i.messages[1].content = "done, really".into(),
+            |i| i.messages[1].key = "a3".into(),
+            |i| i.messages.clear(),
+            |i| i.title = "Other".into(),
+            |i| i.subagent_count = 3,
+            |i| i.source_agent = "claude_app".into(),
+        ];
+        for edit in edits {
+            let mut other = end.clone();
+            edit(&mut other);
+            assert!(store.unchanged_end(&other).unwrap().is_none());
+        }
+        store.delete_thread("th").unwrap();
+        let gone = store.unchanged_end(&end).unwrap().unwrap();
+        assert_eq!(gone.skipped_reason.as_deref(), Some("deleted"));
+    }
+
+    #[test]
     fn every_kind_of_change_in_the_source_is_still_written() {
         type Edit = fn(&mut ImportedThreadInput);
         let edits: [(&str, Edit); 9] = [
@@ -3752,8 +3977,6 @@ mod tests {
             .unchanged_import("claude_code", "s", mark)
             .unwrap()
             .is_none());
-        assert_ne!(empty.handle_id(), store.handle_id());
-        assert_eq!(store.clone().handle_id(), store.handle_id());
     }
 
     #[test]

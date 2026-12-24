@@ -4,23 +4,59 @@
 //! turn runs; when the tool is done, everything up to that moment counts as known to the chat, and
 //! only what is written later is added. A session without a note, from an older version, first gets
 //! one: nobody can tell which of its old messages the chat already has.
+//!
+//! A transcript is read as a whole, and it can grow all day. So a session has one reader at a time,
+//! and a large transcript is left alone for a while after it was read. Then a timer looks at it
+//! again, until nobody writes in it any more.
 
 use super::*;
 use crate::agent_turns::tool_name;
+use crate::history_import::LongRead;
 use anyhow::Context;
 use chrono::DateTime;
 use mirk_bridge::agents::is_remote_antigravity_transcript;
-use mirk_bridge::session_importer::MAX_TRANSCRIPT_BYTES;
+use mirk_bridge::gentle_reading;
+use mirk_bridge::known_transcripts::{wait_left, without_messages, LONG_TRANSCRIPT};
+use mirk_bridge::session_importer::{read_claude_code_end, MAX_TRANSCRIPT_BYTES};
 use mirk_bridge::{
     parse_generic_agent_jsonl_file, parse_raw_transcript_payload, read_claude_code_jsonl_file,
     TooLarge,
 };
 use mirk_store::{Covered, LinkedSession, OwnTurn};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{MutexGuard, PoisonError, TryLockError};
 use std::time::SystemTime;
 
 /// How long a page waits for the transcript of the chat it opens. Later news reach it as an event.
 const PAGE_WAITS: Duration = Duration::from_millis(400);
+
+/// Larger transcripts are not read again right after they were read.
+const LARGE: u64 = 8 << 20;
+/// How long they are left alone at least. Nobody works in one that did not change for so long.
+const PAUSE: Duration = Duration::from_secs(60);
+/// The pause is at least so many times as long as the reading was.
+const PAUSE_PER_COST: u32 = 20;
+/// The reading can seem long because the computer slept meanwhile.
+const LONGEST_PAUSE: Duration = Duration::from_secs(10 * 60);
+
+/// When a transcript was read, and how long that took.
+type LastRead = (SystemTime, Duration);
+
+/// The readers of one session take turns.
+#[derive(Default)]
+struct Turns {
+    reading: Mutex<()>,
+    /// So many wait who cannot do without the messages: anybody else makes way for them.
+    urgent: AtomicUsize,
+}
+
+/// When a session is looked at again, although nobody asks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    at: Instant,
+    /// The person looks at the chat.
+    is_open: bool,
+}
 
 pub(crate) struct SessionSync {
     /// Tells this run of Mirk from one that broke off in the middle of a turn.
@@ -30,11 +66,61 @@ pub(crate) struct SessionSync {
     files: Mutex<HashMap<String, (PathBuf, Option<Stamp>)>>,
     /// Sessions with more conversation than Mirk reads, with the state of their transcript then.
     too_large: Mutex<HashMap<String, Stamp>>,
+    /// When a session was last read, and how long that took.
+    reads: Mutex<HashMap<String, LastRead>>,
+    turns: Mutex<HashMap<String, Arc<Turns>>>,
+    looks: Mutex<HashMap<String, Look>>,
+    /// Held by the timer that reads for an open chat: two long sessions would fill the memory.
+    looking: tokio::sync::Mutex<()>,
+    /// [`PAUSE`], except in tests.
+    pause: Duration,
 }
 
 type Stamp = (SystemTime, u64);
 
-fn stamp(path: &Path) -> Option<Stamp> {
+/// How much of a hurry there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// Nothing goes on without the messages, or the person asked for them.
+    Now,
+    /// The person opens the chat, which has the messages up to the last reading.
+    Opened,
+    /// Mirk looks by itself whether there is something new. A long transcript is left for later.
+    InPassing,
+    /// This is later. It still waits while somebody works in the session, see [`wait_left`].
+    Later,
+}
+
+/// A transcript in which nothing is left for the chat that goes on in its session. This is saved for
+/// the next start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Followed {
+    id: String,
+    path: PathBuf,
+    stamp: Stamp,
+    chat: ChatThen,
+}
+
+/// How the chat was then. Another or an older database has it otherwise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ChatThen {
+    until: DateTime<Utc>,
+    updated_at: String,
+}
+
+impl ChatThen {
+    /// `None` while Mirk works in the session.
+    fn of(store: &MirkStore, session: &LinkedSession) -> Option<Self> {
+        let covered = store.covered(session).ok()??;
+        let thread = store.get_thread(&session.thread_id).ok()??;
+        Some(Self {
+            until: covered.until.filter(|_| covered.turn.is_none())?,
+            updated_at: thread.updated_at,
+        })
+    }
+}
+
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let file = std::fs::metadata(path).ok()?;
     Some((file.modified().ok()?, file.len()))
 }
@@ -46,6 +132,11 @@ impl Default for SessionSync {
             last_number: AtomicU64::new(0),
             files: Mutex::default(),
             too_large: Mutex::default(),
+            reads: Mutex::default(),
+            turns: Mutex::default(),
+            looks: Mutex::default(),
+            looking: tokio::sync::Mutex::default(),
+            pause: PAUSE,
         }
     }
 }
@@ -75,6 +166,121 @@ impl SessionSync {
         Some(path)
     }
 
+    fn reads(&self) -> MutexGuard<'_, HashMap<String, LastRead>> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn looks(&self) -> MutexGuard<'_, HashMap<String, Look>> {
+        self.looks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_looked_at_again(&self, id: &str) -> bool {
+        self.looks().contains_key(id)
+    }
+
+    /// Does `work` as the only one who reads this session. Without a hurry it is broken off when
+    /// somebody comes who has one. `None`: another one reads, and this one does not wait for that.
+    pub(crate) fn alone<T>(
+        &self,
+        id: &str,
+        reading: Reading,
+        waits: bool,
+        work: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if id.is_empty() {
+            return Some(work());
+        }
+        let turns = {
+            let mut all = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(all.entry(id.to_string()).or_default())
+        };
+        let my_turn = || turns.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if reading == Reading::Now {
+            turns.urgent.fetch_add(1, Ordering::SeqCst);
+            let _mine = my_turn();
+            turns.urgent.fetch_sub(1, Ordering::SeqCst);
+            return Some(work());
+        }
+        let _mine = match turns.reading.try_lock() {
+            Ok(mine) => mine,
+            Err(TryLockError::Poisoned(mine)) => mine.into_inner(),
+            Err(TryLockError::WouldBlock) if waits => my_turn(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let others = Arc::clone(&turns);
+        let stop = Arc::new(move || others.urgent.load(Ordering::SeqCst) > 0);
+        Some(gentle_reading::also_stopped_by(stop, work))
+    }
+
+    /// How long this transcript is left alone although it changed. `None`: it can be read.
+    fn wait_left(
+        &self,
+        (modified, len): Stamp,
+        last: Option<LastRead>,
+        reading: Reading,
+    ) -> Option<Duration> {
+        let last = last.filter(|_| reading != Reading::Now)?;
+        let pause = match SystemTime::now().duration_since(last.0) {
+            Ok(passed) if len > LARGE => {
+                let pause = last.1.saturating_mul(PAUSE_PER_COST).min(LONGEST_PAUSE);
+                let pause = self.pause.max(pause);
+                pause.saturating_sub(passed)
+            }
+            _ => Duration::ZERO,
+        };
+        let wait = match reading {
+            Reading::Opened => pause,
+            _ => pause.max(wait_left(len, modified, last)),
+        };
+        (!wait.is_zero()).then_some(wait)
+    }
+
+    /// The transcript as it was when nothing was left in it.
+    fn last_stamp(&self, id: &str) -> Option<Stamp> {
+        self.files().get(id).and_then(|(_, stamp)| *stamp)
+    }
+
+    /// Whether somebody took over a newer version while this one was read, which can take minutes.
+    /// `before`: [`Self::last_stamp`] when the reading began.
+    fn has_newer(&self, id: &str, before: Option<Stamp>, read: Option<Stamp>) -> bool {
+        let last = self.last_stamp(id);
+        last != before && last.zip(read).is_some_and(|(last, read)| last.0 > read.0)
+    }
+
+    /// The sessions of Mirk's chats that need not be read at the next start.
+    pub(crate) fn followed(&self, store: &MirkStore) -> Vec<Followed> {
+        let sessions = store.linked_sessions().unwrap_or_default();
+        let found = sessions.into_iter().filter_map(|session| {
+            let (path, stamp) = self.files().get(&session.id).cloned()?;
+            // JSON has no words for other names and times.
+            path.to_str()?;
+            Some(Followed {
+                path,
+                stamp: stamp.filter(|(modified, _)| *modified >= SystemTime::UNIX_EPOCH)?,
+                chat: ChatThen::of(store, &session)?,
+                id: session.id,
+            })
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        found
+    }
+
+    pub(crate) fn restore(&self, store: &MirkStore, followed: Vec<Followed>) {
+        let sessions = store.linked_sessions().unwrap_or_default();
+        for known in followed {
+            let session = sessions.iter().find(|session| session.id == known.id);
+            let chat = session.and_then(|session| ChatThen::of(store, session));
+            if chat.as_ref() == Some(&known.chat) {
+                let mut files = self.files();
+                files
+                    .entry(known.id)
+                    .or_insert((known.path, Some(known.stamp)));
+            }
+        }
+    }
+
     /// The session in this transcript. One that is too large is not read again until it changes: it
     /// is read almost to its end before that is known.
     fn read(
@@ -88,7 +294,12 @@ impl SessionSync {
         if stamp.is_some() && too_large().get(id).copied() == stamp {
             return None;
         }
-        let read = read_transcript(kind, path);
+        let (read, cost) = gentle_reading::timed(|| read_transcript(kind, path));
+        if gentle_reading::is_stopped() {
+            return None;
+        }
+        self.reads()
+            .insert(id.to_string(), (SystemTime::now(), cost));
         match (&read, stamp) {
             (Err(err), Some(stamp)) if err.is::<TooLarge>() => {
                 too_large().insert(id.to_string(), stamp)
@@ -203,7 +414,7 @@ fn read_other_transcript(kind: AgentKind, path: &Path) -> Option<ImportedAgentSe
     let source = source_of(kind);
     let read = parse_generic_agent_jsonl_file(path, source, source.as_str());
     let mut read = read.ok().flatten();
-    if read.is_none() {
+    if read.is_none() && !gentle_reading::is_stopped() {
         if std::fs::metadata(path).ok()?.len() > MAX_TRANSCRIPT_BYTES as u64 {
             return None;
         }
@@ -269,6 +480,11 @@ fn rows_of(session: ImportedAgentSession, id: &str) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// Only tool calls, without an answer.
+fn is_only_tools(row: &Row) -> bool {
+    row.message.key.ends_with(":tools")
 }
 
 fn keys_without_time(rows: &[Row]) -> impl Iterator<Item = String> + '_ {
@@ -421,6 +637,13 @@ impl AppState {
     }
 
     fn end_own_turn(&self, session: &LinkedSession, number: u64, now: DateTime<Utc>) {
+        self.session_sync
+            .alone(&session.id, Reading::Now, true, || {
+                self.end_own_turn_alone(session, number, now)
+            });
+    }
+
+    fn end_own_turn_alone(&self, session: &LinkedSession, number: u64, now: DateTime<Utc>) {
         let kind = kind_of(&session.tool);
         let read = kind.and_then(|kind| self.transcript_of(kind, &session.id));
         let (file, rows) = match read {
@@ -441,12 +664,151 @@ impl AppState {
         }
     }
 
+    /// Whether nobody needs what is new in this transcript yet. A long one gets its turn later.
+    fn is_put_off(&self, thread_id: &str, file: Option<Stamp>, reading: Reading) -> bool {
+        let is_long = file.is_some_and(|(_, len)| len >= LONG_TRANSCRIPT);
+        if !is_long || reading != Reading::InPassing {
+            return false;
+        }
+        self.read_later([LongRead::Chat(thread_id.to_string())]);
+        true
+    }
+
+    /// Looks at the session again after this time. Several calls are one look, at the earliest time.
+    fn look_again(&self, id: &str, thread_id: &str, wait: Duration, reading: Reading) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut look = Look {
+            at: Instant::now() + wait.max(Duration::from_millis(100)),
+            is_open: reading == Reading::Opened,
+        };
+        {
+            let mut looks = self.session_sync.looks();
+            if let Some(planned) = looks.get(id) {
+                look.at = look.at.min(planned.at);
+                look.is_open |= planned.is_open;
+                if look == *planned {
+                    return;
+                }
+            }
+            looks.insert(id.to_string(), look);
+        }
+        let (state, id, thread_id) = (self.clone(), id.to_string(), thread_id.to_string());
+        runtime.spawn(async move {
+            let mut quits = state.shutdown_tx.subscribe();
+            tokio::select! {
+                _ = quits.wait_for(|quits| *quits) => return,
+                () = tokio::time::sleep_until(look.at.into()) => {}
+            }
+            {
+                // Another plan may have taken the place of this one.
+                let mut looks = state.session_sync.looks();
+                if looks.get(&id) != Some(&look) {
+                    return;
+                }
+                looks.remove(&id);
+            }
+            state.look_now(&id, &thread_id, look.is_open).await;
+        });
+    }
+
+    async fn look_now(&self, id: &str, thread_id: &str, is_open: bool) {
+        let Ok(Some(thread)) = self.store.get_thread(thread_id) else {
+            return;
+        };
+        let reading = match is_open {
+            true => Reading::Opened,
+            false => Reading::Later,
+        };
+        if self.is_busy(&thread) {
+            // The turn may run in the session of another tool.
+            self.look_again(id, thread_id, self.session_sync.pause, reading);
+        } else if is_open {
+            let _one = self.session_sync.looking.lock().await;
+            let (state, stop) = (self.clone(), self.stop_reading(None));
+            let work = move || {
+                gentle_reading::run(true, stop, || state.sync_thread_here(&thread, reading));
+            };
+            let _ = tokio::task::spawn_blocking(work).await;
+        } else {
+            self.read_later([LongRead::Chat(thread_id.to_string())]);
+        }
+    }
+
+    /// Call after a reading. What is written from now on needs no other trigger to be found: there
+    /// is a last look when the transcript has become quiet. `file`: before the reading.
+    pub(crate) fn look_until_quiet(&self, id: &str, thread_id: &str, file: Option<Stamp>) {
+        let pause = self.session_sync.pause;
+        let is_worked_in = file.is_some_and(|(modified, len)| {
+            // A time in the future counts as now.
+            let quiet = SystemTime::now().duration_since(modified);
+            len > LARGE && quiet.unwrap_or_default() < pause
+        });
+        if is_worked_in || gentle_reading::is_stopped() {
+            self.look_again(id, thread_id, pause, Reading::Later);
+        }
+    }
+
+    /// Does `work` as the only reader of this session, or comes back when the other one is done.
+    fn in_turn(
+        &self,
+        kind: AgentKind,
+        id: &str,
+        thread_id: &str,
+        reading: Reading,
+        work: impl FnOnce() -> Result<usize>,
+    ) -> Result<usize> {
+        let sync = &self.session_sync;
+        // A large one can take minutes.
+        let path = sync.find(kind, &self.discovery.home(), id);
+        let file = path.and_then(|path| stamp(&path));
+        let waits = file.is_none_or(|(_, len)| len <= LARGE);
+        let done = sync.alone(id, reading, waits, work);
+        done.unwrap_or_else(|| {
+            self.look_again(id, thread_id, sync.pause, reading);
+            Ok(0)
+        })
+    }
+
+    /// The last messages of a long Claude Code transcript of which nothing is noted, which is so
+    /// after an update of Mirk. If the chat has them, the rest does not have to be read.
+    fn end_of(
+        &self,
+        kind: AgentKind,
+        id: &str,
+        path: &Path,
+        file: Option<Stamp>,
+    ) -> Option<ImportedAgentSession> {
+        let is_long = file.is_some_and(|(_, len)| len >= LONG_TRANSCRIPT);
+        let known = &self.history.known;
+        let is_noted =
+            self.session_sync.last_stamp(id).is_some() || known.last_read(path).is_some();
+        if kind != AgentKind::Claude || !is_long || is_noted || !known.trusts_ends() {
+            return None;
+        }
+        let mut end = read_claude_code_end(path).ok().flatten()?;
+        end.external_session_id = id.to_string();
+        Some(end)
+    }
+
     /// Adds what was written elsewhere to the session's chat. Blocks while it reads.
-    fn sync_session(&self, session: &LinkedSession) -> Result<usize> {
-        let (store, sync) = (&self.store, &self.session_sync);
+    fn sync_session(&self, session: &LinkedSession, reading: Reading) -> Result<usize> {
         let Some(kind) = kind_of(&session.tool) else {
             return Ok(0);
         };
+        self.in_turn(kind, &session.id, &session.thread_id, reading, || {
+            self.sync_session_alone(kind, session, reading)
+        })
+    }
+
+    fn sync_session_alone(
+        &self,
+        kind: AgentKind,
+        session: &LinkedSession,
+        reading: Reading,
+    ) -> Result<usize> {
+        let (store, sync) = (&self.store, &self.session_sync);
         let mut seen = store.covered(session)?;
         let turn = seen.as_ref().and_then(|seen| seen.turn.clone());
         if turn.as_ref().is_some_and(|turn| turn.mirk == sync.mirk) {
@@ -456,16 +818,52 @@ impl AppState {
             return Ok(0);
         };
         let has_note = seen.as_ref().is_some_and(|seen| seen.until.is_some());
-        if has_note && turn.is_none() && sync.is_unchanged(&session.id, stamp(&path)) {
+        let file = stamp(&path);
+        if has_note && turn.is_none() && sync.is_unchanged(&session.id, file) {
             return Ok(0);
         }
-        let Some((path, stamp, read)) = self.transcript_of(kind, &session.id) else {
+        let last = sync.reads().get(&session.id).copied();
+        if let Some(wait) = file.and_then(|file| sync.wait_left(file, last, reading)) {
+            self.look_again(&session.id, &session.thread_id, wait, reading);
+            return Ok(0);
+        }
+        if let Some(seen) = seen.as_ref().filter(|_| has_note && turn.is_none()) {
+            if let Some(end) = self.end_of(kind, &session.id, &path, file) {
+                let remote = remote_mark_of(&end);
+                let mut rows = rows_of(end, &session.id);
+                // This one is not added yet, see below.
+                if rows.last().is_some_and(is_only_tools) {
+                    rows.pop();
+                }
+                let has_rows = !rows.is_empty();
+                rows.retain(|row| row.is_new(seen));
+                let new = rows.iter().map(|row| &row.message);
+                let new = new.map(|m| (m.key.as_str(), m.content.as_str()));
+                if has_rows && store.has_messages(&session.thread_id, new)? {
+                    agent_sessions::mark_remote(store, remote.as_slice());
+                    sync.nothing_left(&session.id, path, file);
+                    self.look_until_quiet(&session.id, &session.thread_id, file);
+                    return Ok(0);
+                }
+            }
+        }
+        if self.is_put_off(&session.thread_id, file, reading) {
+            return Ok(0);
+        }
+        // What is written while the transcript is read, which can take minutes, is new.
+        let now = Utc::now();
+        let before = sync.last_stamp(&session.id);
+        let read = self.transcript_of(kind, &session.id);
+        self.look_until_quiet(&session.id, &session.thread_id, file);
+        let Some((path, stamp, read)) = read else {
             return Ok(0);
         };
+        if sync.has_newer(&session.id, before, stamp) {
+            return Ok(0);
+        }
         let reason = imported_from(read.source);
         let rows = rows_of(read, &session.id);
         if !has_note || turn.is_some() {
-            let now = Utc::now();
             let broken = match (&seen, has_note) {
                 (Some(seen), true) => {
                     let messages = store.list_messages(&session.thread_id)?;
@@ -498,7 +896,7 @@ impl AppState {
             .into_iter()
             .enumerate()
             // Only tool calls so far: the answer that follows takes their place.
-            .filter(|(n, row)| !(*n == last && row.message.key.ends_with(":tools")))
+            .filter(|(n, row)| !(*n == last && is_only_tools(row)))
             .filter(|(_, row)| row.is_new(&seen))
             .map(|(_, row)| row.message)
             .collect();
@@ -510,7 +908,13 @@ impl AppState {
     }
 
     /// Reads the sessions with which the tools go on in this chat.
-    fn sync_thread_now(&self, thread: &mirk_store::ChatThreadSummary) -> Result<usize> {
+    fn sync_thread_now(
+        &self,
+        thread: &mirk_store::ChatThreadSummary,
+        reading: Reading,
+    ) -> Result<usize> {
+        // It may say that nothing in the session is new.
+        self.load_known();
         let prefs = self.store.provider_preferences()?;
         let mut changed = 0;
         for kind in AgentKind::ALL {
@@ -522,60 +926,120 @@ impl AppState {
                 continue;
             };
             changed += if session.since.is_some() {
-                self.sync_session(&LinkedSession {
+                let session = LinkedSession {
                     thread_id: thread.thread_id.clone(),
                     tool: tool.to_string(),
                     id: session.id,
-                })?
+                };
+                self.sync_session(&session, reading)?
             } else {
-                self.import_again(kind, &session.id)
+                self.in_turn(kind, &session.id, &thread.thread_id, reading, || {
+                    Ok(self.import_again(kind, &session.id, &thread.thread_id, reading))
+                })?
             };
         }
         Ok(changed)
     }
 
     /// An imported chat in which Mirk has run no turn yet: the usual import, for this session only.
-    fn import_again(&self, kind: AgentKind, id: &str) -> usize {
+    fn import_again(&self, kind: AgentKind, id: &str, thread_id: &str, reading: Reading) -> usize {
         let linked = self.store.is_external_session_linked(id);
         let Some(path) = self.session_sync.find(kind, &self.discovery.home(), id) else {
             return 0;
         };
-        if linked.unwrap_or(true) || self.session_sync.is_unchanged(id, stamp(&path)) {
+        let (file, known) = (stamp(&path), &self.history.known);
+        if linked.unwrap_or(true)
+            || self.session_sync.is_unchanged(id, file)
+            || file.is_some_and(|file| known.is_stored(&path, file))
+        {
             return 0;
         }
-        let Some((path, stamp, mut read)) = self.transcript_of(kind, id) else {
+        // The usual import reads this transcript as well.
+        let last = self.session_sync.reads().get(id).copied();
+        let last = last.max(known.last_read(&path));
+        if let Some(wait) = file.and_then(|f| self.session_sync.wait_left(f, last, reading)) {
+            self.look_again(id, thread_id, wait, reading);
+            return 0;
+        }
+        if let Some(end) = self.end_of(kind, id, &path, file) {
+            let remote = remote_mark_of(&end);
+            let same = self.store.unchanged_end(&import_input(end, false));
+            if same.is_ok_and(|same| same.is_some()) {
+                agent_sessions::mark_remote(&self.store, remote.as_slice());
+                self.session_sync.nothing_left(id, path, file);
+                self.look_until_quiet(id, thread_id, file);
+                return 0;
+            }
+        }
+        if self.is_put_off(thread_id, file, reading) {
+            return 0;
+        }
+        let before = self.session_sync.last_stamp(id);
+        let read = self.transcript_of(kind, id);
+        self.look_until_quiet(id, thread_id, file);
+        let Some((path, stamp, mut read)) = read else {
             return 0;
         };
-        if read.working_dir.is_none() {
+        if read.working_dir.is_none() || self.session_sync.has_newer(id, before, stamp) {
             return 0;
         }
         read.external_session_id = id.to_string();
+        let about = without_messages(&read);
+        let _storing = self.history.storing();
+        // The chat may have been deleted while its session was read.
+        let prefs = self.store.provider_preferences().unwrap_or_default();
+        if !history_source_allowed(source_of(kind).as_str(), &prefs)
+            || !matches!(self.store.get_thread(thread_id), Ok(Some(_)))
+        {
+            return 0;
+        }
         let Some(outcome) = persist_imported_session(&self.store, read, false) else {
             return 0;
         };
+        let last = self.session_sync.reads().get(id).copied();
+        if let (Some(stamp), Some((_, cost))) = (stamp, last) {
+            known.stored_elsewhere(&path, stamp, about, outcome.mark, cost);
+        }
         self.session_sync.nothing_left(id, path, stamp);
         outcome.appended + outcome.updated
     }
 
-    /// Before a turn begins in the chat, and only then, it may already be marked as busy.
-    async fn sync_thread(&self, thread: &mirk_store::ChatThreadSummary, before_turn: bool) {
-        if !before_turn {
-            let session = self.store.get_or_create_session(&thread.session_id);
-            if session.is_ok_and(|session| session.state.is_locked()) {
-                return;
-            }
-        }
-        let (state, thread) = (self.clone(), thread.clone());
-        let work = tokio::task::spawn_blocking(move || match state.sync_thread_now(&thread) {
+    fn sync_and_tell(&self, thread: &mirk_store::ChatThreadSummary, reading: Reading) {
+        match self.sync_thread_now(thread, reading) {
             Ok(0) => {}
-            Ok(_) => state.tell_chat_changed(&thread),
+            Ok(_) => self.tell_chat_changed(thread),
             Err(err) => warn!("reading the session of a chat failed: {err}"),
-        });
-        let _ = work.await;
+        }
     }
 
+    /// Does nothing while a turn runs in the chat. Blocks.
+    pub(crate) fn sync_thread_here(
+        &self,
+        thread: &mirk_store::ChatThreadSummary,
+        reading: Reading,
+    ) {
+        if !self.is_busy(thread) {
+            self.sync_and_tell(thread, reading);
+        }
+    }
+
+    /// Whether a turn runs in the chat.
+    fn is_busy(&self, thread: &mirk_store::ChatThreadSummary) -> bool {
+        let session = self.store.get_or_create_session(&thread.session_id);
+        session.is_ok_and(|session| session.state.is_locked())
+    }
+
+    async fn sync_thread(&self, thread: &mirk_store::ChatThreadSummary, reading: Reading) {
+        let (state, thread) = (self.clone(), thread.clone());
+        let work = move || state.sync_thread_here(&thread, reading);
+        let _ = tokio::task::spawn_blocking(work).await;
+    }
+
+    /// Before a turn begins in the chat, and only then, it may already be marked as busy.
     pub(crate) async fn sync_before_turn(&self, thread: &mirk_store::ChatThreadSummary) {
-        self.sync_thread(thread, true).await;
+        let (state, thread) = (self.clone(), thread.clone());
+        let work = move || state.sync_and_tell(&thread, Reading::Now);
+        let _ = tokio::task::spawn_blocking(work).await;
     }
 
     /// A page opens the chat, so it waits a moment for the news.
@@ -584,7 +1048,7 @@ impl AppState {
             return;
         };
         let state = self.clone();
-        let work = tokio::spawn(async move { state.sync_thread(&thread, false).await });
+        let work = tokio::spawn(async move { state.sync_thread(&thread, Reading::Opened).await });
         let _ = tokio::time::timeout(PAGE_WAITS, work).await;
     }
 
@@ -595,24 +1059,31 @@ impl AppState {
             return;
         };
         if let Ok(Some(thread)) = self.store.get_thread(&thread_id) {
-            self.sync_thread(&thread, false).await;
+            self.sync_thread(&thread, Reading::InPassing).await;
         }
     }
 
     /// After a scan of the tools' history, which leaves the sessions of Mirk's chats out.
-    pub(crate) async fn sync_all_threads(&self) {
+    pub(crate) async fn sync_all_threads(&self, reading: Reading) {
         let sessions = self.store.linked_sessions().unwrap_or_default();
         let ids: HashSet<String> = sessions.into_iter().map(|s| s.thread_id).collect();
         for id in ids {
             if let Ok(Some(thread)) = self.store.get_thread(&id) {
-                self.sync_thread(&thread, false).await;
+                self.sync_thread(&thread, reading).await;
             }
         }
+        let state = self.clone();
+        let _ = tokio::task::spawn_blocking(move || state.save_known()).await;
     }
 
     /// Imports one session because the person opens it, also when its chat was deleted before.
     /// `None`: its messages cannot be read.
     pub(crate) fn import_opened_session(&self, kind: AgentKind, id: &str) -> Option<String> {
+        let work = || self.import_opened_session_alone(kind, id);
+        self.session_sync.alone(id, Reading::Now, true, work)?
+    }
+
+    fn import_opened_session_alone(&self, kind: AgentKind, id: &str) -> Option<String> {
         let prefs = self.store.provider_preferences().unwrap_or_default();
         if !history_source_allowed(source_of(kind).as_str(), &prefs) {
             return None;
@@ -819,5 +1290,257 @@ mod tests {
         assert_eq!(find(ID), Some(file));
         assert_eq!(find("other"), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_large_transcript_is_left_alone_after_it_was_read() {
+        let sync = SessionSync::default();
+        let now = SystemTime::now();
+        let ago = |secs| now - Duration::from_secs(secs);
+        let cost = Duration::from_secs;
+        let wait = |len, last, reading| {
+            let wait = sync.wait_left((now, len), last, reading);
+            // The clock went on a little.
+            wait.map(|wait| wait.as_secs_f64().round() as u64)
+        };
+        let large = LARGE + 1;
+        let opened = Reading::Opened;
+        assert_eq!(wait(large, None, opened), None, "never read");
+        assert_eq!(wait(large, Some((ago(10), cost(1))), opened), Some(50));
+        assert_eq!(wait(large, Some((ago(10), cost(5))), opened), Some(90));
+        assert_eq!(wait(large, Some((ago(61), cost(1))), opened), None);
+        assert_eq!(wait(LARGE, Some((ago(10), cost(5))), opened), None);
+        let later = now + Duration::from_secs(9_000);
+        assert_eq!(wait(large, Some((later, cost(5))), opened), None);
+        // A turn needs the messages, and what nobody looks at can wait longer.
+        assert_eq!(wait(large, Some((ago(10), cost(5))), Reading::Now), None);
+        let costly = Some((ago(10), cost(2)));
+        assert_eq!(wait(20 << 20, costly, Reading::InPassing), Some(190));
+        // The computer slept for a night while it was read.
+        let slept = Some((ago(10), cost(8 * 3600)));
+        assert_eq!(wait(large, slept, opened), Some(590));
+        assert_eq!(wait(20 << 20, slept, Reading::Later), Some(590));
+        assert_eq!(wait(large, Some((ago(601), cost(8 * 3600))), opened), None);
+    }
+
+    #[test]
+    fn a_session_has_one_reader_who_makes_way_for_an_urgent_one() {
+        let sync = SessionSync::default();
+        let order = Mutex::new(Vec::new());
+        let note = |what: &'static str| order.lock().unwrap().push(what);
+        let reads = AtomicU64::new(0);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                sync.alone(ID, Reading::Later, true, || {
+                    reads.store(1, Ordering::SeqCst);
+                    while !gentle_reading::is_stopped() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    note("slow");
+                });
+            });
+            while reads.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            assert!(sync.alone(ID, Reading::Opened, false, || ()).is_none());
+            assert!(sync.alone("other", Reading::Opened, false, || ()).is_some());
+            let urgent = sync.alone(ID, Reading::Now, true, || {
+                assert!(!gentle_reading::is_stopped());
+                note("urgent");
+            });
+            assert!(urgent.is_some());
+        });
+        assert_eq!(*order.lock().unwrap(), ["slow", "urgent"]);
+        let after = sync.alone(ID, Reading::Opened, false, gentle_reading::is_stopped);
+        assert_eq!(after, Some(false));
+    }
+
+    /// Mirk in a home of its own, with one long session of Claude Code.
+    struct Demo {
+        home: PathBuf,
+        path: PathBuf,
+        state: AppState,
+    }
+
+    impl Demo {
+        fn new(megabytes: usize, pause: Duration) -> Self {
+            let home = std::env::temp_dir().join(new_id("mirk-follow"));
+            let path = home.join(format!(".claude/projects/demo/{ID}.jsonl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let store = MirkStore::open_in_memory().unwrap();
+            let state = AppState::new(DaemonMode::Local, store);
+            let mut state = state.with_discovery(Default::default(), None, Some(home.clone()));
+            state.session_sync = Arc::new(SessionSync {
+                pause,
+                ..SessionSync::default()
+            });
+            let demo = Self { home, path, state };
+            demo.write("first");
+            demo.add(
+                &serde_json::json!({"type": "user", "toolUseResult": "x".repeat(megabytes << 20)}),
+            );
+            demo
+        }
+
+        fn add(&self, row: &serde_json::Value) {
+            add_line(&self.path, row);
+        }
+
+        fn write(&self, text: &str) {
+            self.add(&said(text));
+        }
+
+        fn touch(&self, time: SystemTime) {
+            let file = std::fs::File::options().write(true).open(&self.path);
+            file.unwrap().set_modified(time).unwrap();
+        }
+
+        fn texts(&self, chat: &str) -> Vec<String> {
+            let messages = self.state.store.list_messages(chat).unwrap();
+            messages.into_iter().map(|m| m.content).collect()
+        }
+
+        /// Nothing asks for the messages here.
+        async fn until(&self, chat: &str, count: usize) {
+            let waiting = async {
+                while self.texts(chat).len() < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let done = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+            done.unwrap_or_else(|_| panic!("still {:?}", self.texts(chat)));
+        }
+
+        fn thread(&self, chat: &str) -> mirk_store::ChatThreadSummary {
+            self.state.store.get_thread(chat).unwrap().unwrap()
+        }
+
+        /// A chat that Mirk has a session in since then.
+        fn linked_chat(&self) -> LinkedSession {
+            let store = &self.state.store;
+            store.create_thread("t1", "demo", "Chat").unwrap();
+            store
+                .link_agent_session("t1", "claude", ID, Some("claude --resume x"), true)
+                .unwrap();
+            LinkedSession {
+                thread_id: "t1".into(),
+                tool: "claude".into(),
+                id: ID.into(),
+            }
+        }
+    }
+
+    impl Drop for Demo {
+        fn drop(&mut self) {
+            self.state.request_shutdown();
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn add_line(path: &Path, row: &serde_json::Value) {
+        use std::io::Write;
+        let mut options = std::fs::File::options();
+        let mut file = options.create(true).append(true).open(path).unwrap();
+        writeln!(file, "{row}").unwrap();
+    }
+
+    fn said(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "user", "uuid": new_id("u"), "sessionId": ID, "cwd": "/w/demo",
+            "timestamp": Utc::now().to_rfc3339(), "message": {"role": "user", "content": text}})
+    }
+
+    #[tokio::test]
+    async fn an_open_chat_gets_the_news_of_a_large_transcript_after_the_pause() {
+        let demo = Demo::new(9, Duration::from_secs(2));
+        let (state, sync) = (&demo.state, &demo.state.session_sync);
+        let chat = state.import_opened_session(AgentKind::Claude, ID).unwrap();
+        assert_eq!(demo.texts(&chat), ["first"]);
+        let last_read = || sync.reads()[ID].0;
+        let first = last_read();
+
+        // Somebody writes in it now, and goes on with it.
+        let soon = |secs| SystemTime::now() + Duration::from_secs(secs);
+        demo.write("second");
+        demo.touch(soon(1_000));
+        for _ in 0..3 {
+            state.sync_opened_thread(&chat).await;
+            state.sync_changed_session(ID).await;
+        }
+        assert_eq!(last_read(), first, "not read again so soon");
+        assert_eq!(demo.texts(&chat), ["first"]);
+        demo.until(&chat, 2).await;
+        demo.write("third");
+        demo.touch(soon(2_000));
+        demo.until(&chat, 3).await;
+
+        // A turn does not wait.
+        demo.write("fourth");
+        demo.touch(soon(3_000));
+        state.sync_before_turn(&demo.thread(&chat)).await;
+        assert_eq!(demo.texts(&chat).len(), 4);
+
+        // The last look comes when it is quiet, and none after that.
+        demo.write("fifth");
+        demo.touch(SystemTime::now() - Duration::from_secs(3_600));
+        demo.until(&chat, 5).await;
+        assert_eq!(demo.texts(&chat).last().unwrap(), "fifth");
+        let end = async {
+            while !sync.looks().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), end)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_followed_session_is_not_read_when_the_chat_has_its_end() {
+        let demo = Demo::new(5, PAUSE);
+        let session = demo.linked_chat();
+        demo.write("covered");
+        demo.state
+            .store
+            .change_covered(&session, |covered| covered.until = Some(Utc::now()))
+            .unwrap();
+        let sync = &demo.state.session_sync;
+        let look = |reading| demo.state.sync_session(&session, reading).unwrap();
+        assert_eq!(look(Reading::Opened), 0);
+        assert!(sync.reads().is_empty());
+        assert!(sync.last_stamp(ID).is_some());
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        demo.write("new");
+        assert_eq!(look(Reading::Opened), 1);
+        assert_eq!(demo.texts("t1"), ["new"]);
+        assert_eq!(sync.reads().len(), 1);
+        // After an update, with a message that the chat got from the transcript.
+        sync.files().clear();
+        sync.reads().clear();
+        assert_eq!(look(Reading::Opened), 0);
+        assert!(sync.reads().is_empty());
+        // Another one that it does not have.
+        demo.write("newer");
+        sync.files().clear();
+        assert_eq!(look(Reading::Opened), 1);
+        assert_eq!(demo.texts("t1"), ["new", "newer"]);
+    }
+
+    #[test]
+    fn what_is_written_during_the_first_reading_is_new() {
+        let demo = Demo::new(1, PAUSE);
+        let session = demo.linked_chat();
+        let (path, written) = (demo.path.clone(), AtomicU64::new(0));
+        let stop = move || {
+            if written.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+                add_line(&path, &said("meanwhile"));
+            }
+            false
+        };
+        let read = || demo.state.sync_session(&session, Reading::Now).unwrap();
+        gentle_reading::run(false, Arc::new(stop), read);
+        read();
+        assert_eq!(demo.texts("t1"), ["meanwhile"]);
     }
 }

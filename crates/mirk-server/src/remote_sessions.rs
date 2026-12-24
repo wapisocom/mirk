@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::cloud::{show, show_draft, Agent};
+use crate::known_providers::KnownTool;
 use mirk_bridge::agents::claude_cloud::{self, CloudError, CloudSession, CloudState, Place};
 use mirk_bridge::ImportedTurn;
 use mirk_store::{
@@ -196,27 +197,26 @@ fn refusal(error: &CloudError) -> axum::response::Response {
 }
 
 /// What keeps a tool from being used, if anything does.
-fn missing(list: &ProviderRefresh, provider: ProviderId) -> Option<String> {
+fn missing(tools: &[KnownTool], provider: ProviderId) -> Option<String> {
     let name = provider_jobs::provider_name(provider);
-    let report = list.reports.iter().find(|r| r.provider_id == provider);
-    match report {
-        Some(r) if r.installed && !r.enabled => Some(format!("{name} is switched off in Mirk.")),
-        Some(r) if r.installed && r.authenticated => None,
-        Some(r) if r.installed => Some(format!("Sign in to {name} first.")),
+    let tool = tools.iter().find(|tool| tool.provider == provider);
+    match tool {
+        Some(t) if t.installed && !t.enabled => Some(format!("{name} is switched off in Mirk.")),
+        Some(t) if t.installed && t.authenticated => None,
+        Some(t) if t.installed => Some(format!("Sign in to {name} first.")),
         _ => Some(format!("{name} is not installed yet.")),
     }
 }
 
 /// Claude Code, if it can be asked, or why not.
-fn claude_in(list: &ProviderRefresh) -> Result<PathBuf, String> {
-    if let Some(why) = missing(list, ProviderId::ClaudeCode) {
+fn claude_in(tools: &[KnownTool]) -> Result<PathBuf, String> {
+    if let Some(why) = missing(tools, ProviderId::ClaudeCode) {
         return Err(why);
     }
-    let mut reports = list.reports.iter();
-    reports
-        .find(|r| r.provider_id == ProviderId::ClaudeCode)
-        .and_then(|r| r.binary_path.as_ref())
-        .map(PathBuf::from)
+    let mut tools = tools.iter();
+    tools
+        .find(|tool| tool.provider == ProviderId::ClaudeCode)
+        .and_then(|tool| tool.program.clone())
         .ok_or_else(|| "Claude Code is still being set up. Try again in a moment.".to_string())
 }
 
@@ -226,10 +226,11 @@ fn claude_in(list: &ProviderRefresh) -> Result<PathBuf, String> {
 impl AppState {
     async fn claude_program(&self) -> Result<PathBuf, String> {
         // Often asked, and a tool that was there a moment ago still is.
-        if let Some(Ok(program)) = self.known_provider_list().map(|list| claude_in(&list)) {
+        if let Some(Ok(program)) = self.known_tools().map(|tools| claude_in(&tools)) {
             return Ok(program);
         }
-        claude_in(&*self.provider_list_or_wait().await)
+        self.provider_list_or_wait().await;
+        claude_in(&self.known_tools().unwrap_or_default())
     }
 
     /// Asks Claude for the list in the background, if the last time is longer ago than `pause`.
@@ -481,16 +482,12 @@ pub(crate) async fn list_handler(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> axum::response::Response {
-    let list = match state.known_provider_list() {
-        Some(list) => Some(list),
-        None => state.provider_list().await,
-    };
-    let Some(list) = list else {
+    let Some(known_tools) = state.tools().await else {
         // `ProvidersUpdated` tells the page when the tools are known.
         let tools = AgentKind::ALL.map(|kind| tool_json(kind, "loading", None, None, &[]));
         return Json(serde_json::json!({ "tools": tools })).into_response();
     };
-    let claude = match claude_in(&list) {
+    let claude = match claude_in(&known_tools) {
         Err(why) => {
             // Maybe it is another account the next time.
             *state.remote_sessions.known() = Known::default();
@@ -520,7 +517,7 @@ pub(crate) async fn list_handler(
         }
     };
     // Neither can be asked for the person's sessions. Chats with them are in the list of threads.
-    let codex = match missing(&list, ProviderId::OpenAiCodex) {
+    let codex = match missing(&known_tools, ProviderId::OpenAiCodex) {
         Some(why) => tool_json(AgentKind::Codex, "setup", Some(&why), None, &[]),
         None => {
             let none = "No Codex cloud chats are known here. Add one by its link in Providers.";
@@ -529,7 +526,7 @@ pub(crate) async fn list_handler(
             tool_json(AgentKind::Codex, "ok", message, None, &[])
         }
     };
-    let antigravity = match missing(&list, ProviderId::Antigravity) {
+    let antigravity = match missing(&known_tools, ProviderId::Antigravity) {
         Some(why) => tool_json(AgentKind::Antigravity, "setup", Some(&why), None, &[]),
         None => {
             let why = "Antigravity shows its cloud chats only in its own app. Chats of this \
@@ -823,7 +820,8 @@ pub(crate) async fn refresh_handler(
     let remote = &state.remote_sessions;
     let session = remote.session(&id);
     let mut added = 0;
-    // On a computer there is nothing to read.
+    // Of a session on a computer Claude gives only a recent part or nothing, which would look like
+    // the whole conversation.
     let readable = session.as_ref().is_none_or(|s| s.place == Place::Cloud);
     if readable && !remote.is_up_to_date(&thread_id, session.as_ref()) {
         let turns = match claude_cloud::messages(&program, &id).await {

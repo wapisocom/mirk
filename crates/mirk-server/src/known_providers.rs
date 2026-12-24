@@ -4,18 +4,20 @@
 //! need twenty seconds, and nothing may wait for that: pages get the last known list, and the
 //! check goes on in the background. The list also survives a restart.
 
-use crate::discovery::ProviderRefresh;
+use crate::discovery::{is_switched_on, ProviderRefresh};
 use crate::{AppState, ServerWsEvent};
-use mirk_bridge::ProviderProbeDetail;
+use mirk_bridge::{ProviderId, ProviderProbeDetail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::debug;
 
 /// How long a page waits for a fresh check before it gets the last known list.
 pub(crate) const FRESH_WAIT: Duration = Duration::from_millis(600);
+/// Pages that ask within this time after a check get its result instead of the next check.
+pub(crate) const CHECK_GOOD_FOR: Duration = Duration::from_secs(30);
 /// A longer list on disk is not one that Mirk wrote.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -26,8 +28,25 @@ struct Latest {
     /// Number of the check that produced the list; 0 = read from disk or nothing yet.
     check: u64,
     details: Option<Vec<ProviderProbeDetail>>,
+    /// When that check was done.
+    checked: Option<Instant>,
+    /// Number of the last check that began before [`KnownProviders::expire`].
+    outdated: u64,
     read_from_disk: bool,
 }
+
+/// What is known of a tool without a look at its models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KnownTool {
+    pub provider: ProviderId,
+    pub installed: bool,
+    pub authenticated: bool,
+    pub enabled: bool,
+    pub program: Option<PathBuf>,
+}
+
+/// A provider: installed, signed in, and its models.
+type Shown = (ProviderId, bool, bool, Vec<String>);
 
 #[derive(Default)]
 pub(crate) struct KnownProviders {
@@ -36,6 +55,8 @@ pub(crate) struct KnownProviders {
     running: Mutex<Option<Check>>,
     /// A page got an old or empty list and wants to hear when the check is done.
     somebody_waits: AtomicBool,
+    /// Off in tests that do not name a home of their own: the file is the person's.
+    uses_file: AtomicBool,
 }
 
 fn file_in(home: &Path) -> PathBuf {
@@ -76,6 +97,11 @@ fn write_file(home: &Path, details: &[ProviderProbeDetail]) -> std::io::Result<(
 }
 
 impl KnownProviders {
+    /// Keeps the list for the next start.
+    pub(crate) fn use_file(&self) {
+        self.uses_file.store(true, Ordering::Relaxed);
+    }
+
     /// Number for a check that starts now. A check that started earlier never replaces its result.
     pub(crate) fn begin_check(&self) -> u64 {
         self.checks.fetch_add(1, Ordering::SeqCst) + 1
@@ -94,19 +120,54 @@ impl KnownProviders {
         }
         latest.check = check;
         latest.details = Some(details.clone());
-        if let Err(err) = write_file(home, &details) {
-            debug!("the known provider list was not saved: {err}");
+        latest.checked = (check > latest.outdated).then(Instant::now);
+        if self.uses_file.load(Ordering::Relaxed) {
+            if let Err(err) = write_file(home, &details) {
+                debug!("the known provider list was not saved: {err}");
+            }
         }
         details
     }
 
+    /// Something has changed: the next page starts a new check. One that runs already may have looked
+    /// too early, so its result is shown but does not count as fresh.
+    pub(crate) fn expire(&self) {
+        {
+            let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            latest.checked = None;
+            latest.outdated = self.checks.load(Ordering::SeqCst);
+        }
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        *running = None;
+    }
+
+    pub(crate) fn is_newer_than(&self, age: Duration) -> bool {
+        let latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        latest.checked.is_some_and(|at| at.elapsed() < age)
+    }
+
     fn list(&self, home: &Path) -> Option<Vec<ProviderProbeDetail>> {
+        self.read(home, <[_]>::to_vec)
+    }
+
+    /// What a page shows of the providers, to notice a change.
+    pub(crate) fn shown(&self, home: &Path) -> Option<Vec<Shown>> {
+        let provider = |detail: &ProviderProbeDetail| {
+            let r = &detail.report;
+            let models = r.models.iter().map(|m| m.slug.clone()).collect();
+            (r.provider_id, r.installed, r.authenticated, models)
+        };
+        self.read(home, |list| list.iter().map(provider).collect())
+    }
+
+    fn read<T>(&self, home: &Path, look: impl FnOnce(&[ProviderProbeDetail]) -> T) -> Option<T> {
         let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        if latest.details.is_none() && !latest.read_from_disk {
+        let may_read = self.uses_file.load(Ordering::Relaxed);
+        if may_read && latest.details.is_none() && !latest.read_from_disk {
             latest.read_from_disk = true;
             latest.details = read_file(home);
         }
-        latest.details.clone()
+        latest.details.as_deref().map(look)
     }
 }
 
@@ -115,6 +176,13 @@ impl AppState {
     /// `None` only on the very first start, while the first check still runs. Clients hear
     /// `ProvidersUpdated` when a check that they did not wait for is done.
     pub(crate) async fn provider_list(&self) -> Option<Arc<ProviderRefresh>> {
+        if self
+            .discovery
+            .known
+            .is_newer_than(self.discovery.check_good_for)
+        {
+            return self.known_provider_list();
+        }
         let mut check = self.shared_provider_check();
         let fresh = tokio::time::timeout(self.discovery.fresh_wait, async {
             check.wait_for(|done| done.is_some()).await.ok()?.clone()
@@ -152,8 +220,34 @@ impl AppState {
         Some(Arc::new(self.provider_refresh_from(details)))
     }
 
+    /// The tools of [`Self::known_provider_list`] without their models, whose scores take time.
+    pub(crate) fn known_tools(&self) -> Option<Vec<KnownTool>> {
+        let switches = self.store.provider_preferences().unwrap_or_default();
+        let tool = |detail: &ProviderProbeDetail| {
+            let report = &detail.report;
+            KnownTool {
+                provider: report.provider_id,
+                installed: report.installed,
+                authenticated: report.authenticated,
+                enabled: is_switched_on(&switches, report),
+                program: report.binary_path.as_ref().map(PathBuf::from),
+            }
+        };
+        let tools = |list: &[ProviderProbeDetail]| list.iter().map(tool).collect();
+        self.discovery.known.read(&self.discovery.home(), tools)
+    }
+
+    /// [`Self::known_tools`], or those of the first check if it is quick.
+    pub(crate) async fn tools(&self) -> Option<Vec<KnownTool>> {
+        if let Some(tools) = self.known_tools() {
+            return Some(tools);
+        }
+        self.provider_list().await?;
+        self.known_tools()
+    }
+
     /// The running check, or a new one: many pages asking at once start the tools only once.
-    fn shared_provider_check(&self) -> Check {
+    pub(crate) fn shared_provider_check(&self) -> Check {
         let mut running = self
             .discovery
             .known
@@ -189,7 +283,7 @@ mod tests {
     use super::*;
     use crate::discovery::DiscoveryRuntime;
     use crate::DaemonMode;
-    use mirk_bridge::{DiscoveryService, ProviderCredentials, ProviderId};
+    use mirk_bridge::{DiscoveryService, ProviderCredentials};
     use mirk_store::MirkStore;
 
     /// An own home folder, removed at the end of the test.
@@ -248,6 +342,81 @@ mod tests {
         let restarted = impatient(&home.0);
         let list = restarted.provider_list().await.expect("read from disk");
         assert_eq!(list.details.len(), ProviderId::ALL.len());
+
+        // A test without a home of its own leaves the person's file alone.
+        let list = |known: &KnownProviders| known.shown(&home.0).is_some();
+        let without_home = KnownProviders::default();
+        assert!(!list(&without_home));
+        std::fs::remove_file(file_in(&home.0)).unwrap();
+        without_home.finish_check(without_home.begin_check(), known.details.clone(), &home.0);
+        assert!(list(&without_home) && !file_in(&home.0).exists());
+    }
+
+    fn made_up(provider: ProviderId, usable: bool) -> ProviderProbeDetail {
+        serde_json::from_value(serde_json::json!({
+            "provider_id": provider, "company_name": "", "sdk_label": "", "installed": true,
+            "authenticated": usable, "enabled": usable, "ready": usable,
+            "binary_path": format!("/bin/{}", provider.as_str()), "version": null,
+            "auth_detail": "", "install_hint": "", "login_hint": "", "models": [],
+            "auth_state": if usable { "authenticated" } else { "not_authenticated" },
+            "auth_source": "cli",
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_check_is_shared_for_a_moment_and_the_tools_follow_the_switches() {
+        let home = TempHome::new();
+        let mut state = impatient(&home.0);
+        assert_eq!(state.known_tools(), None);
+        let runtime = Arc::get_mut(&mut state.discovery).unwrap();
+        runtime.check_good_for = Duration::from_secs(60);
+        let known = &state.discovery.known;
+        let (claude, codex) = (ProviderId::ClaudeCode, ProviderId::OpenAiCodex);
+        let list = vec![made_up(claude, true), made_up(codex, false)];
+        known.finish_check(known.begin_check(), list, &home.0);
+        assert!(!known.is_newer_than(Duration::ZERO));
+        assert_eq!(state.provider_list().await.unwrap().reports.len(), 2);
+        state.provider_list_or_wait().await;
+        assert!(known.running.lock().unwrap().is_none(), "a check started");
+
+        let tool = |provider: ProviderId, usable: bool, enabled: bool| KnownTool {
+            provider,
+            installed: true,
+            authenticated: usable,
+            enabled,
+            program: Some(format!("/bin/{}", provider.as_str()).into()),
+        };
+        let expected = [tool(claude, true, true), tool(codex, false, false)];
+        assert_eq!(state.tools().await.unwrap(), expected);
+        let switch =
+            |provider: ProviderId, on| state.store.set_provider_enabled(provider.as_str(), on);
+        switch(claude, false).unwrap();
+        switch(codex, true).unwrap();
+        let expected = [tool(claude, true, false), tool(codex, false, true)];
+        assert_eq!(state.tools().await.unwrap(), expected);
+        let list = state.provider_list().await.unwrap();
+        let on: Vec<_> = list.reports.iter().map(|r| (r.enabled, r.ready)).collect();
+        assert_eq!(on, [(false, false), (true, false)]);
+        known.expire();
+        assert!(!known.is_newer_than(Duration::MAX));
+    }
+
+    #[test]
+    fn a_check_from_before_a_change_does_not_count_as_fresh() {
+        let home = TempHome::new();
+        let known = KnownProviders::default();
+        let claude = |usable| vec![made_up(ProviderId::ClaudeCode, usable)];
+        let early = known.begin_check();
+        let (_running, check) = watch::channel(None);
+        *known.running.lock().unwrap() = Some(check);
+        known.expire();
+        assert!(known.running.lock().unwrap().is_none(), "nobody joins it");
+        known.finish_check(early, claude(false), &home.0);
+        assert!(!known.is_newer_than(Duration::MAX));
+        assert!(!known.shown(&home.0).unwrap()[0].2, "it is shown anyway");
+        known.finish_check(known.begin_check(), claude(true), &home.0);
+        assert!(known.is_newer_than(Duration::MAX));
     }
 
     #[tokio::test]

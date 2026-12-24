@@ -3,7 +3,7 @@
 //! The first instance holds a lock on `studio.lock` for as long as it runs; Windows releases it even
 //! after a crash. `studio.port` says how to reach it.
 
-use crate::{local_request, running_mirk_version, terminate_stale_mirk, APP_VERSION};
+use crate::{local_request, running_mirk, stop_other_mirk, APP_VERSION};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -91,6 +91,7 @@ fn try_claim(data_dir: &Path) -> std::io::Result<Option<Instance>> {
 pub fn start(data_dir: &Path, token: impl Fn() -> Option<String>) -> Start {
     let begin = Instant::now();
     let mut asked_to_quit: Option<Instant> = None;
+    let mut was_stopped = false;
     loop {
         match try_claim(data_dir) {
             Ok(Some(instance)) => return Start::First(Some(instance)),
@@ -103,8 +104,8 @@ pub fn start(data_dir: &Path, token: impl Fn() -> Option<String>) -> Start {
         match read_contact(&data_dir.join("studio.port")) {
             Contact::Port(port) => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-                match running_mirk_version(&addr) {
-                    Some(version) if version.as_deref() == Some(APP_VERSION) => {
+                match running_mirk(&addr) {
+                    Some(mirk) if mirk.version.as_deref() == Some(APP_VERSION) => {
                         // Only the program the person just started may pass the foreground on.
                         let _ = winsafe::AllowSetForegroundWindow(None);
                         if token().is_some_and(|token| activate(&addr, &token, "open")) {
@@ -112,16 +113,17 @@ pub fn start(data_dir: &Path, token: impl Fn() -> Option<String>) -> Start {
                         }
                     }
                     // Another release: this one takes its place.
-                    Some(_) => match asked_to_quit {
+                    Some(mirk) => match asked_to_quit {
                         None => {
                             asked_to_quit = Some(Instant::now());
                             let quits = token().is_some_and(|t| activate(&addr, &t, "quit"));
                             if !quits {
-                                terminate_stale_mirk(port);
+                                stop_other_mirk(&mirk);
                             }
                         }
-                        Some(asked) if asked.elapsed() > QUIT_PATIENCE => {
-                            terminate_stale_mirk(port);
+                        Some(asked) if asked.elapsed() > QUIT_PATIENCE && !was_stopped => {
+                            was_stopped = true;
+                            stop_other_mirk(&mirk);
                         }
                         Some(_) => {}
                     },

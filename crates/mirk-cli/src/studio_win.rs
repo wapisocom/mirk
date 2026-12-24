@@ -7,6 +7,10 @@ mod child_programs;
 #[cfg(target_os = "windows")]
 mod desktop_tray;
 #[cfg(target_os = "windows")]
+mod remote_pages;
+#[cfg(target_os = "windows")]
+mod remote_rules;
+#[cfg(target_os = "windows")]
 mod single_instance;
 
 use anyhow::Result;
@@ -55,72 +59,54 @@ fn local_request(
     Some((status, body.to_string()))
 }
 
-/// Asks the instance on `addr` for its version.
-/// `None` = nothing answered as Mirk, `Some(None)` = an old Mirk without version info.
-fn running_mirk_version(addr: &SocketAddr) -> Option<Option<String>> {
+/// A Mirk that answers on this computer.
+#[derive(Debug, PartialEq, Eq)]
+struct RunningMirk {
+    /// Very old versions do not tell it.
+    version: Option<String>,
+    /// Versions before 0.7.9 do not tell it.
+    pid: Option<u32>,
+}
+
+/// Asks the instance on `addr` what it is. `None` = nothing answered as Mirk.
+fn running_mirk(addr: &SocketAddr) -> Option<RunningMirk> {
     let (_, body) = local_request(addr, "GET", "/health", None, "")?;
     let json: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     json.get("status")?;
-    Some(
-        json.get("version")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-    )
+    Some(RunningMirk {
+        version: json["version"].as_str().map(str::to_string),
+        pid: json["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()),
+    })
 }
 
-/// Terminates an older Mirk process listening on `port` (left behind by v0.1.0,
-/// which kept its server running hidden after the window was closed).
+/// Stops a Mirk of another version, so that this one can take its place.
 #[cfg(target_os = "windows")]
-fn terminate_stale_mirk(port: u16) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let me = std::process::id();
-    let Ok(out) = std::process::Command::new("netstat")
-        .args(["-ano", "-p", "TCP"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return;
-    };
-    let listing = String::from_utf8_lossy(&out.stdout);
-    let local = format!(":{port}");
-    let mut pids: Vec<u32> = listing
-        .lines()
-        .filter_map(|line| {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            // Proto  Local  Foreign  State(localized)  PID
-            if cols.len() >= 5
-                && cols[1].ends_with(&local)
-                && matches!(cols[2], "0.0.0.0:0" | "[::]:0" | "*:*")
-            {
-                cols.last()?.parse::<u32>().ok()
-            } else {
-                None
-            }
-        })
-        .filter(|pid| *pid != me && *pid != 0)
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-
-    for pid in pids {
-        let image = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
-            .unwrap_or_default();
-        if image.contains("mirk") {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
+fn stop_other_mirk(mirk: &RunningMirk) {
+    use mirk_bridge::processes;
+    let all = processes::list();
+    if let Some(program) = program_of(mirk, &all, std::process::id()) {
+        processes::stop_tree_of(program);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn terminate_stale_mirk(_port: u16) {}
+fn stop_other_mirk(_mirk: &RunningMirk) {}
+
+/// The program that is this Mirk. One that does not name itself is stopped only when there is no
+/// other it could be; else it stays, and this window uses another port.
+#[cfg(target_os = "windows")]
+fn program_of<'a>(
+    mirk: &RunningMirk,
+    all: &'a [mirk_bridge::processes::Program],
+    own: u32,
+) -> Option<&'a mirk_bridge::processes::Program> {
+    let mut found = all.iter().filter(|p| {
+        let is_mirk = p.name.to_lowercase().starts_with("mirk");
+        is_mirk && p.pid != own && !p.has_ended && mirk.pid.is_none_or(|pid| pid == p.pid)
+    });
+    let program = found.next()?;
+    found.next().is_none().then_some(program)
+}
 
 /// Time for running requests to finish, and for programs started by Mirk to be stopped.
 const DRAIN_TIME: Duration = Duration::from_secs(3);
@@ -246,17 +232,17 @@ fn spare_ports(taken: u16) -> impl Iterator<Item = u16> {
 
 fn ensure_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service> {
     if port_in_use(&bind) {
-        match running_mirk_version(&bind) {
+        match running_mirk(&bind) {
             // The same release already serves here (e.g. `mirkd`): share it.
-            Some(Some(v)) if v == APP_VERSION => {
+            Some(mirk) if mirk.version.as_deref() == Some(APP_VERSION) => {
                 return Ok(Service {
                     addr: bind,
                     own: None,
                 })
             }
             // An older Mirk (or unknown version) is holding the port: replace it.
-            Some(_) => {
-                terminate_stale_mirk(bind.port());
+            Some(mirk) => {
+                stop_other_mirk(&mirk);
                 for _ in 0..25 {
                     if !port_in_use(&bind) {
                         break;
@@ -298,21 +284,35 @@ enum DesktopCmd {
     Resize(tao::window::ResizeDirection),
     /// The Mirk page changed its title, e.g. because a chat needs the person.
     PageTitle(String),
+    /// The Mirk page got (`true`) or lost the keyboard.
+    PageFocus(bool),
+    /// The Mirk page asks for something about the page of a session.
+    RemoteRequest(remote_rules::RemoteRequest),
+    /// Something happened in the page of a session or in a sign-in window.
+    Remote(remote_pages::RemoteEvent),
     Open,
     NewChat,
     KeepRunningChanged,
     Quit,
     ExitNow,
+    /// Only to look at the timers again.
+    Wake,
 }
 
 #[cfg(target_os = "windows")]
 fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
     use tao::window::ResizeDirection;
-    match raw.trim() {
+    let raw = raw.trim();
+    if raw.starts_with("remote:") {
+        return remote_rules::parse_request(raw).map(DesktopCmd::RemoteRequest);
+    }
+    match raw {
         "win:drag" => Some(DesktopCmd::Drag),
         "win:minimize" => Some(DesktopCmd::Minimize),
         "win:toggle_maximize" => Some(DesktopCmd::ToggleMaximize),
         "win:close" => Some(DesktopCmd::Close),
+        "win:focus" => Some(DesktopCmd::PageFocus(true)),
+        "win:blur" => Some(DesktopCmd::PageFocus(false)),
         "win:resize:n" => Some(DesktopCmd::Resize(ResizeDirection::North)),
         "win:resize:s" => Some(DesktopCmd::Resize(ResizeDirection::South)),
         "win:resize:e" => Some(DesktopCmd::Resize(ResizeDirection::East)),
@@ -325,8 +325,8 @@ fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
     }
 }
 
-/// Injected into the page before its own scripts run. Owns all window chrome
-/// behaviour so the window can always be moved, resized, minimized and closed —
+/// Injected into the Mirk page (never into the page of a session) before its own scripts run. Owns
+/// all window chrome behaviour so the window can always be moved, resized, minimized and closed —
 /// independent of the page's own JS, overlays or UI version.
 #[cfg(target_os = "windows")]
 const DESKTOP_CHROME_SCRIPT: &str = r#"
@@ -335,8 +335,12 @@ const DESKTOP_CHROME_SCRIPT: &str = r#"
   window.__MIRK_CHROME_INIT__ = true;
   window.__MIRK_DESKTOP__ = true;
   window.__MIRK_NATIVE_CHROME__ = true;
+  // The page may show Claude's page of a session, see remote_rules.rs.
+  window.__MIRK_REMOTE_PAGES__ = true;
 
   const send = (cmd) => { try { window.ipc.postMessage(cmd); } catch (_) {} };
+  window.addEventListener('focus', () => send('win:focus'));
+  window.addEventListener('blur', () => send('win:blur'));
   const INTERACTIVE = 'button, a, input, textarea, select, option, label, summary, [role="button"], [contenteditable=""], [contenteditable="true"], [data-no-drag]';
   const CTRL_SEL = '#win-min-btn, #win-max-btn, #win-close-btn, [data-win-cmd]';
 
@@ -552,14 +556,14 @@ fn set_window_icons(window: &tao::window::Window) {
     window.set_taskbar_icon(app_icon(256));
 }
 
-/// `%LOCALAPPDATA%\MirkStudio\WebView2`: where the window keeps its browser profile.
+/// `%LOCALAPPDATA%\MirkStudio\{name}`: where a WebView2 keeps its profile.
 #[cfg(target_os = "windows")]
-fn webview_profile_dir() -> PathBuf {
+fn webview_profile_dir(name: &str) -> PathBuf {
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MirkStudio")
-        .join("WebView2");
+        .join(name);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -625,8 +629,9 @@ fn run_native_frameless_window(
         .with_inner_size(LogicalSize::new(1420.0, 880.0))
         .with_min_inner_size(LogicalSize::new(900.0, 580.0))
         .build(&event_loop)?;
+    let window = std::rc::Rc::new(window);
 
-    let mut web_context = wry::WebContext::new(Some(webview_profile_dir()));
+    let mut web_context = wry::WebContext::new(Some(webview_profile_dir("WebView2")));
     let app_origin = url.clone();
     let nav_origin = app_origin.clone();
     let popup_origin = app_origin.clone();
@@ -665,7 +670,7 @@ fn run_native_frameless_window(
                 let _ = page_proxy.send_event(cmd);
             }
         })
-        .build(&window);
+        .build(&*window);
 
     let webview = match webview_res {
         Ok(wv) => wv,
@@ -688,17 +693,23 @@ fn run_native_frameless_window(
         }
     };
 
+    let mut remote = remote_pages::RemotePage::new(
+        window.clone(),
+        (*event_loop).clone(),
+        proxy.clone(),
+        webview_profile_dir("RemotePages"),
+    );
     let mut webview = Some(webview);
     let mut tray: Option<desktop_tray::Tray> = None;
     let mut keep_running = desktop_tray::load_keep_running(&data_dir);
     let mut own_service = service.own;
     let mut quitting = false;
     let mut in_tray = false;
+    let mut page_in_sight = true;
     let link = link.clone();
     *link.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
                 // Explorer asks for the icons once more now that the button exists.
@@ -711,13 +722,21 @@ fn run_native_frameless_window(
                     }
                 }
             }
+            Event::WindowEvent {
+                window_id, event, ..
+            } if window_id != window.id() => remote.popup_window_event(window_id, &event),
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     let _ = proxy.send_event(DesktopCmd::Close);
                 }
-                // Another program showed the window, see `single_instance`.
-                WindowEvent::Focused(true) if in_tray && window.is_visible() => {
-                    let _ = proxy.send_event(DesktopCmd::Open);
+                WindowEvent::Resized(_) => remote.window_resized(),
+                WindowEvent::Moved(_) => remote.window_moved(),
+                WindowEvent::Focused(true) => {
+                    if in_tray && window.is_visible() {
+                        // Another program showed the window, see `single_instance`.
+                        let _ = proxy.send_event(DesktopCmd::Open);
+                    }
+                    remote.window_focused();
                 }
                 _ => {}
             },
@@ -747,15 +766,20 @@ fn run_native_frameless_window(
                         title
                     });
                 }
+                DesktopCmd::PageFocus(focused) => remote.mirk_page_focused(focused),
+                DesktopCmd::RemoteRequest(request) => remote.request(request),
+                DesktopCmd::Remote(event) => remote.handle(event),
                 DesktopCmd::Close if keep_running && tray.is_some() => {
                     in_tray = true;
                     window.set_visible(false);
+                    remote.set_window_hidden(true);
                 }
                 DesktopCmd::Open | DesktopCmd::NewChat => {
                     if in_tray {
                         in_tray = false;
                         window.set_visible(true);
                         set_window_icons(&window);
+                        remote.set_window_hidden(false);
                     }
                     if window.is_minimized() {
                         window.set_minimized(false);
@@ -779,6 +803,7 @@ fn run_native_frameless_window(
                     if let Some(instance) = &instance {
                         instance.withdraw();
                     }
+                    remote.close_all();
                     window.set_visible(false);
                     tray = None;
                     let (own, proxy) = (own_service.take(), proxy.clone());
@@ -792,10 +817,32 @@ fn run_native_frameless_window(
                 DesktopCmd::ExitNow => {
                     webview = None;
                     *control_flow = ControlFlow::Exit;
+                    return;
                 }
+                DesktopCmd::Wake => {}
             },
             _ => {}
         }
+
+        remote.tick(std::time::Instant::now());
+        if let Some(page) = &webview {
+            // A page that knows that nobody sees it stops its timers and animations.
+            let in_sight = !in_tray && !window.is_minimized();
+            if in_sight != page_in_sight {
+                page_in_sight = in_sight;
+                let _ = page.set_visible(in_sight);
+                // Windows gave it the keyboard while it was still hidden.
+                if in_sight && window.is_focused() && !remote.has_keyboard() {
+                    let _ = page.focus();
+                }
+            }
+            for script in remote.take_states().iter().filter_map(|s| s.script()) {
+                let _ = page.evaluate_script(&script);
+            }
+        }
+        *control_flow = remote
+            .next_tick()
+            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
     });
 }
 
@@ -894,6 +941,30 @@ mod desktop_tests {
     use tao::{dpi::PhysicalSize, platform::windows::IconExtWindows, window::Icon};
 
     #[test]
+    fn only_the_mirk_that_answers_is_stopped() {
+        let program = |pid, name: &str| mirk_bridge::processes::Program {
+            pid,
+            parent: 1,
+            name: name.to_string(),
+            started: Some(1),
+            has_ended: false,
+        };
+        let mirk = |pid| RunningMirk { version: None, pid };
+        let all = [
+            program(1, "explorer.exe"),
+            program(2, "Mirk-Studio-Windows-x64 (3).exe"),
+            program(3, "mirkd.exe"),
+            program(9, "Mirk-Studio.exe"),
+        ];
+        let pid = |mirk: &RunningMirk, all| program_of(mirk, all, 9).map(|p| p.pid);
+        assert_eq!(pid(&mirk(Some(3)), &all), Some(3));
+        assert_eq!(pid(&mirk(Some(1)), &all), None, "not a Mirk");
+        assert_eq!(pid(&mirk(Some(9)), &all), None, "this one");
+        assert_eq!(pid(&mirk(None), &all), None, "one of two");
+        assert_eq!(pid(&mirk(None), &all[..2]), Some(2));
+    }
+
+    #[test]
     fn the_embedded_icon_loads_in_every_size() {
         for size in [16, 20, 24, 32, 40, 48, 64, 128, 256] {
             if let Err(err) = Icon::from_resource(1, Some(PhysicalSize::new(size, size))) {
@@ -938,7 +1009,17 @@ mod desktop_tests {
             parse_page_message("win:close"),
             Some(DesktopCmd::Close)
         ));
-        for unknown in ["", "win:", "win:quit", "quit"] {
+        assert!(matches!(
+            parse_page_message("win:blur"),
+            Some(DesktopCmd::PageFocus(false))
+        ));
+        assert!(matches!(
+            parse_page_message(r#"remote:{"action":"hide"}"#),
+            Some(DesktopCmd::RemoteRequest(
+                remote_rules::RemoteRequest::Hide {}
+            ))
+        ));
+        for unknown in ["", "win:", "win:quit", "quit", "remote:hide"] {
             assert!(parse_page_message(unknown).is_none(), "{unknown}");
         }
     }

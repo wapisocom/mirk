@@ -1,0 +1,83 @@
+/* How Claude's page of a session looks inside Mirk: only the conversation and the message box, in the
+   colours, letters and measures of a chat on this computer (apps/studio/public/styles.css).
+
+   Every rule names a part by a mark that Claude's page gives it. A part that Claude renames simply looks
+   as on claude.ai again; nothing can stop working. Texts and labels are no marks: they are translated. */
+
+/* Mirk has its own list of sessions, and names the session in its own title bar. */
+aside:has([data-testid="sidebar"]),
+aside:has([data-rail-card]),
+.epitaxy-chat-panel [data-perf-region="header"] {
+  display: none !important;
+}
+
+.dframe-root {
+  --mirk-canvas: #FFFFFF;
+  --mirk-composer: #F8F8FA;
+  --mirk-bubble: #EFEFF3;
+  --mirk-line: rgba(0, 0, 0, 0.14);
+  --mirk-text: #16161A;
+  --mirk-shadow: 0 8px 28px -6px rgba(15, 15, 20, 0.08), 0 1px 2px rgba(15, 15, 20, 0.04);
+}
+
+.dframe-root[data-mode="dark"] {
+  --mirk-canvas: #18181C;
+  --mirk-composer: #202025;
+  --mirk-bubble: #292930;
+  --mirk-line: rgba(255, 255, 255, 0.14);
+  --mirk-text: #F4F4F6;
+  --mirk-shadow: 0 12px 34px -8px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.dframe-root .epitaxy-chat-panel [data-autoscroll-container] {
+  scrollbar-color: var(--mirk-line) transparent;
+}
+
+/* The room of the parts above. */
+.dframe-root .dframe-content-inner {
+  padding-inline: 0 !important;
+}
+
+.dframe-root [data-session-rail-overflow] {
+  --session-rail-w: 0px !important;
+}
+
+.dframe-root .dframe-content,
+.dframe-root .tiles-shell,
+.dframe-root .epitaxy-chat-panel [data-autoscroll-container],
+.dframe-root [data-docked-column-backing],
+.dframe-root [data-code-composer-column] {
+  background-color: var(--mirk-canvas) !important;
+}
+
+.dframe-root [data-pending-nav-scrim] {
+  --epitaxy-transcript-surface: var(--mirk-canvas) !important;
+}
+
+.dframe-root .epitaxy-chat-panel {
+  color: var(--mirk-text);
+}
+
+.dframe-root :is([data-cds="AssistantMessage"], [data-cds="UserMessage"], [data-cds="ChatComposer"]) {
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --cds-font-sans: var(--font-sans);
+  font-family: var(--font-sans) !important;
+}
+
+.dframe-root [data-cds="AssistantMessage"] :is(p, li, td, th),
+.dframe-root [data-cds="UserMessage"] .cds-message-bubble {
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+
+.dframe-root .cds-message-bubble {
+  max-width: 82%;
+  border-radius: 18px 18px 4px 18px !important;
+  background-color: var(--mirk-bubble) !important;
+}
+
+.dframe-root [data-cds-part="composer-card"] {
+  border-radius: 16px !important;
+  background-color: var(--mirk-composer) !important;
+  box-shadow: 0 0 0 1px var(--mirk-line), var(--mirk-shadow) !important;
+}

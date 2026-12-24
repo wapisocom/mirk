@@ -926,6 +926,159 @@ async fn sessions_of_this_computer_are_listed() {
     assert!(matches!(error, AgentError::TooOld(_)), "{error:?}");
 }
 
+/// A page asks for the sessions so long after the last question. Returns also how often the program
+/// was started for it.
+async fn asked_later(
+    fake: &FakeAgent,
+    seconds: u64,
+) -> (Result<Vec<SessionInfo>, AgentError>, usize) {
+    let last = LISTS.lock().unwrap().get(&fake.program()).cloned();
+    if let Some(last) = last {
+        let mut last = last.lock().await;
+        let older = |at: &mut Instant| *at = at.checked_sub(Duration::from_secs(seconds)).unwrap();
+        last.failed.as_mut().map(|(at, _)| at).map(older);
+        last.list.as_mut().map(|list| &mut list.ended).map(older);
+    }
+    let before = fake.starts().len();
+    let answer = live_sessions(Some(fake.program())).await;
+    (answer, fake.starts().len() - before)
+}
+
+#[tokio::test]
+async fn an_unchanged_list_starts_nothing() {
+    let id = new_id();
+    let list = json!([{"pid": 1, "cwd": "/work", "startedAt": 1, "sessionId": id,
+        "status": "idle"}]);
+    let fake = FakeAgent::new(&[json!({"raw": list.to_string()}), json!({"exit": 0})]);
+    let (records, project) = (
+        fake.dir().join("sessions"),
+        fake.dir().join("projects/work"),
+    );
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(records.join("1.json"), "{}").unwrap();
+    let transcript = project.join(format!("{id}.jsonl"));
+    std::fs::write(&transcript, "1").unwrap();
+    // One question a minute, as pages ask. Returns how often the program was started for it.
+    let seconds_later = |seconds: u64| {
+        let asked = asked_later(&fake, seconds);
+        async move {
+            let (answer, starts) = asked.await;
+            answer.unwrap();
+            starts
+        }
+    };
+    assert_eq!(seconds_later(0).await, 1);
+    assert_eq!(seconds_later(60).await, 0, "nothing has changed");
+    // The records stay the same while a session works, its transcript does not.
+    std::fs::write(&transcript, "12").unwrap();
+    for expected in [1, 1, 1, 0] {
+        assert_eq!(seconds_later(60).await, expected);
+    }
+    std::fs::write(records.join("2.json"), "{}").unwrap();
+    std::fs::write(records.join("2.key"), "secret").unwrap();
+    for expected in [1, 1, 1, 0] {
+        assert_eq!(seconds_later(60).await, expected);
+    }
+    std::fs::write(records.join("2.key"), "other secret").unwrap();
+    assert_eq!(seconds_later(60).await, 0);
+    assert_eq!(seconds_later(301).await, 1, "now and then without a sign");
+    assert_eq!(seconds_later(60).await, 0);
+
+    // Before a session goes on, only a list of this moment will do.
+    let starts = fake.starts().len();
+    let now = Wish::Now(Some(Instant::now()));
+    read_sessions(&fake.program(), fake.dir(), now)
+        .await
+        .unwrap();
+    assert_eq!(fake.starts().len(), starts + 1);
+}
+
+#[tokio::test]
+async fn a_working_session_is_looked_at_more_often() {
+    let id = new_id();
+    let list = json!([{"pid": 1, "cwd": "/work", "startedAt": 1, "sessionId": id,
+        "status": "busy"}]);
+    let fake = FakeAgent::new(&[json!({"raw": list.to_string()}), json!({"exit": 0})]);
+    let project = fake.dir().join("projects/work");
+    let agents = project.join(&id).join("subagents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(project.join(format!("{id}.jsonl")), "1").unwrap();
+    assert_eq!(asked_later(&fake, 0).await.1, 1);
+    assert_eq!(asked_later(&fake, 60).await.1, 0);
+    assert_eq!(asked_later(&fake, 60).await.1, 1, "it may wait by now");
+    // Its agents work while its own transcript stays the same.
+    for text in ["1", "12"] {
+        assert_eq!(asked_later(&fake, 60).await.1, 0);
+        std::fs::write(agents.join("agent-1.jsonl"), text).unwrap();
+        for expected in [1, 1, 1] {
+            assert_eq!(asked_later(&fake, 60).await.1, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_gives_no_list_is_left_alone_for_a_while() {
+    let list = |once: bool| json!({"args": ["agents", "--json"], "once": once});
+    let fake = FakeAgent::new(&[
+        list(true),
+        json!({"raw": "[]"}),
+        json!({"exit": 0}),
+        list(false),
+        json!({"stderr": "error: unknown option '--json'\n"}),
+        json!({"exit": 1}),
+    ]);
+    let records = fake.dir().join("sessions");
+    std::fs::create_dir_all(&records).unwrap();
+    let (answer, starts) = asked_later(&fake, 0).await;
+    assert_eq!((answer.unwrap().len(), starts), (0, 1));
+    std::fs::write(records.join("1.json"), "{}").unwrap();
+    for expected in [1, 0, 0, 0, 0, 1, 0] {
+        let (answer, starts) = asked_later(&fake, 61).await;
+        assert!(matches!(answer, Err(AgentError::TooOld(_))), "{answer:?}");
+        assert_eq!(starts, expected);
+    }
+    // A session that is about to go on does not wait for that.
+    let starts = fake.starts().len();
+    let now = Wish::Now(None);
+    let answer = read_sessions(&fake.program(), fake.dir(), now).await;
+    assert!(answer.is_err());
+    assert_eq!(fake.starts().len(), starts + 1);
+    // After an update.
+    super::super::restart(AgentKind::Claude, &fake.program()).await;
+    assert_eq!(asked_later(&fake, 0).await.1, 1);
+}
+
+#[tokio::test]
+async fn after_a_failure_that_can_pass_a_page_soon_asks_again() {
+    let fake = FakeAgent::new(&[json!({"stderr": "busy\n"}), json!({"exit": 1})]);
+    for expected in [1, 0, 1, 0, 1] {
+        let (answer, starts) = asked_later(&fake, 61).await;
+        assert!(!matches!(answer, Ok(_) | Err(AgentError::TooOld(_))));
+        assert_eq!(starts, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_refused_mirk_stays_open_elsewhere() {
+    let id = new_id();
+    let list = json!([{"pid": 1, "cwd": "/work", "startedAt": 1, "sessionId": id,
+        "status": "idle"}]);
+    let fake = FakeAgent::new(&[json!({"raw": list.to_string()}), json!({"exit": 0})]);
+    // As before a message: Mirk has the session while it looks who else has it.
+    let hold = Hold::new(&id).unwrap();
+    let now = Wish::Now(None);
+    read_sessions(&fake.program(), fake.dir(), now)
+        .await
+        .unwrap();
+    drop(hold);
+    for (seconds, expected) in [(0, 1), (60, 0)] {
+        let (answer, starts) = asked_later(&fake, seconds).await;
+        assert!(answer.unwrap()[0].open_elsewhere);
+        assert_eq!(starts, expected);
+    }
+}
+
 #[tokio::test]
 async fn pictures_go_with_the_message() {
     let fake = FakeAgent::new(&[]);
