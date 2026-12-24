@@ -1225,7 +1225,7 @@ mod tests {
     #[tokio::test]
     async fn quitting_ends_a_slow_read() {
         let home = FakeHome::new();
-        home.write_long(64);
+        let long = home.write_long(64);
         let state = home.started(&home.db());
         state.import_history(QUIET).await;
         assert_eq!(state.history.still_reading(), 1);
@@ -1239,13 +1239,20 @@ mod tests {
         assert_eq!(titles(&state), ["hello"]);
         drop(state);
 
-        // What was not read to its end is read by the next start. What was read is not.
+        // What was read is not read by the next start. The long one is out of the way for this,
+        // because its reading begins as soon as an import is through.
         let state = home.started(&home.db());
-        state.import_history(QUIET).await;
+        let away = long.with_extension("away");
+        std::fs::rename(&long, &away).unwrap();
+        assert_eq!(state.import_history(QUIET).await.unchanged, 1);
         assert_eq!(
             (state.history.known.reads(), state.history.still_reading()),
-            (0, 1)
+            (0, 0)
         );
+        // What was not read to its end is.
+        std::fs::rename(&away, &long).unwrap();
+        state.import_history(QUIET).await;
+        assert_eq!(state.history.still_reading(), 1);
 
         // A sync that the person asks for takes its place, and answers when all is there.
         let full = ImportScope {
