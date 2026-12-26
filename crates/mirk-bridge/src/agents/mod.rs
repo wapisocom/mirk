@@ -19,6 +19,7 @@ mod remote;
 pub mod rpc;
 pub mod session_watch;
 
+pub(crate) use claude::usage_of_print as usage_of_claude_print;
 pub(crate) use remote::{add_claude_bridges, antigravity_chat_of};
 pub use remote::{is_remote_antigravity_transcript, remote_sessions, running_claude_bridges};
 
@@ -103,6 +104,9 @@ pub struct TurnRequest {
     /// Mirk's task id.
     pub client_id: String,
     pub images: Vec<PathBuf>,
+    /// When the tool should sum up the chat by itself, in tokens; `None` leaves it to the tool. A
+    /// choice in the tool's own settings on this computer comes first.
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

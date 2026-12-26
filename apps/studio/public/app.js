@@ -38,6 +38,9 @@ const state = {
   computers: { list: null, suggestions: [], problem: "" },
   effortOverride: localStorage.getItem("mirk-effort-override") || "auto",
   arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
+  tokenSaver: localStorage.getItem("mirk-token-saver") || "on",
+  /** What the open chat used: `{ thread_id, total, context, messages }`. */
+  chatTokens: null,
   autoFinish: localStorage.getItem("mirk-auto-finish") !== "0",
   permissionMode: localStorage.getItem("mirk-permission-mode") || "auto_edit",
   livePreviewRouting: null,
@@ -323,6 +326,7 @@ function initAriaSync() {
       ["effort-popover", "effort-pill-btn"],
       ["arbiter-popover", "arbiter-pill-btn"],
       ["permissions-popover", "permissions-pill-btn"],
+      ["saver-popover", "saver-pill-btn"],
     ].forEach(([popId, btnId]) => {
       const open = document.getElementById(popId)?.classList.contains("is-open");
       document.getElementById(btnId)?.setAttribute("aria-expanded", open ? "true" : "false");
@@ -339,7 +343,7 @@ function initAriaSync() {
   };
   const obs = new MutationObserver(sync);
   document
-    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #arbiter-popover, #permissions-popover, #ide-root')
+    .querySelectorAll('[role="tab"], #model-popover, #effort-popover, #arbiter-popover, #permissions-popover, #saver-popover, #ide-root')
     .forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ["class"] }));
   sync();
 
@@ -2524,6 +2528,97 @@ function renderModelList() {
       document.getElementById("composer-input")?.focus({ preventScroll: true });
     });
   });
+}
+
+/* ---------- What the chats used, and the token saver ---------- */
+function shortCount(n) {
+  const value = Math.max(0, Number(n) || 0);
+  if (value < 1000) return String(Math.round(value));
+  // 999,950 and more would read "1000K".
+  const [size, unit] = value < 999_500 ? [value / 1000, "K"] : [value / 1e6, "M"];
+  return `${size < 10 ? size.toFixed(1).replace(/\.0$/, "") : Math.round(size)}${unit}`;
+}
+
+function tokensLine(sums) {
+  return `${shortCount(sums.fresh)} read · ${shortCount(sums.cached)} from cache · ${shortCount(sums.output)} written`;
+}
+
+let chatTokensSeq = 0;
+async function loadChatTokens() {
+  const threadId = state.activeThreadId;
+  const seq = ++chatTokensSeq;
+  if (state.chatTokens?.thread_id !== threadId) state.chatTokens = null;
+  if (!threadId) return showChatTokens();
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/tokens`);
+    const data = res.ok ? await res.json() : null;
+    if (seq !== chatTokensSeq) return;
+    if (data) state.chatTokens = { ...data, thread_id: threadId };
+  } catch (_) {
+    /* the numbers are an extra */
+  }
+  showChatTokens();
+}
+
+/** Fills in the numbers; the messages themselves are not drawn again for them. */
+function showChatTokens() {
+  const tokens = state.chatTokens?.thread_id === state.activeThreadId ? state.chatTokens : null;
+  document.querySelectorAll("[data-tokens-of]").forEach((el) => {
+    const sums = tokens?.messages?.[el.dataset.tokensOf];
+    const text = sums ? `${shortCount(sums.fresh + sums.cached + sums.output)} tokens` : "";
+    if (el.textContent === text) return;
+    el.textContent = text;
+    el.title = sums ? `${tokensLine(sums)}. What comes from the cache costs far less.` : "";
+  });
+  const box = document.getElementById("saver-chat");
+  if (!box) return;
+  box.hidden = !tokens?.total?.calls;
+  if (box.hidden) return;
+  const context = tokens.context ? `<div><span>Memory of this chat</span><strong>${shortCount(tokens.context)}</strong></div>` : "";
+  box.innerHTML = `${context}<div><span>Used by this chat</span><strong>${shortCount(tokens.total.fresh + tokens.total.cached + tokens.total.output)}</strong></div>`;
+}
+
+const PURPOSES = { answer: "Answers", step: "Steps of several models", review: "Judge", rework: "Corrections after the Judge" };
+
+async function loadTokenReport() {
+  const box = document.getElementById("token-report");
+  if (!box) return;
+  let report = null;
+  try {
+    const res = await fetch("/api/v1/tokens?days=30");
+    if (res.ok) report = (await res.json()).report;
+  } catch (_) {
+    /* the numbers are an extra */
+  }
+  if (report) box.innerHTML = tokenReportHtml(report);
+  box.hidden = !report?.total?.calls;
+}
+
+function tokenReportHtml(report) {
+  const { total } = report;
+  const read = total.fresh + total.cached;
+  const all = (sums) => sums.fresh + sums.cached + sums.output;
+  const most = Math.max(1, all(total));
+  const rows = (list, name) =>
+    list
+      .slice(0, 5)
+      .map((row) => {
+        const share = Math.round((all(row) * 100) / most);
+        return `<li title="${escapeHtml(tokensLine(row))}"><span class="token-name">${escapeHtml(name(row.name))}</span><span class="token-bar" aria-hidden="true"><i style="width:${share}%"></i></span><span class="token-share">${shortCount(all(row))}</span></li>`;
+      })
+      .join("");
+  const cachedPart = read ? Math.round((total.cached * 100) / read) : 0;
+  return `<header><h3>Token use</h3><span>Last 30 days, chats in Mirk</span></header>
+    <dl>
+      <div><dt>Read at full price</dt><dd>${shortCount(total.fresh)}</dd></div>
+      <div><dt>From cache</dt><dd>${shortCount(total.cached)} <small>${cachedPart}%</small></dd></div>
+      <div><dt>Written</dt><dd>${shortCount(total.output)}</dd></div>
+    </dl>
+    <div class="token-lists">
+      <ul aria-label="What for">${rows(report.by_purpose, (n) => PURPOSES[n] || n)}</ul>
+      <ul aria-label="Models">${rows(report.by_model, (n) => n)}</ul>
+    </div>
+    <p>What comes from the cache costs far less. Tools that do not tell Mirk their numbers are missing here.</p>`;
 }
 
 /* ---------- Real usage limits (per company / per model) ---------- */
@@ -5818,6 +5913,7 @@ function applyThreadPayload(data) {
   showPlanInWork();
   ensureSessionWatchdog();
   refreshRemoteChat();
+  if (prevMsgFp !== nextFp) loadChatTokens();
 }
 
 /** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. */
@@ -6330,10 +6426,12 @@ function renderMessages() {
           ${approvalHtml}
           <div class="msg-actions">
             <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}<span>Copy</span></button>
+            ${m.effort ? `<span class="msg-tokens" data-tokens-of="${escapeHtml(m.message_id || "")}"></span>` : ""}
           </div>
         </div>`;
   });
   const rebuilt = patchMessageColumn(col, renderKey, messageHtml, pendingReplyHtml(), freshFrom);
+  showChatTokens();
   // Kept messages still have their listeners from the render that created them.
   const unbound = (selector) =>
     [...col.querySelectorAll(selector)].filter((el) => !el._bound && (el._bound = true));
@@ -6515,6 +6613,7 @@ async function updateLivePreview() {
     model_override: state.modelOverride === "auto" ? null : state.modelOverride,
     effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
     arbiter_mode: state.arbiterMode,
+    token_saver: state.tokenSaver,
     permission_mode: state.permissionMode || "auto_edit",
     // The page has the list already; it only changes with the providers.
     include_models: computer ? !state.modelsThere.get(computer)?.fresh : state.activeModels.length === 0,
@@ -6695,6 +6794,19 @@ function renderComposerPills() {
     }
     document.querySelectorAll("#arbiter-popover [data-arbiter]").forEach((button) => {
       button.classList.toggle("is-selected", button.dataset.arbiter === state.arbiterMode);
+    });
+  }
+
+  const saverPillBtn = document.getElementById("saver-pill-btn");
+  if (saverPillBtn) {
+    const [name, title] = {
+      strong: ["Strong", "Cheaper models, short answers, fewer reviews, and long chats are summed up in time"],
+      off: ["Off", "The tools work as they would without Mirk"],
+    }[state.tokenSaver] || ["On", "Long chats are summed up in time, and nothing is sent twice"];
+    document.getElementById("saver-pill-label").textContent = `Saver: ${name}`;
+    saverPillBtn.title = title;
+    document.querySelectorAll("#saver-popover [data-saver]").forEach((button) => {
+      button.classList.toggle("is-selected", button.dataset.saver === state.tokenSaver);
     });
   }
 
@@ -7830,6 +7942,7 @@ async function sendPrompt(opts = {}) {
     const settings = {
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
       arbiter_mode: state.arbiterMode,
+      token_saver: state.tokenSaver,
       auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
       permission_mode: state.permissionMode || "auto_edit",
       attached_skills: unsent.skills.length > 0 ? unsent.skills : null,
@@ -8212,7 +8325,10 @@ function openBrainModal(tab = "companies", provider = null) {
   pointedProvider = provider;
   openModal(modal);
   loadDevslyStatus();
-  if (tab === "companies") loadComputers();
+  if (tab === "companies") {
+    loadComputers();
+    loadTokenReport();
+  }
   document.querySelectorAll("[data-mtab]").forEach((b) => {
     b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
   });
@@ -10057,6 +10173,8 @@ function bindEvents() {
             ? "arbiter-pill-btn"
             : openPop.id === "permissions-popover"
             ? "permissions-pill-btn"
+            : openPop.id === "saver-popover"
+            ? "saver-pill-btn"
             : "effort-pill-btn"
         );
         pill?.focus();
@@ -10373,7 +10491,10 @@ function bindEvents() {
   document.getElementById("readonly-banner")?.addEventListener("click", (ev) => {
     if (ev.target.closest("[data-hand-over]")) handOverChat();
   });
-  document.getElementById("compact-context-btn")?.addEventListener("click", compactActiveThread);
+  document.getElementById("compact-context-btn")?.addEventListener("click", () => {
+    document.getElementById("saver-popover")?.classList.remove("is-open");
+    compactActiveThread();
+  });
 
   const syncAutoFinishPill = () => {
     const afBtn = document.getElementById("autofinish-pill-btn");
@@ -10399,10 +10520,36 @@ function bindEvents() {
   const effortPop = document.getElementById("effort-popover");
   const arbiterPop = document.getElementById("arbiter-popover");
   const permPop = document.getElementById("permissions-popover");
+  const saverPop = document.getElementById("saver-popover");
+
+  document.getElementById("saver-pill-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const btn = ev.currentTarget;
+    [modelPop, effortPop, arbiterPop, permPop].forEach((pop) => pop?.classList.remove("is-open"));
+    saverPop?.classList.toggle("is-open");
+    if (saverPop?.classList.contains("is-open")) {
+      positionComposerPopover(saverPop, btn);
+      loadChatTokens();
+    }
+  });
+
+  saverPop?.querySelectorAll("[data-saver]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.tokenSaver = btn.getAttribute("data-saver") || "on";
+      try {
+        localStorage.setItem("mirk-token-saver", state.tokenSaver);
+      } catch (_) {}
+      saverPop.classList.remove("is-open");
+      renderComposerPills();
+      updateLivePreview();
+      composer?.focus({ preventScroll: true });
+    });
+  });
 
   document.getElementById("model-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const btn = ev.currentTarget;
+    saverPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
     permPop?.classList.remove("is-open");
@@ -10417,6 +10564,7 @@ function bindEvents() {
   document.getElementById("effort-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const btn = ev.currentTarget;
+    saverPop?.classList.remove("is-open");
     modelPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
     permPop?.classList.remove("is-open");
@@ -10429,6 +10577,7 @@ function bindEvents() {
   document.getElementById("arbiter-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const btn = ev.currentTarget;
+    saverPop?.classList.remove("is-open");
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
     permPop?.classList.remove("is-open");
@@ -10441,6 +10590,7 @@ function bindEvents() {
   document.getElementById("permissions-pill-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const btn = ev.currentTarget;
+    saverPop?.classList.remove("is-open");
     modelPop?.classList.remove("is-open");
     effortPop?.classList.remove("is-open");
     arbiterPop?.classList.remove("is-open");
@@ -10496,10 +10646,7 @@ function bindEvents() {
   });
 
   window.addEventListener("click", () => {
-    modelPop?.classList.remove("is-open");
-    effortPop?.classList.remove("is-open");
-    arbiterPop?.classList.remove("is-open");
-    permPop?.classList.remove("is-open");
+    [modelPop, effortPop, arbiterPop, permPop, saverPop].forEach((pop) => pop?.classList.remove("is-open"));
   });
 
   document.querySelectorAll("[data-dtab]").forEach((btn) => {

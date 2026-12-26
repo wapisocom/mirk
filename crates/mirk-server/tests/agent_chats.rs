@@ -451,8 +451,9 @@ async fn an_old_claude_code_answers_the_old_way() {
     let chat = app.chat().await;
     assert_eq!(app.ask(&chat, "Say how").await, "Old way.");
     assert_eq!(app.ask(&chat, "Once more").await, "Old way.");
+    // With the option for summaries, which could have been the unknown one, and without it.
     let tried = chat_starts(&app.claude).len();
-    assert_eq!(tried, 1, "the new way is not tried again");
+    assert_eq!(tried, 2, "the new way is not tried again");
 }
 
 #[tokio::test]
@@ -656,6 +657,151 @@ async fn stop_during_the_judge_keeps_the_answer() {
     sending.await.unwrap().unwrap();
     let kept = format!("The whole answer.\n\n{STOPPED}");
     assert_eq!(texts(&app, &chat), ["Check it", &kept]);
+}
+
+/// What the Judge says, as `claude -p --output-format json` prints it.
+fn verdict(score: u32, severity: &str) -> Vec<Value> {
+    let review = json!({"verdict": "advisory", "score": score, "summary": "One thing.",
+        "issues": [{"severity": severity, "text": "The name is wrong"}]});
+    let printed = json!({"type": "result", "is_error": false, "result": review.to_string(),
+        "usage": {"input_tokens": 40, "output_tokens": 5}});
+    vec![
+        json!({"args": ["--output-format", "json"], "once": true}),
+        json!({"raw": printed.to_string()}),
+        json!({"exit": 0}),
+    ]
+}
+
+fn only_once(mut part: Vec<Value>) -> Vec<Value> {
+    part[0]["once"] = true.into();
+    part
+}
+
+const TWO_MODELS: [&str; 2] = ["claude-opus-4-8", "claude-sonnet-4-6"];
+
+fn check_it(saver: &str) -> Value {
+    json!({"prompt": "Check it", "arbiter_mode": "always", "token_saver": saver,
+        "model_override": "claude-opus-4-8", "auto_finish": false})
+}
+
+#[tokio::test]
+async fn the_judges_findings_go_to_the_session_that_answered() {
+    let id = new_id();
+    let tool = claude_with(
+        &TWO_MODELS,
+        &[
+            no_other_windows(),
+            only_once(chat_part(&[])),
+            greeting(),
+            begin(&id),
+            answer("The first answer."),
+            begin(&id),
+            answer("The better answer."),
+            begin(&id),
+            answer("More."),
+            verdict(85, "medium"),
+            verdict(97, "low"),
+        ],
+    );
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let (status, reply) = app.send(&chat, check_it("on")).await;
+    assert_eq!(status, 200, "{reply}\n{}", app.what_happened());
+    assert_eq!(texts(&app, &chat), ["Check it", "The better answer."]);
+
+    // Only the findings went there, not the whole conversation again.
+    let sent = prompts(&app.claude);
+    assert!(sent[1].contains("The name is wrong"), "{sent:?}");
+    assert!(!sent[1].contains("The first answer."), "{sent:?}");
+    let judge = app.claude.starts().into_iter().map(|start| start.args);
+    let judge: Vec<_> = judge.filter(|a| a.contains(&"json".to_string())).collect();
+    assert!(judge
+        .iter()
+        .all(|args| args.contains(&"--tools=".to_string())));
+    assert!(!judge.is_empty());
+
+    // The session has the better answer, so it is not sent there once more.
+    let more = json!({"prompt": "More", "arbiter_mode": "off", "auto_finish": false,
+        "model_override": "claude-opus-4-8"});
+    let (status, reply) = app.send(&chat, more).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(prompts(&app.claude)[2], "More");
+
+    let used = app.get(&format!("/threads/{chat}/tokens")).await;
+    let messages = app.store.list_messages(&chat).unwrap();
+    let first = &used["messages"][&messages[1].message_id];
+    // Twice the model (3 and 7 tokens) and twice the Judge (40 and 5).
+    let sums = json!({"calls": 4, "fresh": 86, "cached": 0, "output": 24});
+    assert_eq!(*first, sums, "{used}");
+    assert_eq!(used["total"]["calls"], 5);
+    let report = app.get("/tokens?days=7").await["report"].clone();
+    let names = report["by_purpose"].as_array().unwrap().iter();
+    let names: std::collections::BTreeSet<_> = names.map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["answer", "review", "rework"].into());
+}
+
+/// The person sees the first answer, and the session has another one as its last.
+#[tokio::test]
+async fn a_rejected_correction_is_put_right_with_the_next_message() {
+    let id = new_id();
+    let tool = claude_with(
+        &TWO_MODELS,
+        &[
+            no_other_windows(),
+            only_once(chat_part(&[])),
+            greeting(),
+            begin(&id),
+            answer("The first answer."),
+            begin(&id),
+            answer("The worse answer."),
+            begin(&id),
+            answer("More."),
+            verdict(85, "medium"),
+            verdict(70, "medium"),
+        ],
+    );
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let (status, reply) = app.send(&chat, check_it("on")).await;
+    assert_eq!(status, 200, "{reply}\n{}", app.what_happened());
+    assert_eq!(texts(&app, &chat), ["Check it", "The first answer."]);
+    let more = json!({"prompt": "More", "arbiter_mode": "off", "auto_finish": false,
+        "model_override": "claude-opus-4-8"});
+    app.send(&chat, more).await;
+    let last = prompts(&app.claude).pop().unwrap();
+    assert!(last.contains("The first answer."), "{last}");
+}
+
+#[tokio::test]
+async fn a_remark_of_low_weight_costs_no_further_round() {
+    for (saver, rounds) in [("on", 1), ("off", 2)] {
+        let id = new_id();
+        let tool = claude_with(
+            &TWO_MODELS,
+            &[
+                no_other_windows(),
+                chat_part(&[]),
+                greeting(),
+                begin(&id),
+                answer("The answer."),
+                verdict(85, "low"),
+                verdict(85, "low"),
+            ],
+        );
+        let app = App::start(tool, codex(&[]), CLAUDE).await;
+        let chat = app.chat().await;
+        let (status, reply) = app.send(&chat, check_it(saver)).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(prompts(&app.claude).len(), rounds, "{saver}");
+        let window = chat_starts(&app.claude)[0]
+            .join(" ")
+            .contains("--autocompact 200000");
+        assert_eq!(window, saver == "on");
+        // The person sees the remark either way.
+        assert!(reply["messages"][1]["arbiter"]
+            .to_string()
+            .contains("The name is wrong"));
+    }
 }
 
 #[tokio::test]
@@ -1010,8 +1156,14 @@ async fn a_stopped_turn_is_not_read_from_the_transcript() {
     app.question().await;
     let file = Transcript::of(&app, &id);
     file.write(0, "user", "Begin");
+    // Said during the turn, and in the file only after it.
+    let said = std::time::Instant::now();
     app.stop(&chat).await;
-    file.write(0, "assistant", "I had begun.");
+    file.write(
+        said.elapsed().as_millis() as i64,
+        "assistant",
+        "I had begun.",
+    );
     sending.await.unwrap().unwrap();
     scan(&app).await;
     assert_eq!(texts(&app, &chat), ["Begin", STOPPED]);

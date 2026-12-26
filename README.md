@@ -104,6 +104,10 @@ imported from a small sample Claude Code transcript.
   (frontend, debugging, refactoring, research, ...) and scales effort with task complexity. Short messages
   such as "apply it now" keep the model and effort of the task they continue.
 - **Live benchmark data** from BenchLM.ai (24 h cache, embedded fallback marked as stale).
+- **Token saver.** Most tokens of a coding agent are spent on reading a long chat again at every step. *On*
+  (default) has Claude Code and Codex sum up long chats in time, lets the Judge read without tools, and sends
+  nothing twice. *Strong* also chooses cheaper models and asks for short answers; *Off* leaves the tools as they
+  are. Each answer shows its tokens, and *Providers* shows the last 30 days by purpose and model.
 - **Token engine.** A multi-stage compressor (skeletonisation, dedup, budget packing) for large contexts
   under a per-step token budget.
 - **Workflow DAG.** Split a job into steps; each step is routed on its own.

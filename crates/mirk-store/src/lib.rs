@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use mirk_core::{
     embedded_benchlm_catalog, AgentPlan, ArbiterReport, ClientOrigin, DispatchOutcome,
     PendingCommand, SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
@@ -15,15 +15,17 @@ mod agent_sessions;
 mod cloud;
 mod remote_chats;
 mod session_sync;
+mod token_use;
 pub use agent_sessions::{AgentSession, RemoteMark};
 pub use cloud::CloudThread;
 pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
+pub use token_use::{ChatTokens, TokenReport, TokenShare, TokenSums, TokenUse};
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+pub const LATEST_SCHEMA_VERSION: i64 = 11;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -362,6 +364,9 @@ pub struct ArbiterVerdictData {
     pub data_flow_score: Option<f64>,
     #[serde(default)]
     pub refinement_applied: bool,
+    /// The rework is part of the session that the tool goes on with.
+    #[serde(default)]
+    pub refined_in_session: bool,
     #[serde(default)]
     pub pipeline_steps: Vec<PipelineStepSummary>,
     /// Rubric scores from the Judge model (empty for older records and run-checks-only turns).
@@ -637,6 +642,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                 }
             }
         }
+        11 => tx.execute_batch(token_use::TABLE)?,
         other => anyhow::bail!("unknown schema migration {other}"),
     }
     tx.pragma_update(None, "user_version", version)?;

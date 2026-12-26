@@ -287,9 +287,9 @@
                       <span>Auto-Finish</span>
                     </button>
 
-                    <button id="compact-context-btn" type="button" class="selector-pill" title="Compact conversation context for faster API responses (/compact)">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-                      <span>Compact</span>
+                    <button id="saver-pill-btn" type="button" class="selector-pill" aria-haspopup="true" aria-expanded="false" aria-controls="saver-popover" title="Token saver">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.5 19 2c1 2 2 4.2 2 8 0 5.5-4.8 10-10 10Z"/><path d="M2 21c0-3 1.9-5.4 5.1-6"/></svg>
+                      <span id="saver-pill-label">Saver: On</span>
                     </button>
 
                     <button id="connect-pill-btn" type="button" class="selector-pill connect-pill" aria-haspopup="dialog" title="Work on another computer through your ssh">
@@ -317,6 +317,14 @@
                       <button type="button" class="popover-item" data-arbiter="auto"><span>✦ Auto</span><span style="color:var(--text-muted);font-size:11px;">Security, algorithms &amp; diffs</span></button>
                       <button type="button" class="popover-item" data-arbiter="always"><span>Every turn</span><span style="color:var(--text-muted);font-size:11px;">Always run judge</span></button>
                       <button type="button" class="popover-item" data-arbiter="off"><span>Off</span><span style="color:var(--text-muted);font-size:11px;">No extra review call</span></button>
+                    </div>
+
+                    <div id="saver-popover" class="popover-menu saver-popover-menu" role="group" aria-label="Token saver">
+                      <button type="button" class="popover-item" data-saver="on"><span>✦ On</span><span class="popover-hint">Sums up long chats in time</span></button>
+                      <button type="button" class="popover-item" data-saver="strong"><span>Strong</span><span class="popover-hint">Cheaper models, short answers</span></button>
+                      <button type="button" class="popover-item" data-saver="off"><span>Off</span><span class="popover-hint">Long chats are read in full</span></button>
+                      <div id="saver-chat" class="saver-chat" hidden></div>
+                      <button id="compact-context-btn" type="button" class="popover-item" title="The next replies continue from a summary (/compact)"><span>Summarize this chat now</span></button>
                     </div>
 
                     <div id="permissions-popover" class="popover-menu permissions-popover-menu" role="group" aria-label="Workspace permissions">
@@ -519,6 +527,7 @@
         </div>
 
         <div id="sdk-action-banner" class="sdk-action-banner" style="display:none;" role="status" aria-live="polite"></div>
+        <section id="token-report" class="token-report" aria-label="Token use" hidden></section>
         <div id="companies-toggle-list" style="display:flex;flex-direction:column;gap:10px;"></div>
 
         <section class="computers-part" aria-labelledby="computers-title">

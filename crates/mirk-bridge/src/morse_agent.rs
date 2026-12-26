@@ -2568,6 +2568,9 @@ pub struct MorseUsage {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub cost: Option<f64>,
+    /// What the last request had in mind; 0 when the tool does not say.
+    #[serde(default)]
+    pub context_tokens: u64,
 }
 
 impl MorseUsage {
@@ -2580,6 +2583,7 @@ impl MorseUsage {
         self.prompt_tokens += count(&usage["prompt_tokens"]);
         self.cached_tokens += count(&usage["prompt_tokens_details"]["cached_tokens"]);
         self.completion_tokens += count(&usage["completion_tokens"]);
+        self.context_tokens = count(&usage["prompt_tokens"]) + count(&usage["completion_tokens"]);
         let cost = &usage["cost"];
         let cost = cost
             .as_f64()
@@ -3504,7 +3508,7 @@ pub async fn execute_morse_arbiter_turn(
     model_id: &str,
     review_prompt: &str,
     timeout: Duration,
-) -> Result<String> {
+) -> Result<(String, MorseUsage)> {
     let base = normalize_morse_base_url(Some(base_url));
     let key = validate_api_key_input(api_key)?;
     let client = reqwest::Client::builder()
@@ -3544,7 +3548,7 @@ pub async fn execute_morse_arbiter_turn(
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("message"))
         .unwrap_or(&Value::Null);
-    Ok(extract_message_text(msg))
+    Ok((extract_message_text(msg), usage))
 }
 
 fn extract_message_text(msg: &Value) -> String {

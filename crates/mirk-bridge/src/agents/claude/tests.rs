@@ -18,6 +18,7 @@ fn request(fake: &FakeAgent) -> TurnRequest {
         fork: false,
         client_id: "task".to_string(),
         images: Vec::new(),
+        context_window: None,
     }
 }
 
@@ -223,6 +224,73 @@ async fn other_settings_start_the_program_again_in_the_same_session() {
         .join(" ")
         .contains("--permission-mode acceptEdits"));
     assert!(starts[1].args.ends_with(&["--resume".to_string(), id]));
+}
+
+#[tokio::test]
+async fn claude_sums_up_long_chats_in_time() {
+    let windows = |fake: &FakeAgent| -> Vec<Option<String>> {
+        let starts = fake.starts().into_iter();
+        let window = |args: Vec<String>| {
+            let at = args.iter().position(|arg| arg == SUMMARY_WINDOW)?;
+            args.get(at + 1).cloned()
+        };
+        starts.map(|start| window(start.args)).collect()
+    };
+    let with_window = |request: TurnRequest| TurnRequest {
+        context_window: Some(200_000),
+        ..request
+    };
+    let turn = |id: &str| {
+        let mut said = said("Yes.");
+        said["send"]["message"]["usage"] = json!({"input_tokens": 5, "output_tokens": 2,
+            "cache_read_input_tokens": 700});
+        [greeting(), begin(id), vec![said, result("Yes.")]].concat()
+    };
+
+    let id = new_id();
+    let fake = script(&[turn(&id)]);
+    let outcome = play(with_window(request(&fake))).await.1.unwrap();
+    assert_eq!(outcome.usage.unwrap().context_tokens, 707);
+    end_idle(&id).await;
+    assert_eq!(windows(&fake), [Some("200000".to_string())]);
+
+    // The person has chosen a size themself.
+    let id = new_id();
+    let fake = script(&[turn(&id)]);
+    let settings = r#"{"autoCompactWindow": 400000}"#;
+    std::fs::write(fake.dir().join("settings.json"), settings).unwrap();
+    play(with_window(request(&fake))).await.1.unwrap();
+    end_idle(&id).await;
+    assert_eq!(windows(&fake), [None]);
+    let own = |file: &str, settings: &str| {
+        let fake = FakeAgent::new(&[]);
+        let nowhere = fake.dir().join("nowhere");
+        std::fs::create_dir_all(fake.dir().join(".claude")).unwrap();
+        std::fs::write(fake.dir().join(".claude").join(file), settings).unwrap();
+        has_own_window(&nowhere, fake.dir())
+    };
+    let for_model = r#"{"modelSettings": {"opus": {"autoCompactWindow": 500000}}}"#;
+    assert!(own("settings.json", for_model));
+    let variable = r#"{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}}"#;
+    assert!(own("settings.local.json", variable));
+    assert!(!own("settings.json", r#"{"model": "opus"}"#));
+
+    // A version from before the option works all the same, and is asked only once.
+    let id = new_id();
+    let old = "error: unknown option '--autocompact'\n";
+    let fake = script(&[
+        vec![
+            json!({"args": [SUMMARY_WINDOW], "once": true}),
+            json!({"stderr": old}),
+            json!({"exit": 1}),
+            json!({"args": ["-p"]}),
+        ],
+        turn(&id),
+    ]);
+    play(with_window(request(&fake))).await.1.unwrap();
+    end_idle(&id).await;
+    assert_eq!(windows(&fake), [Some("200000".to_string()), None]);
+    assert!(!knows_the_window(&fake.program()));
 }
 
 #[tokio::test]

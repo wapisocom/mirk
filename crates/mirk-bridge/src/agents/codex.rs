@@ -37,7 +37,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         place,
         incoming,
         setup,
-    } = open_thread(&server, &req).await?;
+    } = open_thread(&server, &req, summary_limit(&req, &program)).await?;
     let (handle, commands) = TurnHandle::new();
     let (events, receiver) = mpsc::channel(EVENT_BUFFER);
     let session = AgentEvent::Session {
@@ -177,8 +177,27 @@ struct Opened {
     setup: Value,
 }
 
+const SUMMARY_LIMIT: &str = "model_auto_compact_token_limit";
+
+/// Codex names the point at which it sums up, not the whole window. It never waits longer than the
+/// model allows.
+fn summary_limit(req: &TurnRequest, program: &Path) -> Option<u64> {
+    let limit = req.context_window? / 100 * 85;
+    (!has_own_limit(&server::settings_file(program))).then_some(limit)
+}
+
+fn has_own_limit(settings: &Path) -> bool {
+    let text = std::fs::read_to_string(settings).unwrap_or_default();
+    text.lines()
+        .any(|line| line.trim_start().starts_with(SUMMARY_LIMIT))
+}
+
 /// Starts, continues or copies a session.
-async fn open_thread(server: &Arc<Server>, req: &TurnRequest) -> Result<Opened, AgentError> {
+async fn open_thread(
+    server: &Arc<Server>,
+    req: &TurnRequest,
+    summary_limit: Option<u64>,
+) -> Result<Opened, AgentError> {
     let (sandbox, _, approval) = access_words(req.access);
     let mut params = json!({
         "cwd": req.cwd.to_string_lossy(),
@@ -187,6 +206,9 @@ async fn open_thread(server: &Arc<Server>, req: &TurnRequest) -> Result<Opened, 
         // Codex may otherwise let another model decide.
         "approvalsReviewer": "user",
     });
+    if let Some(limit) = summary_limit {
+        params["config"] = json!({ SUMMARY_LIMIT: limit });
+    }
     let method = match (&req.session_id, req.fork) {
         (None, _) => {
             params["model"] = json!(req.model);
@@ -721,6 +743,9 @@ impl Run {
         self.usage.prompt_tokens += count("inputTokens");
         self.usage.cached_tokens += count("cachedInputTokens");
         self.usage.completion_tokens += count("outputTokens");
+        if params["threadId"].as_str() == Some(self.place.thread.as_str()) {
+            self.usage.context_tokens = count("inputTokens") + count("outputTokens");
+        }
     }
 
     async fn asked(&mut self, request: Value, method: &str, params: &Value) {
@@ -942,6 +967,7 @@ mod tests {
             fork: false,
             client_id: "task-1".into(),
             images: Vec::new(),
+            context_window: None,
         }
     }
 
@@ -1038,6 +1064,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_persons_own_limit_stays() {
+        let fake = FakeAgent::new(&[]);
+        let program = fake.program();
+        let limit = |window| {
+            let request = TurnRequest {
+                context_window: window,
+                ..request(&fake)
+            };
+            summary_limit(&request, &program)
+        };
+        assert_eq!(limit(None), None);
+        assert_eq!(limit(Some(200_000)), Some(170_000));
+        let own = "model = \"gpt\"\nmodel_auto_compact_token_limit = 90000\n";
+        std::fs::write(server::settings_file(&program), own).unwrap();
+        assert_eq!(limit(Some(200_000)), None);
+    }
+
     #[tokio::test]
     async fn a_chat_goes_on_in_the_same_session_and_server() {
         let delta = |id: &str, text: &str| {
@@ -1106,9 +1150,12 @@ mod tests {
         let usage = outcome.usage.unwrap();
         assert_eq!((usage.requests, usage.prompt_tokens), (2, 20));
 
+        assert_eq!(usage.context_tokens, 13);
+
         let mut next = resume(&fake, "t1");
         next.access = Access::AutoEdit;
         next.images = vec!["shot.png".into()];
+        next.context_window = Some(200_000);
         finish(start_turn(next).await.unwrap()).await.1.unwrap();
 
         assert_eq!(fake.off_script(), Vec::<String>::new());
@@ -1127,7 +1174,10 @@ mod tests {
             (&json!("read-only"), &json!("on-request"))
         );
         assert_eq!(start["approvalsReviewer"], "user");
-        assert_eq!(sent("thread/resume")[0]["excludeTurns"], true);
+        assert_eq!(start["config"], Value::Null);
+        let resumed = &sent("thread/resume")[0];
+        assert_eq!(resumed["excludeTurns"], true);
+        assert_eq!(resumed["config"], json!({ SUMMARY_LIMIT: 170_000 }));
         let turns = sent("turn/start");
         assert_eq!(
             turns[0]["input"],

@@ -13,6 +13,7 @@ fn request(fake: &FakeAgent) -> TurnRequest {
         fork: false,
         client_id: "task".to_string(),
         images: Vec::new(),
+        context_window: None,
     }
 }
 

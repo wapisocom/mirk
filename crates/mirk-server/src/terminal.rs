@@ -8,7 +8,7 @@
 //! recent commands, outputs, and non-zero exit codes without manual copy-paste.
 
 use crate::paths;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use mirk_bridge::{redact_sensitive_text, MorseLiveProgress};
 use mirk_core::protocol::ServerWsEvent;
 use serde::{Deserialize, Serialize};
@@ -175,6 +175,44 @@ pub struct TerminalHistoryEntry {
     pub running: bool,
     pub started_at: String,
     pub duration_ms: Option<u64>,
+}
+
+/// What a session that goes on has seen of the terminal.
+#[derive(Debug, Clone, Copy)]
+pub struct Since {
+    /// It was last shown the terminal then.
+    pub shown: DateTime<Utc>,
+    /// It ended its last work then.
+    pub done: DateTime<Utc>,
+}
+
+impl Since {
+    pub(crate) fn last_message(messages: &[mirk_store::ChatMessageRecord]) -> Option<Self> {
+        let at = |role: &str| {
+            let last = messages.iter().rev().find(|m| {
+                // What was typed in another program came without the terminal.
+                let elsewhere = m.selection_reason.as_deref();
+                let elsewhere = elsewhere.is_some_and(|r| r.starts_with(crate::IMPORTED_FROM));
+                m.role == role && !elsewhere
+            })?;
+            crate::utc_time(&last.created_at)
+        };
+        Some(Self {
+            shown: at("user")?,
+            done: at("assistant")?,
+        })
+    }
+
+    fn is_news(&self, entry: &TerminalHistoryEntry) -> bool {
+        let seen = if entry.source == "user" {
+            self.shown
+        } else {
+            self.done
+        };
+        // A command that has ended since then has a result to tell.
+        let took = chrono::Duration::milliseconds(entry.duration_ms.unwrap_or(0) as i64);
+        entry.running || crate::utc_time(&entry.started_at).is_none_or(|at| at + took > seen)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -631,10 +669,14 @@ impl WorkspaceTerminalHub {
         &self,
         thread_id: &str,
         workspace_root: &Path,
+        since: Option<&Since>,
     ) -> Option<String> {
         let map = self.lock_map();
         let st = map.get(thread_id)?;
-        if st.entries.is_empty() && st.cwd == workspace_root {
+        let news = st.entries.iter().rev();
+        let news = news.filter(|entry| since.is_none_or(|since| since.is_news(entry)));
+        let recent: Vec<&TerminalHistoryEntry> = news.take(5).collect();
+        if recent.is_empty() && st.cwd == workspace_root {
             return None;
         }
 
@@ -644,7 +686,6 @@ impl WorkspaceTerminalHub {
             st.cwd.display()
         );
 
-        let recent: Vec<&TerminalHistoryEntry> = st.entries.iter().rev().take(5).collect();
         for entry in recent.into_iter().rev() {
             let status_tag = match (entry.running, entry.exit_code) {
                 (true, _) => "RUNNING".to_string(),
@@ -1035,6 +1076,38 @@ impl WorkspaceTerminalHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_that_goes_on_gets_only_the_news_of_the_terminal() {
+        let at = |minute: u32| format!("2026-01-01T10:{minute:02}:00Z");
+        let time = |minute| crate::utc_time(&at(minute)).unwrap();
+        let since = Since {
+            shown: time(10),
+            done: time(20),
+        };
+        let news = |source: &str, minute, running, seconds: Option<u64>| {
+            since.is_news(&TerminalHistoryEntry {
+                cmd_id: "c".into(),
+                source: source.into(),
+                shell: "bash".into(),
+                cwd: "/".into(),
+                command: "npm test".into(),
+                output: String::new(),
+                exit_code: None,
+                running,
+                started_at: at(minute),
+                duration_ms: seconds.map(|s| s * 1000),
+            })
+        };
+        // The person ran something while the agent worked; the agent's own commands it knows.
+        assert!(news("user", 15, false, None));
+        assert!(!news("ai", 15, false, None));
+        assert!(!news("user", 9, false, Some(30)));
+        assert!(news("user", 9, true, None));
+        assert!(news("ai", 21, false, None));
+        // It ran when the session was last shown the terminal, and has ended since.
+        assert!(news("user", 9, false, Some(90)));
+    }
 
     #[test]
     fn commands_with_turkish_letters_do_not_break_the_cd_check() {

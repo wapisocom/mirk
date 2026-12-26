@@ -22,6 +22,8 @@ pub(crate) struct Draft {
     /// Finished steps of a relay, and the one that runs now.
     steps: Vec<PipelineStepSummary>,
     running_step: Option<PipelineStepSummary>,
+    /// See [`Draft::is_reworked`].
+    reworked: bool,
     text: String,
     /// The tool showed that it has the message: it wrote, did something or asked.
     worked: bool,
@@ -83,6 +85,11 @@ impl Draft {
         self.running_step = Some(step);
     }
 
+    /// The session of the tool gets another text for the finished answer.
+    pub(crate) fn is_reworked(&mut self) {
+        self.reworked = true;
+    }
+
     pub(crate) fn works(&mut self) {
         self.worked = true;
     }
@@ -142,28 +149,34 @@ impl Draft {
             saved_tokens_pct: None,
             code_diff: None,
             handoff: None,
-            arbiter: (!steps.is_empty()).then(|| relay_only(steps)),
+            arbiter: (self.reworked || !steps.is_empty())
+                .then(|| stopped_verdict(steps, self.reworked)),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         })
     }
 }
 
-/// The steps of a stopped relay. They also tell that no session of the chat holds this answer.
-fn relay_only(pipeline_steps: Vec<PipelineStepSummary>) -> ArbiterVerdictData {
+/// For a stopped relay or rework. It also tells that no session of the chat holds this answer.
+fn stopped_verdict(pipeline_steps: Vec<PipelineStepSummary>, reworked: bool) -> ArbiterVerdictData {
     ArbiterVerdictData {
         judge_model_slug: "mirk-internal-arbiter".to_string(),
         judge_model_name: "Mirk Arbiter".to_string(),
         verdict: "unverified".to_string(),
         score: 0.0,
         min_required: MIN_ARBITER_SCORE,
-        summary: "This relay was stopped before it was done.".to_string(),
+        summary: match reworked {
+            true => "The corrections after the Judge were stopped before they were done.",
+            false => "This relay was stopped before it was done.",
+        }
+        .to_string(),
         issues: Vec::new(),
         role_reason: String::new(),
         execution_score: None,
         routing_score: None,
         data_flow_score: None,
         refinement_applied: false,
+        refined_in_session: reworked,
         pipeline_steps,
         criteria: Vec::new(),
         judge_unscored: true,

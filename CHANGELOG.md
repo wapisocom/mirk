@@ -6,6 +6,113 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Token saver** (*On* by default, *Strong*, *Off*) next to the message box:
+  - Long chats with Claude Code and Codex are summed up by the tool itself at about 200,000 tokens. A size that
+    you have set in the tool's own settings stays.
+  - The Judge reads with Claude without tools, which made the start of such a call about nine times smaller.
+  - Corrections after the Judge go on in the session of the answer with only the findings, and remarks of low
+    weight alone cause no further round.
+  - A session that goes on gets only the new commands of the terminal.
+  - *Strong* also chooses cheaper models, asks for short answers, and trusts passing tests instead of the
+    automatic Judge for small changes.
+- Token counts for each answer, for a chat and for the last 30 days (*Providers*), by purpose and model;
+  `GET /api/v1/tokens` and `GET /api/v1/threads/:id/tokens`. Tools that report no numbers are not counted.
+
+### Changed
+- The database has a new version (11). Mirk 0.8.1 and older cannot open it any more.
+- *Compact* is now *Summarize this chat now* in the menu of the token saver.
+
+## [0.8.1] - 2026-12-26
+
+### Added
+- *Connect* shows the questions of ssh (password, passphrase, one-time code, unknown computer) and leaves a key
+  of its own on the other computer after a sign-in with a password.
+
+### Fixed
+- Open chats and the task list show what is new at once.
+- A key whose path ssh cuts is found, and an ssh that hangs is ended.
+
+## [0.8.0] - 2026-12-26
+
+### Added
+- *Connect*: chats that work on another computer over your own ssh.
+- The task list of the agent in the *Workflow* tab, while it works.
+
+### Changed
+- An answer says when a test failed or the Judge asks for changes, instead of counting as finished.
+
+## [0.7.9] - 2026-12-24
+
+### Changed
+- Far less work in the background. Remote sessions look like the local chats.
+
+## [0.7.8] - 2026-12-23
+
+### Added
+- All Claude sessions of the account in *Remote*.
+
+## [0.7.7] - 2026-12-23
+
+### Added
+- Remote sessions in a list like the local chats; accounts are connected in *Providers*.
+
+## [0.7.6] - 2026-12-23
+
+### Added
+- Claude, Codex and Antigravity chats run in the tool's own sessions with its own sign-in.
+
+## [0.7.5] - 2026-12-22
+
+### Added
+- Cloud chats, and automatic setup of the tools that are missing.
+
+### Changed
+- A much faster app. CI never publishes unsigned Windows programs.
+
+## [0.7.4] - 2026-12-22
+
+### Fixed
+- Dependable routing, chat turns, stops and tool runs; drafts are kept.
+
+## [0.7.3] - 2026-12-21
+
+### Added
+- Cloud sessions inside Mirk; packaging for the Microsoft Store and winget.
+
+### Fixed
+- Studio waits for the local service and explains a failed start.
+
+## [0.7.2] - 2026-12-21
+
+### Added
+- *Local* and *Cloud* tabs for the chat history. Windows programs are signed from this version on.
+
+## [0.7.1] - 2026-12-21
+
+### Fixed
+- Live terminal output no longer makes chat replies get lost.
+
+## [0.7.0] - 2026-12-21
+
+### Added
+- Devsly skills with one-click install, WHOIS/DNS/IP lookups, a Judge with rubric scores and graded findings,
+  and a Live Stage that shows real work.
+
+### Fixed
+- Provider setup on Windows, honest diffs of a turn, maths goes to deep reasoning.
+
+## [0.6.0 - 0.6.9] - 2026-12-18
+
+### Added
+- Morse API agent, terminal dock with live output, context compaction, Auto-Finish, workspace permissions,
+  and queue controls.
+
+## [0.5.0] - 2026-12-08
+
+### Added
+- Self-calibrating router, relays of several models, the Judge, and history sync with the installed tools.
+
 ## [0.4.1] - 2026-12-07
 
 ### Fixed

@@ -16,10 +16,11 @@ mod remote_sessions;
 mod session_sync;
 mod sign_ins;
 pub mod terminal;
+mod token_use;
 mod tool_setup;
 mod turn_checks;
 
-use crate::agent_turns::{Call, Place, Resume, TurnScope};
+use crate::agent_turns::{Call, Place, Purpose, Resume, TurnScope};
 use crate::history_import::{HistoryImport, ImportScope, ImportSink, ImportTally};
 use crate::session_sync::Reading;
 use anyhow::Result;
@@ -1693,6 +1694,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/skills/install", post(skill_install_handler))
         .route("/api/v1/skills/installed", get(skills_installed_handler))
         .route("/api/v1/compress/preview", get(compress_preview_handler))
+        .route("/api/v1/tokens", get(token_use::report))
+        .route("/api/v1/threads/:thread_id/tokens", get(token_use::of_chat))
         .route("/api/v1/workflows/default", get(default_workflow_handler))
         .route("/api/v1/workflows/compile", post(compile_workflow_handler))
         .route(
@@ -3106,6 +3109,8 @@ struct RoutePreviewBody {
     #[serde(default)]
     arbiter_mode: Option<ArbiterMode>,
     #[serde(default)]
+    token_saver: mirk_core::TokenSaver,
+    #[serde(default)]
     permission_mode: Option<mirk_core::PermissionMode>,
     /// `false` leaves the full model list out of the answer.
     include_models: Option<bool>,
@@ -3146,7 +3151,8 @@ async fn route_preview_handler(
         mirk_core::requires_approval_for_mode(&body.prompt, perm_mode)
             || (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
                 && mirk_core::asks_for_changes(&body.prompt));
-    let mode = body.mode.unwrap_or(RoutingMode::Balanced);
+    let saver = body.token_saver;
+    let mode = saver.routing_mode(body.mode);
     let budget = body.budget_usd.unwrap_or(CHAT_TURN_BUDGET_USD);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
@@ -3986,6 +3992,8 @@ struct PostThreadMessageBody {
     #[serde(default)]
     arbiter_mode: Option<ArbiterMode>,
     #[serde(default)]
+    token_saver: mirk_core::TokenSaver,
+    #[serde(default)]
     auto_finish: Option<bool>,
     #[serde(default)]
     permission_mode: Option<mirk_core::PermissionMode>,
@@ -4822,7 +4830,8 @@ async fn run_chat_message(
     let ongoing_task::Ongoing { profile, kept } =
         ongoing_task::look_at(&body.prompt, &prior_messages, context_tokens);
     let kept = kept.filter(|_| !body.handoff);
-    let mode = body.mode.unwrap_or(RoutingMode::Balanced);
+    let saver = body.token_saver;
+    let mode = saver.routing_mode(body.mode);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
     let (state, working_dir) = match state.place_of(&thread).await {
@@ -5305,11 +5314,31 @@ async fn run_chat_message(
     let mut final_worker_spec = chosen_spec.clone();
     let mut final_worker_provider = chosen_provider.clone();
     let mut final_worker_effort = chosen_effort.clone();
-    let terminal_context = || {
-        let terminals = (!is_far).then_some(&state.terminals)?;
-        terminals.build_ai_context_capsule(&thread_id, &working_dir)
+    // The chat's session with a tool, and what was said since it last answered here. After
+    // "Compact context" the old session still holds everything that was compacted, so the tool
+    // starts a new one from the summary.
+    let session_with = |report: &ProviderProbeReport| {
+        let kind = AgentKind::from_provider(report.provider_id).filter(|_| !body.handoff)?;
+        let tool = agent_turns::tool_name(kind);
+        let session = state.store.agent_session(&thread_id, tool).ok().flatten()?;
+        let own = OwnReplies::of(report, &thread.source_agent, &session);
+        if own.compacted_since(&prior_messages) {
+            return None;
+        }
+        Some((session.id, own.turns_since(&prior_messages)))
     };
-    let mut terminal_context_capsule = terminal_context();
+    let chat_session = session_with(&chosen_provider).filter(|_| !is_multi_agent);
+    let terminal_context = |news: Option<&terminal::Since>| {
+        let terminals = (!is_far).then_some(&state.terminals)?;
+        terminals.build_ai_context_capsule(&thread_id, &working_dir, news)
+    };
+    // A session that goes on knows what it has done itself and what it was shown before.
+    let shown = chat_session
+        .as_ref()
+        .filter(|(_, others)| others.is_empty())
+        .and_then(|_| terminal::Since::last_message(&prior_messages));
+    let mut terminal_context_capsule = terminal_context(None);
+    let mut news_capsule = shown.as_ref().map(|shown| terminal_context(Some(shown)));
 
     // Live DevSly data (WHOIS / DNS / IP / headers) when the message asks about a domain.
     let devsly_lookups = if body.handoff {
@@ -5391,10 +5420,12 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         }
     }
     if !extra_context.is_empty() {
-        terminal_context_capsule = Some(match terminal_context_capsule {
+        let with_extra = |capsule: Option<String>| match capsule {
             Some(t) => format!("{extra_context}\n{t}"),
-            None => extra_context,
-        });
+            None => extra_context.clone(),
+        };
+        news_capsule = news_capsule.map(|capsule| Some(with_extra(capsule)));
+        terminal_context_capsule = Some(with_extra(terminal_context_capsule));
     }
 
     let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
@@ -5537,9 +5568,13 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         working_dir: &working_dir,
         permission: exec_perm,
         ask_during_turn,
+        saver,
         note: Mutex::default(),
         checks: Mutex::default(),
     };
+    // The session this message's own answer ran in: what follows it goes on there.
+    let mut pass_session: Option<String> = None;
+    let mut passes = 0;
     // Finished steps of a relay that failed later: their files are on disk, so the user sees them.
     let mut partial_relay: Option<(String, Option<RealGitDiff>)> = None;
 
@@ -5756,6 +5791,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             let mut failover_from: Option<String> = None;
             let mut step_outcome = scope
                 .run(Call {
+                    purpose: Purpose::Step,
                     report: &step_provider,
                     spec: &step_spec,
                     effort: &step_effort,
@@ -5822,6 +5858,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                             let prev_name = step_spec.name.clone();
                             let retry = scope
                                 .run(Call {
+                                    purpose: Purpose::Step,
                                     report: &alt_prov,
                                     spec: &alt_spec,
                                     effort: &alt_effort,
@@ -5954,21 +5991,6 @@ Write in the exact same human language as the Overarching User Request.\n",
             )
         });
 
-        // The chat's session with a tool, and what was said since it last answered here. After
-        // "Compact context" the old session still holds everything that was compacted, so the tool
-        // starts a new one from the summary.
-        let session_with = |report: &ProviderProbeReport| {
-            let kind = AgentKind::from_provider(report.provider_id).filter(|_| !body.handoff)?;
-            let tool = agent_turns::tool_name(kind);
-            let session = state.store.agent_session(&thread_id, tool).ok().flatten()?;
-            let own = OwnReplies::of(report, &thread.source_agent, &session);
-            if own.compacted_since(&prior_messages) {
-                return None;
-            }
-            Some((session.id, own.turns_since(&prior_messages)))
-        };
-        let chat_session = session_with(&chosen_provider);
-
         if auto_finish {
             let pre_tasks = state
                 .store
@@ -5996,10 +6018,20 @@ Write in the exact same human language as the Overarching User Request.\n",
         }
 
         let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
-        let effective_single_prompt = match terminal_context_capsule.as_deref() {
-            Some(term_ctx) => format!("{term_ctx}\n[USER REQUEST]\n{base_single_prompt}"),
-            None => base_single_prompt.to_string(),
+        let with_context = |context: Option<&str>| {
+            let mut prompt = match context {
+                Some(context) => format!("{context}\n[USER REQUEST]\n{base_single_prompt}"),
+                None => base_single_prompt.to_string(),
+            };
+            if let Some(note) = saver.note() {
+                prompt.push_str("\n\n");
+                prompt.push_str(note);
+            }
+            prompt
         };
+        let effective_single_prompt = with_context(terminal_context_capsule.as_deref());
+        // The same for the session that goes on: it knows the rest.
+        let mut news_prompt = news_capsule.as_ref().map(|c| with_context(c.as_deref()));
 
         const MAX_AUTO_FINISH_PASSES: usize = 8;
         let max_passes = if auto_finish {
@@ -6018,10 +6050,10 @@ Write in the exact same human language as the Overarching User Request.\n",
         let mut prev_progress_sig: Option<(usize, String)> = None;
         let mut stall_streak = 0usize;
         let mut first_pass_error: Option<String> = None;
-        // The session this turn's own first pass ran in: later passes continue it.
-        let mut pass_session: Option<String> = None;
 
         for pass_idx in 0..max_passes {
+            let pass_began = Utc::now();
+            passes = pass_idx + 1;
             let pass_initial_tasks: Vec<mirk_bridge::MorseTaskStep> = if auto_finish {
                 state
                     .store
@@ -6040,15 +6072,20 @@ Write in the exact same human language as the Overarching User Request.\n",
             };
 
             let resume = if pass_idx == 0 {
-                chat_session.as_ref().map(Resume::from)
+                chat_session.as_ref().map(|session| Resume {
+                    news: news_prompt.as_deref(),
+                    ..Resume::from(session)
+                })
             } else {
                 pass_session.as_deref().map(|session_id| Resume {
                     session_id,
                     catch_up: &[],
+                    news: news_prompt.as_deref(),
                 })
             };
             let mut single_res = scope
                 .run(Call {
+                    purpose: Purpose::Answer,
                     report: &chosen_provider,
                     spec: &chosen_spec,
                     effort: &chosen_effort,
@@ -6154,6 +6191,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                     let alt_session = session_with(&alt_prov);
                                     let retry = scope
                                         .run(Call {
+                                            purpose: Purpose::Answer,
                                             report: &alt_prov,
                                             spec: &alt_spec,
                                             effort: &alt_effort,
@@ -6354,18 +6392,23 @@ Write in the exact same human language as the Overarching User Request.\n",
                             item.title
                         ));
                     }
-                    let term_prefix = terminal_context()
-                        .map(|c| format!("{c}\n"))
-                        .unwrap_or_default();
+                    let shown = pass_session.as_ref().map(|_| terminal::Since {
+                        shown: pass_began,
+                        done: pass_began,
+                    });
+                    let prefix = |shown: Option<&terminal::Since>| {
+                        let context = terminal_context(shown);
+                        context.map(|c| format!("{c}\n")).unwrap_or_default()
+                    };
 
                     let how_to_report = if chosen_provider.provider_id == ProviderId::MorseApi {
                         "call `update_task(step, \"completed\")` as each step finishes"
                     } else {
                         "report each finished step as described in the task checklist"
                     };
-                    pass_prompt = if checklist_block.is_empty() {
+                    let go_on = if checklist_block.is_empty() {
                         format!(
-                            "{term_prefix}[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
+                            "[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
 Original user goal:\n{base_single_prompt}\n\n\
 Your previous pass reached the tool-call round limit before finishing. Continue immediately from where you stopped without repeating completed work, save all required changes on disk, and provide the final answer when complete.",
                             pass_idx + 2,
@@ -6373,7 +6416,7 @@ Your previous pass reached the tool-call round limit before finishing. Continue 
                         )
                     } else {
                         format!(
-                            "{term_prefix}[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
+                            "[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
 Original user goal:\n{base_single_prompt}\n\n\
 Current project task checklist:\n{checklist_block}\n\
 Continue immediately with the `in_progress` and `pending` tasks above without repeating `completed` steps. \
@@ -6382,6 +6425,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                             max_passes
                         )
                     };
+                    pass_prompt = format!("{}{go_on}", prefix(None));
+                    news_prompt = shown.map(|shown| format!("{}{go_on}", prefix(Some(&shown))));
                 }
                 Err(err) => {
                     if pass_idx == 0 {
@@ -6426,13 +6471,24 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
 
             let mut external_judge_score: Option<f64> = None;
             let mut refinement_applied = false;
+            let mut refined_in_session = false;
             let mut judge_initial_score: Option<f64> = None;
             let mut ext_verdict_info: Option<(mirk_bridge::ArbiterReviewOutput, String)> = None;
 
             let skip_redundant_morse_auto_judge = !is_multi_agent
                 && chosen_provider.provider_id == ProviderId::MorseApi
                 && arb_mode == ArbiterMode::Auto;
+            let changed = current_diff.as_ref();
+            let changed_lines = changed.map_or(0, |d| d.additions + d.deletions);
+            let trusts_the_tests = !is_multi_agent
+                && saver.trusts_the_tests(
+                    arb_mode,
+                    profile.category,
+                    changed_lines,
+                    scope.tests_passed(),
+                );
             let run_external_judge = arb_mode != ArbiterMode::Off
+                && !trusts_the_tests
                 && !skip_redundant_morse_auto_judge
                 && (is_multi_agent
                     || should_invoke_arbiter(arb_mode, &profile, current_diff.is_some()));
@@ -6500,6 +6556,11 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                             .await
                             {
                                 Ok(mut review) => {
+                                    scope.note_use(
+                                        Purpose::Review,
+                                        judge_spec,
+                                        review.usage.as_ref(),
+                                    );
                                     // The worker's own result, before the Judge's findings helped
                                     // it: this is what tells the router how good the model is.
                                     let first_pass = review.score.map(|score| {
@@ -6512,8 +6573,13 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                                         .map_or("no score".to_string(), |s| format!("{s:.0}/100"));
                                     // Bounded 1-round Self-Healing Refinement when Judge scores < 95.0 (`MIN_ARBITER_SCORE`)
                                     if review.score.is_none_or(|s| s < MIN_ARBITER_SCORE)
-                                        && (review.verdict == "needs_changes"
+                                        && (review.verdict == NEEDS_CHANGES
                                             || !review.issues.is_empty())
+                                        && (tests.as_ref().is_some_and(|t| t.failed().is_some())
+                                            || saver.is_worth_a_rework(
+                                                &review.verdict,
+                                                review.findings.iter().map(|f| f.severity.as_str()),
+                                            ))
                                     {
                                         let _ =
                                             state.events_tx.send(ServerWsEvent::AgentStageActivity {
@@ -6570,41 +6636,92 @@ Produce the complete, corrected deliverable addressing every finding above while
                                             review.summary,
                                             issues_list
                                         );
+                                        // The session of the answer knows the request, the
+                                        // files and the answer already. An answer of several
+                                        // passes is no single answer there.
+                                        let same_session = pass_session.as_deref().filter(|_| {
+                                            passes == 1
+                                                && saver != mirk_core::TokenSaver::Off
+                                                && AgentKind::from_provider(
+                                                    final_worker_provider.provider_id,
+                                                )
+                                                .is_some()
+                                        });
+                                        let refine_prompt = match same_session {
+                                            None => refine_prompt,
+                                            Some(_) => format!(
+                                                "[MIRK REVIEW OF YOUR LAST ANSWER]\n\
+{score_text}. {}\nFindings:\n{issues_list}\n\n\
+Fix what is right about these findings, in the files too if they are concerned, and leave the rest as it is. \
+Then give your whole last answer again with the corrections, in the user's language: it takes the place of the last one. \
+Do not mention the review.",
+                                                review.summary
+                                            ),
+                                        };
+                                        // From here on the session may hold a text that the
+                                        // chat does not show.
+                                        refined_in_session = same_session.is_some();
+                                        if refined_in_session {
+                                            state.drafts.change(sid, &task_id, |d| d.is_reworked());
+                                        }
+                                        let mut so_far = history_pairs.clone();
+                                        so_far.push(("user".to_string(), body.prompt.clone()));
+                                        so_far.push((
+                                            "assistant".to_string(),
+                                            current_content.clone(),
+                                        ));
                                         if let Ok(refined_out) = scope
                                             .run(Call {
+                                                purpose: Purpose::Rework,
                                                 report: &final_worker_provider,
                                                 spec: &final_worker_spec,
                                                 effort: &final_worker_effort,
-                                                history: &[],
+                                                // Only read when the session is gone.
+                                                history: match same_session {
+                                                    Some(_) => &so_far,
+                                                    None => &[],
+                                                },
                                                 prompt: &refine_prompt,
                                                 tasks: &[],
                                                 auto_finish: false,
-                                                place: Place::Aside,
+                                                place: match same_session {
+                                                    Some(session_id) => Place::Chat(Some(Resume {
+                                                        session_id,
+                                                        catch_up: &[],
+                                                        news: None,
+                                                    })),
+                                                    None => Place::Aside,
+                                                },
                                                 progress: None,
                                             })
                                             .await
                                         {
-                                            let refined_content = refined_out.content;
+                                            let mut refined_content = refined_out.content;
+                                            mirk_bridge::take_finished_steps(&mut refined_content);
                                             // Files the refinement changed are on disk either way.
                                             RealGitDiff::merge(
                                                 &mut current_diff,
                                                 refined_out.git_diff,
                                             );
                                             let tests = scope.seen_tests(current_diff.is_some());
-                                            if let Ok(re_review) =
-                                                execute_arbiter_review_turn_with_creds(
-                                                    judge_provider,
+                                            let re_review = execute_arbiter_review_turn_with_creds(
+                                                judge_provider,
+                                                judge_spec,
+                                                profile.category.label(),
+                                                &judge_request,
+                                                &worker_attribution,
+                                                &refined_content,
+                                                current_diff.as_ref(),
+                                                tests.as_ref(),
+                                                &judge_creds,
+                                            )
+                                            .await;
+                                            if let Ok(re_review) = re_review {
+                                                scope.note_use(
+                                                    Purpose::Review,
                                                     judge_spec,
-                                                    profile.category.label(),
-                                                    &judge_request,
-                                                    &worker_attribution,
-                                                    &refined_content,
-                                                    current_diff.as_ref(),
-                                                    tests.as_ref(),
-                                                    &judge_creds,
-                                                )
-                                                .await
-                                            {
+                                                    re_review.usage.as_ref(),
+                                                );
                                                 // Keep the first answer unless the Judge rates the
                                                 // new one higher; its findings then still apply.
                                                 let improved = match (re_review.score, review.score)
@@ -6832,6 +6949,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                     routing_score: Some(scorecard.routing_score),
                     data_flow_score: Some(scorecard.data_flow_score),
                     refinement_applied,
+                    refined_in_session,
                     pipeline_steps: pipeline_steps_summary,
                     criteria: review.criteria,
                     judge_unscored,
@@ -6872,6 +6990,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                     routing_score: Some(scorecard.routing_score),
                     data_flow_score: Some(scorecard.data_flow_score),
                     refinement_applied: false,
+                    refined_in_session: false,
                     pipeline_steps: pipeline_steps_summary,
                     criteria: Vec::new(),
                     judge_unscored: false,
@@ -7062,6 +7181,12 @@ Produce the complete, corrected deliverable addressing every finding above while
     ) {
         return internal_error("Recording the chat outcome", &err);
     }
+    if let Err(err) = state
+        .store
+        .token_use_led_to(&task_id, &assistant_msg.message_id)
+    {
+        warn!("Could not note which answer the tokens belong to: {err:#}");
+    }
     if task_status == "completed" {
         close_fixed_tasks(&state, &thread, &prior_messages, &scope);
     }
@@ -7225,7 +7350,8 @@ impl OwnReplies {
         }
     }
 
-    /// Relay steps, replies the Judge had reworked and Mirk's notes were not written there.
+    /// Relay steps, replies whose rework only the chat or only the session has, and Mirk's notes
+    /// were not written there.
     fn contain(&self, m: &ChatMessageRecord) -> bool {
         if m.role != "assistant"
             || ["error-", "gate-", "compact-"]
@@ -7234,10 +7360,9 @@ impl OwnReplies {
         {
             return false;
         }
-        if m.arbiter
-            .as_ref()
-            .is_some_and(|a| a.refinement_applied || !a.pipeline_steps.is_empty())
-        {
+        if m.arbiter.as_ref().is_some_and(|a| {
+            a.refinement_applied != a.refined_in_session || !a.pipeline_steps.is_empty()
+        }) {
             return false;
         }
         match m.model_slug.as_deref() {
@@ -7621,6 +7746,8 @@ struct HandoffThreadBody {
     // As in `PostThreadMessageBody`.
     effort_override: Option<EffortLevel>,
     arbiter_mode: Option<ArbiterMode>,
+    #[serde(default)]
+    token_saver: mirk_core::TokenSaver,
     auto_finish: Option<bool>,
     permission_mode: Option<mirk_core::PermissionMode>,
     attached_skills: Option<Vec<String>>,
@@ -7645,6 +7772,7 @@ async fn handoff_thread_handler(
             .filter(|s| !s.is_empty() && s != "auto"),
         effort_override: body.effort_override,
         arbiter_mode: body.arbiter_mode,
+        token_saver: body.token_saver,
         auto_finish: body.auto_finish,
         permission_mode: body.permission_mode,
         attached_skills: body.attached_skills,
@@ -8242,6 +8370,7 @@ async fn post_command_handler(
             attached_skills: None,
             mode: body.mode,
             arbiter_mode: None,
+            token_saver: mirk_core::TokenSaver::default(),
             auto_finish: None,
             permission_mode: body
                 .requires_approval_on_commit

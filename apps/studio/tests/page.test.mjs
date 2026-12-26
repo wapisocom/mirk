@@ -2356,3 +2356,22 @@ test("news about the computers asks for the list and the models again", async ()
   assert.equal(page.requests.filter(({ path }) => path === "/api/v1/computers").length, 2);
   assert.equal(page.run(`state.modelsThere.get("${DEVBOX.host}").fresh`), false);
 });
+
+test("token counts are short and never read 1000K", () => {
+  const page = openConnectPage(null);
+  const short = (n) => page.run(`shortCount(${n})`);
+  assert.deepEqual([0, 999, 1000, 1540, 84_300, 999_499, 999_500, 1_260_000].map(short), [
+    "0", "999", "1K", "1.5K", "84K", "999K", "1M", "1.3M",
+  ]);
+  assert.equal(page.run("shortCount(undefined)"), "0");
+});
+
+test("the token report says what the tokens were for and hides what it cannot trust", () => {
+  const page = openConnectPage(null);
+  const sums = { calls: 2, fresh: 1000, cached: 9000, output: 500 };
+  const report = { total: sums, by_purpose: [{ name: "review", ...sums }], by_model: [{ name: "<b>Opus</b>", ...sums }] };
+  const html = page.run(`tokenReportHtml(${JSON.stringify(report)})`);
+  assert.match(html, /From cache<\/dt><dd>9K <small>90%/);
+  assert.match(html, /Judge/);
+  assert.match(html, /&lt;b&gt;Opus/);
+});

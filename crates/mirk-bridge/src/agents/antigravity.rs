@@ -563,6 +563,7 @@ fn read_usage(answer: &Value) -> Option<MorseUsage> {
             cached_tokens: count("cachedReadTokens").unwrap_or(0),
             completion_tokens: output.unwrap_or(0),
             cost: None,
+            context_tokens: 0,
         })
     })
 }

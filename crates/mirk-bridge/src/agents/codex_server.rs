@@ -110,6 +110,11 @@ fn sign_in_file(program: &Path) -> PathBuf {
     program.with_file_name("auth.json")
 }
 
+/// The person's own settings of Codex.
+pub(super) fn settings_file(program: &Path) -> PathBuf {
+    sign_in_file(program).with_file_name("config.toml")
+}
+
 /// The chats of the person, as files.
 pub(super) fn chats_folder(program: &Path) -> PathBuf {
     sign_in_file(program).with_file_name("sessions")

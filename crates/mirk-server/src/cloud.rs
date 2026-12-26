@@ -263,6 +263,7 @@ pub(crate) async fn run_codex_message(
         fork: false,
         client_id: task_id.clone(),
         images: Vec::new(),
+        context_window: None,
     };
     let turn = match codex_cloud::start_turn(request).await {
         Ok(turn) => turn,

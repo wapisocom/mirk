@@ -109,6 +109,8 @@ pub(crate) struct Resume<'a> {
     pub session_id: &'a str,
     /// What was said since this tool last answered.
     pub catch_up: &'a [(String, String)],
+    /// The prompt without what the session knows; `None`: the same as for a new session.
+    pub news: Option<&'a str>,
 }
 
 impl<'a> From<&'a (String, Vec<(String, String)>)> for Resume<'a> {
@@ -116,6 +118,27 @@ impl<'a> From<&'a (String, Vec<(String, String)>)> for Resume<'a> {
         Self {
             session_id,
             catch_up,
+            news: None,
+        }
+    }
+}
+
+/// What a call to a model is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Answer,
+    Step,
+    Review,
+    Rework,
+}
+
+impl Purpose {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Answer => "answer",
+            Self::Step => "step",
+            Self::Review => "review",
+            Self::Rework => "rework",
         }
     }
 }
@@ -123,6 +146,7 @@ impl<'a> From<&'a (String, Vec<(String, String)>)> for Resume<'a> {
 /// One provider call.
 #[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
+    pub purpose: Purpose,
     pub report: &'a ProviderProbeReport,
     pub spec: &'a ProviderModelSpec,
     pub effort: &'a str,
@@ -153,6 +177,7 @@ pub(crate) struct TurnScope<'a> {
     /// The person wants to be asked before changes and was not asked yet, because the tool does it
     /// during the turn. Nothing else may take over then.
     pub ask_during_turn: bool,
+    pub saver: mirk_core::TokenSaver,
     /// Said once to the person, above the answer.
     pub note: Mutex<Option<String>>,
     /// The tests that ran during the message, whoever started them.
@@ -210,12 +235,50 @@ impl TurnScope<'_> {
     pub(crate) async fn run(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
         let tested = AtomicBool::new(false);
         let out = self.run_call(call, &tested).await;
+        if let Ok(out) = &out {
+            let mut usage = out.usage.clone();
+            // A side turn says nothing about how much the chat's own session holds.
+            if let (Some(usage), Place::Aside) = (&mut usage, &call.place) {
+                usage.context_tokens = 0;
+            }
+            self.note_use(call.purpose, call.spec, usage.as_ref());
+        }
         // A call that failed may have changed files as well.
         let has_changed = out.as_ref().map_or(true, |out| out.git_diff.is_some());
         if has_changed && !tested.load(Ordering::Relaxed) {
             locked(&self.checks).files_changed();
         }
         out
+    }
+
+    /// Remembers what a call used, when the tool tells.
+    pub(crate) fn note_use(
+        &self,
+        purpose: Purpose,
+        model: &ProviderModelSpec,
+        usage: Option<&mirk_bridge::MorseUsage>,
+    ) {
+        let Some(usage) = usage.filter(|u| u.prompt_tokens + u.completion_tokens > 0) else {
+            return;
+        };
+        let cached = usage.cached_tokens.min(usage.prompt_tokens);
+        let item = mirk_store::TokenUse {
+            thread_id: self.thread.thread_id.clone(),
+            task_id: self.task_id.to_string(),
+            purpose: purpose.name().to_string(),
+            provider: model.provider_id.as_str().to_string(),
+            model: model.name.clone(),
+            sums: mirk_store::TokenSums {
+                calls: 1,
+                fresh: usage.prompt_tokens - cached,
+                cached,
+                output: usage.completion_tokens,
+            },
+            context: usage.context_tokens,
+        };
+        if let Err(err) = self.state.store.add_token_use(&item) {
+            warn!("Could not note the tokens of a call: {err:#}");
+        }
     }
 
     /// What is known of the tests. `None`: nothing was changed and nothing was tested.
@@ -411,6 +474,7 @@ impl TurnScope<'_> {
             fork: false,
             client_id: self.task_id.to_string(),
             images: Vec::new(),
+            context_window: self.saver.context_window(),
         };
         let mut resume = match call.place {
             Place::Chat(resume) => resume,
@@ -418,7 +482,10 @@ impl TurnScope<'_> {
         };
         let outcome = loop {
             let known = resume.map_or(call.history, |r| r.catch_up);
-            let prompt = providers::prompt_with_checklist(call.tasks, call.prompt);
+            let prompt = providers::prompt_with_checklist(
+                call.tasks,
+                resume.and_then(|r| r.news).unwrap_or(call.prompt),
+            );
             request.prompt = providers::build_contextual_prompt(known, &prompt);
             request.session_id = resume.map(|r| r.session_id.to_string());
             match self.play(kind, call, request.clone(), tested).await {

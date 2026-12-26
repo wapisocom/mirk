@@ -75,9 +75,14 @@ struct Launch {
 
 pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     let content = message_content(&req).await?;
-    let args = arguments(&req)?;
+    let mut args = arguments(&req)?;
     let program = find_program(AgentKind::Claude, req.program.clone()).await?;
     let config = config_of(&program, &req.cwd);
+    if let Some(window) = req.context_window {
+        if knows_the_window(&program) && !has_own_window(&config, &req.cwd) {
+            args.extend([SUMMARY_WINDOW.to_string(), window.to_string()]);
+        }
+    }
     let launch = Launch {
         args,
         cwd: req.cwd.clone(),
@@ -122,6 +127,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         new_tasks: BTreeMap::new(),
         arrived: false,
         stopping: None,
+        context: 0,
     };
     Ok((handle, receiver, tokio::spawn(running.run(commands))))
 }
@@ -177,6 +183,49 @@ fn arguments(req: &TurnRequest) -> Result<Vec<String>, AgentError> {
 }
 
 const FULL_ACCESS: &str = "bypassPermissions";
+/// Claude sums up the chat by itself before it is larger than this.
+const SUMMARY_WINDOW: &str = "--autocompact";
+
+/// Programs from before that option.
+static WITHOUT_WINDOW: Mutex<BTreeMap<PathBuf, FileStamp>> = Mutex::new(BTreeMap::new());
+
+fn knows_the_window(program: &Path) -> bool {
+    let without = WITHOUT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    // An update may have brought it.
+    without.get(program) != Some(&file_stamp(program))
+}
+
+/// Whether the person has chosen a size for Claude themself.
+fn has_own_window(config: &Path, cwd: &Path) -> bool {
+    const VARIABLES: [&str; 2] = [
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    ];
+    if VARIABLES
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return true;
+    }
+    let project = cwd.join(".claude");
+    let files = [
+        config.join("settings.json"),
+        project.join("settings.json"),
+        project.join("settings.local.json"),
+    ];
+    files.iter().any(|file| {
+        let text = std::fs::read(file).unwrap_or_default();
+        let settings: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let has = |part: &Value| !part["autoCompactWindow"].is_null();
+        has(&settings)
+            || VARIABLES
+                .iter()
+                .any(|name| !settings["env"][name].is_null())
+            || settings["modelSettings"]
+                .as_object()
+                .is_some_and(|models| models.values().any(has))
+    })
+}
 
 /// The message as the Messages API has it: plain text, or text and pictures.
 async fn message_content(req: &TurnRequest) -> Result<Value, AgentError> {
@@ -336,7 +385,17 @@ async fn start(
             args.push("--fork-session".to_string());
         }
     }
-    let started = start_with(launch, &args).await;
+    let mut started = start_with(launch, &args).await;
+    if let (Err(AgentError::TooOld(_)), Some(at)) =
+        (&started, args.iter().position(|arg| arg == SUMMARY_WINDOW))
+    {
+        args.drain(at..at + 2);
+        started = start_with(launch, &args).await;
+        if started.is_ok() {
+            let mut without = WITHOUT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            without.insert(launch.program.clone(), file_stamp(&launch.program));
+        }
+    }
     match started {
         // Claude Code refuses full access to the administrator of a Unix system. It then asks
         // before commands instead.
@@ -504,6 +563,8 @@ struct Running {
     arrived: bool,
     /// Until when Claude may end by itself after Stop.
     stopping: Option<Instant>,
+    /// What Claude's last request had in mind, with its answer.
+    context: u64,
 }
 
 type TurnResult = Result<TurnOutcome, AgentError>;
@@ -694,6 +755,10 @@ impl Running {
     async fn on_assistant(&mut self, message: &Value, own: bool) {
         self.arrived = true;
         if own {
+            let request = message["message"]["usage"].as_object();
+            if let Some(tokens) = request.map(tokens_of).filter(|t| t.prompt_tokens > 0) {
+                self.context = tokens.prompt_tokens + tokens.completion_tokens;
+            }
             let error = message["error"].as_str().unwrap_or_default();
             self.error_kind = error.to_string();
             // "max_output_tokens" is the only one that marks a real answer.
@@ -829,7 +894,10 @@ impl Running {
     }
 
     fn on_result(&mut self, result: &Value) -> End {
-        let usage = usage(result);
+        let usage = usage(result).map(|usage| MorseUsage {
+            context_tokens: self.context,
+            ..usage
+        });
         let completed = result["terminal_reason"] == "completed";
         if self.stopping.is_some() && !completed {
             let outcome = self.outcome("", TurnStatus::Stopped, usage);
@@ -878,16 +946,30 @@ impl Running {
 /// The tokens of this turn. The cost in the result is left out: it counts the whole session, and
 /// the person's plan covers it.
 fn usage(result: &Value) -> Option<MorseUsage> {
-    let usage = result["usage"].as_object()?;
-    let count = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
-    let cached = count("cache_read_input_tokens");
     Some(MorseUsage {
         requests: u32::try_from(result["num_turns"].as_u64().unwrap_or(1)).unwrap_or(u32::MAX),
+        ..tokens_of(result["usage"].as_object()?)
+    })
+}
+
+fn tokens_of(usage: &serde_json::Map<String, Value>) -> MorseUsage {
+    let count = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let cached = count("cache_read_input_tokens");
+    MorseUsage {
         prompt_tokens: count("input_tokens") + count("cache_creation_input_tokens") + cached,
         cached_tokens: cached,
         completion_tokens: count("output_tokens"),
-        cost: None,
-    })
+        ..MorseUsage::default()
+    }
+}
+
+/// The tokens in what `claude -p --output-format json` prints.
+pub(crate) fn usage_of_print(stdout: &str) -> Option<MorseUsage> {
+    let answer: Value = serde_json::from_str(stdout.trim()).ok()?;
+    match answer.as_array() {
+        Some(messages) => messages.iter().rev().find_map(usage),
+        None => usage(&answer),
+    }
 }
 
 pub(super) async fn live_sessions(

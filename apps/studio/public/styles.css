@@ -8149,3 +8149,144 @@ label.approval-option:hover {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- Token saver and token use ---------- */
+.saver-popover-menu {
+  min-width: 290px;
+}
+
+.popover-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.saver-chat {
+  margin: 5px 0;
+  padding: 7px 8px;
+  border-block: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.saver-chat[hidden],
+.token-report[hidden] {
+  display: none;
+}
+
+.saver-chat > div {
+  display: flex;
+  justify-content: space-between;
+  line-height: 1.7;
+}
+
+.saver-chat strong,
+.msg-tokens,
+.token-report dd,
+.token-share {
+  font-variant-numeric: tabular-nums;
+}
+
+.msg-tokens {
+  align-self: center;
+  padding: 0 7px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.token-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-canvas);
+}
+
+.token-report header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.token-report h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.token-report header span,
+.token-report p,
+.token-report dt {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.token-report dl {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin: 0;
+}
+
+.token-report dd {
+  margin: 2px 0 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.token-report dd small {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.token-lists {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px 24px;
+}
+
+.token-lists ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.token-lists li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px 44px;
+  align-items: center;
+  gap: 9px;
+  font-size: 12px;
+  line-height: 1.9;
+}
+
+.token-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.token-bar {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--bg-active);
+}
+
+.token-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text-secondary);
+}
+
+.token-share {
+  text-align: right;
+  color: var(--text-secondary);
+}

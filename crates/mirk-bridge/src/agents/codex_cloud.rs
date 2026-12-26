@@ -203,6 +203,7 @@ impl Run {
             "turn.completed" => {
                 let count = |name: &str| line["usage"][name].as_u64().unwrap_or(0);
                 self.usage = Some(MorseUsage {
+                    context_tokens: 0,
                     requests: 1,
                     prompt_tokens: count("input_tokens"),
                     cached_tokens: count("cached_input_tokens"),
@@ -302,6 +303,7 @@ mod tests {
             fork: false,
             client_id: "task-1".into(),
             images: Vec::new(),
+            context_window: None,
         }
     }
 

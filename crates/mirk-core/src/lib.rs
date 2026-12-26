@@ -6,6 +6,7 @@ pub mod decomposition;
 pub mod followup;
 pub mod protocol;
 pub mod router;
+pub mod saver;
 pub mod skills;
 pub mod state_machine;
 pub mod test_runs;
@@ -39,6 +40,7 @@ pub use router::{
     CatalogCalibration, EffortLevel, EngineId, ModelArchetype, PermissionMode, RoutingDecision,
     RoutingMode, SmartRouter, TaskCategory, TaskProfile,
 };
+pub use saver::TokenSaver;
 pub use skills::{ScoredSkill, SkillEngine, SkillSelectionReport};
 pub use state_machine::{
     ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionMachine, SessionState,

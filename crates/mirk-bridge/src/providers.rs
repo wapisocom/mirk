@@ -2471,6 +2471,42 @@ fn checked_claude_review(success: bool, stdout: &str, stderr: &str) -> Result<St
     }
 }
 
+/// The Judge gets all it needs in the message. Without the tools, the servers and the skills of the
+/// person it starts with about a tenth of the tokens.
+const NOTHING_BUT_THE_MESSAGE: [&str; 3] = [
+    "--tools=",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+];
+
+async fn run_claude_review(
+    bin: &Path,
+    model_id: &str,
+    dir: &Path,
+    prompt: &str,
+) -> Result<(String, Option<crate::morse_agent::MorseUsage>)> {
+    ensure_safe_model_id(model_id)?;
+    let mut args = vec!["-p", "--model", model_id, "--output-format", "json"];
+    args.extend(NOTHING_BUT_THE_MESSAGE);
+    loop {
+        let mut cmd = cli_command(bin, &args)?;
+        use_own_sign_in(&mut cmd);
+        cmd.current_dir(dir)
+            .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
+        let name = "the Claude Arbiter";
+        let out = run_cli_with_timeout(cmd, Some(prompt), ARBITER_REVIEW_TIMEOUT, name).await?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let is_old = !out.status.success() && is_unknown_cli_flag_error(&stderr, "");
+        if is_old && args.len() > 5 {
+            args.truncate(5);
+            continue;
+        }
+        let text = checked_claude_review(out.status.success(), &stdout, &stderr)?;
+        return Ok((text, agents::usage_of_claude_print(&stdout)));
+    }
+}
+
 /// Executes a 100% REAL turn against the selected Company SDK / CLI in `working_dir`.
 /// Never fabricates template responses.
 /// Continuing an existing Claude Code session from Mirk.
@@ -2847,6 +2883,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 fork: false,
                 client_id: String::new(),
                 images: Vec::new(),
+                context_window: None,
             };
             // Only when `agy` is missing or too old, the program of the model's family answers. A
             // Claude model id is never sent to the `gemini` CLI (and vice versa).
@@ -2990,6 +3027,9 @@ pub struct ArbiterReviewOutput {
     /// `issues` with severity and a suggested fix; same order as `issues`.
     #[serde(default)]
     pub findings: Vec<mirk_core::JudgeFinding>,
+    /// The tokens of the review, when the tool reports them.
+    #[serde(default)]
+    pub usage: Option<crate::morse_agent::MorseUsage>,
 }
 
 /// Maps the many words judges use for seriousness onto `high` / `medium` / `low`.
@@ -2999,8 +3039,8 @@ fn normalize_severity(raw: Option<&str>, verdict: &str) -> String {
         "high" | "critical" | "blocker" | "severe" | "major" | "error" => "high",
         "medium" | "moderate" | "warning" | "warn" => "medium",
         "low" | "minor" | "nit" | "info" | "trivial" | "suggestion" => "low",
-        _ if verdict == "needs_changes" => "medium",
-        _ => "low",
+        _ if verdict == "approved" => "low",
+        _ => "medium",
     }
     .to_string()
 }
@@ -3249,6 +3289,7 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
                 issues,
                 criteria,
                 findings,
+                usage: None,
             };
         }
     }
@@ -3271,6 +3312,7 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
         issues: Vec::new(),
         criteria: Vec::new(),
         findings: Vec::new(),
+        usage: None,
     }
 }
 
@@ -3327,6 +3369,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
         tests,
     );
 
+    let mut usage = None;
     let raw_reply = match report.provider_id {
         ProviderId::OllamaLocal => {
             let client = reqwest::Client::builder()
@@ -3366,30 +3409,10 @@ pub async fn execute_arbiter_review_turn_with_creds(
                 .map(PathBuf::from)
                 .or_else(|| locate_sdk_binary(&["claude"], &extra))
                 .context("Claude Code SDK binary not found for Arbiter review")?;
-            ensure_safe_model_id(&model.api_model_id)?;
-            let mut cmd = cli_command(
-                &bin,
-                &[
-                    "-p",
-                    "--model",
-                    &model.api_model_id,
-                    "--output-format",
-                    "json",
-                ],
-            )?;
-            use_own_sign_in(&mut cmd);
-            cmd.current_dir(&sandbox_dir)
-                .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
-            let out = run_cli_with_timeout(
-                cmd,
-                Some(&review_prompt),
-                ARBITER_REVIEW_TIMEOUT,
-                "the Claude Arbiter",
-            )
-            .await?;
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            checked_claude_review(out.status.success(), &stdout, &stderr)?
+            let (text, used) =
+                run_claude_review(&bin, &model.api_model_id, &sandbox_dir, &review_prompt).await?;
+            usage = used;
+            text
         }
         ProviderId::OpenAiCodex => {
             let mut extra = Vec::new();
@@ -3459,14 +3482,16 @@ pub async fn execute_arbiter_review_turn_with_creds(
                 .context("Morse API key not configured for Arbiter review")?;
             let base =
                 crate::morse_agent::normalize_morse_base_url(creds.morse_base_url.as_deref());
-            crate::morse_agent::execute_morse_arbiter_turn(
+            let (text, used) = crate::morse_agent::execute_morse_arbiter_turn(
                 &base,
                 api_key,
                 &model.api_model_id,
                 &review_prompt,
                 ARBITER_REVIEW_TIMEOUT,
             )
-            .await?
+            .await?;
+            usage = Some(used);
+            text
         }
         ProviderId::Antigravity => {
             let request = TurnRequest {
@@ -3480,36 +3505,19 @@ pub async fn execute_arbiter_review_turn_with_creds(
                 fork: false,
                 client_id: String::new(),
                 images: Vec::new(),
+                context_window: None,
             };
             if let Some(turn) = run_agy_turn(request, ARBITER_REVIEW_TIMEOUT).await? {
+                usage = turn.usage;
                 turn.reply
             } else if model.api_model_id.contains("claude") {
                 let bin = locate_sdk_binary(&["claude"], &[])
                     .context("Claude CLI not found for Antigravity Arbiter review")?;
-                ensure_safe_model_id(&model.api_model_id)?;
-                let mut cmd = cli_command(
-                    &bin,
-                    &[
-                        "-p",
-                        "--model",
-                        &model.api_model_id,
-                        "--output-format",
-                        "json",
-                    ],
-                )?;
-                use_own_sign_in(&mut cmd);
-                cmd.current_dir(&sandbox_dir)
-                    .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
-                let out = run_cli_with_timeout(
-                    cmd,
-                    Some(&review_prompt),
-                    ARBITER_REVIEW_TIMEOUT,
-                    "the Claude Arbiter",
-                )
-                .await?;
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                checked_claude_review(out.status.success(), &stdout, &stderr)?
+                let (text, used) =
+                    run_claude_review(&bin, &model.api_model_id, &sandbox_dir, &review_prompt)
+                        .await?;
+                usage = used;
+                text
             } else {
                 let gemini_bin = locate_sdk_binary(&["gemini"], &[])
                     .context("Gemini CLI not found for Antigravity Arbiter review")?;
@@ -3535,7 +3543,10 @@ pub async fn execute_arbiter_review_turn_with_creds(
     if raw_reply.trim().is_empty() {
         anyhow::bail!("Arbiter returned an empty review");
     }
-    Ok(parse_arbiter_verdict(&raw_reply, model))
+    Ok(ArbiterReviewOutput {
+        usage,
+        ..parse_arbiter_verdict(&raw_reply, model)
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -4652,6 +4663,7 @@ mod arbiter_review_tests {
             fork: false,
             client_id: String::new(),
             images: Vec::new(),
+            context_window: None,
         };
         let answer =
             |result: serde_json::Value| json!({"send": {"id": "$last/id", "result": result}});
