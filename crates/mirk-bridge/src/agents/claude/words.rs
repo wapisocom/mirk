@@ -3,6 +3,7 @@
 use super::super::{AgentError, AgentEvent, LiveText};
 use crate::provider_setup::strip_ansi;
 use crate::session_importer::redact_sensitive_text;
+use mirk_core::{PlanNews, PlanStep, StepStatus};
 use serde_json::Value;
 use std::path::Path;
 
@@ -67,6 +68,66 @@ pub(super) fn short_path(path: &str, cwd: &Path) -> String {
 /// `mcp__github__create_issue` is the tool `create_issue` of the server `github`.
 pub(super) fn mcp_tool(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix("mcp__")?.split_once("__")
+}
+
+/// The exit code and the output of a command. Claude Code begins the result of a command that failed
+/// with `Exit code 1`; any other error means that the command did not run or was cut off.
+pub(super) fn command_result(result: &Value) -> (Option<i32>, String) {
+    let text = match &result["content"] {
+        Value::String(text) => text.clone(),
+        parts => {
+            let parts = parts.as_array().into_iter().flatten();
+            let texts: Vec<&str> = parts.filter_map(|part| part["text"].as_str()).collect();
+            texts.join("\n")
+        }
+    };
+    let code = if result["is_error"] == true {
+        let first = text.lines().next().unwrap_or_default();
+        let number = first.trim().strip_prefix("Exit code ");
+        number.and_then(|number| number.trim().parse().ok())
+    } else if text.starts_with("Command running in background") {
+        None
+    } else {
+        Some(0)
+    };
+    (code, text)
+}
+
+/// What a step says about Claude's own task list. A new task gets its id with the result.
+pub(super) fn plan_news(tool: &str, input: &Value) -> Option<PlanNews> {
+    let status = |of: &Value| StepStatus::from_tool(of["status"].as_str().unwrap_or_default());
+    match tool {
+        "TodoWrite" => {
+            let todos = input["todos"].as_array()?.iter();
+            let step = |todo: &Value| {
+                Some(PlanStep {
+                    id: None,
+                    title: todo["content"].as_str()?.to_string(),
+                    status: status(todo)?,
+                })
+            };
+            Some(PlanNews::All(todos.filter_map(step).collect()))
+        }
+        "TaskUpdate" => Some(PlanNews::Changed {
+            id: input["taskId"].as_str()?.to_string(),
+            title: input["subject"].as_str().map(str::to_string),
+            status: input["status"].is_string().then(|| status(input)),
+        }),
+        _ => None,
+    }
+}
+
+/// `Task #3 created successfully: ...`
+pub(super) fn created_task(result: &Value, title: String) -> Option<PlanNews> {
+    let (_, text) = command_result(result);
+    let after = text.split_once("Task #")?.1;
+    let id: String = after.chars().take_while(char::is_ascii_digit).collect();
+    let failed = result["is_error"] == true || id.is_empty();
+    (!failed).then_some(PlanNews::Added(PlanStep {
+        id: Some(id),
+        title,
+        status: StepStatus::Pending,
+    }))
 }
 
 /// One short line for a step, e.g. "Running: npm test".
@@ -257,4 +318,86 @@ pub(super) fn start_failure(reason: &str, detail: &str) -> AgentError {
 
 pub(super) fn busy() -> AgentError {
     AgentError::Busy("This chat is open in another Claude Code window.".to_string())
+}
+
+/// Whether this file is one of Claude's own: a plan or a memory. Its worktrees are below `.claude`
+/// too, but hold the project.
+pub(super) fn is_own_note(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let mut rest = path.as_str();
+    while let Some((_, below)) = rest.split_once("/.claude/") {
+        let Some(tree) = below.strip_prefix("worktrees/") else {
+            return true;
+        };
+        // From the slash behind the name of the worktree.
+        rest = tree.find('/').map_or("", |at| &tree[at..]);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_of_a_worktree_are_no_notes() {
+        for note in [
+            "/home/me/.claude/plans/a.md",
+            "C:\\Users\\me\\.claude\\projects\\shop\\memory\\a.md",
+            "/work/shop/.claude/worktrees/fix/.claude/settings.json",
+        ] {
+            assert!(is_own_note(note), "{note}");
+        }
+        for code in [
+            "/work/shop/cart.js",
+            "C:\\work\\shop\\.claude\\worktrees\\fix\\src\\cart.js",
+            "src/cart.js",
+            "",
+        ] {
+            assert!(!is_own_note(code), "{code}");
+        }
+    }
+    use serde_json::json;
+
+    #[test]
+    fn a_command_tells_how_it_ended() {
+        let result = |is_error: bool, content: Value| {
+            command_result(&json!({"is_error": is_error, "content": content})).0
+        };
+        assert_eq!(result(false, json!("4 passed")), Some(0));
+        let failed = json!([{"type": "text", "text": "Exit code 101\n1 failed"}]);
+        assert_eq!(result(true, failed), Some(101));
+        // Not allowed, timed out or still running: nobody knows.
+        assert_eq!(result(true, json!("The user doesn't want to run it")), None);
+        let running = json!("Command running in background with ID: x");
+        assert_eq!(result(false, running), None);
+    }
+
+    #[test]
+    fn claude_changes_its_task_list() {
+        let todos = json!({"todos": [{"content": "Read", "status": "completed"},
+            {"content": "Fix", "status": "pending", "activeForm": "Fixing"}]});
+        let Some(PlanNews::All(steps)) = plan_news("TodoWrite", &todos) else {
+            panic!("a whole list")
+        };
+        assert_eq!((steps.len(), steps[0].status), (2, StepStatus::Completed));
+
+        let gone = plan_news("TaskUpdate", &json!({"taskId": "3", "status": "deleted"}));
+        let (id, title) = ("3".to_string(), None);
+        let status = Some(None);
+        assert_eq!(gone, Some(PlanNews::Changed { id, title, status }));
+        let owner = plan_news("TaskUpdate", &json!({"taskId": "3", "owner": "me"}));
+        assert!(matches!(
+            owner,
+            Some(PlanNews::Changed { status: None, .. })
+        ));
+        assert_eq!(plan_news("Bash", &json!({"command": "ls"})), None);
+
+        let made = |text: &str| created_task(&json!({"content": text}), "Fix".into());
+        let Some(PlanNews::Added(step)) = made("Task #12 created successfully: Fix") else {
+            panic!("a new step")
+        };
+        assert_eq!(step.id.as_deref(), Some("12"));
+        assert_eq!(made("No"), None);
+    }
 }

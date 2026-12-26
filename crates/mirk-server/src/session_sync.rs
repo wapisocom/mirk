@@ -158,7 +158,11 @@ impl SessionSync {
         let known = self.files().get(id).map(|(path, _)| path.clone());
         let path = known
             .filter(|path| path.is_file())
-            .or_else(|| find_transcript(kind, home, id))?;
+            .or_else(|| find_transcript(kind, home, id))
+            .or_else(|| {
+                let mut copies = entries(&computers::mirrors(home));
+                copies.find_map(|there| find_transcript(kind, &there, id))
+            })?;
         self.files()
             .entry(id.to_string())
             .and_modify(|(at, _)| at.clone_from(&path))
@@ -603,7 +607,15 @@ impl Drop for OwnTurns {
         // The turn stays noted until its messages without a time are known too.
         let end = move || {
             for session in sessions {
-                state.end_own_turn(&session, number, now);
+                let mut is_known = true;
+                if let (Some(computer), Some(kind)) = (&state.computer, kind_of(&session.tool)) {
+                    is_known = state.fetch_own_turn(&computer.host, kind, &session.id);
+                    // The chat may have been deleted meanwhile.
+                    if let Ok(None) = state.store.get_thread(&session.thread_id) {
+                        state.forget_copy(&computer.host, kind, &session.id);
+                    }
+                }
+                state.end_own_turn(&session, number, now, is_known);
             }
         };
         match tokio::runtime::Handle::try_current() {
@@ -636,19 +648,43 @@ impl AppState {
         Some((path, stamp, session))
     }
 
-    fn end_own_turn(&self, session: &LinkedSession, number: u64, now: DateTime<Utc>) {
+    /// Until when `rows` tell everything. The clock of another computer is not the one here.
+    fn end_time(&self, path: &Path, rows: &[Row], now: DateTime<Utc>) -> DateTime<Utc> {
+        let is_copy = path.starts_with(computers::mirrors(&self.discovery.home()));
+        let newest = rows.iter().filter_map(|row| row.time).max();
+        newest.filter(|_| is_copy).unwrap_or(now)
+    }
+
+    /// `is_known`: the transcript has this turn. A copy from another computer may be older.
+    fn end_own_turn(
+        &self,
+        session: &LinkedSession,
+        number: u64,
+        now: DateTime<Utc>,
+        is_known: bool,
+    ) {
         self.session_sync
             .alone(&session.id, Reading::Now, true, || {
-                self.end_own_turn_alone(session, number, now)
+                self.end_own_turn_alone(session, number, now, is_known)
             });
     }
 
-    fn end_own_turn_alone(&self, session: &LinkedSession, number: u64, now: DateTime<Utc>) {
+    fn end_own_turn_alone(
+        &self,
+        session: &LinkedSession,
+        number: u64,
+        now: DateTime<Utc>,
+        is_known: bool,
+    ) {
         let kind = kind_of(&session.tool);
         let read = kind.and_then(|kind| self.transcript_of(kind, &session.id));
         let (file, rows) = match read {
             Some((path, stamp, read)) => (Some((path, stamp)), rows_of(read, &session.id)),
             None => (None, Vec::new()),
+        };
+        let now = match &file {
+            Some((path, _)) if is_known => self.end_time(path, &rows, now),
+            _ => now,
         };
         let mut covered = Covered::default();
         note(self, session, |known| {
@@ -817,6 +853,10 @@ impl AppState {
         let Some(path) = sync.find(kind, &self.discovery.home(), &session.id) else {
             return Ok(0);
         };
+        // How a turn of an earlier Mirk ended is only in a copy that was fetched after it.
+        if turn.is_some() && self.is_old_copy(&path, &session.id) {
+            return Ok(0);
+        }
         let has_note = seen.as_ref().is_some_and(|seen| seen.until.is_some());
         let file = stamp(&path);
         if has_note && turn.is_none() && sync.is_unchanged(&session.id, file) {
@@ -863,6 +903,7 @@ impl AppState {
         }
         let reason = imported_from(read.source);
         let rows = rows_of(read, &session.id);
+        let now = self.end_time(&path, &rows, now);
         if !has_note || turn.is_some() {
             let broken = match (&seen, has_note) {
                 (Some(seen), true) => {
@@ -1038,7 +1079,10 @@ impl AppState {
     /// Before a turn begins in the chat, and only then, it may already be marked as busy.
     pub(crate) async fn sync_before_turn(&self, thread: &mirk_store::ChatThreadSummary) {
         let (state, thread) = (self.clone(), thread.clone());
-        let work = move || state.sync_and_tell(&thread, Reading::Now);
+        let work = move || {
+            state.fetch_sessions_of(&thread, Duration::ZERO);
+            state.sync_and_tell(&thread, Reading::Now);
+        };
         let _ = tokio::task::spawn_blocking(work).await;
     }
 
@@ -1048,7 +1092,14 @@ impl AppState {
             return;
         };
         let state = self.clone();
-        let work = tokio::spawn(async move { state.sync_thread(&thread, Reading::Opened).await });
+        let work = tokio::spawn(async move {
+            if thread.computer.is_some() && !state.is_busy(&thread) {
+                let (state, thread) = (state.clone(), thread.clone());
+                let fetch = move || state.fetch_sessions_of(&thread, computers::FETCH_PAUSE);
+                let _ = tokio::task::spawn_blocking(fetch).await;
+            }
+            state.sync_thread(&thread, Reading::Opened).await;
+        });
         let _ = tokio::time::timeout(PAGE_WAITS, work).await;
     }
 
@@ -1078,6 +1129,10 @@ impl AppState {
 
     /// Imports one session because the person opens it, also when its chat was deleted before.
     /// `None`: its messages cannot be read.
+    pub(crate) fn transcript_path(&self, kind: AgentKind, id: &str) -> Option<PathBuf> {
+        self.session_sync.find(kind, &self.discovery.home(), id)
+    }
+
     pub(crate) fn import_opened_session(&self, kind: AgentKind, id: &str) -> Option<String> {
         let work = || self.import_opened_session_alone(kind, id);
         self.session_sync.alone(id, Reading::Now, true, work)?
@@ -1088,8 +1143,16 @@ impl AppState {
         if !history_source_allowed(source_of(kind).as_str(), &prefs) {
             return None;
         }
-        let (_, _, mut read) = self.transcript_of(kind, id)?;
+        let (path, _, mut read) = self.transcript_of(kind, id)?;
+        let computer = self.computer_of_copy(&path);
         read.external_session_id = id.to_string();
+        if computer.is_some() {
+            let dir = read.working_dir.as_deref();
+            let name = dir
+                .filter(|dir| mirk_bridge::ssh::is_path(dir))?
+                .rsplit('/');
+            read.folder = name.into_iter().find(|part| !part.is_empty())?.to_string();
+        }
         let mut ours = false;
         for turn in read.turns.iter_mut().filter(|t| t.role == "user") {
             let words = own_words(&turn.content);
@@ -1103,11 +1166,12 @@ impl AppState {
             read.title = first.content.chars().take(80).collect();
         }
         let rows = rows_of(read.clone(), id);
-        let outcome = persist_imported_session(&self.store, read, true)?;
+        let is_far = computer.is_some();
+        let outcome = persist_session_of(&self.store, read, true, computer)?;
         let thread_id = outcome.thread_id?;
         // The usual import cannot follow a session that began in Mirk, and an Antigravity session
         // has no command by which Mirk finds it again.
-        if ours || kind == AgentKind::Antigravity {
+        if ours || is_far || kind == AgentKind::Antigravity {
             let tool = tool_name(kind);
             let command = agent_turns::resume_command(kind, id);
             let linked = self

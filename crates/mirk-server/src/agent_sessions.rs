@@ -302,7 +302,7 @@ pub(crate) async fn open_handler(
 
 /// Without it the chat would look as if the session were empty. An `error-` message is Mirk's own
 /// and is never sent to a tool.
-fn earlier_messages_note(thread_id: &str, kind: AgentKind) -> ChatMessageRecord {
+pub(crate) fn earlier_messages_note(thread_id: &str, kind: AgentKind) -> ChatMessageRecord {
     ChatMessageRecord {
         message_id: format!("error-earlier-{thread_id}"),
         thread_id: thread_id.to_string(),

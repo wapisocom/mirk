@@ -163,18 +163,20 @@ pub(super) async fn command(
         if let Some(mut pipe) = child.take_stdout() {
             let _ = pipe.read_to_end(&mut stdout).await;
         }
-        let ok = child.wait().await.is_ok_and(|status| status.success());
-        (stdout, ok)
+        (stdout, child.wait().await.ok())
     };
-    let Ok((stdout, ok)) = tokio::time::timeout(limit, run).await else {
+    let Ok((stdout, status)) = tokio::time::timeout(limit, run).await else {
         child.finish(Duration::ZERO).await;
         return Ok(None);
     };
     if stdout.is_empty() {
         wait_for_words(&errors).await;
     }
+    if let Some(why) = errors.connection_problem(AgentKind::Claude, status) {
+        return Err(AgentError::Unreachable(why));
+    }
     Ok(Some(Said {
-        ok,
+        ok: status.is_some_and(|status| status.success()),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: errors.text(),
     }))

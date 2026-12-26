@@ -1398,6 +1398,14 @@ fn claude_desktop_configured_models(home: &Path) -> Vec<DiscoveredModel> {
 ///   `Opus 4.6`, `Sonnet 4.6`, `Haiku 4.5`, etc.) are visible and manually selectable via CLI,
 ///   with `supplemental = true` so Auto-routing stays focused on verified primary models.
 pub fn supplement_claude_catalog(found: &mut Vec<DiscoveredModel>, home: &Path) {
+    add_claude_catalog(found, claude_desktop_configured_models(home));
+}
+
+/// [`supplement_claude_catalog`] with the models that the desktop app is set up for.
+pub(crate) fn add_claude_catalog(
+    found: &mut Vec<DiscoveredModel>,
+    of_desktop_app: Vec<DiscoveredModel>,
+) {
     let catalog = claude_known_catalog_models();
     let cat_by_key: HashMap<String, &DiscoveredModel> = catalog
         .iter()
@@ -1449,7 +1457,7 @@ pub fn supplement_claude_catalog(found: &mut Vec<DiscoveredModel>, home: &Path) 
             additions.push(c);
         }
     }
-    for desk in claude_desktop_configured_models(home) {
+    for desk in of_desktop_app {
         let key = canonical_claude_key(&desk.api_model_id);
         if existing_keys.insert(key) {
             additions.push(desk);
@@ -2755,15 +2763,24 @@ pub async fn codex_cli_models(home: &Path) -> Result<Option<Vec<DiscoveredModel>
     codex_models_from_cli(&bin, home, CODEX_LIST_TIMEOUT).await
 }
 
+/// Reads what `codex debug models` prints.
+pub(crate) fn codex_models_from_output(stdout: &str) -> Vec<DiscoveredModel> {
+    let t = stdout.trim();
+    let json = t.find('{').map(|i| &t[i..]).unwrap_or(t);
+    let mut models = parse_codex_models_cache(json, None);
+    for model in &mut models {
+        model.source = ModelSource::CliList;
+    }
+    models
+}
+
 pub async fn codex_models_from_cli(
     bin: &Path,
     home: &Path,
     timeout: Duration,
 ) -> Result<Option<Vec<DiscoveredModel>>, DiscoveryError> {
     let parse = |stdout: &str, src: ModelSource| {
-        let t = stdout.trim();
-        let json = t.find('{').map(|i| &t[i..]).unwrap_or(t);
-        let mut v = parse_codex_models_cache(json, None);
+        let mut v = codex_models_from_output(stdout);
         for m in &mut v {
             m.source = src;
         }
@@ -2858,20 +2875,27 @@ pub async fn claude_aliases_from_cli(
         }
     }
     let run = run_cli_discovery(bin, &["--help"], CLAUDE_HELP_TIMEOUT).await?;
-    let parsed = parse_claude_help_aliases(&format!("{}\n{}", run.stdout, run.stderr));
-    if parsed.is_empty() {
+    let help = format!("{}\n{}", run.stdout, run.stderr);
+    if parse_claude_help_aliases(&help).is_empty() {
         return Ok(None);
-    }
-    let mut ids: Vec<String> = parsed;
-    for base in ["opus", "sonnet", "haiku"] {
-        if !ids.iter().any(|i| i == base) {
-            ids.push(base.to_string());
-        }
     }
     let mut out: Vec<DiscoveredModel> = claude_offline_models(home)
         .into_iter()
         .filter(|m| m.source == ModelSource::CliCache)
         .collect();
+    out.extend(claude_models_from_help(&help));
+    Ok(Some(out))
+}
+
+/// The aliases that `claude --help` names, and those that every version knows.
+pub(crate) fn claude_models_from_help(help: &str) -> Vec<DiscoveredModel> {
+    let mut ids = parse_claude_help_aliases(help);
+    for base in ["opus", "sonnet", "haiku"] {
+        if !ids.iter().any(|i| i == base) {
+            ids.push(base.to_string());
+        }
+    }
+    let mut out = Vec::new();
     for id in ids {
         let mut cap = id.clone();
         if let Some(c) = cap.get_mut(0..1) {
@@ -2886,7 +2910,7 @@ pub async fn claude_aliases_from_cli(
         d.supports_thinking = Some(id != "haiku");
         out.push(d);
     }
-    Ok(Some(out))
+    out
 }
 
 /// Shorter than [`CLI_LIST_BUDGET`], so the `--help` fallback still gets its turn.
@@ -2894,7 +2918,7 @@ const CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The control request the Agent SDK sends first. The CLI answers with its model menu and exits
 /// when stdin closes; no conversation turn is started.
-const CLAUDE_INITIALIZE_REQUEST: &str =
+pub(crate) const CLAUDE_INITIALIZE_REQUEST: &str =
     "{\"type\":\"control_request\",\"request_id\":\"mirk-models\",\"request\":{\"subtype\":\"initialize\"}}\n";
 
 /// Asks the installed Claude Code for the same model list its `/model` menu shows.

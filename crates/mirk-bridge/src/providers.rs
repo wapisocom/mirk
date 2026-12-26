@@ -464,14 +464,6 @@ pub struct SdkActionOutcome {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RealGitDiff {
-    pub file_path: String,
-    pub additions: usize,
-    pub deletions: usize,
-    pub lines: Vec<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct ProviderTurnOutput {
     pub content: String,
@@ -491,6 +483,8 @@ pub struct ProviderTurnOutput {
 pub use crate::provider_setup::{install_provider_sdk, launch_provider_sdk_login};
 pub use crate::sdk_bin::locate_sdk_binary;
 use crate::sdk_bin::{apply_no_window_std, apply_no_window_tokio, user_home_dir};
+use crate::turn_diff::parse_git_diff_output;
+pub use crate::turn_diff::RealGitDiff;
 
 fn scan_start_menu_shortcuts(dir: &Path, names_lower: &[String], depth: usize) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
@@ -1131,6 +1125,43 @@ struct ProbeParts {
     model_hint: Option<String>,
 }
 
+/// The report for a tool on another computer. Only the person can install it or sign in there.
+pub(crate) fn report_of_other_computer(
+    kind: AgentKind,
+    program: Option<PathBuf>,
+    version: Option<String>,
+    auth: AuthReport,
+    mut found: Vec<DiscoveredModel>,
+    can_set_effort: bool,
+    prefs: &HashMap<String, bool>,
+) -> ProviderProbeDetail {
+    let provider = kind.tool().provider();
+    if program.is_some() && provider == ProviderId::ClaudeCode {
+        crate::model_discovery::add_claude_catalog(&mut found, Vec::new());
+    }
+    let mut models = specs_from_discovered(provider, &found);
+    apply_benchlm_scores(&mut models, &embedded_benchlm_catalog());
+    for model in &mut models {
+        model.supports_effort &= can_set_effort;
+    }
+    ProbeParts {
+        provider,
+        installed: program.is_some(),
+        auth,
+        bin: program,
+        version,
+        desktop_app: None,
+        install_hint: "Install it on that computer",
+        login_hint: "Sign in on that computer",
+        models,
+        info: None,
+        has_api_key: false,
+        api_key_prefix: None,
+        model_hint: None,
+    }
+    .finish(prefs)
+}
+
 impl ProbeParts {
     fn finish(self, prefs: &HashMap<String, bool>) -> ProviderProbeDetail {
         let authenticated = self.installed && self.auth.state.usable();
@@ -1578,7 +1609,7 @@ pub async fn open_claude_session_in_desktop(
 }
 
 /// Session ids are passed as process arguments: allow only id-like characters.
-pub(crate) fn is_safe_session_id(id: &str) -> bool {
+pub fn is_safe_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -2074,6 +2105,32 @@ pub async fn changes_of_turn(
     }
 }
 
+/// What a turn changed in a folder of another computer. An error: Mirk cannot tell.
+pub async fn changes_of_turn_there(
+    before: Option<WorkingTreeSnapshot>,
+    host: &str,
+    folder: &str,
+) -> Result<Option<RealGitDiff>, AgentError> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    let Some(now) = WorkingTreeSnapshot::take_there(host, folder).await? else {
+        return Ok(None);
+    };
+    let new_files = before.new_files(&now);
+    let small = new_files.iter().take(MAX_NEW_FILES_SHOWN);
+    // More would not come through in one answer.
+    let mut room = crate::computers::MOST_TEXT;
+    let small = small.filter(|(_, size)| {
+        let fits = *size <= MAX_NEW_FILE_BYTES.min(room);
+        room -= if fits { *size } else { 0 };
+        fits
+    });
+    let small: Vec<&str> = small.map(|(path, _)| *path).collect();
+    let texts = crate::computers::read_files(host, folder, &small).await;
+    Ok(before.changes_until(&now, |path| new_file_text(path, texts.get(path)?)))
+}
+
 /// Most new files looked at per turn; a folder with more (for example `node_modules` without a
 /// `.gitignore`) is not listed at all.
 const MAX_UNTRACKED_FILES: usize = 3_000;
@@ -2089,6 +2146,8 @@ pub struct WorkingTreeSnapshot {
     tracked: String,
     /// `None` when they could not be listed; then no file is called new.
     untracked: Option<HashMap<String, UntrackedStamp>>,
+    /// `tracked` was too long: nothing is known of the files behind its last one.
+    is_cut: bool,
 }
 
 impl WorkingTreeSnapshot {
@@ -2098,29 +2157,64 @@ impl WorkingTreeSnapshot {
         Some(Self {
             tracked: tracked?,
             untracked,
+            is_cut: false,
         })
+    }
+
+    /// The same for a folder of another computer; `None` when it is in no repository. Fails when the
+    /// computer or the folder cannot be reached.
+    pub async fn take_there(host: &str, folder: &str) -> Result<Option<Self>, AgentError> {
+        let state = crate::computers::folder_state(host, folder, MAX_UNTRACKED_FILES).await?;
+        let time = |seconds: i64| {
+            let since = Duration::from_secs(u64::try_from(seconds).ok()?);
+            std::time::UNIX_EPOCH.checked_add(since)
+        };
+        Ok(state.map(|state| Self {
+            tracked: state.tracked,
+            is_cut: state.is_cut,
+            untracked: state.untracked.map(|files| {
+                let files = files.into_iter();
+                files
+                    .map(|(path, (size, at))| (path, (size, time(at))))
+                    .collect()
+            }),
+        }))
     }
 
     /// What changed in `working_dir` since this snapshot.
     async fn changes_since(&self, working_dir: &Path) -> Option<RealGitDiff> {
         let now = Self::take(working_dir).await?;
-        let mut raw = diff_changed_since(&self.tracked, &now.tracked);
-        let mut new_files: Vec<&String> = match (&self.untracked, &now.untracked) {
+        self.changes_until(&now, |path| new_file_section(working_dir, path))
+    }
+
+    /// Files that are new or different and that git does not track, with their size.
+    fn new_files<'a>(&self, now: &'a Self) -> Vec<(&'a str, u64)> {
+        let mut new_files: Vec<(&str, u64)> = match (&self.untracked, &now.untracked) {
             (Some(before), Some(after)) => after
                 .iter()
                 .filter(|(path, stamp)| before.get(*path) != Some(stamp))
-                .map(|(path, _)| path)
+                .map(|(path, stamp)| (path.as_str(), stamp.0))
                 .collect(),
             _ => Vec::new(),
         };
-        new_files.sort();
-        for path in new_files.into_iter().take(MAX_NEW_FILES_SHOWN) {
-            if let Some(section) = new_file_section(working_dir, path) {
-                if !raw.is_empty() && !raw.ends_with('\n') {
-                    raw.push('\n');
-                }
-                raw.push_str(&section);
+        new_files.sort_unstable();
+        new_files
+    }
+
+    fn changes_until(
+        &self,
+        now: &Self,
+        section_of: impl Fn(&str) -> Option<String>,
+    ) -> Option<RealGitDiff> {
+        let mut raw = diff_changed_since(&self.tracked, &now.tracked, self.is_cut);
+        for (at, (path, _)) in self.new_files(now).into_iter().enumerate() {
+            let section = (at < MAX_NEW_FILES_SHOWN).then(|| section_of(path));
+            if !raw.is_empty() && !raw.ends_with('\n') {
+                raw.push('\n');
             }
+            raw.push_str(&section.flatten().unwrap_or_else(|| {
+                format!("diff --git a/{path} b/{path}\nnew file\n+++ b/{path}\n[not shown]\n")
+            }));
         }
         parse_git_diff_output(&raw)
     }
@@ -2155,7 +2249,10 @@ fn new_file_section(working_dir: &Path, path: &str) -> Option<String> {
     if std::fs::symlink_metadata(&full).ok()?.len() > MAX_NEW_FILE_BYTES {
         return None;
     }
-    let text = String::from_utf8(std::fs::read(&full).ok()?).ok()?;
+    new_file_text(path, &String::from_utf8(std::fs::read(&full).ok()?).ok()?)
+}
+
+fn new_file_text(path: &str, text: &str) -> Option<String> {
     if text.is_empty() || text.contains('\0') {
         return None;
     }
@@ -2173,7 +2270,8 @@ fn new_file_section(working_dir: &Path, path: &str) -> Option<String> {
 
 /// Keeps only the per-file sections of `after` that are new or different from `before`, so
 /// changes that were already uncommitted before a turn are not shown as the agent's work.
-fn diff_changed_since(before: &str, after: &str) -> String {
+/// `is_cut`: `before` has not all files, only the first ones in the order of git.
+fn diff_changed_since(before: &str, after: &str, is_cut: bool) -> String {
     fn sections(raw: &str) -> Vec<(&str, &str)> {
         let mut out = Vec::new();
         let mut starts: Vec<usize> = raw.match_indices("diff --git ").map(|(i, _)| i).collect();
@@ -2186,9 +2284,12 @@ fn diff_changed_since(before: &str, after: &str) -> String {
         }
         out
     }
-    let old: HashMap<&str, &str> = sections(before).into_iter().collect();
+    let old = sections(before);
+    let last = old.last().map(|(header, _)| *header).filter(|_| is_cut);
+    let old: HashMap<&str, &str> = old.into_iter().collect();
     sections(after)
         .into_iter()
+        .filter(|(header, _)| last.is_none_or(|last| *header <= last))
         .filter(|(header, body)| old.get(header) != Some(body))
         .map(|(_, body)| body)
         .collect()
@@ -2238,67 +2339,6 @@ async fn run_git_readonly(working_dir: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Turns unified `git diff` text into a [`RealGitDiff`]. Hunk bodies are told apart from file
-/// headers by position (headers only occur between `diff --git` and the first `@@`), so removed
-/// lines such as `-- sql comment` and added `++ x` lines are counted correctly.
-fn parse_git_diff_output(raw: &str) -> Option<RealGitDiff> {
-    const MAX_FILES_NAMED: usize = 6;
-    let mut files: Vec<String> = Vec::new();
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-    let mut lines = Vec::new();
-    let mut in_hunk = false;
-
-    for line in raw.lines() {
-        if line.starts_with("diff --git") {
-            in_hunk = false;
-            continue;
-        }
-        if !in_hunk {
-            if line.starts_with("@@") {
-                in_hunk = true;
-            } else {
-                if let Some(rest) = line.strip_prefix("+++ ") {
-                    if rest != "/dev/null" {
-                        // `b/<path>`, or the bare path with `diff.noprefix`.
-                        let p = rest.trim();
-                        files.push(p.strip_prefix("b/").unwrap_or(p).to_string());
-                    }
-                }
-                continue;
-            }
-        }
-        if line.starts_with('+') {
-            additions += 1;
-        } else if line.starts_with('-') {
-            deletions += 1;
-        }
-        if lines.len() < 36 {
-            lines.push(redact_sensitive_text(line));
-        }
-    }
-
-    if lines.is_empty() || (additions == 0 && deletions == 0) {
-        return None;
-    }
-
-    let file_path = match files.len() {
-        0 => "workspace".to_string(),
-        n if n > MAX_FILES_NAMED => format!(
-            "{} (+{} more)",
-            files[..MAX_FILES_NAMED].join(", "),
-            n - MAX_FILES_NAMED
-        ),
-        _ => files.join(", "),
-    };
-    Some(RealGitDiff {
-        file_path: redact_sensitive_text(&file_path),
-        additions,
-        deletions,
-        lines,
-    })
 }
 
 fn missing_claude_session(detail: &str) -> bool {
@@ -3043,6 +3083,7 @@ fn build_arbiter_review_prompt(
     worker_model_name: &str,
     worker_reply: &str,
     git_diff: Option<&RealGitDiff>,
+    tests: Option<&mirk_core::TestReport>,
 ) -> String {
     let clipped_user: String = user_prompt.chars().take(2_200).collect();
     let clipped_reply: String = worker_reply.chars().take(6_000).collect();
@@ -3057,7 +3098,9 @@ Scoring rubric: >= 95 = \"approved\" (production-ready, zero security/logic flaw
 Score each criterion 0..100: correctness (facts, logic and code are right), completeness (every part of the request is done), \
 safety (no security flaw, data loss or leaked secret), clarity (the reply is easy to follow and act on). The overall score is your \
 judgement, never higher than the lowest criterion by more than 10.\n\
-The diff, when present, lists only the files this turn changed. If the request needed no code (a question, a short reply), \
+The diff, when present, lists all files this turn changed. Lines Mirk left out are marked; do not report the gap itself as a problem. \
+[Test Runs] is what Mirk itself saw of the tests. It outweighs anything the worker claims: a failed test, or a claim of passed \
+tests that Mirk did not see, belongs into the issues. If the request needed no code (a question, a short reply), \
 judge the answer itself and do not mark it down for having no code. Never invent problems: cite only what you can see.\n\
 Reply ONLY with a single compact JSON object (no markdown fences, no extra prose):\n\
 {\"verdict\":\"approved\"|\"advisory\"|\"needs_changes\",\"score\":0..100,\
@@ -3075,16 +3118,10 @@ Use an empty issues array when there is nothing to fix. Write summary, issues an
             "\n[Modified File Diff — {} (+{} / -{})]:\n",
             diff.file_path, diff.additions, diff.deletions
         ));
-        for line in diff.lines.iter().take(40) {
-            prompt.push_str(line);
-            prompt.push('\n');
-        }
-        let shown = diff.lines.len().min(40);
-        if diff.additions + diff.deletions > shown {
-            prompt.push_str(&format!(
-                "[Diff excerpt: first {shown} lines only. Do not report the cut-off itself as a problem.]\n"
-            ));
-        }
+        prompt.push_str(&diff.for_judge());
+    }
+    if let Some(tests) = tests {
+        prompt.push_str(&format!("\n[Test Runs]:\n{}\n", tests.for_judge()));
     }
     prompt
 }
@@ -3239,6 +3276,7 @@ pub fn parse_arbiter_verdict(raw: &str, model: &ProviderModelSpec) -> ArbiterRev
 
 /// Runs the secondary read-only Judge (`Hakem`, e.g. Claude Fable) inside an isolated empty
 /// sandbox directory so the Judge can NEVER modify repository files or pollute project sessions.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_arbiter_review_turn(
     report: &ProviderProbeReport,
     model: &ProviderModelSpec,
@@ -3247,6 +3285,7 @@ pub async fn execute_arbiter_review_turn(
     worker_model_name: &str,
     worker_reply: &str,
     git_diff: Option<&RealGitDiff>,
+    tests: Option<&mirk_core::TestReport>,
 ) -> Result<ArbiterReviewOutput> {
     let creds = credentials_from_env();
     execute_arbiter_review_turn_with_creds(
@@ -3257,6 +3296,7 @@ pub async fn execute_arbiter_review_turn(
         worker_model_name,
         worker_reply,
         git_diff,
+        tests,
         &creds,
     )
     .await
@@ -3271,6 +3311,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
     worker_model_name: &str,
     worker_reply: &str,
     git_diff: Option<&RealGitDiff>,
+    tests: Option<&mirk_core::TestReport>,
     creds: &ProviderCredentials,
 ) -> Result<ArbiterReviewOutput> {
     let sandbox_dir = std::env::temp_dir().join("mirk-arbiter-sandbox");
@@ -3283,6 +3324,7 @@ pub async fn execute_arbiter_review_turn_with_creds(
         worker_model_name,
         worker_reply,
         git_diff,
+        tests,
     );
 
     let raw_reply = match report.provider_id {
@@ -4008,19 +4050,25 @@ model = "gpt-mini"
 
         // Nothing changed during the turn: no diff to show.
         let before = format!("{a}{b_old}");
-        assert_eq!(diff_changed_since(&before, &before), "");
-        assert!(parse_git_diff_output(&diff_changed_since(&before, &before)).is_none());
+        assert_eq!(diff_changed_since(&before, &before, false), "");
+        assert!(parse_git_diff_output(&diff_changed_since(&before, &before, false)).is_none());
 
         // a.rs untouched, b.rs edited again, c.rs new: only b.rs and c.rs belong to the turn.
         let after = format!("{a}{b_new}{c}");
-        let turn = diff_changed_since(&before, &after);
+        let turn = diff_changed_since(&before, &after, false);
         assert_eq!(turn, format!("{b_new}{c}"));
         let d = parse_git_diff_output(&turn).unwrap();
         assert_eq!(d.file_path, "b.rs, c.rs");
         assert_eq!((d.additions, d.deletions), (2, 2));
 
         // A clean tree before the turn keeps the whole diff.
-        assert_eq!(diff_changed_since("", &after), after);
+        assert_eq!(diff_changed_since("", &after, false), after);
+        // Files behind the last known one may have been changed before the turn.
+        let known = "diff --git a/a b/a\n+1\n";
+        let now = "diff --git a/a b/a\n+2\ndiff --git a/b b/b\n+3\n";
+        let sure = "diff --git a/a b/a\n+2\n";
+        assert_eq!(diff_changed_since(known, now, true), sure);
+        assert_eq!(diff_changed_since(known, now, false), now);
     }
 
     #[test]
@@ -4374,6 +4422,44 @@ mod discovery_integration_tests {
 mod arbiter_review_tests {
     use super::*;
 
+    #[test]
+    fn the_judge_gets_the_whole_change_and_the_tests() {
+        let line = |n: usize| match n {
+            50 => "+if user.is_admin = true {\n".to_string(),
+            n => format!("+line {n}\n"),
+        };
+        let text: String = (1..=80).map(line).collect();
+        let file = |path: &str, text: &str| crate::turn_diff::FileChange {
+            path: path.into(),
+            additions: 80,
+            deletions: 0,
+            text: text.into(),
+            is_whole: true,
+        };
+        let files = vec![
+            file("src/auth.rs", &text),
+            file("src/late.rs", "+last file\n"),
+        ];
+        let diff = RealGitDiff::of(files).unwrap();
+        let mut tests = mirk_core::TestRuns::default();
+        tests.note("cargo test", Some(101), "1 failed", "/demo");
+        let prompt = build_arbiter_review_prompt(
+            "Debugging",
+            "Fix it",
+            "Opus",
+            "Fixed, the tests pass.",
+            Some(&diff),
+            Some(&tests.report()),
+        );
+        assert!(prompt.contains("if user.is_admin = true"), "{prompt}");
+        assert!(prompt.contains("src/late.rs") && prompt.contains("+last file"));
+        let seen = prompt.split("[Test Runs]:").nth(1).unwrap();
+        assert!(
+            seen.contains("cargo test") && seen.contains("101"),
+            "{seen}"
+        );
+    }
+
     fn judge_spec() -> ProviderModelSpec {
         ProviderModelSpec {
             slug: "claude-fable-5-2".into(),
@@ -4465,17 +4551,20 @@ mod arbiter_review_tests {
         std::fs::write(dir.join("ignored.txt"), "x\n").unwrap();
         std::fs::write(dir.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
         let diff = before.changes_since(&dir).await.unwrap();
-        assert_eq!(diff.file_path, "src/yeni şey.rs");
+        // The Judge has to know of every new file, also of one that cannot be shown.
+        assert_eq!(diff.file_path, "image.bin, src/yeni şey.rs");
         assert_eq!((diff.additions, diff.deletions), (2, 0));
+        assert!(!diff.file_path.contains("ignored.txt"));
 
         std::fs::write(dir.join("old.txt"), "mine\nand more\n").unwrap();
         let diff = before.changes_since(&dir).await.unwrap();
-        assert_eq!(diff.file_path, "old.txt, src/yeni şey.rs");
+        assert_eq!(diff.file_path, "image.bin, old.txt, src/yeni şey.rs");
 
         // Without a list from before the turn, nobody can say which files are new.
         let unknown = WorkingTreeSnapshot {
             tracked: before.tracked,
             untracked: None,
+            is_cut: false,
         };
         assert!(unknown.changes_since(&dir).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -4838,6 +4927,7 @@ mod arbiter_review_tests {
             "Audit auth middleware for token leaks",
             "Claude Opus 5.5",
             "Replaced string comparison with constant_time_eq.",
+            None,
             None,
         )
         .await

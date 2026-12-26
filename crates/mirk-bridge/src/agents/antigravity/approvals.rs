@@ -1,7 +1,7 @@
 //! What `agy acp` asks during a turn, permissions and questions, and what it says about its tools.
 
 use super::super::rpc::Rpc;
-use super::super::{AgentError, ApprovalRequest, Decision, Question};
+use super::super::{AgentError, ApprovalRequest, Decision, EndedCommand, Question};
 use crate::session_importer::redact_sensitive_text;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -83,6 +83,26 @@ impl ToolCall {
                 .map(describe_change)
                 .collect();
         }
+    }
+
+    pub(super) fn changes_files(&self) -> bool {
+        matches!(self.kind.as_str(), "edit" | "delete" | "move")
+    }
+
+    /// The command of a call that is over. The protocol has no place for an exit code, so it is only
+    /// known when agy adds it to its own output; "completed" alone does not mean success.
+    pub(super) fn ended_command(&self, update: &Value) -> Option<EndedCommand> {
+        let command = self.command.as_ref().filter(|_| self.kind == "execute")?;
+        let raw = &update["rawOutput"];
+        let code = ["exitCode", "exit_code", "ExitCode"]
+            .iter()
+            .find_map(|name| raw[*name].as_i64())
+            .and_then(|code| i32::try_from(code).ok());
+        let parts = update["content"].as_array().into_iter().flatten();
+        let texts: Vec<&str> = parts
+            .filter_map(|part| part["content"]["text"].as_str())
+            .collect();
+        Some(EndedCommand::new(command, code, &texts.join("\n")))
     }
 
     /// One short line, e.g. "Running: npm test".

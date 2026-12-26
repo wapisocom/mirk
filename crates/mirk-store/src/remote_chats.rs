@@ -397,7 +397,10 @@ mod tests {
         let merged = store.merge_remote_messages("t1", "r", &late).unwrap();
         assert_eq!(merged, None, "late news do not bring a deleted chat back");
         assert_eq!(open(&store, "t4", "01A"), "t4");
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::LATEST_SCHEMA_VERSION
+        );
     }
 
     #[test]

@@ -8,12 +8,14 @@
 use super::*;
 use crate::session_sync::OwnTurns;
 use mirk_bridge::agents::{
-    self, Access, AgentError, AgentEvent, AgentKind, ApprovalRequest, Decision, Turn, TurnHandle,
-    TurnOutcome, TurnRequest, TurnStatus,
+    self, Access, AgentError, AgentEvent, AgentKind, ApprovalRequest, Decision, EndedCommand, Turn,
+    TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use mirk_bridge::morse_agent::{MorseProgressCallback, MorseTaskStep};
 use mirk_bridge::providers::{self, ClaudeResume, WorkingTreeSnapshot};
 use mirk_bridge::{MorseLiveProgress, ProviderTurnOutput};
+use mirk_core::{PlanNews, TestReport, TestRuns, TestStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant as Clock;
 
@@ -153,30 +155,116 @@ pub(crate) struct TurnScope<'a> {
     pub ask_during_turn: bool,
     /// Said once to the person, above the answer.
     pub note: Mutex<Option<String>>,
+    /// The tests that ran during the message, whoever started them.
+    pub checks: Mutex<TestRuns>,
 }
 
-/// No other model may get this message: one may have worked on it already, or the chat is only busy.
+/// Keeps the agent's own task list of a chat and shows it.
+pub(crate) fn note_plan(
+    state: &AppState,
+    thread: &mirk_store::ChatThreadSummary,
+    task_id: &str,
+    model_name: &str,
+    session: &str,
+    mut news: PlanNews,
+) {
+    let clean = |title: &mut String| *title = redact_sensitive_text(title);
+    match &mut news {
+        PlanNews::All(steps) => steps.iter_mut().for_each(|step| clean(&mut step.title)),
+        PlanNews::Added(step) => clean(&mut step.title),
+        PlanNews::Changed { title, .. } => title.iter_mut().for_each(clean),
+    }
+    let (store, id) = (&state.store, &thread.thread_id);
+    let mut plan = store.agent_plan(id).ok().flatten().unwrap_or_default();
+    if !plan.apply(session, news) && plan.task_id == task_id {
+        return;
+    }
+    plan.model_name = model_name.to_string();
+    plan.task_id = task_id.to_string();
+    if let Err(err) = store.save_agent_plan(id, &plan) {
+        warn!("Could not save the agent's task list: {err:#}");
+    }
+    let _ = state.events_tx.send(ServerWsEvent::PlanUpdated {
+        session_id: thread.session_id.clone(),
+        thread_id: id.clone(),
+        plan,
+    });
+}
+
+/// No other model may get this message: one may have worked on it already, the chat is only busy, or
+/// the computer that has all the models of this chat cannot be reached.
 pub(crate) fn must_stay_here(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<AgentError>(),
-        Some(AgentError::MaybeSent(_) | AgentError::Busy(_))
+        Some(AgentError::MaybeSent(_) | AgentError::Busy(_) | AgentError::Unreachable(_))
     )
 }
 
 impl TurnScope<'_> {
     pub(crate) async fn run(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
+        let tested = AtomicBool::new(false);
+        let out = self.run_call(call, &tested).await;
+        // A call that failed may have changed files as well.
+        let has_changed = out.as_ref().map_or(true, |out| out.git_diff.is_some());
+        if has_changed && !tested.load(Ordering::Relaxed) {
+            locked(&self.checks).files_changed();
+        }
+        out
+    }
+
+    /// What is known of the tests. `None`: nothing was changed and nothing was tested.
+    pub(crate) fn seen_tests(&self, has_changed: bool) -> Option<TestReport> {
+        let checks = locked(&self.checks);
+        (has_changed || !checks.is_empty()).then(|| checks.report())
+    }
+
+    pub(crate) fn tests_passed(&self) -> bool {
+        locked(&self.checks).report().status == TestStatus::Passed
+    }
+
+    pub(crate) fn have_passed(&self, earlier: &mirk_core::TestRunSummary) -> bool {
+        locked(&self.checks).have_passed(earlier)
+    }
+
+    pub(crate) fn tests_exit_code(&self) -> Option<i32> {
+        let report = locked(&self.checks).report();
+        match report.status {
+            TestStatus::Passed => Some(0),
+            TestStatus::Failed => report.failed().map(|run| run.exit_code.unwrap_or(1)),
+            TestStatus::Unverified => None,
+        }
+    }
+
+    /// Remembers how a command has ended, if it was a test.
+    fn note_command(&self, tested: &AtomicBool, folder: &str, ended: &EndedCommand) {
+        let (command, output) = (&ended.command, &ended.output);
+        if locked(&self.checks).note(command, ended.exit_code, output, folder) {
+            tested.store(true, Ordering::Relaxed);
+        }
+    }
+
+    async fn run_call(&self, call: Call<'_>, tested: &AtomicBool) -> Result<ProviderTurnOutput> {
         let turns = &self.state.agent_turns;
         let Some(kind) = AgentKind::from_provider(call.report.provider_id) else {
-            return self.run_once(call).await;
+            return self.run_once(call, tested).await;
         };
         if turns.can_ask(call.report) {
-            match self.run_agent(kind, call).await {
+            match self.run_agent(kind, call, tested).await {
                 Err(err) if self.may_run_once(kind, &err) => {
                     info!("{} takes the one-shot way: {err}", kind.name());
                     locked(&turns.too_old).insert(stamp(call.report));
                 }
                 done => return done,
             }
+        }
+        if let Some(computer) = &self.state.computer {
+            anyhow::bail!(
+                "{} on {} is too old for Mirk or cannot be used there. Update it on {2}, then \
+                 check the computer again under Connections.",
+                kind.name(),
+                computer.host,
+                computer.host
+            );
         }
         if self.ask_during_turn {
             anyhow::bail!(
@@ -185,11 +273,13 @@ impl TurnScope<'_> {
                 kind.name()
             );
         }
-        self.run_once(call).await
+        self.run_once(call, tested).await
     }
 
     fn may_run_once(&self, kind: AgentKind, err: &anyhow::Error) -> bool {
         match err.downcast_ref::<AgentError>() {
+            // The other ways only start programs of this computer.
+            _ if self.state.computer.is_some() => false,
             Some(AgentError::TooOld(_)) => true,
             // Other programs can answer for it.
             Some(AgentError::NotInstalled) => kind == AgentKind::Antigravity,
@@ -197,7 +287,41 @@ impl TurnScope<'_> {
         }
     }
 
-    async fn run_once(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
+    async fn run_once(&self, call: Call<'_>, tested: &AtomicBool) -> Result<ProviderTurnOutput> {
+        // The programs that Mirk only starts tell nothing about their commands.
+        let printed: Mutex<HashMap<String, String>> = Mutex::default();
+        let watch = |news: MorseLiveProgress| {
+            if matches!(news, MorseLiveProgress::Edited) {
+                return locked(&self.checks).files_changed();
+            }
+            if let MorseLiveProgress::TerminalCommand {
+                cmd_id,
+                phase,
+                cwd,
+                command,
+                chunk,
+                exit_code,
+                ..
+            } = &news
+            {
+                let mut printed = locked(&printed);
+                if phase == "exited" {
+                    let output = printed.remove(cmd_id).unwrap_or_default();
+                    // -1: it did not start or was ended.
+                    let code = exit_code.filter(|code| *code != -1);
+                    self.note_command(tested, cwd, &EndedCommand::new(command, code, &output));
+                } else if let Some(piece) = chunk {
+                    let output = printed.entry(cmd_id.clone()).or_default();
+                    output.push_str(piece);
+                    if output.len() > 4 * EndedCommand::MAX_OUTPUT {
+                        *output = EndedCommand::new("", None, output).output;
+                    }
+                }
+            }
+            if let Some(progress) = call.progress {
+                progress(news);
+            }
+        };
         let claude = call.report.provider_id == ProviderId::ClaudeCode;
         let store = &self.state.store;
         let resume = match call.place {
@@ -226,7 +350,7 @@ impl TurnScope<'_> {
             call.tasks,
             call.auto_finish,
             self.permission,
-            call.progress,
+            Some(&watch),
         )
         .await?;
         if let (true, Some(id)) = (claude, &out.provider_session_id) {
@@ -248,15 +372,28 @@ impl TurnScope<'_> {
         }
     }
 
-    async fn run_agent(&self, kind: AgentKind, call: Call<'_>) -> Result<ProviderTurnOutput> {
+    async fn run_agent(
+        &self,
+        kind: AgentKind,
+        call: Call<'_>,
+        tested: &AtomicBool,
+    ) -> Result<ProviderTurnOutput> {
         let dir = self.working_dir;
-        anyhow::ensure!(
-            dir.is_absolute() && dir.is_dir(),
-            "The project directory is unavailable: {}",
-            dir.display()
-        );
+        let there = self.state.computer.as_deref();
+        let there = there.map(|computer| (computer.host.as_str(), dir.to_string_lossy()));
         let effort = providers::native_effort(call.spec, call.effort)?;
-        let before = WorkingTreeSnapshot::take(dir).await;
+        let before = match &there {
+            // This also tells whether the computer and the folder can be reached.
+            Some((host, dir)) => WorkingTreeSnapshot::take_there(host, dir).await?,
+            None => {
+                anyhow::ensure!(
+                    dir.is_absolute() && dir.is_dir(),
+                    "The project directory is unavailable: {}",
+                    dir.display()
+                );
+                WorkingTreeSnapshot::take(dir).await
+            }
+        };
         let mut request = TurnRequest {
             program: call.report.binary_path.as_ref().map(PathBuf::from),
             cwd: dir.to_path_buf(),
@@ -278,7 +415,7 @@ impl TurnScope<'_> {
             let prompt = providers::prompt_with_checklist(call.tasks, call.prompt);
             request.prompt = providers::build_contextual_prompt(known, &prompt);
             request.session_id = resume.map(|r| r.session_id.to_string());
-            match self.play(kind, call, request.clone()).await {
+            match self.play(kind, call, request.clone(), tested).await {
                 // The session is new to the tool, so it gets the whole conversation.
                 Err(err) if resume.is_some() && is_gone(&err) => {
                     resume = None;
@@ -317,12 +454,26 @@ impl TurnScope<'_> {
             let why = "The provider returned an empty reply".to_string();
             return Err(AgentError::MaybeSent(why).into());
         }
+        let git_diff = match &there {
+            Some((host, dir)) => {
+                let changes = providers::changes_of_turn_there(before, host, dir).await;
+                changes.unwrap_or_else(|why| {
+                    // Files may have changed since the last test.
+                    locked(&self.checks).files_changed();
+                    let note = format!("Mirk could not look at what changed on {host}: {why}");
+                    call.show("thinking", note.clone());
+                    *locked(&self.note) = Some(note);
+                    None
+                })
+            }
+            None => providers::changes_of_turn(before, dir).await,
+        };
         Ok(ProviderTurnOutput {
             content: reply,
             provider_id: call.report.provider_id,
             model_slug: call.spec.slug.clone(),
             model_name: call.spec.name.clone(),
-            git_diff: providers::changes_of_turn(before, dir).await,
+            git_diff,
             provider_session_id: outcome.session_id,
             hit_round_limit: false,
             usage: outcome.usage,
@@ -335,11 +486,14 @@ impl TurnScope<'_> {
         kind: AgentKind,
         call: Call<'_>,
         request: TurnRequest,
+        tested: &AtomicBool,
     ) -> Result<TurnOutcome, AgentError> {
         self.state
             .wait_for_free_chat(&self.thread.thread_id)
             .await?;
         let new = request.session_id.is_none() || request.fork;
+        let goes_on = request.session_id.clone().filter(|_| !new);
+        let mut session = goes_on.unwrap_or_default();
         let own = matches!(call.place, Place::Chat(_))
             .then(|| OwnTurns::new(self.state, &self.thread.thread_id, kind));
         if let (Some(own), Some(id), false) = (&own, &request.session_id, request.fork) {
@@ -359,6 +513,8 @@ impl TurnScope<'_> {
                 }
             }
         };
+        // The steps of a relay have lists of their own; the chat shows the relay's.
+        let aside = matches!(call.place, Place::Aside);
         let provider = call.report.provider_id;
         let mut live = LiveTurn::new(self.state, self.thread, self.task_id, provider, turn, save);
         let mut draft = Draft::default();
@@ -392,7 +548,19 @@ impl TurnScope<'_> {
             worked |= shows_work(&event);
             match event {
                 AgentEvent::Text(text) => draft.set(text),
+                AgentEvent::Command(ended) => {
+                    let folder = self.working_dir.to_string_lossy();
+                    self.note_command(tested, &folder, &ended);
+                }
+                AgentEvent::Edited => locked(&self.checks).files_changed(),
+                AgentEvent::Plan(news) if !aside => {
+                    let name = &call.spec.name;
+                    note_plan(self.state, self.thread, self.task_id, name, &session, news);
+                }
                 event => {
+                    if let AgentEvent::Session { id, .. } = &event {
+                        session.clone_from(id);
+                    }
                     if let Some(text) = draft.take() {
                         show_draft(call, &text);
                     }
@@ -402,7 +570,11 @@ impl TurnScope<'_> {
                         AgentEvent::ApprovalGone(_) => {
                             call.show("working", format!("{} goes on", kind.name()));
                         }
-                        AgentEvent::Session { .. } | AgentEvent::Text(_) => {}
+                        AgentEvent::Session { .. }
+                        | AgentEvent::Text(_)
+                        | AgentEvent::Command(_)
+                        | AgentEvent::Edited
+                        | AgentEvent::Plan(_) => {}
                     }
                 }
             }
@@ -433,7 +605,10 @@ fn shows_work(event: &AgentEvent) -> bool {
     match event {
         AgentEvent::Text(text) => !text.trim().is_empty(),
         AgentEvent::Activity(line) => !NO_WORK.iter().any(|start| line.starts_with(start)),
-        AgentEvent::Approval(_) => true,
+        AgentEvent::Approval(_)
+        | AgentEvent::Command(_)
+        | AgentEvent::Edited
+        | AgentEvent::Plan(_) => true,
         AgentEvent::Session { .. } | AgentEvent::ApprovalGone(_) => false,
     }
 }
@@ -510,8 +685,10 @@ pub(crate) fn tool_name(kind: AgentKind) -> &'static str {
 }
 
 /// What continues the session in a terminal; empty when there is nothing for it.
+/// Empty when there is none. The person copies it into a terminal, so the id must be only a name.
 pub(crate) fn resume_command(kind: AgentKind, id: &str) -> String {
     match kind {
+        _ if !mirk_bridge::is_safe_session_id(id) => String::new(),
         AgentKind::Claude => format!("claude --resume {id}"),
         AgentKind::Codex => format!("codex resume {id}"),
         AgentKind::Antigravity => String::new(),

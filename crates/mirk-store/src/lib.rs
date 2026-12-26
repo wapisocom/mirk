@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mirk_core::{
-    embedded_benchlm_catalog, ArbiterReport, ClientOrigin, DispatchOutcome, PendingCommand,
-    SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
+    embedded_benchlm_catalog, AgentPlan, ArbiterReport, ClientOrigin, DispatchOutcome,
+    PendingCommand, SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ pub use session_sync::{Covered, LinkedSession, OwnTurn};
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 9;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -86,6 +86,9 @@ pub struct ProjectFolderRecord {
     pub folder_name: String,
     pub working_dir: Option<String>,
     pub created_at: String,
+    /// The other computer that has the folder, as the person types it after `ssh`.
+    #[serde(default)]
+    pub computer: Option<String>,
 }
 
 /// What [`MirkStore::remove_empty_project_folder`] did.
@@ -118,6 +121,18 @@ pub struct ChatThreadSummary {
     /// [`MirkStore::mark_remote_sessions`].
     #[serde(default)]
     pub remote: bool,
+    /// The other computer on which its tools work; `working_dir` is then a folder there.
+    #[serde(default)]
+    pub computer: Option<String>,
+}
+
+fn read_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectFolderRecord> {
+    Ok(ProjectFolderRecord {
+        folder_name: row.get(0)?,
+        working_dir: row.get(1)?,
+        created_at: row.get(2)?,
+        computer: row.get(3)?,
+    })
 }
 
 fn local_origin() -> String {
@@ -207,6 +222,8 @@ pub struct ImportedThreadInput {
     pub touched_files: Vec<String>,
     /// Explicit user import (file upload): ignore tombstones and Mirk-link checks of tombstones.
     pub force: bool,
+    /// The other computer that has the session.
+    pub computer: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -295,6 +312,18 @@ fn default_min_arbiter_gate() -> f64 {
     mirk_core::MIN_ARBITER_SCORE
 }
 
+/// What the `state` column holds. Its CHECK only knows the states of schema 1; the snapshot next to
+/// it has the exact one, and a session that needs changes is over as well.
+fn state_column(state: SessionState) -> &'static str {
+    match state {
+        SessionState::NeedsChanges => SessionState::Completed.as_str(),
+        state => state.as_str(),
+    }
+}
+
+/// Status of a task whose answer is saved, but whose work was not accepted: it stays open.
+pub const NEEDS_CHANGES: &str = "needs_changes";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PipelineStepSummary {
     pub step_index: usize,
@@ -348,6 +377,12 @@ pub struct ArbiterVerdictData {
     /// The Judge's score before Mirk's automatic refinement pass, when one ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_score: Option<f64>,
+    /// What Mirk saw of the tests. `None`: there was nothing to test, or the answer is older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<mirk_core::TestReport>,
+    /// Failed tests are all that keeps the task open, so that it may close when they pass.
+    #[serde(default)]
+    pub only_tests_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +616,26 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                     url TEXT NULL
                  );",
             )?;
+        }
+        10 => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_plans (
+                    thread_id TEXT PRIMARY KEY
+                        REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                    plan_json TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS computers (
+                    host TEXT PRIMARY KEY,
+                    added_at TEXT NOT NULL
+                 );",
+            )?;
+            for table in ["chat_threads", "project_folders"] {
+                if !column_exists(&tx, table, "computer")? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN computer TEXT NULL"
+                    ))?;
+                }
+            }
         }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
@@ -831,7 +886,101 @@ impl MirkStore {
             folder_name: folder_name.to_string(),
             working_dir: working_dir.map(ToString::to_string),
             created_at: now,
+            computer: None,
         })
+    }
+
+    /// The project for a folder of another computer. A name that is taken gets a number: the
+    /// project "api" of one computer is not that of another.
+    pub fn add_far_folder(
+        &self,
+        name: &str,
+        dir: &str,
+        computer: &str,
+    ) -> Result<ProjectFolderRecord> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let folder = Self::far_folder_in_tx(&tx, name, dir, computer, &now)?;
+        tx.commit()?;
+        Ok(folder)
+    }
+
+    fn far_folder_in_tx(
+        tx: &Transaction<'_>,
+        name: &str,
+        dir: &str,
+        computer: &str,
+        now: &str,
+    ) -> Result<ProjectFolderRecord> {
+        let known = tx.query_row(
+            "SELECT folder_name, working_dir, created_at, computer FROM project_folders
+             WHERE computer = ?1 AND working_dir = ?2",
+            params![computer, dir],
+            read_folder,
+        );
+        if let Some(known) = known.optional()? {
+            return Ok(known);
+        }
+        let is_taken = |name: &str| -> Result<bool> {
+            let sql = "SELECT EXISTS (SELECT 1 FROM project_folders WHERE folder_name = ?1)
+                       OR EXISTS (SELECT 1 FROM chat_threads WHERE folder = ?1)";
+            Ok(tx.query_row(sql, [name], |row| row.get(0))?)
+        };
+        let base = format!("{name} · {computer}");
+        let mut folder_name = base.clone();
+        let mut number = 2;
+        while is_taken(&folder_name)? {
+            folder_name = format!("{base} ({number})");
+            number += 1;
+        }
+        tx.execute(
+            "INSERT INTO project_folders (folder_name, working_dir, created_at, computer)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![folder_name, dir, now, computer],
+        )?;
+        Ok(ProjectFolderRecord {
+            folder_name,
+            working_dir: Some(dir.to_string()),
+            created_at: now.to_string(),
+            computer: Some(computer.to_string()),
+        })
+    }
+
+    /// The other computers the person has connected, the oldest first.
+    pub fn list_computers(&self) -> Result<Vec<String>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare("SELECT host FROM computers ORDER BY added_at, host")?;
+        let hosts = stmt.query_map([], |row| row.get(0))?;
+        Ok(hosts.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_computer(&self, host: &str) -> Result<()> {
+        self.lock().execute(
+            "INSERT OR IGNORE INTO computers (host, added_at) VALUES (?1, ?2)",
+            params![host, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Its chats and projects stay. `false`: it was not connected.
+    pub fn remove_computer(&self, host: &str) -> Result<bool> {
+        let removed = self
+            .lock()
+            .execute("DELETE FROM computers WHERE host = ?1", [host])?;
+        Ok(removed > 0)
+    }
+
+    /// The project with this name.
+    pub fn get_project_folder(&self, name: &str) -> Result<Option<ProjectFolderRecord>> {
+        let guard = self.lock();
+        let folder = guard.query_row(
+            "SELECT folder_name, working_dir, created_at, computer FROM project_folders
+             WHERE folder_name = ?1",
+            [name],
+            read_folder,
+        );
+        Ok(folder.optional()?)
     }
 
     /// Only an explicit folder attachment may move chats along with their project.
@@ -852,17 +1001,14 @@ impl MirkStore {
         )?;
         tx.execute(
             "INSERT INTO project_folders (folder_name, working_dir, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(folder_name) DO UPDATE SET working_dir = excluded.working_dir",
+             ON CONFLICT(folder_name) DO UPDATE SET working_dir = excluded.working_dir, computer = NULL",
             params![folder_name, dir, now],
         )?;
         let folder = tx.query_row(
-            "SELECT folder_name, working_dir, created_at FROM project_folders WHERE folder_name = ?1",
+            "SELECT folder_name, working_dir, created_at, computer FROM project_folders
+             WHERE folder_name = ?1",
             [folder_name],
-            |row| Ok(ProjectFolderRecord {
-                folder_name: row.get(0)?,
-                working_dir: row.get(1)?,
-                created_at: row.get(2)?,
-            }),
+            read_folder,
         )?;
         tx.commit()?;
         Ok(folder)
@@ -871,15 +1017,10 @@ impl MirkStore {
     pub fn list_project_folders(&self) -> Result<Vec<ProjectFolderRecord>> {
         let guard = self.lock();
         let mut stmt = guard.prepare(
-            "SELECT folder_name, working_dir, created_at FROM project_folders ORDER BY created_at DESC",
+            "SELECT folder_name, working_dir, created_at, computer FROM project_folders
+             ORDER BY created_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ProjectFolderRecord {
-                folder_name: row.get(0)?,
-                working_dir: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })?;
+        let rows = stmt.query_map([], read_folder)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1210,7 +1351,7 @@ impl MirkStore {
         let mut stmt = guard.prepare(&format!(
             "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
                     resume_cmd, subagent_count, handoff_from, created_at, updated_at,
-                    {REMOTE_THREAD_SQL}
+                    {REMOTE_THREAD_SQL}, computer
              FROM chat_threads
              WHERE {SEARCH_SQL}
                AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND thread_id < ?3))
@@ -1236,6 +1377,7 @@ impl MirkStore {
                     updated_at: row.get(11)?,
                     origin: String::new(),
                     remote: row.get(12)?,
+                    computer: row.get(13)?,
                 }))
             },
         )?;
@@ -1323,11 +1465,21 @@ impl MirkStore {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::load_or_init_in_tx(&tx, &session_id)?;
         Self::upsert_project_folder_in_tx(&tx, folder, working_dir, &now)?;
+        // The chats of a project work where the project is.
+        let (computer, far_dir): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT computer, CASE WHEN computer IS NULL THEN NULL ELSE working_dir END
+             FROM project_folders WHERE folder_name = ?1",
+            [folder],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let working_dir = far_dir.as_deref().or(working_dir);
         tx.execute(
             "INSERT OR IGNORE INTO chat_threads (
                 thread_id, folder, working_dir, title, session_id, source_agent,
-                external_session_id, resume_cmd, subagent_count, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                external_session_id, resume_cmd, subagent_count, created_at, updated_at,
+                computer, dir_binding
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                CASE WHEN ?12 IS NULL THEN NULL ELSE 'thread' END)",
             params![
                 thread_id,
                 folder,
@@ -1339,7 +1491,8 @@ impl MirkStore {
                 resume_cmd,
                 subagent_count as i64,
                 now,
-                now
+                now,
+                computer
             ],
         )?;
         // Return what is actually stored: for an already existing thread this is the existing
@@ -1370,7 +1523,7 @@ impl MirkStore {
             &format!(
                 "SELECT thread_id, folder, working_dir, title, session_id, source_agent, external_session_id,
                         resume_cmd, subagent_count, handoff_from, created_at, updated_at,
-                        {REMOTE_THREAD_SQL}
+                        {REMOTE_THREAD_SQL}, computer
                  FROM chat_threads WHERE thread_id = ?1"
             ),
             params![thread_id],
@@ -1390,6 +1543,7 @@ impl MirkStore {
                     updated_at: row.get(11)?,
                     origin: String::new(),
                     remote: row.get(12)?,
+                    computer: row.get(13)?,
                 }))
             },
         )
@@ -2010,20 +2164,23 @@ impl MirkStore {
         if created {
             let session_id = format!("sess-{tid}");
             Self::load_or_init_in_tx(&tx, &session_id)?;
-            Self::upsert_project_folder_in_tx(
-                &tx,
-                &input.folder,
-                input.working_dir.as_deref(),
-                &now,
-            )?;
+            let mut folder = input.folder.clone();
+            if let (Some(computer), Some(dir)) = (&input.computer, &input.working_dir) {
+                folder = Self::far_folder_in_tx(&tx, &folder, dir, computer, &now)?.folder_name;
+            } else {
+                let dir = input.working_dir.as_deref();
+                Self::upsert_project_folder_in_tx(&tx, &folder, dir, &now)?;
+            }
             tx.execute(
                 "INSERT INTO chat_threads (
                     thread_id, folder, working_dir, title, session_id, source_agent,
-                    external_session_id, resume_cmd, subagent_count, created_at, updated_at, dir_binding
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'source')",
+                    external_session_id, resume_cmd, subagent_count, created_at, updated_at,
+                    computer, dir_binding
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    CASE WHEN ?12 IS NULL THEN 'source' ELSE 'thread' END)",
                 params![
                     tid,
-                    input.folder,
+                    folder,
                     input.working_dir,
                     input.title,
                     session_id,
@@ -2033,6 +2190,7 @@ impl MirkStore {
                     input.subagent_count as i64,
                     oldest_ts.clone().unwrap_or_else(|| now.clone()),
                     newest_ts.clone().unwrap_or_else(|| now.clone()),
+                    input.computer,
                 ],
             )?;
         } else {
@@ -2332,6 +2490,14 @@ impl MirkStore {
         purge_freed_pages(&guard)
     }
 
+    /// Removes a chat of which another one has taken the place. Its session is not marked as deleted.
+    pub fn forget_thread(&self, thread_id: &str) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::delete_thread_in_tx(&tx, thread_id, false)?;
+        Ok(tx.commit()?)
+    }
+
     /// `tombstone`: remember the provider-side session ids behind the thread so the next history
     /// scan does not import them again (a user deletion). Disconnecting a provider passes `false`
     /// (the scan is gated by the provider connection instead).
@@ -2487,11 +2653,19 @@ impl MirkStore {
         let verification = if needs_verification {
             let report = evaluate(&transition.session);
             Self::insert_arbiter_audit(&tx, session_id, &report)?;
-            let verdict = SessionEvent::VerificationPassed {
-                arbiter_score: report.total_score,
-                needs_human_approval: false,
-                summary: "Provider reply received and saved; verified the session transition only"
-                    .into(),
+            let verdict = if task.status == NEEDS_CHANGES {
+                let known = msg.arbiter.as_ref().map(|verdict| verdict.summary.clone());
+                SessionEvent::ChangesNeeded {
+                    reason: known.unwrap_or_else(|| "the work was not accepted".into()),
+                }
+            } else {
+                SessionEvent::VerificationPassed {
+                    arbiter_score: report.total_score,
+                    needs_human_approval: false,
+                    summary:
+                        "Provider reply received and saved; verified the session transition only"
+                            .into(),
+                }
             };
             let verified = Self::apply_and_settle_in_tx(&tx, transition.session.clone(), verdict)?;
             Some((report, verified))
@@ -2507,6 +2681,7 @@ impl MirkStore {
             matches!(
                 (task.status.as_str(), final_state),
                 ("completed", SessionState::Completed)
+                    | (NEEDS_CHANGES, SessionState::NeedsChanges)
                     | ("failed", SessionState::Failed)
                     | ("waiting_approval", SessionState::WaitingApproval)
             ),
@@ -3326,6 +3501,29 @@ impl MirkStore {
         })
     }
 
+    /// The task list the agent of a chat keeps for itself.
+    pub fn agent_plan(&self, thread_id: &str) -> Result<Option<AgentPlan>> {
+        let json: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT plan_json FROM agent_plans WHERE thread_id = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| serde_json::from_str(&json).context("corrupt agent plan"))
+            .transpose()
+    }
+
+    pub fn save_agent_plan(&self, thread_id: &str, plan: &AgentPlan) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO agent_plans (thread_id, plan_json) VALUES (?1, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET plan_json = excluded.plan_json",
+            params![thread_id, serde_json::to_string(plan)?],
+        )?;
+        Ok(())
+    }
+
     pub fn record_arbiter_audit(&self, session_id: &str, report: &ArbiterReport) -> Result<()> {
         Self::insert_arbiter_audit(&self.lock(), session_id, report)
     }
@@ -3430,7 +3628,7 @@ impl MirkStore {
              WHERE session_id = ?1",
             params![
                 machine.session_id,
-                machine.state.as_str(),
+                state_column(machine.state),
                 machine.transition_seq as i64,
                 machine.next_queue_seq as i64,
                 machine.last_arbiter_score,
@@ -3528,6 +3726,7 @@ mod tests {
                 })
                 .collect(),
             force: false,
+            computer: None,
         }
     }
 
@@ -4438,6 +4637,21 @@ mod tests {
         assert!(commit(100.0).is_err()); // a stale worker cannot complete the next task
     }
 
+    #[test]
+    fn an_open_task_survives_a_restart() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let sid = "open";
+        drive_to_verifying(&store, sid);
+        let reason = "npm test failed".to_string();
+        store
+            .apply_event(sid, SessionEvent::ChangesNeeded { reason })
+            .unwrap();
+        let machine = store.get_or_create_session(sid).unwrap();
+        assert_eq!(machine.state, SessionState::NeedsChanges);
+        let column = "SELECT COUNT(*) FROM sessions WHERE state = 'COMPLETED'";
+        assert_eq!(count(&store, column), 1);
+    }
+
     fn drive_to_verifying(store: &MirkStore, sid: &str) {
         store
             .submit_command(sid, "t1", "secret prompt text", ClientOrigin::Cli, false)
@@ -5033,6 +5247,46 @@ mod tests {
         store.append_message(&m).unwrap();
         let back = store.list_messages("t").unwrap();
         assert_eq!(back[0].code_diff.as_ref().unwrap().file_path, "a.rs");
+    }
+
+    #[test]
+    fn a_project_of_another_computer_is_never_one_of_this_computer() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.attach_project_folder("api", "/here/api").unwrap();
+        let far = store.add_far_folder("api", "/srv/api", "devbox").unwrap();
+        assert_eq!(far.folder_name, "api · devbox");
+        let same = store.add_far_folder("api", "/srv/api", "devbox").unwrap();
+        assert_eq!(same.folder_name, far.folder_name);
+        let other = store.add_far_folder("api", "/opt/api", "devbox").unwrap();
+        assert_eq!(other.folder_name, "api · devbox (2)");
+
+        let chat = |id: &str, folder: &str| {
+            let dir = Some("/here/api");
+            let made = store.create_thread_full(id, folder, dir, "Chat", "mirk", None, None, 0);
+            made.unwrap()
+        };
+        let there = chat("there", "api · devbox");
+        assert_eq!(there.computer.as_deref(), Some("devbox"));
+        assert_eq!(there.working_dir.as_deref(), Some("/srv/api"));
+        assert_eq!(chat("here", "api").computer, None);
+        let listed = store.list_threads().unwrap();
+        let listed = listed.iter().find(|t| t.thread_id == "there").unwrap();
+        assert_eq!(listed.computer.as_deref(), Some("devbox"));
+    }
+
+    #[test]
+    fn a_disconnected_computer_leaves_its_chats() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.add_computer("devbox").unwrap();
+        store.add_computer("devbox").unwrap();
+        assert_eq!(store.list_computers().unwrap(), ["devbox"]);
+        let folder = store.add_far_folder("api", "/srv/api", "devbox").unwrap();
+        let name = folder.folder_name.as_str();
+        store.create_thread("t", name, "Chat").unwrap();
+        assert!(store.remove_computer("devbox").unwrap());
+        assert!(!store.remove_computer("devbox").unwrap());
+        let chat = store.get_thread("t").unwrap().unwrap();
+        assert_eq!(chat.computer.as_deref(), Some("devbox"));
     }
 
     #[test]

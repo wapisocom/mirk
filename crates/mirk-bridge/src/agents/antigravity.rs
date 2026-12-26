@@ -40,7 +40,8 @@ const MAX_IMAGES_BYTES: usize = 30 * 1024 * 1024;
 
 pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     let failed = |why: &str| AgentError::Failed(why.to_string());
-    if !req.cwd.is_absolute() || !req.cwd.is_dir() {
+    let far = req.program.as_deref().is_some_and(crate::ssh::is_address);
+    if !far && (!req.cwd.is_absolute() || !req.cwd.is_dir()) {
         return Err(failed("The project folder is not available."));
     }
     if req
@@ -433,6 +434,10 @@ impl RunningTurn {
                     let _ = self.events.send(event).await;
                 }
             }
+            "plan" => {
+                let news = super::plan_of(&update["entries"], "content");
+                let _ = self.events.send(AgentEvent::Plan(news)).await;
+            }
             "agent_thought_chunk" => self.tell(Some("Thinking".to_string())).await,
             "tool_call" | "tool_call_update" => {
                 self.new_paragraph = true;
@@ -442,7 +447,16 @@ impl RunningTurn {
                 let tool = self.tools.entry(id.to_string()).or_default();
                 tool.update(update);
                 if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+                    let ended = tool.ended_command(update);
+                    let edited = update["status"] == "completed" && tool.changes_files();
                     self.tools.remove(id);
+                    if let Some(ended) = ended {
+                        self.flush().await;
+                        let _ = self.events.send(AgentEvent::Command(ended)).await;
+                    }
+                    if edited {
+                        let _ = self.events.send(AgentEvent::Edited).await;
+                    }
                     self.withdraw(|open| open.tool_call.as_deref() == Some(id))
                         .await;
                 } else {

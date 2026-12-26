@@ -115,9 +115,52 @@ pub enum AgentEvent {
     Text(String),
     /// One short line, e.g. "Running: npm test".
     Activity(String),
+    /// A command has ended.
+    Command(EndedCommand),
+    /// A file was changed. What was tested before may no longer hold.
+    Edited,
+    /// The tool's own task list has changed.
+    Plan(mirk_core::PlanNews),
     Approval(ApprovalRequest),
     /// This approval is no longer open.
     ApprovalGone(String),
+}
+
+/// A whole task list, as Codex and Antigravity send it. `title` is the field with the words.
+fn plan_of(steps: &serde_json::Value, title: &str) -> mirk_core::PlanNews {
+    let step = |step: &serde_json::Value| {
+        Some(mirk_core::PlanStep {
+            id: None,
+            title: step[title].as_str()?.to_string(),
+            status: mirk_core::StepStatus::from_tool(step["status"].as_str().unwrap_or_default())?,
+        })
+    };
+    let steps = steps.as_array().into_iter().flatten();
+    mirk_core::PlanNews::All(steps.filter_map(step).collect())
+}
+
+/// A command the tool ran, as evidence of what really happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedCommand {
+    pub command: String,
+    /// `None`: it did not run to its end, or the tool does not tell.
+    pub exit_code: Option<i32>,
+    /// The last part of what it printed.
+    pub output: String,
+}
+
+impl EndedCommand {
+    pub const MAX_OUTPUT: usize = 6_000;
+
+    pub fn new(command: &str, exit_code: Option<i32>, output: &str) -> Self {
+        let cut = output.len().saturating_sub(Self::MAX_OUTPUT);
+        let cut = (cut..=output.len()).find(|at| output.is_char_boundary(*at));
+        Self {
+            command: command.to_string(),
+            exit_code,
+            output: output[cut.unwrap_or_default()..].to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +243,9 @@ pub enum AgentError {
     /// The message may have arrived. It must not be sent again.
     #[error("{0}")]
     MaybeSent(String),
+    /// The other computer cannot be reached, so no other tool there can help: nothing was sent.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -396,6 +442,22 @@ pub(crate) mod fake_agent;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_lists_of_codex_and_antigravity() {
+        use mirk_core::{PlanNews, StepStatus::*};
+        let codex = serde_json::json!([{"step": "Read", "status": "completed"},
+            {"step": "Fix", "status": "inProgress"}, {"status": "pending"}]);
+        let agy = serde_json::json!([{"content": "Read", "status": "completed", "priority": "high"},
+            {"content": "Fix", "status": "in_progress"}]);
+        for (list, field) in [(codex, "step"), (agy, "content")] {
+            let PlanNews::All(steps) = plan_of(&list, field) else {
+                panic!("a whole list")
+            };
+            let view: Vec<_> = steps.iter().map(|s| (s.title.as_str(), s.status)).collect();
+            assert_eq!(view, [("Read", Completed), ("Fix", InProgress)]);
+        }
+    }
 
     #[test]
     fn kinds_match_their_providers() {

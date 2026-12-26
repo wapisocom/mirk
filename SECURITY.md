@@ -16,6 +16,7 @@ the code; where a protection is planned but not implemented it says so.
 | Chat history, tasks, imported sessions | SQLite database. Mirk Studio (`mirk` / `mirk studio`) uses `~/.mirk/mirk.db`. The `mirkd` / `mirk daemon` commands default to **`./.mirk/mirk.db` relative to the current working directory** unless `--db` / `MIRK_DB_PATH` is set. | File permissions are restricted to your user on macOS/Linux (0600/0700); on Windows the file inherits the profile ACLs. Deleted rows are zeroed (`secure_delete`) and the WAL is truncated after deletions. Note: deleting a chat currently removes the chat record but may leave its session/queue/transition rows in the database. |
 | WebView data (Windows) | `%LOCALAPPDATA%\MirkStudio\WebView2` | Theme and UI preferences only. |
 | Pages of the *Remote* tab (Windows) | `%LOCALAPPDATA%\MirkStudio\RemotePages` | A browser profile of its own for claude.ai, chatgpt.com and antigravity.google.com: cookies, sign-ins and cache, written by WebView2. Mirk does not read it. Sign out on the page, or delete the folder while Mirk is closed, to remove it. |
+| Transcripts of connected computers | `~/.mirk/computers` | Copies of the transcripts of the chats that you open or continue there, so that Mirk can show them. Deleting a chat removes its copy, and *Disconnect* removes all copies of that computer; its chats stay in Mirk until you delete them. |
 | Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads or logs these tokens. It reads them only to check sign-in status and limits. |
 | API keys you enter | `~/.mirk/credentials.json` | Plain text. Readable only by your user on macOS/Linux (0600); on Windows the file inherits the profile ACLs. Keys for cloud chats from earlier versions are no longer used, but they stay in this file until you delete them; revoke them at the vendor if you do not need them. |
 
@@ -52,7 +53,13 @@ third-party fonts, scripts or images. The outbound connections made by the code 
   their own tool, never an API key. Provider keys you add yourself are stored in `~/.mirk/credentials.json` and sent only to the service they belong to.
 - **Codex cloud chats**, only when you start or add one: the Codex CLI sends your messages to
   OpenAI with your ChatGPT sign-in, and Codex works on the project's GitHub repository.
-- **Pages of the *Remote* tab**, only when you open one: `claude.ai`, `chatgpt.com`,
+- **Computers you connect** (*Connect*), only after you typed or chose one: Mirk starts your own `ssh`
+  program with your own settings and keys, and asks it never to prompt (`BatchMode`) and not to forward
+  ports, agents or displays. Through it Mirk runs read-only checks and the tools that are installed
+  there. Your messages go to the tool there, and that tool sends them to its provider with the sign-in
+  of that computer. Mirk sends no sign-in, key or environment variable of this computer. An agent that
+  works there can do on that computer whatever your user can do there.
+- **Pages of the *Remote* tab**, only when you ask for one: `claude.ai`, `chatgpt.com`,
   `antigravity.google.com` and what these sites load. They are ordinary websites with the
   vendor's own terms, cookies and analytics.
 - **Morse** (`inference.trymorse.ai`), only with a key you add: your prompts, and the project

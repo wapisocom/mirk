@@ -109,21 +109,31 @@ fn is_sensitive(canon: &Path, home: Option<&Path>) -> bool {
     if canon.starts_with(home.join(".mirk").join("workspaces")) {
         return false;
     }
-    for sub in [
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        ".azure",
-        ".kube",
-        ".docker",
-        ".config/gcloud",
-        ".mirk",
-    ] {
-        if canon.starts_with(home.join(sub)) {
-            return true;
-        }
-    }
-    false
+    CREDENTIAL_DIRS
+        .iter()
+        .any(|sub| canon.starts_with(home.join(sub)))
+}
+
+const CREDENTIAL_DIRS: [&str; 8] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".config/gcloud",
+    ".mirk",
+];
+
+/// The same for a folder of another computer, whose real path and home folder are known.
+pub(crate) fn holds_credentials(folder: &str, home: &str) -> bool {
+    let inside = folder.strip_prefix(home.trim_end_matches('/'));
+    let inside = inside.and_then(|rest| rest.strip_prefix('/'));
+    let is_in = |rest: &str, dir: &str| {
+        let below = rest.strip_prefix(dir);
+        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    inside.is_some_and(|rest| CREDENTIAL_DIRS.iter().any(|dir| is_in(rest, dir)))
 }
 
 /// Validates a directory supplied by an API client: lexically clean, absolute, exists,
@@ -168,6 +178,15 @@ mod tests {
         let d = std::env::temp_dir().join(format!("mirk-paths-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         canonical(&d).unwrap()
+    }
+
+    #[test]
+    fn credentials_of_another_computer_are_left_alone() {
+        assert!(holds_credentials("/home/u/.ssh", "/home/u"));
+        assert!(holds_credentials("/home/u/.config/gcloud/x", "/home/u/"));
+        assert!(!holds_credentials("/home/u/.sshuttle", "/home/u"));
+        assert!(!holds_credentials("/home/u2/.ssh-notes", "/home/u"));
+        assert!(!holds_credentials("/srv/app", "/home/u"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ what each session did.
 
 </div>
 
-> **Status: early / pre-1.0 (v0.7.x).** Some documented components are specified but not wired up yet
+> **Status: early / pre-1.0 (v0.8.x).** Some documented components are specified but not wired up yet
 > (see [Status of features](#status-of-features)). Run the daemon on `127.0.0.1` only. Hub mode is for
 > trusted networks behind TLS. See [SECURITY.md](./SECURITY.md).
 
@@ -36,8 +36,10 @@ Mirk's goals:
   Claude, Codex and Antigravity need no API key. Mirk does not ask for your provider passwords and does not
   run a cloud service.
 - **Deterministic sessions.** Every session is a state machine with explicit states and transitions
-  (planning, executing, verifying, waiting for approval, completed, failed), stored in SQLite. A task does not
-  silently jump from "running" to "done".
+  (planning, executing, verifying, waiting for approval, completed, needs changes, failed), stored in SQLite.
+  A saved answer is not a finished task: when a test that ran during the turn fails, or the Judge asks for
+  changes, the task stays open whatever the agent says. Without a test, or
+  when a file changed after the last one, the answer is marked "Not verified".
 - **Right model for the job.** A heuristic router scores your *connected* models against the task
   (using public [BenchLM.ai](https://benchlm.ai) benchmark data) and picks a model and an effort level. You can
   always override it.
@@ -99,7 +101,8 @@ imported from a small sample Claude Code transcript.
 
 ### Routing and cost control
 - **Model and effort router.** A heuristic router ranks the models you have connected for the task category
-  (frontend, debugging, refactoring, research, ...) and scales effort with task complexity.
+  (frontend, debugging, refactoring, research, ...) and scales effort with task complexity. Short messages
+  such as "apply it now" keep the model and effort of the task they continue.
 - **Live benchmark data** from BenchLM.ai (24 h cache, embedded fallback marked as stale).
 - **Token engine.** A multi-stage compressor (skeletonisation, dedup, budget packing) for large contexts
   under a per-step token budget.
@@ -127,14 +130,24 @@ imported from a small sample Claude Code transcript.
 
   - A Claude session in the cloud opens in Mirk with its messages, and you can answer there.
   - A session on this computer opens as the local chat that it is.
-  - A session on another computer opens in the Windows app like a chat on this computer: only the conversation
-    and the message box. Claude gives other apps only a recent part of such messages, or none, so what you see
-    is Claude's own page of the session without its menus, in the look of Mirk. You sign in to claude.ai there
-    once, and Mirk keeps this sign-in. In a browser, Mirk shows the session's state and links to its page.
+  - A session on another computer opens as a normal Mirk chat when you have connected that computer (see
+    *Connect* below). Otherwise Mirk shows what it knows about the session and offers to connect the computer;
+    Claude gives other apps only a recent part of such messages, or none. Claude's own page of the session is
+    one click away and never opens by itself.
 
   Mirk asks the installed Claude Code for the list, which uses its own sign-in. The requests for the list and
   the messages are not documented, so an update of Claude Code can break them; the tab then says so. Codex and
   Antigravity give other apps no list. Signing in happens in *Providers*.
+- **Connect: work on another computer.** Press *Connect* and type a computer as you type it after `ssh`. Mirk
+  finds the Claude Code, Codex and Antigravity that are installed and signed in there, and you choose a folder
+  or continue a session that was begun there. The chat then works as it does here: the router chooses among the
+  models of that computer, questions come to you, the answer shows what changed in the folder there, and the
+  Judge of this computer looks at it.
+  - Mirk uses your own `ssh` with its settings and keys. It never asks for or stores a password or key, and it
+    installs nothing there. `ssh <computer>` must work without a question first.
+  - The other computer must run Linux or macOS. Terminal, skill installation and usage meters are only for this
+    computer.
+  - While a computer is connected, Mirk keeps copies of the transcripts of its chats in `~/.mirk/computers`.
 - **Codex cloud chats.** Start one in the *Remote* tab, or add one by its link or ID on the *OpenAI (Codex)*
   card in *Providers*, and continue it as a normal chat.
   This uses the Codex CLI and your ChatGPT sign-in, and works on the project's GitHub repository. Mirk cannot
@@ -213,6 +226,7 @@ mirk models                # list known models and benchmark axes
 mirk route "fix the failing login test"   # preview which model and effort would be chosen
 mirk workflow              # compile and preview the default workflow DAG
 mirk session status <id>   # inspect a live session
+mirk session send <id> "go on" --model <slug> --effort high   # same choices as in Studio
 mirk session approve <id>  # approve a pending action (fetches the approval nonce for you)
 mirk session watch <id>    # stream session events
 mirk compress <path>       # pack a file or directory under a token budget

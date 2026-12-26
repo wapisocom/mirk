@@ -202,6 +202,9 @@ impl AppState {
 
     /// Like [`Self::provider_list`], for work that needs a list: waits on the very first start.
     pub(crate) async fn provider_list_or_wait(&self) -> Arc<ProviderRefresh> {
+        if let Some(computer) = &self.computer {
+            return computer.list.clone();
+        }
         if let Some(list) = self.provider_list().await {
             return list;
         }
@@ -215,6 +218,9 @@ impl AppState {
 
     /// The last known list with today's switches and keys; starts nothing.
     pub(crate) fn known_provider_list(&self) -> Option<Arc<ProviderRefresh>> {
+        if let Some(computer) = &self.computer {
+            return Some(computer.list.clone());
+        }
         let mut details = self.discovery.known.list(&self.discovery.home())?;
         self.apply_switches_and_keys(&mut details);
         Some(Arc::new(self.provider_refresh_from(details)))

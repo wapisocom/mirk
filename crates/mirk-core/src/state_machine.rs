@@ -21,6 +21,9 @@ pub enum SessionState {
     Verifying,
     WaitingApproval,
     Completed,
+    /// The answer is saved, but the work is not accepted: a test failed or the Judge asked for
+    /// changes. The next message may follow at once.
+    NeedsChanges,
     Failed,
     RolledBack,
 }
@@ -35,6 +38,7 @@ impl SessionState {
             Self::Verifying => "VERIFYING",
             Self::WaitingApproval => "WAITING_APPROVAL",
             Self::Completed => "COMPLETED",
+            Self::NeedsChanges => "NEEDS_CHANGES",
             Self::Failed => "FAILED",
             Self::RolledBack => "ROLLED_BACK",
         }
@@ -59,7 +63,10 @@ impl SessionState {
     }
 
     pub fn is_terminal_cycle_end(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::RolledBack)
+        matches!(
+            self,
+            Self::Completed | Self::NeedsChanges | Self::Failed | Self::RolledBack
+        )
     }
 }
 
@@ -75,6 +82,7 @@ impl std::str::FromStr for SessionState {
             "VERIFYING" => Ok(Self::Verifying),
             "WAITING_APPROVAL" => Ok(Self::WaitingApproval),
             "COMPLETED" => Ok(Self::Completed),
+            "NEEDS_CHANGES" => Ok(Self::NeedsChanges),
             "FAILED" => Ok(Self::Failed),
             "ROLLED_BACK" => Ok(Self::RolledBack),
             other => Err(StateMachineError::UnknownState(other.to_string())),
@@ -185,6 +193,11 @@ pub enum SessionEvent {
         error_message: String,
         circuit_tripped: bool,
         escalate_to_approval: bool,
+    },
+    /// Verification ran and did not accept the work. There is nothing to retry or to approve: the
+    /// answer stays, and the person decides what comes next.
+    ChangesNeeded {
+        reason: String,
     },
     ApproveAction {
         approver: String,
@@ -580,6 +593,12 @@ impl SessionMachine {
                 }
             }
 
+            (SessionState::Verifying, SessionEvent::ChangesNeeded { reason }) => (
+                SessionState::NeedsChanges,
+                "ChangesNeeded",
+                format!("The answer is saved, but the task stays open: {reason}"),
+            ),
+
             (SessionState::Planning, SessionEvent::RequestExecutionApproval)
                 if self.active_task.as_ref().and_then(|t| t.chat.as_ref()).is_some() =>
             {
@@ -670,7 +689,10 @@ impl SessionMachine {
             ),
 
             (
-                SessionState::Completed | SessionState::Failed | SessionState::RolledBack,
+                SessionState::Completed
+                | SessionState::NeedsChanges
+                | SessionState::Failed
+                | SessionState::RolledBack,
                 SessionEvent::ResetToIdle,
             ) => {
                 self.active_task = None;
@@ -716,7 +738,7 @@ impl SessionMachine {
         self.drain_next_queued_if_ready()
     }
 
-    /// If the session has finished a run (`COMPLETED`, `FAILED`, or `ROLLED_BACK`)
+    /// If the session has finished a run (`COMPLETED`, `NEEDS_CHANGES`, `FAILED`, or `ROLLED_BACK`)
     /// and `PENDING_QUEUE` is non-empty, resets to `IDLE` and immediately pops the
     /// oldest queued command (strict FIFO) into `PLANNING`.
     pub fn drain_next_queued_if_ready(
@@ -780,6 +802,39 @@ mod tests {
         assert_eq!(rec.to, SessionState::Failed);
         assert_eq!(rec.event_name, "LegacyChatNeedsResubmission");
         assert_eq!(sm.last_arbiter_score, None);
+    }
+
+    #[test]
+    fn work_that_is_not_accepted_stays_open_and_does_not_block_the_next_message() {
+        let mut sm = SessionMachine::new("s");
+        sm.submit_command("t-1", "fix it", ClientOrigin::Cli, false)
+            .unwrap();
+        sm.apply_event(SessionEvent::PlanReady {
+            selected_engine: EngineId::ClaudeCode,
+            recommended_skills: vec![],
+            skills_need_confirm: false,
+        })
+        .unwrap();
+        let unmet = || SessionEvent::ChangesNeeded {
+            reason: "npm test failed".into(),
+        };
+        // Only a finished execution can be judged.
+        assert!(sm.apply_event(unmet()).is_err());
+        sm.apply_event(SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: "d".into(),
+            touched_files: vec![],
+        })
+        .unwrap();
+        sm.apply_event(unmet()).unwrap();
+        assert_eq!(sm.state, SessionState::NeedsChanges);
+        assert_eq!("NEEDS_CHANGES".parse(), Ok(SessionState::NeedsChanges));
+        assert!(!sm.state.is_locked());
+        let next = sm
+            .submit_command("t-2", "try again", ClientOrigin::Cli, false)
+            .unwrap();
+        assert!(matches!(next, DispatchOutcome::Transitioned { .. }));
+        assert_eq!(sm.state, SessionState::Planning);
     }
 
     #[test]

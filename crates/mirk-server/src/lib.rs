@@ -2,11 +2,13 @@ mod agent_sessions;
 mod agent_turns;
 pub mod auth;
 mod cloud;
+mod computers;
 mod discovery;
 mod drafts;
 mod history_import;
 mod known_providers;
 pub mod measure;
+mod ongoing_task;
 pub mod paths;
 mod provider_jobs;
 mod remote_sessions;
@@ -61,6 +63,7 @@ use mirk_core::{
     MirkArbiter, RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter,
     TurnExecutionMetrics, WorkflowBlueprint,
 };
+use mirk_store::NEEDS_CHANGES;
 use mirk_store::{
     ArbiterVerdictData, ChatMessageRecord, CodeDiffSnippet, HandoffCardData, ImportOutcome,
     ImportedMessageInput, ImportedThreadInput, MirkStore, PipelineStepSummary, RemoteMark,
@@ -243,6 +246,12 @@ pub struct AppState {
     drafts: Arc<drafts::Drafts>,
     session_sync: Arc<session_sync::SessionSync>,
     history: Arc<HistoryImport>,
+    /// The other computers that are connected.
+    computers: Arc<computers::Computers>,
+    /// Set in a view for the chats of another computer, see [`AppState::on`].
+    computer: Option<Arc<computers::Computer>>,
+    /// The state such a view was made from.
+    at_home: Option<Arc<AppState>>,
 }
 
 /// Tells the desktop window to `open`, start a `new_chat` or `quit`.
@@ -352,6 +361,9 @@ impl AppState {
             drafts: Arc::default(),
             session_sync: Arc::default(),
             history,
+            computers: Arc::default(),
+            computer: None,
+            at_home: None,
         }
     }
 
@@ -409,7 +421,11 @@ impl AppState {
         &self.auth_token
     }
 
+    /// The folder of a chat on this computer.
     fn thread_working_dir(&self, thread: &mirk_store::ChatThreadSummary) -> Result<PathBuf> {
+        if let Some(host) = &thread.computer {
+            anyhow::bail!("This is not possible for chats that work on {host}.");
+        }
         let dir = match &thread.working_dir {
             Some(dir) => dir.clone(),
             None => self
@@ -506,6 +522,10 @@ impl AppState {
     }
 
     pub(crate) fn broadcast_usage_snapshot(&self, reports: &[ProviderProbeReport]) {
+        if self.computer.is_some() {
+            // The meters show the accounts of this computer.
+            return;
+        }
         let usage = self.cached_usage();
         let model_status = self.model_limit_status(reports);
         if usage.is_empty() && model_status.is_empty() {
@@ -524,13 +544,16 @@ impl AppState {
         reports: &[ProviderProbeReport],
         force: bool,
     ) -> Vec<ProviderUsage> {
+        if self.computer.is_some() {
+            return Vec::new();
+        }
         let usage = self.refresh_usage(reports, force).await;
         self.broadcast_usage_snapshot(reports);
         usage
     }
 
     async fn ensure_usage_warmed(&self, reports: &[ProviderProbeReport]) {
-        if self.discovery.creds_override.is_some() {
+        if self.discovery.creds_override.is_some() || self.computer.is_some() {
             return;
         }
         let empty = self
@@ -662,7 +685,7 @@ impl AppState {
     /// context from a cache. The router counts that when it compares costs.
     fn note_warm_session(&self, session_id: &str, provider: ProviderId) {
         if AgentKind::from_provider(provider).is_some() {
-            if let Ok(mut r) = self.router.lock() {
+            if let Ok(mut r) = self.here().router.lock() {
                 r.mark_session_warm(session_id, provider.engine_family());
             }
         }
@@ -729,7 +752,8 @@ impl AppState {
         passed: bool,
         score: f64,
     ) {
-        let learned = self.router.lock().ok().and_then(|mut r| {
+        // A view has only a copy.
+        let learned = self.here().router.lock().ok().and_then(|mut r| {
             r.record_outcome(
                 worker.provider_id.engine_family(),
                 Some(&worker.slug),
@@ -806,6 +830,11 @@ impl AppState {
         // Same slug space as the router's live catalog: enabled + available provider models.
         // Never "no filter": an empty set means nothing is routable.
         let connected = Some(self.routing_connected_slugs(None));
+        // The models of another computer are asked for when the turn begins.
+        let thread = chat
+            .as_ref()
+            .map(|chat| self.store.get_thread(&chat.thread_id));
+        let is_far = matches!(thread, Some(Ok(Some(thread))) if thread.computer.is_some());
 
         let (machine, outcome) = self.store.submit_with_chat(
             session_id,
@@ -816,7 +845,8 @@ impl AppState {
             chat,
         )?;
 
-        let routing = self.router.lock().ok().and_then(|r| {
+        let router = self.router.lock().ok().filter(|_| !is_far);
+        let routing = router.and_then(|r| {
             r.route_with_connections(
                 session_id,
                 &profile,
@@ -1099,6 +1129,7 @@ impl AppState {
             | SessionEvent::PlanReady { .. }
             | SessionEvent::TaskFailed { .. }
             | SessionEvent::ExecutionFinished { .. }
+            | SessionEvent::ChangesNeeded { .. }
             | SessionEvent::VerificationPassed { .. }
             | SessionEvent::VerificationFailed { .. } => {
                 return Err(ExternalEventError::Forbidden(
@@ -1583,6 +1614,30 @@ pub fn build_router(state: AppState) -> Router {
             get(get_connections_handler).put(put_connection_handler),
         )
         .route("/api/v1/route/preview", post(route_preview_handler))
+        .route(
+            "/api/v1/computers",
+            get(computers::list_handler).post(computers::connect_handler),
+        )
+        .route(
+            "/api/v1/computers/:host",
+            axum::routing::delete(computers::disconnect_handler),
+        )
+        .route(
+            "/api/v1/computers/:host/check",
+            post(computers::check_handler),
+        )
+        .route(
+            "/api/v1/computers/:host/folders",
+            get(computers::folders_handler),
+        )
+        .route(
+            "/api/v1/computers/:host/sessions",
+            get(computers::sessions_handler),
+        )
+        .route(
+            "/api/v1/computers/:host/sessions/open",
+            post(computers::open_session_handler),
+        )
         .route("/api/v1/devsly/status", get(devsly_status_handler))
         .route(
             "/api/v1/devsly/key",
@@ -2579,6 +2634,13 @@ async fn delete_provider_history_handler(
             state.stop_running_turn(&session_id, true);
         }
     }
+    // Their transcripts were copied from other computers.
+    let sources = pid.history_sources();
+    let threads = state.store.list_threads().unwrap_or_default();
+    let far = threads.iter().filter(|thread| {
+        thread.computer.is_some() && sources.contains(&thread.source_agent.as_str())
+    });
+    let copies = far.flat_map(|thread| state.copies_of(thread)).collect();
     // What is read right now must not come back into the list afterwards.
     state.history.break_off();
     let deleted = {
@@ -2591,6 +2653,7 @@ async fn delete_provider_history_handler(
     };
     match deleted {
         Ok(n) => {
+            state.forget_copies(copies);
             let reader = state.clone();
             let _ = tokio::task::spawn_blocking(move || reader.save_known()).await;
             info!(
@@ -2766,6 +2829,7 @@ async fn list_folders_handler(State(state): State<AppState>) -> impl IntoRespons
                 folder_name: t.folder,
                 working_dir: t.working_dir,
                 created_at: t.created_at,
+                computer: t.computer,
             });
         }
     }
@@ -2805,6 +2869,8 @@ async fn remove_folder_handler(
 struct CreateFolderBody {
     folder_name: Option<String>,
     working_dir: Option<String>,
+    /// The other computer that has the folder.
+    computer: Option<String>,
 }
 
 async fn create_folder_handler(
@@ -2815,6 +2881,9 @@ async fn create_folder_handler(
         .working_dir
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if let Some(host) = &body.computer {
+        return state.add_folder_there(host, working_dir.as_deref()).await;
+    }
 
     let folder_name = body
         .folder_name
@@ -3034,12 +3103,29 @@ async fn route_preview_handler(
     Json(body): Json<RoutePreviewBody>,
 ) -> impl IntoResponse {
     let context_tokens = state.chat_context_tokens(body.thread_id.as_deref());
-    let session_id = body
+    let thread = body
         .thread_id
         .as_deref()
-        .and_then(|id| state.store.get_thread(id).ok().flatten())
-        .map_or_else(|| "preview".to_string(), |t| t.session_id);
-    let mut profile = classify_task(&body.prompt, context_tokens);
+        .and_then(|id| state.store.get_thread(id).ok().flatten());
+    // The Judge is one of this computer.
+    let here = state.clone();
+    let state = match thread.as_ref().and_then(|t| t.computer.as_deref()) {
+        Some(host) => match state.view_of(host).await {
+            Ok(view) => view,
+            Err(why) => return json_error(StatusCode::CONFLICT, &why.to_string()),
+        },
+        None => state,
+    };
+    let session_id = thread.map_or_else(|| "preview".to_string(), |t| t.session_id);
+    // Read only when a message is so short that the ones before it matter.
+    let earlier = body
+        .thread_id
+        .as_deref()
+        .filter(|_| body.prompt.split_whitespace().count() <= 14)
+        .and_then(|id| state.store.list_messages(id).ok())
+        .unwrap_or_default();
+    let ongoing_task::Ongoing { mut profile, kept } =
+        ongoing_task::look_at(&body.prompt, &earlier, context_tokens);
     let perm_mode = body
         .permission_mode
         .unwrap_or(mirk_core::PermissionMode::Ask);
@@ -3080,6 +3166,10 @@ async fn route_preview_handler(
         .as_deref()
         .is_some_and(|p| !p.is_empty() && p != "auto");
 
+    let far_judges = match state.computer.is_some() && arb_mode != ArbiterMode::Off {
+        true => Some(here.judges().await),
+        false => None,
+    };
     let (mut routing, decomposition) = if !active_models.is_empty() {
         // Enabled + available + router-runnable models; a pinned one is always included.
         let judge_pool_slugs = state.chat_allowed_slugs(&active_models, None, &is_exhausted);
@@ -3101,12 +3191,18 @@ async fn route_preview_handler(
             }
         }
         prefer_requested_effort(&active_models, &mut allowed_slugs, body.effort_override);
+        let kept_effort = kept.as_ref().and_then(|kept| {
+            if !is_pinned_override && allowed_slugs.contains(&kept.slug) {
+                allowed_slugs = HashSet::from([kept.slug.clone()]);
+            }
+            kept.effort.filter(|_| body.effort_override.is_none())
+        });
         state
             .router
             .lock()
             .ok()
             .map(|r| {
-                let decomp = if !is_pinned_override {
+                let decomp = if !is_pinned_override && kept.is_none() {
                     decompose_and_plan(
                         &r,
                         &session_id,
@@ -3136,21 +3232,30 @@ async fn route_preview_handler(
                         )
                     });
                 let dec = dec.map(|mut dec| {
+                    let chosen = &dec.selected_model_slug;
+                    let chosen = active_models.iter().find(|m| m.slug == *chosen);
+                    let same = kept_effort
+                        .zip(chosen)
+                        .and_then(|(level, spec)| ongoing_task::nearest_effort(spec, level));
+                    if let Some(level) = same {
+                        dec.selected_effort = level;
+                    }
                     if arb_mode == ArbiterMode::Off {
                         dec.recommended_arbiter = None;
                     } else {
-                        let pool = if judge_pool_slugs.is_empty() {
-                            &allowed_slugs
-                        } else {
-                            &judge_pool_slugs
+                        let pool = match &far_judges {
+                            Some(judges) => &judges.allowed,
+                            None if judge_pool_slugs.is_empty() => &allowed_slugs,
+                            None => &judge_pool_slugs,
                         };
+                        let judge_router = far_judges.as_ref().map(|judges| &judges.router);
                         let worker_to_judge = decomp
                             .as_ref()
                             .filter(|d| d.is_multi_agent)
                             .and_then(|d| d.steps.last())
                             .map(|s| s.routing.selected_model_slug.as_str())
                             .unwrap_or(&dec.selected_model_slug);
-                        dec.recommended_arbiter = r.select_arbiter(
+                        dec.recommended_arbiter = judge_router.unwrap_or(&*r).select_arbiter(
                             &profile,
                             worker_to_judge,
                             Some(pool),
@@ -3211,6 +3316,7 @@ async fn route_preview_handler(
             "dynamic_mcp_schemas": dynamic_schemas,
         })),
     )
+        .into_response()
 }
 
 /// Where the DevSly key comes from, without revealing it.
@@ -3583,8 +3689,12 @@ async fn create_thread_handler(
     if folder.chars().count() > 200 || title.chars().count() > 500 {
         return json_error(StatusCode::BAD_REQUEST, "Folder or title is too long");
     }
-    let folder_dir = state.store.get_folder_working_dir(&folder).ok().flatten();
+    let project = state.store.get_project_folder(&folder).ok().flatten();
+    let is_far = project.as_ref().is_some_and(|p| p.computer.is_some());
+    let folder_dir = project.and_then(|p| p.working_dir);
     let working_dir = match body.working_dir.filter(|s| !s.trim().is_empty()) {
+        // The project is on another computer, and so are its chats.
+        _ if is_far => folder_dir,
         // The studio echoes the folder's own, already stored directory (it may come from an
         // imported transcript and not exist on this machine): accept that after a lexical
         // check. Any other directory must pass the full validation.
@@ -3642,12 +3752,18 @@ async fn set_thread_directory_handler(
     State(state): State<AppState>,
     Json(body): Json<SetThreadDirectory>,
 ) -> axum::response::Response {
-    let dir = match paths::validate_user_dir(&body.working_dir, &state.allowed_roots) {
-        Ok(dir) => dir,
-        Err(why) => return json_error(StatusCode::BAD_REQUEST, &why),
+    let thread = state.store.get_thread(&thread_id).ok().flatten();
+    let dir = if let Some(host) = thread.and_then(|thread| thread.computer) {
+        match state.folder_there(&host, &body.working_dir).await {
+            Ok(folder) => folder.path,
+            Err(refused) => return refused,
+        }
+    } else {
+        match paths::validate_user_dir(&body.working_dir, &state.allowed_roots) {
+            Ok(dir) => paths::stored_dir_input(&dir.to_string_lossy()).into_owned(),
+            Err(why) => return json_error(StatusCode::BAD_REQUEST, &why),
+        }
     };
-    let stored = dir.to_string_lossy();
-    let dir = paths::stored_dir_input(&stored);
     match state.store.set_thread_working_dir(&thread_id, &dir) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => json_error(StatusCode::NOT_FOUND, "Thread not found"),
@@ -3680,6 +3796,7 @@ async fn get_thread_detail_handler(
             "thread": thread,
             "messages": messages,
             "tasks": tasks,
+            "plan": state.store.agent_plan(&thread_id).ok().flatten(),
             "session": session,
         })),
     )
@@ -3695,9 +3812,11 @@ async fn delete_thread_handler(
     if let Some(thread) = &thread {
         state.stop_running_turn(&thread.session_id, true);
     }
+    let copies = thread.as_ref().map(|thread| state.copies_of(thread));
     if let Err(err) = state.store.delete_thread(&thread_id) {
         return internal_error("Deleting the thread", &err);
     }
+    state.forget_copies(copies.unwrap_or_default());
     if thread.is_some_and(|t| t.remote || remote_sessions::is_claude(&t)) {
         state.tell_remote_sessions_changed();
     }
@@ -3992,6 +4111,8 @@ const MAX_HISTORY_TOKENS: usize = 20_000;
 const MODEL_FAILURE_PAUSE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 const COMPACT_CHECKPOINT_SLUG: &str = "mirk-context-compactor";
+/// Shown as the effort when Mirk leaves it to the provider.
+const PROVIDER_DEFAULT: &str = "Provider default";
 
 async fn compact_thread_handler(
     AxumPath(thread_id): AxumPath<String>,
@@ -4667,12 +4788,14 @@ async fn run_chat_message(
     }
 
     let context_tokens = state.chat_context_tokens(Some(&thread_id));
-    let profile = classify_task(&body.prompt, context_tokens);
+    let ongoing_task::Ongoing { profile, kept } =
+        ongoing_task::look_at(&body.prompt, &prior_messages, context_tokens);
+    let kept = kept.filter(|_| !body.handoff);
     let mode = body.mode.unwrap_or(RoutingMode::Balanced);
     let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
-    let working_dir = match state.thread_working_dir(&thread) {
-        Ok(dir) => dir,
+    let (state, working_dir) = match state.place_of(&thread).await {
+        Ok(place) => place,
         Err(err) => {
             return reject_chat_turn(
                 &state,
@@ -4684,6 +4807,8 @@ async fn run_chat_message(
             );
         }
     };
+    // The terminal and the skills of a chat are of this computer.
+    let is_far = state.computer.is_some();
     let (providers, active_models) = refresh_live_providers_and_router(&state).await;
     if active_models.is_empty() {
         return reject_chat_turn(
@@ -4767,13 +4892,30 @@ async fn run_chat_message(
     if !is_pinned_active && !body.handoff {
         allowed_slugs = state.without_recent_failures(allowed_slugs);
     }
+    // "Apply it now" belongs to the task before it, so the same model goes on with the same effort.
+    // Only a new choice of the person changes that, or a model that cannot be used any more.
+    let has_kept_model = !is_pinned_active
+        && kept
+            .as_ref()
+            .is_some_and(|kept| allowed_slugs.contains(&kept.slug));
+    if let Some(kept) = kept.as_ref().filter(|_| has_kept_model) {
+        allowed_slugs = HashSet::from([kept.slug.clone()]);
+    }
+    let kept_effort = kept
+        .as_ref()
+        .and_then(|kept| kept.effort)
+        .filter(|_| body.effort_override.is_none());
+    let effort_for = |spec: &ProviderModelSpec, routed: Option<EffortLevel>| {
+        let same = kept_effort.and_then(|level| ongoing_task::nearest_effort(spec, level));
+        spec.chat_effort(body.effort_override, same.or(routed))
+    };
 
     let (routing, decomposition) = state
         .router
         .lock()
         .ok()
         .map(|r| {
-            let decomp = if !is_pinned_active && !body.handoff {
+            let decomp = if !is_pinned_active && !body.handoff && kept.is_none() {
                 decompose_and_plan(
                     &r,
                     &thread.session_id,
@@ -4861,12 +5003,10 @@ async fn run_chat_message(
         );
     };
 
-    let mut chosen_effort = match chosen_spec.chat_effort(
-        body.effort_override,
-        routing.as_ref().map(|decision| decision.selected_effort),
-    ) {
+    let routed = routing.as_ref().map(|decision| decision.selected_effort);
+    let mut chosen_effort = match effort_for(&chosen_spec, routed) {
         Ok(level) => level
-            .map_or("Provider default", EffortLevel::label)
+            .map_or(PROVIDER_DEFAULT, EffortLevel::label)
             .to_string(),
         Err(err) => {
             return reject_chat_turn(
@@ -4887,10 +5027,18 @@ async fn run_chat_message(
     } else {
         routing
             .as_ref()
-            .filter(|_| chosen_effort != "Provider default")
+            .filter(|_| chosen_effort != PROVIDER_DEFAULT)
             .map(|r| r.selection_reason.clone())
             .unwrap_or_else(|| format!("Selected via {} SDK", chosen_provider.company_name))
     };
+    if has_kept_model || kept_effort.is_some() {
+        let same = match (has_kept_model, kept_effort.is_some()) {
+            (true, true) => "Goes on with the same model and effort",
+            (true, false) => "Goes on with the same model",
+            _ => "Goes on with the same effort",
+        };
+        reason = format!("{same} · {reason}");
+    }
     if let Some(note) = &pinned_fallback_note {
         reason = format!("{note} · {reason}");
     }
@@ -5126,9 +5274,11 @@ async fn run_chat_message(
     let mut final_worker_spec = chosen_spec.clone();
     let mut final_worker_provider = chosen_provider.clone();
     let mut final_worker_effort = chosen_effort.clone();
-    let mut terminal_context_capsule = state
-        .terminals
-        .build_ai_context_capsule(&thread_id, &working_dir);
+    let terminal_context = || {
+        let terminals = (!is_far).then_some(&state.terminals)?;
+        terminals.build_ai_context_capsule(&thread_id, &working_dir)
+    };
+    let mut terminal_context_capsule = terminal_context();
 
     // Live DevSly data (WHOIS / DNS / IP / headers) when the message asks about a domain.
     let devsly_lookups = if body.handoff {
@@ -5188,6 +5338,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
             mirk_bridge::skill_install::skills_dir(state.devsly.home()),
         ]
         .iter()
+        .filter(|_| !is_far)
         .flat_map(|d| mirk_bridge::skill_install::installed_in(d))
         .collect();
         for s in &picked_skills {
@@ -5217,6 +5368,19 @@ on GitHub if your tools allow and follow what applies; never install anything wi
 
     let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
     let used_checklist_in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Questions that were answered before are no steps of this request. Steps that get done during
+    // this turn stay in the list, so that the numbers of the others do not change.
+    let earlier_tasks = state
+        .store
+        .list_thread_tasks(&thread_id)
+        .unwrap_or_default();
+    let mut no_steps: HashSet<String> = earlier_tasks
+        .into_iter()
+        .filter(|task| !matches!(task.status.as_str(), "pending" | "in_progress"))
+        .map(|task| task.task_id)
+        .collect();
+    no_steps.insert(task_id.clone());
+    let no_steps = Arc::new(no_steps);
 
     let sid = thread.session_id.as_str();
     state.drafts.begin(sid, &task_id, &thread_id);
@@ -5238,6 +5402,8 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         let term_wdir = working_dir.clone();
         let store_cb = state.store.clone();
         let used_chk_cb = Arc::clone(&used_checklist_in_turn);
+        let no_steps_cb = Arc::clone(&no_steps);
+        let (plan_state, plan_thread) = (&state, &thread);
         let drafts = Arc::clone(&state.drafts);
         drafts.change(sid, &task_id, |d| d.runs(spec, effort));
         move |prog: mirk_bridge::MorseLiveProgress| match prog {
@@ -5287,22 +5453,47 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                     &stream_tx,
                 );
             }
+            mirk_bridge::MorseLiveProgress::Edited => {}
             mirk_bridge::MorseLiveProgress::TasksChanged { .. } if !owns_checklist => {}
             mirk_bridge::MorseLiveProgress::TasksChanged { tasks } => {
-                used_chk_cb.store(true, std::sync::atomic::Ordering::Relaxed);
-                let items: Vec<ThreadTaskItem> = tasks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, t)| ThreadTaskItem {
-                        task_id: t.id,
-                        thread_id: term_thread_id.clone(),
-                        step_index: idx + 1,
-                        title: t.title,
-                        status: t.status,
-                        model_name: stream_mname.clone(),
-                        effort: stream_effort.clone(),
+                let step = |task: &mirk_bridge::MorseTaskStep| {
+                    Some(mirk_core::PlanStep {
+                        id: None,
+                        title: task.title.clone(),
+                        status: mirk_core::StepStatus::from_tool(&task.status)?,
                     })
-                    .collect();
+                };
+                let steps = tasks.iter().filter_map(step).collect();
+                let news = mirk_core::PlanNews::All(steps);
+                agent_turns::note_plan(
+                    plan_state,
+                    plan_thread,
+                    &stream_tid,
+                    &stream_mname,
+                    "",
+                    news,
+                );
+                used_chk_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                // The model only knows its steps; the other rows of the chat stay above them.
+                let mut items = store_cb
+                    .list_thread_tasks(&term_thread_id)
+                    .unwrap_or_default();
+                items.retain(|task| no_steps_cb.contains(&task.task_id));
+                let above = items.iter().map(|task| task.step_index).max().unwrap_or(0);
+                items.extend(
+                    tasks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, t)| ThreadTaskItem {
+                            task_id: t.id,
+                            thread_id: term_thread_id.clone(),
+                            step_index: above + idx + 1,
+                            title: t.title,
+                            status: t.status,
+                            model_name: stream_mname.clone(),
+                            effort: stream_effort.clone(),
+                        }),
+                );
                 let _ = store_cb.replace_thread_tasks(&term_thread_id, &items);
                 broadcast_thread_tasks_raw(&store_cb, &stream_tx, &term_thread_id, &stream_sid);
             }
@@ -5316,6 +5507,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         permission: exec_perm,
         ask_during_turn,
         note: Mutex::default(),
+        checks: Mutex::default(),
     };
     // Finished steps of a relay that failed later: their files are on disk, so the user sees them.
     let mut partial_relay: Option<(String, Option<RealGitDiff>)> = None;
@@ -5346,7 +5538,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
 
         let mut completed_relays: Vec<CompletedStepRelay> = Vec::with_capacity(total_steps);
         let mut step_outputs: Vec<(CompletedStepRelay, String)> = Vec::with_capacity(total_steps);
-        let mut latest_diff: Option<RealGitDiff> = None;
+        let mut turn_diff: Option<RealGitDiff> = None;
         let mut runtime_excluded: HashSet<String> = HashSet::new();
         let mut pipeline_failure: Option<(ProviderProbeReport, ProviderModelSpec, String)> = None;
 
@@ -5416,7 +5608,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                 .chat_effort(body.effort_override, Some(step.routing.selected_effort))
                 .ok()
                 .flatten()
-                .map_or("Provider default", EffortLevel::label)
+                .map_or(PROVIDER_DEFAULT, EffortLevel::label)
                 .to_string();
 
             let _ = state.store.upsert_chat_task(&ThreadTaskItem {
@@ -5594,7 +5786,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 .chat_effort(body.effort_override, Some(alt_rt.selected_effort))
                                 .ok()
                                 .flatten()
-                                .map_or("Provider default", EffortLevel::label)
+                                .map_or(PROVIDER_DEFAULT, EffortLevel::label)
                                 .to_string();
                             let prev_name = step_spec.name.clone();
                             let retry = scope
@@ -5636,9 +5828,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                 Ok(step_out) => {
                     let diff_path = step_out.git_diff.as_ref().map(|d| d.file_path.clone());
                     let diff_lines = step_out.git_diff.as_ref().map(|d| d.lines.clone());
-                    if step_out.git_diff.is_some() {
-                        latest_diff = step_out.git_diff;
-                    }
+                    RealGitDiff::merge(&mut turn_diff, step_out.git_diff);
                     let relay = extract_completed_step_relay(
                         idx + 1,
                         total_steps,
@@ -5704,7 +5894,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                 }
             }
             if !step_outputs.is_empty() {
-                partial_relay = Some((synthesize_multi_agent_reply(&step_outputs), latest_diff));
+                partial_relay = Some((synthesize_multi_agent_reply(&step_outputs), turn_diff));
             }
             Err(failure)
         } else {
@@ -5712,7 +5902,7 @@ Write in the exact same human language as the Overarching User Request.\n",
             chosen_provider = final_worker_provider.clone();
             chosen_effort = final_worker_effort.clone();
             let unified = synthesize_multi_agent_reply(&step_outputs);
-            Ok((unified, latest_diff))
+            Ok((unified, turn_diff))
         }
     } else {
         // Single-Agent Fast Path (preserves native Claude session resume & cross-agent handoff capsule)
@@ -5807,9 +5997,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                     .list_thread_tasks(&thread_id)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|t| {
-                        t.step_index > 0 || t.status == "pending" || t.status == "in_progress"
-                    })
+                    .filter(|t| !no_steps.contains(&t.task_id))
                     .map(|t| mirk_bridge::MorseTaskStep {
                         id: t.task_id,
                         title: t.title,
@@ -5916,15 +6104,12 @@ Write in the exact same human language as the Overarching User Request.\n",
                                             .map(|prov| (spec.clone(), prov.clone()))
                                     })
                                 {
-                                    let alt_effort = alt_spec
-                                        .chat_effort(
-                                            body.effort_override,
-                                            Some(alt_rt.selected_effort),
-                                        )
-                                        .ok()
-                                        .flatten()
-                                        .map_or("Provider default", EffortLevel::label)
-                                        .to_string();
+                                    let alt_effort =
+                                        effort_for(&alt_spec, Some(alt_rt.selected_effort))
+                                            .ok()
+                                            .flatten()
+                                            .map_or(PROVIDER_DEFAULT, EffortLevel::label)
+                                            .to_string();
                                     let _ =
                                         state.events_tx.send(ServerWsEvent::AgentStageActivity {
                                             session_id: thread.session_id.clone(),
@@ -5992,7 +6177,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                     }
                     let reported_done = mirk_bridge::take_finished_steps(&mut out.content);
                     let pass_had_diff = out.git_diff.is_some();
-                    merge_turn_diffs(&mut accumulated_diff, out.git_diff);
+                    RealGitDiff::merge(&mut accumulated_diff, out.git_diff);
                     pass_contents.push(out.content.clone());
                     let so_far = merge_multi_pass_replies(&pass_contents);
                     state
@@ -6033,9 +6218,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                     let checklist_indices: Vec<usize> = after_tasks
                         .iter()
                         .enumerate()
-                        .filter(|(_, t)| {
-                            t.step_index > 0 || t.status == "pending" || t.status == "in_progress"
-                        })
+                        .filter(|(_, t)| !no_steps.contains(&t.task_id))
                         .map(|(i, _)| i)
                         .collect();
                     let unfinished_count = checklist_indices
@@ -6140,10 +6323,9 @@ Write in the exact same human language as the Overarching User Request.\n",
                             item.title
                         ));
                     }
-                    let fresh_term = state
-                        .terminals
-                        .build_ai_context_capsule(&thread_id, &working_dir);
-                    let term_prefix = fresh_term.map(|c| format!("{c}\n")).unwrap_or_default();
+                    let term_prefix = terminal_context()
+                        .map(|c| format!("{c}\n"))
+                        .unwrap_or_default();
 
                     let how_to_report = if chosen_provider.provider_id == ProviderId::MorseApi {
                         "call `update_task(step, \"completed\")` as each step finishes"
@@ -6224,13 +6406,23 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                 && (is_multi_agent
                     || should_invoke_arbiter(arb_mode, &profile, current_diff.is_some()));
 
+            // The Judge is a model of this computer, also for work that was done on another one.
+            let far_judges = match is_far && run_external_judge {
+                true => Some(state.here().judges().await),
+                false => None,
+            };
+            let judge_state = state.here();
+            let (judge_providers, judge_models) = match &far_judges {
+                Some(judges) => (&judges.list.reports, &judges.list.active_models),
+                None => (&providers, &active_models),
+            };
             if run_external_judge {
-                let pool = if judge_pool_slugs.is_empty() {
-                    &allowed_slugs
-                } else {
-                    &judge_pool_slugs
+                let pool = match &far_judges {
+                    Some(judges) => &judges.allowed,
+                    None if judge_pool_slugs.is_empty() => &allowed_slugs,
+                    None => &judge_pool_slugs,
                 };
-                let candidate = state.router.lock().ok().and_then(|r| {
+                let candidate = judge_state.router.lock().ok().and_then(|r| {
                     r.select_arbiter(
                         &profile,
                         &final_worker_spec.slug,
@@ -6240,11 +6432,11 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                     )
                 });
                 if let Some(judge_cand) = candidate {
-                    if let Some(judge_spec) = active_models
+                    if let Some(judge_spec) = judge_models
                         .iter()
                         .find(|m| m.slug == judge_cand.slug && router_runnable(m))
                     {
-                        if let Some(judge_provider) = providers
+                        if let Some(judge_provider) = judge_providers
                             .iter()
                             .find(|p| p.provider_id == judge_spec.provider_id && p.ready)
                         {
@@ -6262,6 +6454,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                             });
 
                             let judge_creds = state.discovery.creds();
+                            let tests = scope.seen_tests(current_diff.is_some());
                             match execute_arbiter_review_turn_with_creds(
                                 judge_provider,
                                 judge_spec,
@@ -6270,6 +6463,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                                 &worker_attribution,
                                 &current_content,
                                 current_diff.as_ref(),
+                                tests.as_ref(),
                                 &judge_creds,
                             )
                             .await
@@ -6361,9 +6555,11 @@ Produce the complete, corrected deliverable addressing every finding above while
                                         {
                                             let refined_content = refined_out.content;
                                             // Files the refinement changed are on disk either way.
-                                            if refined_out.git_diff.is_some() {
-                                                current_diff = refined_out.git_diff;
-                                            }
+                                            RealGitDiff::merge(
+                                                &mut current_diff,
+                                                refined_out.git_diff,
+                                            );
+                                            let tests = scope.seen_tests(current_diff.is_some());
                                             if let Ok(re_review) =
                                                 execute_arbiter_review_turn_with_creds(
                                                     judge_provider,
@@ -6373,6 +6569,7 @@ Produce the complete, corrected deliverable addressing every finding above while
                                                     &worker_attribution,
                                                     &refined_content,
                                                     current_diff.as_ref(),
+                                                    tests.as_ref(),
                                                     &judge_creds,
                                                 )
                                                 .await
@@ -6414,8 +6611,8 @@ Produce the complete, corrected deliverable addressing every finding above while
                                     if let Some(until) =
                                         detect_limit_error(&err_str, Utc::now().timestamp())
                                     {
-                                        state.mark_limit_hit(
-                                            &providers,
+                                        judge_state.mark_limit_hit(
+                                            judge_providers,
                                             judge_provider,
                                             judge_spec,
                                             until,
@@ -6517,7 +6714,10 @@ Produce the complete, corrected deliverable addressing every finding above while
                 });
 
             let hygiene_findings = turn_checks::output_hygiene_findings(&current_content);
-            let turn_checks_failed = !hygiene_findings.is_empty() || !state_invariants_intact;
+            let tests = scope.seen_tests(current_diff.is_some());
+            let failed_test = tests.as_ref().and_then(|tests| tests.failed()).cloned();
+            let turn_checks_failed =
+                !hygiene_findings.is_empty() || !state_invariants_intact || failed_test.is_some();
 
             let scorecard = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
                 state_invariants_intact,
@@ -6537,7 +6737,15 @@ Produce the complete, corrected deliverable addressing every finding above while
                 loaded_skill_schemas: rec_skills.len(),
                 safety_and_path_hygiene_ok: hygiene_findings.is_empty(),
                 external_judge_score,
+                tests_failed: failed_test.is_some(),
             });
+
+            // Whether the task may close by itself once the tests pass.
+            let else_fine = hygiene_findings.is_empty() && state_invariants_intact;
+            let approved = ext_verdict_info
+                .as_ref()
+                .is_none_or(|(review, _)| review.verdict == "approved");
+            let only_tests_failed = failed_test.is_some() && else_fine && approved;
 
             let mut run_check_issues: Vec<String> = scorecard
                 .findings
@@ -6546,6 +6754,11 @@ Produce the complete, corrected deliverable addressing every finding above while
                 .cloned()
                 .collect();
             run_check_issues.extend(hygiene_findings);
+            if let Some(run) = &failed_test {
+                let code = run.exit_code.map(|code| format!(" (exit code {code})"));
+                let text = format!("Failed: {}{}", run.command, code.unwrap_or_default());
+                run_check_issues.push(text);
+            }
 
             arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
                 let judge_unscored = review.score.is_none();
@@ -6564,7 +6777,9 @@ Produce the complete, corrected deliverable addressing every finding above while
                         }));
                     }
                     issues.extend(run_check_issues);
-                    let verdict = if review.verdict == "approved" {
+                    let verdict = if failed_test.is_some() {
+                        NEEDS_CHANGES.to_string()
+                    } else if review.verdict == "approved" {
                         "advisory".to_string()
                     } else {
                         review.verdict
@@ -6591,6 +6806,8 @@ Produce the complete, corrected deliverable addressing every finding above while
                     judge_unscored,
                     findings,
                     initial_score: judge_initial_score.filter(|_| refinement_applied),
+                    tests,
+                    only_tests_failed,
                 }
             } else {
                 ArbiterVerdictData {
@@ -6598,14 +6815,18 @@ Produce the complete, corrected deliverable addressing every finding above while
                     judge_model_name: "Mirk Arbiter".to_string(),
                     // Without a judge model nothing reviewed the reply's content, so the turn is
                     // never reported as verified: only the run checks below were applied.
-                    verdict: if scorecard.passed {
+                    verdict: if failed_test.is_some() {
+                        NEEDS_CHANGES.to_string()
+                    } else if scorecard.passed {
                         "unverified".to_string()
                     } else {
                         "advisory".to_string()
                     },
                     score: scorecard.total_score,
                     min_required: MIN_ARBITER_SCORE,
-                    summary: if is_multi_agent {
+                    summary: if let Some(run) = &failed_test {
+                        format!("The tests fail: {}.", run.command)
+                    } else if is_multi_agent {
                         format!(
                             "No judge model reviewed this {completed_count}-agent relay. Run checks only: execution, model routing, relay data flow, secret hygiene."
                         )
@@ -6625,8 +6846,13 @@ Produce the complete, corrected deliverable addressing every finding above while
                     judge_unscored: false,
                     findings: Vec::new(),
                     initial_score: None,
+                    tests,
+                    only_tests_failed,
                 }
             });
+            let is_accepted = arbiter_verdict
+                .as_ref()
+                .is_none_or(|verdict| verdict.verdict != NEEDS_CHANGES);
 
             let mapped_diff = current_diff.map(|d| CodeDiffSnippet {
                 file_path: d.file_path,
@@ -6637,7 +6863,11 @@ Produce the complete, corrected deliverable addressing every finding above while
             (
                 current_content,
                 mapped_diff,
-                "completed",
+                if is_accepted {
+                    "completed"
+                } else {
+                    NEEDS_CHANGES
+                },
                 worker_attribution,
             )
         }
@@ -6721,11 +6951,11 @@ Produce the complete, corrected deliverable addressing every finding above while
     };
 
     let note = scope.note.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let reply_text = match note.filter(|_| task_status == "completed") {
+    let reply_text = match note.filter(|_| task_status != "failed") {
         Some(note) => format!("> {note}\n\n{reply_text}"),
         None => reply_text,
     };
-    let completed_handoff = capsule.as_ref().filter(|_| task_status == "completed");
+    let completed_handoff = capsule.as_ref().filter(|_| task_status != "failed");
     let assistant_msg = ChatMessageRecord {
         message_id: if task_status == "failed" {
             format!("error-{task_id}")
@@ -6783,7 +7013,7 @@ Produce the complete, corrected deliverable addressing every finding above while
         state_invariants_intact: Some(true),
         step_budget_satisfied: Some(all_relay_budgets_satisfied),
         loaded_skill_schemas: Some(rec_skills.len().min(5)),
-        verification_exit_code: None,
+        verification_exit_code: scope.tests_exit_code(),
         linter_warnings: None,
         // Measured per turn on the message scorecard above. Not fed here: a sub-95 score would
         // move the session back to EXECUTING and `commit_chat_step` would then refuse to save
@@ -6800,6 +7030,9 @@ Produce the complete, corrected deliverable addressing every finding above while
         measured_turn_inputs,
     ) {
         return internal_error("Recording the chat outcome", &err);
+    }
+    if task_status == "completed" {
+        close_fixed_tasks(&state, &thread, &prior_messages, &scope);
     }
     if task_status == "completed"
         && used_checklist_in_turn.load(std::sync::atomic::Ordering::Relaxed)
@@ -6827,6 +7060,8 @@ Produce the complete, corrected deliverable addressing every finding above while
         phase: task_status.to_string(),
         detail: if task_status == "failed" {
             "Provider failed"
+        } else if task_status == NEEDS_CHANGES {
+            "Reply saved, the work needs changes"
         } else {
             "Reply saved"
         }
@@ -7054,6 +7289,7 @@ fn import_input(mut sess: ImportedAgentSession, force: bool) -> ImportedThreadIn
         messages,
         touched_files: sess.touched_files,
         force,
+        computer: None,
     }
 }
 
@@ -7074,8 +7310,21 @@ fn persist_imported_session(
     sess: ImportedAgentSession,
     force: bool,
 ) -> Option<ImportOutcome> {
+    persist_session_of(store, sess, force, None)
+}
+
+/// The same for a session of another computer.
+fn persist_session_of(
+    store: &MirkStore,
+    sess: ImportedAgentSession,
+    force: bool,
+    computer: Option<String>,
+) -> Option<ImportOutcome> {
     let remote = remote_mark_of(&sess);
-    let input = import_input(sess, force);
+    let input = ImportedThreadInput {
+        computer,
+        ..import_input(sess, force)
+    };
     let stored = store.upsert_imported_session(&input);
     // Also when the import left the session out because a chat of Mirk goes on in it.
     if let Some(mark) = remote {
@@ -7376,6 +7625,54 @@ async fn handoff_thread_handler(
     submit_chat_message(thread_id, state, message, true).await
 }
 
+/// Closes the open tasks of the chat that only waited for tests which pass now.
+fn close_fixed_tasks(
+    state: &AppState,
+    thread: &mirk_store::ChatThreadSummary,
+    earlier: &[ChatMessageRecord],
+    scope: &TurnScope<'_>,
+) {
+    if !scope.tests_passed() {
+        return;
+    }
+    let is_fixed = |task_id: &str| {
+        let question = format!("user-{task_id}");
+        let mut later = earlier.iter().skip_while(|m| m.message_id != question);
+        later.next();
+        let mut answers = later.take_while(|m| m.role != "user");
+        let Some(verdict) = answers.find_map(|m| m.arbiter.as_ref()) else {
+            return false;
+        };
+        let runs = verdict.tests.iter().flat_map(|tests| &tests.runs);
+        let mut failed = runs
+            .filter(|run| run.status == mirk_core::TestStatus::Failed)
+            .peekable();
+        verdict.only_tests_failed
+            && failed.peek().is_some()
+            && failed.all(|run| scope.have_passed(run))
+    };
+    let tasks = state
+        .store
+        .list_thread_tasks(&thread.thread_id)
+        .unwrap_or_default();
+    let open = tasks.iter().filter(|task| task.status == NEEDS_CHANGES);
+    let mut changed = false;
+    for task in open.filter(|task| is_fixed(&task.task_id)) {
+        changed |= state
+            .store
+            .update_task_status(&task.task_id, "completed")
+            .unwrap_or(false);
+    }
+    if changed {
+        broadcast_thread_tasks_raw(
+            &state.store,
+            &state.events_tx,
+            &thread.thread_id,
+            &thread.session_id,
+        );
+    }
+}
+
 /// Among eligible models, prefer ones that can apply the requested effort. When none
 /// can, keep the selection so the caller can explain its transport-specific limitation.
 fn prefer_requested_effort(
@@ -7450,26 +7747,6 @@ fn broadcast_thread_tasks_raw(
             thread_id: thread_id.to_string(),
             tasks: serialized,
         });
-    }
-}
-
-fn merge_turn_diffs(acc: &mut Option<RealGitDiff>, next: Option<RealGitDiff>) {
-    let Some(next_diff) = next else { return };
-    match acc {
-        None => *acc = Some(next_diff),
-        Some(existing) => {
-            if !existing.file_path.contains(&next_diff.file_path) {
-                existing.file_path = format!("{}, {}", existing.file_path, next_diff.file_path);
-            }
-            existing.additions += next_diff.additions;
-            existing.deletions += next_diff.deletions;
-            for line in next_diff.lines {
-                if existing.lines.len() >= 180 {
-                    break;
-                }
-                existing.lines.push(line);
-            }
-        }
     }
 }
 
@@ -7888,6 +8165,10 @@ struct RestSubmitBody {
     origin: Option<ClientOrigin>,
     mode: Option<RoutingMode>,
     requires_approval_on_commit: Option<bool>,
+    #[serde(default)]
+    model_override: Option<String>,
+    #[serde(default)]
+    effort_override: Option<EffortLevel>,
 }
 
 async fn post_command_handler(
@@ -7895,12 +8176,38 @@ async fn post_command_handler(
     State(state): State<AppState>,
     Json(body): Json<RestSubmitBody>,
 ) -> axum::response::Response {
+    let model = body
+        .model_override
+        .filter(|slug| !slug.is_empty() && slug != "auto");
+    let thread_id = state.store.thread_id_of_session(&session_id).ok().flatten();
+    if let Some(wanted) = &model {
+        // Somebody typed it, so a wrong name must not silently become another model.
+        let thread = thread_id
+            .as_deref()
+            .and_then(|id| state.store.get_thread(id).ok().flatten());
+        let models = match thread.and_then(|thread| thread.computer) {
+            Some(host) => match state.view_of(&host).await {
+                Ok(there) => refresh_live_providers_and_router(&there).await.1,
+                Err(why) => return json_error(StatusCode::CONFLICT, &why.to_string()),
+            },
+            None => refresh_live_providers_and_router(&state).await.1,
+        };
+        if !models.iter().any(|m| m.slug == *wanted) {
+            let mut known: Vec<&str> = models.iter().map(|m| m.slug.as_str()).collect();
+            known.sort_unstable();
+            let why = format!(
+                "Mirk knows no model `{wanted}`. Available: {}",
+                known.join(", ")
+            );
+            return json_error(StatusCode::BAD_REQUEST, &why);
+        }
+    }
     // The session of a chat runs like a message typed into that chat.
-    if let Ok(Some(thread_id)) = state.store.thread_id_of_session(&session_id) {
+    if let Some(thread_id) = thread_id {
         let message = PostThreadMessageBody {
             prompt: body.prompt,
-            model_override: None,
-            effort_override: None,
+            model_override: model,
+            effort_override: body.effort_override,
             attached_skills: None,
             mode: body.mode,
             arbiter_mode: None,
@@ -7912,6 +8219,10 @@ async fn post_command_handler(
             handoff: false,
         };
         return submit_chat_message(thread_id, state, message, false).await;
+    }
+    if model.is_some() || body.effort_override.is_some() {
+        let why = "A model or an effort can only be chosen for the session of a chat.";
+        return json_error(StatusCode::BAD_REQUEST, why);
     }
     let task_id = body.task_id.unwrap_or_else(|| new_id("task"));
     let origin = body.origin.unwrap_or(ClientOrigin::Cli);
@@ -8070,11 +8381,13 @@ async fn handle_client_ws(
                             bmsg,
                             ServerWsEvent::ToolSetupUpdated { .. }
                                 | ServerWsEvent::ProvidersUpdated
+                                | ServerWsEvent::ComputersUpdated
                                 | ServerWsEvent::AgentSessionsUpdated
                                 | ServerWsEvent::ChatChanged { .. }
                                 | ServerWsEvent::UsageUpdated { .. }
                                 | ServerWsEvent::TerminalEvent { .. }
                                 | ServerWsEvent::TasksUpdated { .. }
+                                | ServerWsEvent::PlanUpdated { .. }
                         ) && send_origin == ClientOrigin::Cli
                         {
                             continue;
@@ -8094,6 +8407,7 @@ async fn handle_client_ws(
                             | (Some(sid), ServerWsEvent::ArbiterEvaluated { session_id, .. })
                             | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. })
                             | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. })
+                            | (Some(sid), ServerWsEvent::PlanUpdated { session_id, .. })
                             | (Some(sid), ServerWsEvent::TasksUpdated { session_id, .. }) => {
                                 sid == session_id
                             }

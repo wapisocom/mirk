@@ -5,27 +5,31 @@ use super::{AgentError, AgentKind};
 use crate::provider_setup::strip_ansi;
 use crate::sdk_bin::{self, ProcessTreeGuard};
 use crate::session_importer::redact_sensitive_text;
+use crate::ssh::{self, Far};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
+pub(crate) const API_KEY_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AGY_ADC_AUTH",
+];
+pub(crate) const API_KEY_PREFIX: &str = "GOOGLE_GENAI_USE_";
+
 /// Variables that would make Claude Code, Codex or Antigravity work with (and bill) an API key.
 pub fn is_api_key_var(name: &str) -> bool {
-    const EXACT: [&str; 7] = [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "AGY_ADC_AUTH",
-    ];
     // Windows does not tell upper and lower case apart here.
     let name = name.to_ascii_uppercase();
-    EXACT.contains(&name.as_str()) || name.starts_with("GOOGLE_GENAI_USE_")
+    API_KEY_VARS.contains(&name.as_str()) || name.starts_with(API_KEY_PREFIX)
 }
 
 /// The names of those variables that Mirk itself got.
@@ -70,15 +74,44 @@ struct Running {
     // First, because it drops first: it finds the tool's children through the tool itself.
     tree: ProcessTreeGuard,
     child: Child,
+    /// The tool on another computer; `child` is then the `ssh` that carries it.
+    far: FarSlot,
+}
+
+type FarSlot = Arc<Mutex<Option<Far>>>;
+
+/// How long the end of a tool on another computer is waited for.
+const FAR_END: Duration = Duration::from_secs(5);
+
+impl Running {
+    /// Ends it here, and there too: a tool does not always notice that its connection is gone.
+    fn stop(self) {
+        let far = lock(&self.far).take();
+        drop(self);
+        if let Some(far) = far {
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                far.end();
+                let _ = done.send(());
+            });
+            let _ = ended.recv_timeout(FAR_END);
+        }
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for AgentChild {
     /// Stopping a tree takes a moment, longer on a busy computer, and must not hold up other chats.
     fn drop(&mut self) {
-        let running = self.running.take();
+        let Some(running) = self.running.take() else {
+            return;
+        };
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(running))),
-            Err(_) => drop(running),
+            Ok(runtime) => drop(runtime.spawn_blocking(move || running.stop())),
+            Err(_) => running.stop(),
         }
     }
 }
@@ -94,11 +127,17 @@ impl AgentChild {
         let failed = |why: String| {
             AgentError::Failed(format!("{} could not be started: {why}", kind.name()))
         };
-        let mut cmd = sdk_bin::cli_command(program, args).map_err(|e| failed(e.to_string()))?;
+        let host = ssh::parse(program).map(|(host, _)| host.to_string());
+        let mut cmd = if host.is_some() {
+            ssh::tool_command(program, args, cwd)?
+        } else {
+            let mut cmd = sdk_bin::cli_command(program, args).map_err(|e| failed(e.to_string()))?;
+            if let Some(cwd) = cwd {
+                cmd.current_dir(cwd);
+            }
+            cmd
+        };
         use_own_sign_in(&mut cmd);
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
-        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -108,15 +147,17 @@ impl AgentChild {
         // in there too: giving up while waiting must not leave the program running.
         tokio::task::spawn_blocking(move || {
             let mut child = cmd.spawn()?;
+            let errors = ErrorTail::follow(child.stderr.take(), host);
             Ok(Self {
                 kind,
                 stdin: child.stdin.take(),
                 stdout: child.stdout.take(),
-                errors: ErrorTail::follow(child.stderr.take()),
                 running: Some(Running {
                     tree: ProcessTreeGuard::new(child.id()),
                     child,
+                    far: errors.far.clone(),
                 }),
+                errors,
             })
         })
         .await
@@ -146,6 +187,10 @@ impl AgentChild {
         let status = running.child.wait().await?;
         // The process id may belong to another program from here on.
         running.tree.disarm();
+        // Without its connection the tool there may still run.
+        if status.code() != Some(ssh::SSH_FAILED) {
+            lock(&running.far).take();
+        }
         Ok(status)
     }
 
@@ -155,8 +200,9 @@ impl AgentChild {
         if let Ok(Ok(status)) = tokio::time::timeout(grace, self.wait()).await {
             return Some(status);
         }
-        let running = self.running.take();
-        let _ = tokio::task::spawn_blocking(move || drop(running)).await;
+        if let Some(running) = self.running.take() {
+            let _ = tokio::task::spawn_blocking(move || running.stop()).await;
+        }
         None
     }
 
@@ -170,6 +216,11 @@ impl AgentChild {
 #[derive(Clone, Default)]
 pub struct ErrorTail {
     bytes: Arc<Mutex<Vec<u8>>>,
+    /// The other computer, for a tool that runs there.
+    host: Option<String>,
+    /// Known as soon as the tool there has started.
+    far: FarSlot,
+    connected: Arc<AtomicBool>,
 }
 
 impl ErrorTail {
@@ -177,15 +228,19 @@ impl ErrorTail {
     const MAX_LINES: usize = 4;
 
     /// Reads all of `stderr`, so that the program never waits for room in the pipe.
-    fn follow(stderr: Option<ChildStderr>) -> Self {
-        let tail = Self::default();
+    fn follow(stderr: Option<ChildStderr>, host: Option<String>) -> Self {
+        let tail = Self {
+            host,
+            ..Self::default()
+        };
         if let Some(mut stderr) = stderr {
-            let bytes = tail.bytes.clone();
+            let tail = tail.clone();
             tokio::spawn(async move {
                 let mut chunk = [0u8; 4096];
                 while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
-                    let mut bytes = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut bytes = lock(&tail.bytes);
                     bytes.extend_from_slice(&chunk[..n]);
+                    tail.look_for_start(&mut bytes);
                     let excess = bytes.len().saturating_sub(Self::MAX_BYTES);
                     bytes.drain(..excess);
                 }
@@ -194,9 +249,50 @@ impl ErrorTail {
         tail
     }
 
+    /// Takes out the line with which a tool on another computer begins.
+    fn look_for_start(&self, bytes: &mut Vec<u8>) {
+        let Some(host) = &self.host else { return };
+        if self.connected.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut from = 0;
+        while let Some(length) = bytes[from..].iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&bytes[from..from + length]);
+            if let Some(far) = Far::from_line(host, &line) {
+                *lock(&self.far) = Some(far);
+                self.connected.store(true, Ordering::Relaxed);
+                bytes.drain(..=from + length);
+                return;
+            }
+            from += length + 1;
+        }
+    }
+
+    /// Why a tool on another computer did not start or go on, if that was not its own doing.
+    pub fn connection_problem(
+        &self,
+        kind: AgentKind,
+        status: Option<std::process::ExitStatus>,
+    ) -> Option<String> {
+        let host = self.host.as_deref()?;
+        let name = kind.name();
+        match status?.code()? {
+            ssh::SSH_FAILED if self.connected.load(Ordering::Relaxed) => {
+                Some(format!("The connection to {host} was lost."))
+            }
+            ssh::NO_FOLDER => Some(format!("The project folder does not exist on {host}.")),
+            126 | 127 => Some(format!("{name} is not installed on {host} any more.")),
+            code => ssh::problem(
+                host,
+                Some(code),
+                &String::from_utf8_lossy(&lock(&self.bytes)),
+            ),
+        }
+    }
+
     /// The last few lines without colour codes and secrets; empty when there were none.
     pub fn text(&self) -> String {
-        let bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = lock(&self.bytes);
         let text = strip_ansi(&String::from_utf8_lossy(&bytes));
         drop(bytes);
         let lines: Vec<&str> = text
@@ -214,6 +310,9 @@ impl ErrorTail {
         kind: AgentKind,
         status: Option<std::process::ExitStatus>,
     ) -> String {
+        if let Some(why) = self.connection_problem(kind, status) {
+            return why;
+        }
         let status = status.map_or(String::new(), |s| format!(" ({s})"));
         format!(
             "{} stopped unexpectedly{status}. {}",

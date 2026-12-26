@@ -106,7 +106,11 @@ pub(super) async fn running(program: &Path) -> Option<Arc<Server>> {
 
 /// The chats of the command line, as files.
 #[cfg(not(test))]
-pub(super) fn chats_folder(_program: &Path) -> PathBuf {
+pub(super) fn chats_folder(program: &Path) -> PathBuf {
+    if crate::ssh::is_address(program) {
+        // Never exists here.
+        return program.with_file_name("conversations");
+    }
     crate::sdk_bin::user_home_dir().join(".gemini/antigravity-cli/conversations")
 }
 

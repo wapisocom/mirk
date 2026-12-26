@@ -1,0 +1,393 @@
+//! Chats that work on another computer. The connection is played: a shell of this computer runs
+//! what Mirk sends through ssh, with a home folder of its own. Without a shell nothing is tested.
+
+#[path = "../../mirk-bridge/tests/support/fake_agent.rs"]
+mod fake_agent;
+#[path = "support/tools_app.rs"]
+mod tools_app;
+
+use fake_agent::FakeAgent;
+use mirk_bridge::ProviderId;
+use reqwest::Method;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tools_app::{claude, claude_with, codex, new_id, says, App};
+
+const HOST: &str = "me@devbox";
+const FAR_MODEL: &str = "claude-sonnet-4-6";
+
+fn shell() -> Option<PathBuf> {
+    let place = match cfg!(windows) {
+        true => r"C:\Program Files\Git\usr\bin\sh.exe",
+        false => "/bin/sh",
+    };
+    Some(PathBuf::from(place)).filter(|place| place.is_file())
+}
+
+/// A path as the shell writes it.
+fn there(path: &Path) -> String {
+    let path = path.to_str().unwrap().replace('\\', "/");
+    match path.split_once(":/") {
+        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+        None => path,
+    }
+}
+
+fn write_script(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let mut git = std::process::Command::new("git");
+    let own = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let ran = git.current_dir(dir).args(own).args(args).output().unwrap();
+    assert!(ran.status.success(), "git {args:?}: {ran:?}");
+}
+
+/// The other computer, with one tool and one project.
+struct Far {
+    home: PathBuf,
+    project: PathBuf,
+    claude: FakeAgent,
+    ssh: FakeAgent,
+}
+
+impl Far {
+    /// `work`: what Claude does there in a turn, as shell commands.
+    fn new(app: &App, shell: &Path, claude: FakeAgent, work: &str) -> Self {
+        let home = app.root.join("far home");
+        let project = home.join("api");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("app.txt"), "one\n").unwrap();
+        git(&project, &["init", "-q"]);
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-qm", "first"]);
+        let program = claude.program().to_str().unwrap().replace('\\', "/");
+        let wrapper = format!(
+            "#!/bin/sh\ncase \"$*\" in *--permission-prompt-tool*) {work};; esac\n\
+             exec '{program}' \"$@\"\n"
+        );
+        write_script(&home.join(".local/bin/claude"), &wrapper);
+        // The shell of Git for Windows does not say "Linux".
+        let bin = app.root.join("far bin");
+        write_script(&bin.join("uname"), "#!/bin/sh\necho Linux\n");
+        // Before the programs of Windows with the same names, such as `find`.
+        let mut path = vec![bin, shell.parent().unwrap().to_path_buf()];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let ssh = FakeAgent::new(&[json!({"run_last": {
+            "shell": shell,
+            "env": {
+                "HOME": there(&home),
+                "SHELL": "/bin/sh",
+                "PATH": std::env::join_paths(path).unwrap().to_str().unwrap(),
+                "MSYS_NO_PATHCONV": "1",
+                "MSYS2_ARG_CONV_EXCL": "*",
+            },
+        }})]);
+        std::env::set_var("MIRK_SSH_BIN", ssh.program());
+        Self {
+            home,
+            project,
+            claude,
+            ssh,
+        }
+    }
+
+    /// How often Claude was started there for a chat, with its arguments.
+    fn turns(&self) -> Vec<fake_agent::Start> {
+        let starts = self.claude.starts().into_iter();
+        let is_turn =
+            |s: &fake_agent::Start| s.args.iter().any(|a| a == "--permission-prompt-tool");
+        starts.filter(is_turn).collect()
+    }
+}
+
+fn turn(session: &str, reply: &str) -> Vec<Value> {
+    let text = json!({"type": "text", "text": reply});
+    vec![
+        json!({"args": ["--permission-prompt-tool"], "once": true}),
+        json!({"expect": {"type": "control_request", "request": {"subtype": "initialize"}}}),
+        json!({"send": {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$last/request_id",
+            "response": {"account": {"tokenSource": "claude.ai"}},
+        }}}),
+        json!({"expect": {"type": "user"}, "as": "message"}),
+        json!({"send": {"type": "system", "subtype": "init", "session_id": session}}),
+        json!({"send": {"type": "assistant", "uuid": new_id(), "parent_tool_use_id": null,
+            "message": {"content": [text]}}}),
+        json!({"send": {
+            "type": "result", "subtype": "success", "is_error": false, "result": reply,
+            "terminal_reason": "completed", "num_turns": 1,
+            "user_message_uuids": ["$message/uuid"],
+            "usage": {"input_tokens": 3, "output_tokens": 7},
+        }}),
+    ]
+}
+
+/// Mirk with its own Claude, and a computer whose Claude plays `turns`.
+async fn start(turns: &[Vec<Value>], work: &str) -> Option<(App, Far)> {
+    let shell = shell()?;
+    let verdict = json!({"verdict": "approved", "score": 97, "summary": "Fine.", "issues": []});
+    let judge = vec![
+        json!({"args": ["-p", "json"]}),
+        json!({"read_text": true}),
+        json!({"send": {"type": "result", "is_error": false, "result": verdict.to_string()}}),
+        json!({"exit": 0}),
+    ];
+    let app = App::start(claude(&[judge]), codex(&[]), &[ProviderId::ClaudeCode]).await;
+    let parts = [&[says(&["agents"], "[]")], turns].concat();
+    let far = Far::new(&app, &shell, claude_with(&[FAR_MODEL], &parts), work);
+    let (status, computer) = connect(&app).await;
+    assert_eq!(status, 201, "{computer} {:?}", far.claude.starts());
+    Some((app, far))
+}
+
+async fn connect(app: &App) -> (u16, Value) {
+    let body = json!({ "host": HOST });
+    app.call(Method::POST, "/computers", body).await
+}
+
+async fn far_chat(app: &App, far: &Far) -> String {
+    let body = json!({"computer": HOST, "working_dir": there(&far.project)});
+    let (status, folder) = app.call(Method::POST, "/folders", body).await;
+    assert_eq!(status, 201, "{folder}");
+    assert_eq!(folder["computer"], HOST);
+    assert_eq!(folder["folder_name"], format!("api · {HOST}"));
+    let body = json!({ "folder": folder["folder_name"] });
+    let (_, thread) = app.call(Method::POST, "/threads", body).await;
+    assert_eq!(thread["computer"], HOST, "{thread}");
+    assert_eq!(thread["working_dir"], there(&far.project));
+    thread["thread_id"].as_str().unwrap().to_string()
+}
+
+fn say(prompt: &str) -> Value {
+    json!({"prompt": prompt, "arbiter_mode": "off", "effort_override": "high"})
+}
+
+#[tokio::test]
+async fn a_chat_works_with_the_tools_of_a_connected_computer() {
+    let id = new_id();
+    let turns = [turn(&id, "Changed it there."), turn(&id, "Once more.")];
+    let work = "echo two >>app.txt; echo new >new.txt";
+    let Some((app, far)) = start(&turns, work).await else {
+        return;
+    };
+    let list = app.get("/computers").await;
+    let computer = &list["computers"][0];
+    assert_eq!(
+        (&computer["host"], &computer["state"]),
+        (&json!(HOST), &json!("ready"))
+    );
+    let of = |name: &str| {
+        let mut tools = computer["tools"].as_array().unwrap().iter();
+        tools.find(|t| t["name"] == name).unwrap().clone()
+    };
+    let tool = of("Claude Code");
+    assert_eq!(
+        (&tool["installed"], &tool["signed_in"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(of("Codex")["installed"], false);
+
+    let home = app.get(&format!("/computers/{HOST}/folders")).await;
+    assert_eq!(home["path"], there(&far.home));
+    assert_eq!(home["folders"], json!(["api"]));
+
+    let chat = far_chat(&app, &far).await;
+    let preview = json!({"prompt": "Add a line", "thread_id": chat, "include_models": true});
+    let (_, preview) = app.call(Method::POST, "/route/preview", preview).await;
+    // What Claude itself names there; the documented models come on top, as on this computer.
+    let models = preview["active_models"].as_array().unwrap().iter();
+    let named = models.filter(|m| m["source"] == "cli_cache");
+    let named: Vec<&Value> = named.map(|m| &m["api_model_id"]).collect();
+    assert_eq!(named, [FAR_MODEL]);
+
+    let (status, reply) = app.send(&chat, say("Add a line")).await;
+    assert_eq!(status, 200, "{reply}\n{:?}", far.claude.off_script());
+    let answer = reply["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(answer["content"], "Changed it there.");
+    let diff = answer["code_diff"].to_string();
+    assert!(
+        diff.contains("app.txt") && diff.contains("+two"),
+        "{answer}"
+    );
+    assert!(diff.contains("new.txt"), "{answer}");
+
+    // The Judge of this computer gets to see what was changed there.
+    let mut again = say("Add another line");
+    again["arbiter_mode"] = json!("always");
+    let (_, reply) = app.send(&chat, again).await;
+    let answer = reply["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(answer["content"], "Once more.");
+    let verdict = &answer["arbiter"];
+    assert!(
+        verdict["judge_model_slug"]
+            .as_str()
+            .unwrap()
+            .contains("opus-4-8"),
+        "{verdict}"
+    );
+    let shown = app.claude.texts();
+    assert!(shown.len() == 1 && shown[0].contains("+two"), "{shown:?}");
+    let starts = far.turns();
+    assert_eq!(starts.len(), 2);
+    let project = std::fs::canonicalize(&far.project).unwrap();
+    assert_eq!(std::fs::canonicalize(&starts[0].cwd).unwrap(), project);
+    assert!(
+        starts[1].args.contains(&id),
+        "it goes on there: {:?}",
+        starts[1].args
+    );
+    let here = app.claude.starts().into_iter();
+    let here = here.filter(|s| s.args.iter().any(|a| a == "--permission-prompt-tool"));
+    assert_eq!(here.count(), 0, "nothing of it runs on this computer");
+    for start in far.ssh.starts() {
+        let has = |word: &str| start.args.iter().any(|a| a == word);
+        assert!(has("BatchMode=yes") && has(HOST), "{:?}", start.args);
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_was_begun_there_goes_on_in_mirk() {
+    let id = new_id();
+    let Some((app, far)) = start(&[turn(&id, "Going on.")], ":").await else {
+        return;
+    };
+    let cwd = there(&far.project);
+    let row = |role: &str, text: &str, time: &str| {
+        let message = json!({"role": role, "content": text});
+        let row = json!({"type": role, "sessionId": id, "uuid": new_id(), "cwd": cwd,
+            "timestamp": time, "message": message});
+        format!("{row}\n")
+    };
+    let file = far.home.join(format!(".claude/projects/x/{id}.jsonl"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut text = row("user", "Look at the login", "2026-12-20T10:00:00Z");
+    text += &row("assistant", "It is broken.", "2026-12-20T10:00:05Z");
+    std::fs::write(&file, &text).unwrap();
+
+    let list = app.get(&format!("/computers/{HOST}/sessions")).await;
+    assert_eq!(list["errors"], json!([]));
+    let session = &list["sessions"][0];
+    assert_eq!(
+        (&session["id"], &session["title"]),
+        (&json!(id), &json!("Look at the login"))
+    );
+    let open = || async {
+        let path = format!("/computers/{HOST}/sessions/open");
+        let (status, body) = app
+            .call(
+                Method::POST,
+                &path,
+                json!({"kind": session["kind"], "id": id}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body["thread_id"].as_str().unwrap().to_string()
+    };
+    let chat = open().await;
+    assert_eq!(open().await, chat, "one session, one chat");
+    let texts = |messages: Vec<(String, String)>| -> Vec<String> {
+        messages.into_iter().map(|(_, text)| text).collect()
+    };
+    let detail = app.get(&format!("/threads/{chat}")).await;
+    assert_eq!(detail["thread"]["computer"], HOST);
+    assert_eq!(detail["thread"]["folder"], format!("api · {HOST}"));
+    let shown = texts(app.messages(&chat).await);
+    assert_eq!(shown, ["Look at the login", "It is broken."]);
+
+    // Somebody goes on in a terminal there. A message of Mirk comes after that.
+    text += &row("user", "Try a fix", "2026-12-20T11:00:00Z");
+    text += &row("assistant", "Fixed.", "2026-12-20T11:00:05Z");
+    std::fs::write(&file, &text).unwrap();
+    let (status, reply) = app.send(&chat, say("Now add a test")).await;
+    assert_eq!(status, 200, "{reply}\n{:?}", far.claude.off_script());
+    let shown = texts(app.messages(&chat).await);
+    let all = [
+        "Look at the login",
+        "It is broken.",
+        "Try a fix",
+        "Fixed.",
+        "Now add a test",
+        "Going on.",
+    ];
+    assert_eq!(shown, all);
+    assert!(far.turns()[0].args.contains(&id));
+
+    // One whose first message is a picture: longer than the part that is read for the list.
+    let picture = new_id();
+    let place = file.with_file_name(format!("{picture}.jsonl"));
+    let long = json!({"type": "user", "uuid": new_id(), "sessionId": picture,
+        "message": {"role": "user", "content": [{"type": "text", "text": "Look at this"},
+            {"type": "image", "source": {"data": "A".repeat(40_000)}}]},
+        "timestamp": "2026-12-20T11:00:00Z", "cwd": there(&far.project)});
+    std::fs::write(&place, format!("{{\"type\":\"mode\"}}\n{long}\n")).unwrap();
+    let path = format!("/computers/{HOST}/sessions?refresh=1");
+    let list = app.get(&path).await;
+    let mut rows = list["sessions"].as_array().unwrap().iter();
+    let row = rows.find(|row| row["id"] == json!(picture));
+    let row = row.unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(row["title"], "Look at this");
+    assert_eq!(row["cwd"], json!(there(&far.project)));
+}
+
+#[tokio::test]
+async fn a_computer_that_does_not_answer_is_explained() {
+    let app = App::start(claude(&[]), codex(&[]), &[ProviderId::ClaudeCode]).await;
+    let ssh = FakeAgent::new(&[
+        json!({"stderr": "me@devbox: Permission denied (publickey).\n"}),
+        json!({"exit": 255}),
+    ]);
+    std::env::set_var("MIRK_SSH_BIN", ssh.program());
+    for bad in ["", "-oProxyCommand=x", "a b", "a/b"] {
+        let (status, _) = app
+            .call(Method::POST, "/computers", json!({ "host": bad }))
+            .await;
+        assert_eq!(status, 400, "{bad}");
+    }
+    assert!(ssh.starts().is_empty());
+    let (status, body) = connect(&app).await;
+    assert_eq!(status, 502);
+    assert!(
+        body["error"].as_str().unwrap().contains("Set up a key"),
+        "{body}"
+    );
+    assert_eq!(app.get("/computers").await["computers"], json!([]));
+}
+
+#[tokio::test]
+async fn a_disconnected_computer_keeps_its_chats_but_does_nothing() {
+    let Some((app, far)) = start(&[], ":").await else {
+        return;
+    };
+    let chat = far_chat(&app, &far).await;
+    let body = json!({"computer": HOST, "working_dir": "~/.ssh"});
+    std::fs::create_dir_all(far.home.join(".ssh")).unwrap();
+    let (status, body) = app.call(Method::POST, "/folders", body).await;
+    assert_eq!(status, 400, "{body}");
+
+    let terminal = format!("/threads/{chat}/terminal");
+    let (status, body) = app.call(Method::GET, &terminal, json!({})).await;
+    assert_eq!(
+        status, 409,
+        "a terminal would be one of this computer: {body}"
+    );
+
+    let path = format!("/computers/{HOST}");
+    let (status, _) = app.call(Method::DELETE, &path, json!({})).await;
+    assert_eq!(status, 204);
+    let (status, body) = app.send(&chat, say("Go on")).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("not connected"),
+        "{body}"
+    );
+    assert!(app.chats().await.contains(&chat));
+    assert!(far.turns().is_empty());
+}

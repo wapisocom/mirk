@@ -404,13 +404,19 @@ impl AppState {
             }
         }
         let rows = one_row_per_session(sessions, &here);
+        let there = self.known_names_there();
         Ok(rows
             .into_iter()
             .map(|session| {
                 let own = local.get(&session.id);
                 let copy = copies.get(&session.id);
                 let thread_id = own.or(copy.map(|thread| &thread.thread_id));
-                let place = if here.contains_key(&session.id) {
+                let of_thread = own.and_then(|id| self.store.get_thread(id).ok().flatten());
+                let computer = of_thread.and_then(|thread| thread.computer);
+                let computer = computer.or_else(|| there.get(&session.id).cloned());
+                let place = if computer.is_some() {
+                    "computer"
+                } else if here.contains_key(&session.id) {
                     "this_computer"
                 } else {
                     place_word(session.place)
@@ -421,6 +427,8 @@ impl AppState {
                     "id": session.id,
                     "title": title.unwrap_or(&session.title),
                     "place": place,
+                    // The connected computer that has it.
+                    "computer": computer,
                     "state": state_word(session.state),
                     "online": session.online,
                     "repository": session.repository,
@@ -668,15 +676,6 @@ impl AppState {
         Ok(merged)
     }
 
-    /// The chat that this computer has of the session, or the copy that was opened before.
-    fn chat_of_remote(&self, id: &str) -> Result<Option<String>> {
-        let local = self.store.threads_by_remote_name("claude")?.remove(id);
-        match local {
-            Some(thread_id) => Ok(Some(thread_id)),
-            None => self.store.remote_chat_of(id),
-        }
-    }
-
     /// The chats of a repository belong to its project, if there is one.
     fn folder_of_remote(&self, session: &CloudSession) -> Result<String> {
         let name = session.repository.as_deref().unwrap_or_default();
@@ -690,11 +689,39 @@ impl AppState {
         Ok(same.unwrap_or_else(|| name.to_string()))
     }
 
+    /// Now that the session itself has a chat, one that never got any of its messages is no use.
+    fn remove_empty_copy(&self, id: &str) -> Result<()> {
+        if let Some(copy) = self.store.remote_chat_of(id)? {
+            let messages = self.store.list_messages(&copy)?;
+            if !messages.iter().any(|message| message.role == "user") {
+                self.store.forget_thread(&copy)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn open_remote_session(
         &self,
         id: &str,
     ) -> Result<Result<String, axum::response::Response>> {
-        if let Some(thread_id) = self.chat_of_remote(id)? {
+        // The chat that has the session itself comes before a copy.
+        let own = self.store.threads_by_remote_name("claude")?.remove(id);
+        if let Some(thread_id) = own {
+            self.remove_empty_copy(id)?;
+            return Ok(Ok(thread_id));
+        }
+        let is_there = self.remote_sessions.session(id);
+        if is_there.is_none_or(|session| session.place == Place::Computer) {
+            // On a connected computer it goes on in Mirk itself, with all that Mirk does.
+            if let Some((host, session)) = self.session_there(id).await {
+                let opened = self.open_session_there(&host, &session).await?;
+                if opened.is_ok() {
+                    self.remove_empty_copy(id)?;
+                }
+                return Ok(opened);
+            }
+        }
+        if let Some(thread_id) = self.store.remote_chat_of(id)? {
             return Ok(Ok(thread_id));
         }
         let program = match self.claude_program().await {

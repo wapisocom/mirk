@@ -393,6 +393,7 @@ pub(crate) mod tests {
             }],
             touched_files: Vec::new(),
             force: false,
+            computer: None,
         }
     }
 
@@ -461,7 +462,10 @@ pub(crate) mod tests {
         store.delete_thread("t1").unwrap();
         assert!(!store.is_remote_session("codex", "b").unwrap());
         assert_eq!(mark("codex", "b"), 0);
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::LATEST_SCHEMA_VERSION
+        );
     }
 
     #[test]

@@ -7,8 +7,8 @@ use super::last_list::{self, FolderStamp};
 use super::rpc::{Incoming, RpcError};
 use super::{child, LiveText, TurnCommand, EVENT_BUFFER};
 use super::{
-    Access, AgentError, AgentEvent, AgentKind, Decision, SessionInfo, SessionState, Turn,
-    TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
+    Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, SessionInfo, SessionState,
+    Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use crate::morse_agent::MorseUsage;
 use crate::session_importer::{is_remote_codex_originator, redact_sensitive_text};
@@ -52,6 +52,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         events,
         access: req.access,
         project: req.cwd.clone(),
+        far: req.program.as_deref().is_some_and(crate::ssh::is_address),
         live: LiveText::default(),
         messages: Vec::new(),
         open: Vec::new(),
@@ -304,10 +305,11 @@ fn turn_params(thread: &str, req: &TurnRequest, setup: &Value) -> Value {
     // On Windows Codex also answers with less access when its sandbox is not set up. Insisting on
     // more starts that sandbox all the same, and it then changes the permissions of everything in
     // the folder for temporary files, for minutes. There, Codex asks, and Mirk allows the edits.
+    let far = req.program.as_deref().is_some_and(crate::ssh::is_address);
     let has = setup["sandbox"]["type"].as_str();
     if has != Some(sandbox) && sandbox == "readOnly" {
         params["sandboxPolicy"] = json!({"type": sandbox, "networkAccess": false});
-    } else if has != Some(sandbox) && !cfg!(windows) {
+    } else if has != Some(sandbox) && (!cfg!(windows) || far) {
         params["sandboxPolicy"] = json!({
             "type": sandbox,
             "writableRoots": [],
@@ -396,6 +398,8 @@ struct Run {
     events: mpsc::Sender<AgentEvent>,
     access: Access,
     project: PathBuf,
+    /// Codex runs on another computer, whose files Mirk cannot look at.
+    far: bool,
     live: LiveText,
     /// What Codex wrote so far: item id and text.
     messages: Vec<(String, String)>,
@@ -608,6 +612,14 @@ impl Run {
                         if let (Some("fileChange"), Some(id)) = (kind, item["id"].as_str()) {
                             self.changes.insert(id.to_string(), item["changes"].clone());
                         }
+                        if done {
+                            if let Some(ended) = ended_command(item) {
+                                self.emit_after_text(AgentEvent::Command(ended)).await;
+                            }
+                            if kind == Some("fileChange") && item["status"] == "completed" {
+                                self.emit_after_text(AgentEvent::Edited).await;
+                            }
+                        }
                         if let Some(line) = activity(item, &self.project).filter(|_| !done) {
                             self.show_activity(line).await;
                         }
@@ -647,6 +659,10 @@ impl Run {
             "error" if own && params["willRetry"] == true => {
                 let line = "Codex lost its connection and tries again".to_string();
                 self.show_activity(line).await;
+            }
+            "turn/plan/updated" if own => {
+                let news = super::plan_of(&params["plan"], "step");
+                self.emit_after_text(AgentEvent::Plan(news)).await;
             }
             "thread/tokenUsage/updated" => self.count(params),
             "serverRequest/resolved" => {
@@ -722,7 +738,12 @@ impl Run {
         let decision = if self.stop_until.is_some() {
             Some(Decision::Deny)
         } else {
-            approvals::allowed_by(self.access, &ask, params, changes, &self.project)
+            let access = match self.access {
+                // Only with a look at the files is it sure that a change stays in the project.
+                Access::AutoEdit if self.far => Access::Ask,
+                access => access,
+            };
+            approvals::allowed_by(access, &ask, params, changes, &self.project)
                 .then_some(Decision::Allow)
         };
         if let Some(Ok(answer)) = decision.map(|decision| approvals::answer(&ask, &decision)) {
@@ -858,6 +879,27 @@ pub(super) fn activity(item: &Value, project: &std::path::Path) -> Option<String
     let first = line.lines().next().unwrap_or_default();
     let short: String = first.chars().take(160).collect();
     Some(redact_sensitive_text(&short))
+}
+
+/// The command of an item that is over. Codex sends no exit code for one that was not allowed.
+fn ended_command(item: &Value) -> Option<EndedCommand> {
+    if !matches!(
+        item["type"].as_str()?,
+        "commandExecution" | "command_execution"
+    ) {
+        return None;
+    }
+    let code = item["exitCode"].as_i64().or(item["exit_code"].as_i64());
+    let code = code.and_then(|code| i32::try_from(code).ok());
+    let output = item["aggregatedOutput"]
+        .as_str()
+        .or(item["aggregated_output"].as_str())
+        .unwrap_or_default();
+    Some(EndedCommand::new(
+        without_shell(item["command"].as_str()?),
+        code,
+        output,
+    ))
 }
 
 fn command_activity(action: &Value) -> String {
@@ -1009,8 +1051,11 @@ mod tests {
             let params = json!({"threadId": "t1", "turnId": turn, "tokenUsage": {"last": tokens}});
             note("thread/tokenUsage/updated", params)
         };
-        let command = json!({"id": "c1", "type": "commandExecution", "command": "sh -c 'npm test'",
+        let command = json!({"id": "c1", "type": "commandExecution", "command": "bash -lc 'npm test'",
             "commandActions": [{"type": "unknown", "command": "npm test"}]});
+        let mut ended = command.clone();
+        ended["exitCode"] = json!(1);
+        ended["aggregatedOutput"] = json!("1 failed");
         let fake = fake(&[
             hello(),
             signed_in(),
@@ -1025,7 +1070,7 @@ mod tests {
                     json!({"id": "m1", "type": "agentMessage", "text": "I look."}),
                 ),
                 item("started", "t1", command.clone()),
-                item("completed", "t1", command),
+                item("completed", "t1", ended),
                 item(
                     "completed",
                     "a helper",
@@ -1050,6 +1095,8 @@ mod tests {
         let activity = AgentEvent::Activity("Running: npm test".into());
         let at = events.iter().position(|event| *event == activity).unwrap();
         assert_eq!(events[at - 1], AgentEvent::Text("I look.".into()));
+        let ended = EndedCommand::new("npm test", Some(1), "1 failed");
+        assert_eq!(events[at + 1], AgentEvent::Command(ended));
         let whole = "I look.\n\nAll good.";
         assert_eq!(*events.last().unwrap(), AgentEvent::Text(whole.into()));
         let outcome = outcome.unwrap();

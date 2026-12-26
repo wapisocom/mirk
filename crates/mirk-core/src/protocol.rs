@@ -86,6 +86,8 @@ pub enum ServerWsEvent {
     },
     /// The check of the installed tools ended after a page had got the last known list.
     ProvidersUpdated,
+    /// Another computer was connected, looked at or disconnected.
+    ComputersUpdated,
     /// A tool asks during a turn: it waits until the person answers, or the turn is stopped.
     AgentApproval {
         session_id: String,
@@ -132,6 +134,12 @@ pub enum ServerWsEvent {
         session_id: String,
         thread_id: String,
         tasks: Vec<serde_json::Value>,
+    },
+    /// The agent changed the task list it keeps for itself.
+    PlanUpdated {
+        session_id: String,
+        thread_id: String,
+        plan: crate::agent_plan::AgentPlan,
     },
     Error {
         code: String,

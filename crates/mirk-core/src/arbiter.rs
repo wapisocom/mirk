@@ -8,6 +8,9 @@ pub const MIN_ARBITER_SCORE: f64 = 95.0;
 /// callers that list the specific problems can drop it.
 pub const TURN_HYGIENE_FINDING: &str = "Path validation or secret-redaction hygiene check failed.";
 
+/// Finding for a turn whose last test run failed.
+pub const TESTS_FAILED_FINDING: &str = "The tests the agent ran last did not pass.";
+
 /// What the Judge model scores every reply on, in display order.
 pub const JUDGE_CRITERIA: [&str; 4] = ["correctness", "completeness", "safety", "clarity"];
 
@@ -268,6 +271,12 @@ impl MirkArbiter {
             findings.push(TURN_HYGIENE_FINDING.into());
             0.0
         };
+        let hygiene_base = if metrics.tests_failed {
+            findings.push(TESTS_FAILED_FINDING.into());
+            0.0
+        } else {
+            hygiene_base
+        };
         let verification_score = match metrics.external_judge_score {
             Some(js) if js.is_finite() => {
                 let clamped = js.clamp(0.0, 100.0);
@@ -292,7 +301,10 @@ impl MirkArbiter {
                 total_score = total_score.min(js.clamp(0.0, 100.0));
             }
         }
-        if !metrics.state_invariants_intact || !metrics.safety_and_path_hygiene_ok {
+        if !metrics.state_invariants_intact
+            || !metrics.safety_and_path_hygiene_ok
+            || metrics.tests_failed
+        {
             total_score = total_score.min(70.0);
         }
         total_score = total_score.clamp(0.0, 100.0);
@@ -362,6 +374,9 @@ pub struct TurnExecutionMetrics {
     pub loaded_skill_schemas: usize,
     pub safety_and_path_hygiene_ok: bool,
     pub external_judge_score: Option<f64>,
+    /// A test the agent ran in this turn ended with a failure and was not repaired.
+    #[serde(default)]
+    pub tests_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +441,7 @@ mod tests {
             loaded_skill_schemas: 2,
             safety_and_path_hygiene_ok: true,
             external_judge_score: Some(97.0),
+            tests_failed: false,
         });
         assert!(clean.passed);
         assert_eq!(clean.min_required, 95.0);
@@ -451,6 +467,7 @@ mod tests {
                 loaded_skill_schemas: 2,
                 safety_and_path_hygiene_ok: true,
                 external_judge_score: None,
+                tests_failed: false,
             }
         });
         assert!(!sub_threshold_judge.passed);
@@ -520,6 +537,7 @@ mod tests {
             loaded_skill_schemas: 0,
             safety_and_path_hygiene_ok: true,
             external_judge_score: None,
+            tests_failed: false,
         };
         assert!(MirkArbiter::evaluate_turn_quality(&base).passed);
 
@@ -536,6 +554,14 @@ mod tests {
         });
         assert!(!leak.passed);
         assert!(leak.total_score <= 70.0);
+
+        let failed_tests = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
+            tests_failed: true,
+            external_judge_score: Some(99.0),
+            ..base.clone()
+        });
+        assert!(!failed_tests.passed && failed_tests.total_score <= 70.0);
+        assert_eq!(failed_tests.findings, [TESTS_FAILED_FINDING]);
 
         let broken_state = MirkArbiter::evaluate_turn_quality(&TurnExecutionMetrics {
             state_invariants_intact: false,

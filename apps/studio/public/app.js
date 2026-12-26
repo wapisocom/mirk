@@ -13,6 +13,8 @@ const state = {
   collapsedFolders: new Set(),
   messages: [],
   tasks: [],
+  /** The task list the agent keeps for itself: { steps, model_name }. */
+  plan: null,
   pendingQueue: [],
   sessionState: "IDLE",
   activeSessionId: null,
@@ -26,7 +28,14 @@ const state = {
   pendingApiKeyModelId: null,
   benchSearch: "",
   benchlmCatalog: [],
-  modelOverride: localStorage.getItem("mirk-model-override") || "auto",
+  /** What the chats of other computers can choose from: host -> { models, fresh, problem }. */
+  modelsThere: new Map(),
+  /** The model chosen for the open chat, "auto" for none. Each computer has a choice of its own. */
+  get modelOverride() {
+    return pinnedModel(openComputer());
+  },
+  /** The computers connected through ssh; `list` is null until the first answer. */
+  computers: { list: null, suggestions: [], problem: "" },
   effortOverride: localStorage.getItem("mirk-effort-override") || "auto",
   arbiterMode: localStorage.getItem("mirk-arbiter-mode") || "auto",
   autoFinish: localStorage.getItem("mirk-auto-finish") !== "0",
@@ -642,6 +651,8 @@ function stageSwitchChat(prevThreadId, nextThreadId, sessionState) {
   if (stageLive.turn && !stageLive.turn.endedAt) {
     if (sessionState === "FAILED" || sessionState === "ROLLED_BACK") {
       stageFinishTurn("failed", "Ended while another chat was open");
+    } else if (sessionState === "NEEDS_CHANGES") {
+      stageFinishTurn("needs_changes", "Needs changes");
     } else if (!["PLANNING", "EXECUTING", "VERIFYING", "WAITING_APPROVAL"].includes(sessionState)) {
       stageFinishTurn("completed", "Finished while another chat was open");
     } else {
@@ -731,7 +742,7 @@ function stageOnPromptSent(prompt, queued) {
 }
 
 function stageOnActivity(msg) {
-  const closing = msg.phase === "completed" || msg.phase === "failed";
+  const closing = ["completed", "needs_changes", "failed"].includes(msg.phase);
   if (closing && !(stageLive.turn && !stageLive.turn.endedAt)) {
     // The turn was already closed by the session transition: just note the provider's own word.
     const ended = stageRecentlyEndedTurn();
@@ -797,7 +808,8 @@ function stageOnActivity(msg) {
       });
       break;
     case "completed":
-      stageFinishTurn("completed", text);
+    case "needs_changes":
+      stageFinishTurn(msg.phase, text);
       break;
     case "failed":
       stageFinishTurn("failed", text);
@@ -900,6 +912,8 @@ function stageOnSessionState(st) {
     stageRecord("approval", "Waiting for your approval", { ripple: ["core", STAGE_COLORS.warn] });
   } else if (st === "COMPLETED") {
     stageFinishTurn("completed", "Turn completed");
+  } else if (st === "NEEDS_CHANGES") {
+    stageFinishTurn("needs_changes", "Answer saved, the work needs changes");
   } else if (st === "FAILED" || st === "ROLLED_BACK") {
     stageFinishTurn("failed", st === "FAILED" ? "Turn failed" : "Changes rolled back");
   }
@@ -918,12 +932,13 @@ function stageFinishTurn(outcome, text) {
   const turn = stageLive.turn;
   if (!turn || turn.endedAt) return;
   turn.phase = outcome;
-  const ok = outcome === "completed";
+  // The answer has arrived in both cases; only a failed turn has none.
+  const ok = outcome !== "failed";
   const elapsed = stageFormatDuration(Date.now() - turn.startedAt);
   stageRecord(ok ? "done" : "fail", `${text || (ok ? "Done" : "Failed")} · ${elapsed}`, {
-    verified: ok ? turn.node : null,
+    verified: outcome === "completed" ? turn.node : null,
     failed: ok ? null : turn.node,
-    ripple: ["core", ok ? STAGE_COLORS.verify : STAGE_COLORS.fail],
+    ripple: ["core", !ok ? STAGE_COLORS.fail : outcome === "completed" ? STAGE_COLORS.verify : STAGE_COLORS.warn],
     coreBusy: false,
   });
   turn.endedAt = Date.now();
@@ -1057,7 +1072,12 @@ function renderStageLivePanel() {
 
   const live = !turn.endedAt;
   const elapsed = (turn.endedAt || Date.now()) - turn.startedAt;
-  const tone = live ? "live" : turn.outcome === "completed" ? "ok" : "err";
+  const [tone, ending] = live
+    ? ["live", stagePhaseLabel(turn.phase)]
+    : { completed: ["ok", "Last turn · done"], needs_changes: ["warn", "Last turn · needs changes"] }[turn.outcome] || [
+        "err",
+        "Last turn · failed",
+      ];
   const brand = providerBrand(STAGE_BRAND_BY_PROVIDER[turn.providerId] || turn.providerId || "");
   const checklist = turn.checklist ? `${turn.checklist.done}/${turn.checklist.total}` : "—";
   const score = turn.score === null ? "—" : `${turn.score.toFixed(0)}`;
@@ -1078,7 +1098,7 @@ function renderStageLivePanel() {
 
   host.innerHTML = `
     <div class="slp-head">
-      <span class="slp-phase is-${tone}"><span class="slp-phase-dot"></span>${escapeHtml(live ? stagePhaseLabel(turn.phase) : turn.outcome === "completed" ? "Last turn · done" : "Last turn · failed")}</span>
+      <span class="slp-phase is-${tone}"><span class="slp-phase-dot"></span>${escapeHtml(ending)}</span>
       <span class="slp-elapsed">${stageFormatDuration(elapsed)}</span>
     </div>
     <div class="slp-agent">
@@ -1298,9 +1318,11 @@ function toggleImmersiveStage(forceState = null) {
       stageEnsureTicker();
     } else if (stageLive.lastTurn) {
       const lt = stageLive.lastTurn;
-      stageApplyFx(lt.outcome === "completed" ? { verified: lt.node } : { failed: lt.node });
+      if (lt.outcome !== "needs_changes") {
+        stageApplyFx(lt.outcome === "completed" ? { verified: lt.node } : { failed: lt.node });
+      }
       setHudStatus(
-        lt.outcome === "completed" ? "IDLE" : "LAST FAILED",
+        { completed: "IDLE", needs_changes: "NEEDS CHANGES" }[lt.outcome] || "LAST FAILED",
         `Last turn: ${lt.model || "agent"} · ${stageFormatDuration(lt.endedAt - lt.startedAt)} · ${lt.events.length} events. Replay it or send a new message.`
       );
     } else {
@@ -1389,6 +1411,103 @@ async function finishBootCurtain(bootStartedAt = Date.now()) {
   }
 }
 
+/* ---------- The computer of the open chat ---------- */
+
+/** This computer, where another one would have its name. */
+const HERE = "";
+
+/** The other computer the open chat works on, or HERE. */
+const openComputer = () => state.activeThread?.computer || HERE;
+
+/** The pinned model of each computer: one from here may not exist there. */
+const pins = new Map();
+const pinStore = (computer) => (computer ? `mirk-model-override:${computer}` : "mirk-model-override");
+
+function pinnedModel(computer) {
+  if (!pins.has(computer)) pins.set(computer, localStorage.getItem(pinStore(computer)) || "auto");
+  return pins.get(computer);
+}
+
+function pinModel(computer, slug) {
+  pins.set(computer, slug);
+  try {
+    localStorage.setItem(pinStore(computer), slug);
+  } catch (_) {}
+}
+
+const canPin = (models, slug, computer) => models.some((m) => m.slug === slug && isModelSelectable(m, computer));
+
+/** The models the open chat can use. */
+function activeModels() {
+  const computer = openComputer();
+  return computer ? state.modelsThere.get(computer)?.models || [] : state.activeModels;
+}
+
+/** Why there are no models of another computer to choose from. */
+function modelsThereNote(computer) {
+  const known = state.modelsThere.get(computer);
+  if (known?.problem) return known.problem;
+  return known?.fresh ? `No tool on ${computer} is ready. Look under Providers.` : `Asking ${computer} for its models…`;
+}
+
+function noteModelsThere(computer, news) {
+  const known = state.modelsThere.get(computer) || { models: [], fresh: false };
+  state.modelsThere.set(computer, { ...known, problem: "", ...news });
+  const pinned = pinnedModel(computer);
+  if (news.models && pinned !== "auto" && !canPin(news.models, pinned, computer)) pinModel(computer, "auto");
+  if (computer !== openComputer()) return;
+  renderModelPopover();
+  renderComposerPills();
+}
+
+/** The models in groups by tool, as the model picker shows the providers of this computer. */
+function toolsWithModels(models) {
+  const ids = [...new Set(models.map((m) => m.provider_id))];
+  return ids.map((id) => ({
+    provider_id: id,
+    company_name: providerBrand(id).company,
+    ready: true,
+    models: models.filter((m) => m.provider_id === id),
+  }));
+}
+
+/** Brings along what depends on the computer when another chat is opened. */
+function syncComputer() {
+  const computer = openComputer();
+  if (computer === syncComputer.shown) return;
+  syncComputer.shown = computer;
+  // An answer that is still on its way chose among the models of the other computer.
+  livePreviewSeq += 1;
+  state.livePreviewRouting = null;
+  state.livePreviewDecomposition = null;
+  state.livePreviewTaskProfile = null;
+  state.livePreviewArbiterWillRun = false;
+  renderModelPopover();
+  renderComposerPills();
+  syncTerminalChrome();
+}
+syncComputer.shown = HERE;
+
+/** The daemon names such a project "api · devbox". The computer has a badge of its own here. */
+function projectLabel(name, computer) {
+  const mark = ` · ${computer}`;
+  const at = computer ? String(name).lastIndexOf(mark) : -1;
+  return at < 0 ? name : name.slice(0, at) + name.slice(at + mark.length);
+}
+
+const computerOfFolder = (name) => state.folders.find((f) => f.folder_name === name)?.computer || HERE;
+const folderLabel = (name) => projectLabel(name, computerOfFolder(name));
+
+const COMPUTER_ICON_PATHS =
+  '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7" y2="7.5"/><line x1="7" y1="16.5" x2="7" y2="16.5"/>';
+const computerIcon = (size) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${COMPUTER_ICON_PATHS}</svg>`;
+
+function computerBadge(computer) {
+  const host = escapeHtml(computer);
+  return `<span class="computer-badge" title="On ${host}">${computerIcon(10)}<span>${host}</span></span>`;
+}
+
 /* ---------- Providers & models ---------- */
 async function loadProviders({ knownOnly = false } = {}) {
   const res = await fetch(`/api/v1/providers${knownOnly ? "?known=1" : ""}`);
@@ -1449,23 +1568,26 @@ function keepTypedFields(container) {
 function applyUsageSnapshot(usage, modelStatus) {
   if (Array.isArray(usage)) state.usage = usage;
   if (modelStatus && typeof modelStatus === "object") state.modelStatus = modelStatus;
-  if (state.modelOverride !== "auto" && state.modelStatus[state.modelOverride]?.exhausted) {
+  // Usage is only known for the accounts of this computer.
+  const pinned = pinnedModel(HERE);
+  if (pinned !== "auto" && state.modelStatus[pinned]?.exhausted) {
     // The saved choice stays: the model comes back by itself when its limit resets.
-    state.pausedPin = state.modelOverride;
-    state.modelOverride = "auto";
+    state.pausedPin = pinned;
+    pins.set(HERE, "auto");
     renderComposerPills();
     showToast(`${modelNameOf(state.pausedPin)} has reached its limit. Using Auto until it is available again.`);
   } else if (
     state.pausedPin &&
-    state.modelOverride === "auto" &&
+    pinned === "auto" &&
     !state.modelStatus[state.pausedPin]?.exhausted &&
     // Not while its provider is switched off or signed out.
-    state.activeModels.some((m) => m.slug === state.pausedPin && isModelSelectable(m))
+    state.activeModels.some((m) => m.slug === state.pausedPin && isModelSelectable(m, HERE))
   ) {
-    state.modelOverride = state.pausedPin;
+    const back = state.pausedPin;
+    pins.set(HERE, back);
     state.pausedPin = null;
     renderComposerPills();
-    showToast(`${modelNameOf(state.modelOverride)} is available again and selected.`);
+    showToast(`${modelNameOf(back)} is available again and selected.`);
   }
 }
 
@@ -1618,23 +1740,14 @@ function applyProvidersPayload(data) {
 
   // Reset the pinned model when it is gone (provider disconnected, removed from the provider's
   // list, marked unavailable) or cannot run a chat yet (API-only listing).
-  if (state.modelOverride !== "auto" && state.providers.length > 0) {
-    const pinned = state.activeModels.find((m) => m.slug === state.modelOverride);
-    if (!pinned || !isModelSelectable(pinned)) {
-      const owner = state.providers.find((p) =>
-        (p.models || []).some((m) => m.slug === state.modelOverride)
-      );
-      if (owner && !owner.ready) {
-        // Only switched off or signed out: the choice comes back together with the provider.
-        state.pausedPin = state.modelOverride;
-        state.modelOverride = "auto";
-      } else {
-        state.modelOverride = "auto";
-        try {
-          localStorage.setItem("mirk-model-override", "auto");
-        } catch (_) {}
-      }
-    }
+  const pinned = pinnedModel(HERE);
+  if (pinned !== "auto" && state.providers.length > 0 && !canPin(state.activeModels, pinned, HERE)) {
+    const owner = state.providers.find((p) => (p.models || []).some((m) => m.slug === pinned));
+    if (owner && !owner.ready) {
+      // Only switched off or signed out: the choice comes back together with the provider.
+      state.pausedPin = pinned;
+      pins.set(HERE, "auto");
+    } else pinModel(HERE, "auto");
   }
 
   renderConnectedDock();
@@ -1656,7 +1769,7 @@ function applyProvidersPayload(data) {
 function routingInputs() {
   const models = state.activeModels.map((m) => m.slug).sort();
   const providers = state.providers.map((p) => [p.provider_id, Boolean(p.ready), Boolean(p.installed)]);
-  return JSON.stringify([models, providers, state.modelOverride]);
+  return JSON.stringify([models, providers, pinnedModel(HERE)]);
 }
 
 function showSdkBanner(text, isError = false) {
@@ -1854,7 +1967,7 @@ function railProjects() {
     stats.set(t.folder, s);
   }
   return state.folders
-    .map((f, i) => ({ name: f.folder_name, index: i, ...(stats.get(f.folder_name) || { count: 0, last: "" }) }))
+    .map((f, i) => ({ name: f.folder_name, computer: f.computer, index: i, ...(stats.get(f.folder_name) || { count: 0, last: "" }) }))
     .sort((a, b) => (b.last > a.last ? 1 : b.last < a.last ? -1 : a.index - b.index));
 }
 
@@ -1875,11 +1988,13 @@ function renderMiniRail() {
       shown
         .map((f) => {
           const isActive = f.name === state.activeFolder;
-          const sub = f.count ? `${f.count} chat${f.count === 1 ? "" : "s"}${f.last ? ` · ${railWhen(f.last)}` : ""}` : "No chats yet";
+          const label = projectLabel(f.name, f.computer);
+          const chats = f.count ? `${f.count} chat${f.count === 1 ? "" : "s"}${f.last ? ` · ${railWhen(f.last)}` : ""}` : "No chats yet";
+          const sub = joined(f.computer, chats);
           return `
           <button type="button" class="rail-project-btn${isActive ? " is-active" : ""}" style="--h:${projectHue(f.name)}"
-            data-rail-folder="${escapeHtml(f.name)}" data-rail-tip="${escapeHtml(f.name)}" data-rail-tip-sub="${escapeHtml(sub)}"
-            aria-label="${escapeHtml(`${f.name}, ${sub}`)}"${isActive ? ' aria-current="true"' : ""}>${escapeHtml(projectMonogram(f.name))}</button>`;
+            data-rail-folder="${escapeHtml(f.name)}" data-rail-tip="${escapeHtml(label)}" data-rail-tip-sub="${escapeHtml(sub)}"
+            aria-label="${escapeHtml(`${label}, ${sub}`)}"${isActive ? ' aria-current="true"' : ""}>${escapeHtml(projectMonogram(label))}</button>`;
         })
         .join("") +
       (hidden > 0
@@ -1916,9 +2031,15 @@ function renderModelPopover() {
   const pop = document.getElementById("model-popover");
   if (!pop) return;
 
+  const computer = openComputer();
+  if (computer && activeModels().length === 0) {
+    pop.innerHTML = `<div class="popover-notice" role="status">${escapeHtml(modelsThereNote(computer))}</div>`;
+    return;
+  }
+
   const readyProviders = state.providers.filter((p) => p.ready);
   const morseProv = state.providers.find((p) => p.provider_id === "morse_api");
-  if (readyProviders.length === 0 && !morseProv) {
+  if (!computer && readyProviders.length === 0 && !morseProv) {
     pop.innerHTML = `
       <div style="padding:10px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;">
         No provider connected yet. Connect one and its models show up here.
@@ -1994,21 +2115,21 @@ function formatScore(v) {
   return Number.isFinite(n) ? n.toFixed(1) : "—";
 }
 
-function modelAvailability(m) {
+function modelAvailability(m, computer = openComputer()) {
   if (m.restricted) return "restricted";
   if (m.provider_id === "morse_api") {
     const morseProv = state.providers.find((p) => p.provider_id === "morse_api");
     if (morseProv?.ready) return "ok";
   }
-  const st = state.modelState[m.slug];
-  if (st && st.available === false) return "unavailable";
+  // The store knows what the accounts of this computer may use.
+  if (!computer && state.modelState[m.slug]?.available === false) return "unavailable";
   if (m.runnable_via === "api") return "api_only";
   return "ok";
 }
 
 /** A model the user can pin: available, entitled, and runnable through a connected chat path. */
-function isModelSelectable(m) {
-  return modelAvailability(m) === "ok";
+function isModelSelectable(m, computer = openComputer()) {
+  return modelAvailability(m, computer) === "ok";
 }
 
 const TASK_CATEGORY_LABELS = {
@@ -2087,7 +2208,7 @@ function renderSingleModelItem(m, brandSvg, prov = null) {
       </button>`;
   }
 
-  const st = state.modelStatus[m.slug] || null;
+  const st = (!openComputer() && state.modelStatus[m.slug]) || null;
   const exhausted = !!st?.exhausted;
   const avail = modelAvailability(m);
   const disabled = exhausted || avail !== "ok";
@@ -2173,14 +2294,16 @@ function renderModelList() {
   const list = document.getElementById("model-list");
   if (!list) return;
   const q = state.modelSearch.trim().toLowerCase();
+  const computer = openComputer();
   const readyProviders = state.providers.filter((p) => p.ready);
-  const listedProviders = state.providers.filter(
-    (p) => p.ready || p.provider_id === "morse_api"
-  );
+  const listedProviders = computer
+    ? toolsWithModels(activeModels())
+    : state.providers.filter((p) => p.ready || p.provider_id === "morse_api");
 
-  const selectable = state.activeModels.filter(isModelSelectable).length;
+  const selectable = activeModels().filter((m) => isModelSelectable(m)).length;
   const autoSelected = state.modelOverride === "auto";
   let html = `
+    ${computer ? `<div class="popover-notice">Models on ${escapeHtml(computer)}</div>` : ""}
     <button type="button" class="popover-item model-row model-row-auto ${
       autoSelected ? "is-selected" : ""
     }" data-model-pick="auto" ${autoSelected ? 'aria-current="true"' : ""} title="Automatically routes each prompt to the optimal connected model">
@@ -2207,7 +2330,7 @@ function renderModelList() {
     if (models.length === 0 && !isMorse) return;
 
     const notice = discoveryNotice(prov);
-    const limitLine = providerLimitLine(prov.provider_id);
+    const limitLine = computer ? "" : providerLimitLine(prov.provider_id);
     const flow = connectFlows[prov.provider_id];
     const showKeyBar = isMorse && (!prov.ready || !!state.popoverKeyOpen[prov.provider_id]);
     const keyToggleHtml = isMorse && prov.ready
@@ -2298,7 +2421,7 @@ function renderModelList() {
     }
   });
 
-  if (readyProviders.filter((p) => p.provider_id !== "morse_api").length === 0 && !q) {
+  if (!computer && readyProviders.filter((p) => p.provider_id !== "morse_api").length === 0 && !q) {
     html += `
       <div style="padding:6px 6px 2px;border-top:1px solid var(--border-subtle);margin-top:4px;">
         <button type="button" class="popover-more-toggle" data-popover-open-providers="1">
@@ -2388,12 +2511,9 @@ function renderModelList() {
         if (notice) showToast(notice);
         return;
       }
-      state.modelOverride = btn.getAttribute("data-model-pick");
-      try {
-        localStorage.setItem("mirk-model-override", state.modelOverride);
-      } catch (_) {}
-      const model = state.activeModels.find((m) => m.slug === state.modelOverride);
-      state.pausedPin = null;
+      pinModel(computer, btn.getAttribute("data-model-pick"));
+      const model = activeModels().find((m) => m.slug === state.modelOverride);
+      if (!computer) state.pausedPin = null;
       if (model?.supports_effort === false) {
         state.effortOverride = "auto";
         saveEffortChoice();
@@ -2487,19 +2607,16 @@ async function submitProviderApiKey(pid, rawKey, opts = {}) {
     // If connected from the Models dropdown (or a pending Morse model was clicked), select it immediately!
     const desiredApiId =
       state.pendingApiKeyModelId ||
-      (opts.fromPopover && state.modelOverride === "auto"
+      (opts.fromPopover && pinnedModel(HERE) === "auto"
         ? "deepseek/deepseek-v4.1-flash-1017-abliterated"
         : null);
     state.pendingApiKeyModelId = null;
     if (desiredApiId) {
       const target = state.activeModels.find(
-        (m) => m.provider_id === pid && m.api_model_id === desiredApiId && isModelSelectable(m)
+        (m) => m.provider_id === pid && m.api_model_id === desiredApiId && isModelSelectable(m, HERE)
       );
       if (target) {
-        state.modelOverride = target.slug;
-        try {
-          localStorage.setItem("mirk-model-override", target.slug);
-        } catch (_) {}
+        pinModel(HERE, target.slug);
         renderModelPopover();
         renderComposerPills();
       }
@@ -2562,6 +2679,7 @@ const PROVIDERS_LOADING_HTML = `
 function renderConnectionsModal(remote) {
   if (isBrainTabOpen("bench")) renderBenchTable();
   if (!isBrainTabOpen("companies")) return;
+  renderComputers();
   const list = document.getElementById("companies-toggle-list");
 
   if (list && state.providers.length === 0) {
@@ -2686,7 +2804,7 @@ function renderConnectionsModal(remote) {
         const chip = (m) => {
           const st = state.modelStatus[m.slug];
           const exhausted = !!st?.exhausted;
-          const avail = modelAvailability(m);
+          const avail = modelAvailability(m, HERE);
           const unavail = exhausted || avail !== "ok";
           const tip = [
             m.api_model_id,
@@ -2731,7 +2849,7 @@ function renderConnectionsModal(remote) {
           }
         }
         const unavailCount = models.filter(
-          (m) => modelAvailability(m) !== "ok" || !!state.modelStatus[m.slug]?.exhausted
+          (m) => modelAvailability(m, HERE) !== "ok" || !!state.modelStatus[m.slug]?.exhausted
         ).length;
         const limitSummary = providerLimitLine(p.provider_id);
         const subLine = p.ready
@@ -3278,6 +3396,7 @@ async function loadFoldersAndThreads(selectFirst = false) {
       state.folders.push({
         folder_name: t.folder,
         working_dir: t.working_dir || null,
+        computer: t.computer || null,
       });
     }
   });
@@ -3385,7 +3504,7 @@ function mergeThreads(extra) {
     if (!known.has(t.thread_id)) {
       state.threads.push(t);
       if (!state.folders.some((f) => f.folder_name === t.folder)) {
-        state.folders.push({ folder_name: t.folder, working_dir: t.working_dir || null });
+        state.folders.push({ folder_name: t.folder, working_dir: t.working_dir || null, computer: t.computer || null });
       }
     }
   });
@@ -3419,8 +3538,12 @@ function syncCrumb() {
   const title = document.getElementById("crumb-thread-text");
   const origin = document.getElementById("crumb-origin-badge");
   const thread = state.activeThread;
-  if (!folder || !title || !origin) return;
-  folder.textContent = thread?.folder || state.activeFolder || "Workspace";
+  const computer = document.getElementById("crumb-computer");
+  if (!folder || !title || !origin || !computer) return;
+  const host = thread ? openComputer() : computerOfFolder(state.activeFolder);
+  folder.textContent = projectLabel(thread?.folder || state.activeFolder, host) || "Workspace";
+  computer.hidden = !host;
+  computer.innerHTML = host ? computerBadge(host) : "";
   // A chat of this computer can have another name here than in the list that it was opened from.
   const isListed = (s) => s.thread_id && s.thread_id === thread?.thread_id;
   const listed = state.historyTab === "remote" ? allRemoteSessions().find(isListed)?.title : "";
@@ -3435,7 +3558,7 @@ function renderEmptyOrHeader() {
   syncCrumb();
   if (drawerLabel) {
     drawerLabel.textContent = state.activeFolder
-      ? `${state.activeFolder} tasks`
+      ? `${folderLabel(state.activeFolder)} tasks`
       : "Project tasks";
   }
 }
@@ -3623,13 +3746,14 @@ function visibleText(text) {
 
 const CAREFUL_NOTE = "Check this one carefully before you allow it.";
 
-function approvalCard({ provider_id: providerId, approval }) {
+function approvalCard({ provider_id: providerId, approval, thread_id: threadId }) {
   const card = document.createElement("section");
   card.className = "approval-card";
   card.dataset.approval = approval.id;
   const titleId = `approval-${++approvalCard.count}`;
   card.setAttribute("aria-labelledby", titleId);
   const brand = providerBrand(providerId);
+  const host = [state.activeThread, ...state.threads].find((t) => t?.thread_id === threadId)?.computer;
   const questions = Array.isArray(approval.questions) ? approval.questions : [];
   const scope = approval.can_allow_session && !questions.length ? visibleText(approval.session_scope).trim() : "";
   let detail = visibleText(approval.detail).trim();
@@ -3655,7 +3779,7 @@ function approvalCard({ provider_id: providerId, approval }) {
         : ""
     }
     ${lines.length > 12 ? `<p class="approval-where">${lines.length} lines. Scroll to see all of them.</p>` : ""}
-    ${approval.cwd ? `<p class="approval-where">In <code>${escapeHtml(visibleText(approval.cwd))}</code></p>` : ""}
+    ${approval.cwd ? `<p class="approval-where">In <code>${escapeHtml(visibleText(approval.cwd))}</code>${host ? ` on ${escapeHtml(host)}` : ""}</p>` : ""}
     <form class="approval-form" autocomplete="off" novalidate>
       ${questions.map((q, i) => questionHtml(q, `${titleId}-${i}`)).join("")}
       <div class="approval-actions">
@@ -4371,7 +4495,7 @@ const joined = (...parts) => parts.filter(Boolean).join(" · ");
 
 function rowOfListedSession(session, tool, threads) {
   const { thread_id: threadId, repository, branch, detail } = session;
-  const place = REMOTE_PLACES[session.place] || "Remote";
+  const place = session.computer || REMOTE_PLACES[session.place] || "Remote";
   // An archived session is never connected, so that says nothing there.
   const where = session.online === false && session.state !== "archived" ? `${place}, offline` : place;
   const busy = openingRemote.has(session.id);
@@ -4394,13 +4518,14 @@ function rowOfListedSession(session, tool, threads) {
 /** A remote chat that no list names, with the logo of the tool it runs in. */
 function rowOfRemoteThread(t) {
   const tool = remoteToolOf(t);
-  const place = isRemoteCopy(t) ? "Saved copy" : threadOrigin(t) === "cloud" ? "Cloud" : "This computer";
+  const place = isRemoteCopy(t) ? "Saved copy" : threadOrigin(t) === "cloud" ? "Cloud" : t.computer || "This computer";
+  const folder = projectLabel(t.folder, t.computer);
   return {
     ...rowOfThread(t),
     ...(tool && !tool.sources.includes(t.source_agent) ? { source: tool.source } : {}),
     kind: tool?.kind,
-    sub: joined(place, t.folder),
-    facts: [place, t.folder],
+    sub: joined(place, folder),
+    facts: [place, folder],
   };
 }
 
@@ -4566,15 +4691,21 @@ function showMoreArchived() {
   archived()[before]?.focus({ preventScroll: true });
 }
 
-/** Opens a session of the list. The first time Mirk makes a chat for it and fetches the messages. */
-async function openRemoteSession(id) {
+/** Opens a session of the list. The first time Mirk makes a chat for it and fetches the messages.
+    `again` asks the daemon also when there is a chat: a copy becomes a real chat once its computer is
+    connected. Returns the id of the chat, or null after telling what went wrong. */
+async function openRemoteSession(id, { again = false } = {}) {
   const session = allRemoteSessions().find((s) => s.id === id);
-  if (!session || openingRemote.has(id)) return;
-  if (session.thread_id) return showThread(session.thread_id);
+  if (!session || openingRemote.has(id)) return null;
+  const known = state.threads.find((t) => t.thread_id === session.thread_id);
+  if (session.thread_id && !again && !(session.computer && isRemoteCopy(known))) {
+    await showThread(session.thread_id);
+    return session.thread_id;
+  }
   const navigation = openThreadSeq;
   sessionPage.picked = true;
   openingRemote.add(id);
-  drawRemoteList();
+  if (state.historyTab === "remote") drawRemoteList();
   announce("Opening the session.");
   try {
     const res = await fetch("/api/v1/remote/claude/open", {
@@ -4585,7 +4716,7 @@ async function openRemoteSession(id) {
     if (!res.ok) {
       showToast(await responseErrorText(res, "Could not open this session"), true);
       loadRemoteSessions();
-      return;
+      return null;
     }
     const { thread_id: threadId } = await res.json();
     openedRemote.set(id, threadId);
@@ -4600,8 +4731,10 @@ async function openRemoteSession(id) {
       setNavOpen(false);
       await openThread(threadId);
     }
+    return threadId;
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
+    return null;
   } finally {
     openingRemote.delete(id);
     if (state.historyTab === "remote") drawRemoteList();
@@ -4677,14 +4810,34 @@ function remoteCardHtml() {
   }
   const group = REMOTE_GROUPS.find((g) => g.id === session.state) || REMOTE_GROUPS[2];
   const does = joined(group.id === "idle" ? "Idle" : group.name, session.online === false && "Offline");
-  const page = claudePageOf(session);
   return `${icon}${title}
     <p class="remote-card-state" data-state="${group.mark}"><span class="thread-state" aria-hidden="true"></span>${escapeHtml(does)}</p>
     ${session.detail ? `<p class="remote-card-detail">${escapeHtml(session.detail)}</p>` : ""}
-    <p class="welcome-sub">${
-      session.place === "computer" ? "Claude shows the messages of this session on its own page." : "There are no messages yet."
-    }</p>
-    ${page ? claudePageLink(page, "quiet-btn") : ""}`;
+    ${session.place === "computer" ? takeOverHtml(session) : nothingYetHtml(session)}`;
+}
+
+function nothingYetHtml(session) {
+  const page = claudePageOf(session);
+  return `<p class="welcome-sub">There are no messages yet.</p>${page ? claudePageLink(page, "quiet-btn") : ""}`;
+}
+
+/** A Claude session on another computer: Mirk can go on with it once that computer is connected. */
+function takeOverHtml(session) {
+  const page = claudePageOf(session);
+  const host = session.computer;
+  const what = host
+    ? `This Claude session is on ${escapeHtml(host)}, which is connected. Open it here and Mirk goes on with it as one of its own chats.`
+    : "This Claude session runs on another computer. Connect that computer and Mirk goes on with it here: it picks the model for each message, and the Judge checks the work.";
+  const claude = !page
+    ? ""
+    : remotePagesInside
+      ? '<button type="button" class="text-btn" data-claude-page>Show Claude’s own page instead</button>'
+      : claudePageLink(page, "text-btn");
+  return `<p class="welcome-sub">${what}</p>
+    <button type="button" class="quiet-btn is-solid" data-take-over="${escapeHtml(session.id)}">${
+      host ? "Continue in Mirk" : "Connect this computer"
+    }</button>
+    ${claude}`;
 }
 
 let lastRemoteCardHtml = "";
@@ -4707,13 +4860,15 @@ function renderRemoteCard() {
 /* ---------- The page of a Claude session on another computer ---------- */
 
 /** Claude gives other programs only a part of such a conversation, or nothing. Its own page shows all of
-    it, so the desktop window lays that page over the place of the messages and the message box. A plain
-    browser cannot do that and keeps the card. */
+    it, so the desktop window can lay that page over the place of the messages and the message box. It does
+    so only when the person asks for it on the card. A plain browser cannot do that and links to the page. */
 const remotePagesInside = window.__MIRK_REMOTE_PAGES__ === true;
 
 const sessionPage = {
   /** The session the page is for, as the list named it last. */
   session: null,
+  /** The open chat, when the person asked for the page in it. Whoever leaves the chat finds the card again. */
+  asked: null,
   /** Its chat is open; menus and dialogs may still cover the page for a moment. */
   shown: false,
   /** The window holds the page (also while it is hidden). */
@@ -4734,16 +4889,17 @@ const sessionPage = {
 
 const sendSessionPage = (message) => sendDesktopIpc(`remote:${JSON.stringify(message)}`);
 
-/** Shows the page while its chat is open, and brings it up to date with the list. */
+/** Shows the page the person asked for while its chat is open, and brings it up to date with the list. */
 function updateSessionPage() {
   if (!remotePagesInside) return;
+  if (sessionPage.asked !== state.activeThreadId) sessionPage.asked = null;
   const session = openRemoteSessionOfChat();
   const before = sessionPage.session;
   // Only a complete list can say that a session is gone. The page has a sign-in of its own.
   const isComplete = remoteList.tools?.some((tool) => tool.kind === "claude" && tool.state === "ok");
   const isSameChat = state.activeThreadId && before?.thread_id === state.activeThreadId;
   if (!session && !isComplete && sessionPage.shown && isSameChat) return;
-  const shown = session?.place === "computer";
+  const shown = Boolean(sessionPage.asked) && session?.place === "computer" && !session.computer;
   const isOther = shown && session.id !== before?.id;
   const isNews = isOther || shown !== sessionPage.shown;
   if (shown) sessionPage.session = session;
@@ -4870,6 +5026,19 @@ function openSessionPageAgain() {
   syncSessionPage();
 }
 
+function showClaudePage() {
+  sessionPage.asked = state.activeThreadId;
+  sessionPage.picked = true;
+  updateSessionPage();
+}
+
+/** Back to Mirk's own card. */
+function leaveClaudePage() {
+  sessionPage.asked = null;
+  updateSessionPage();
+  document.getElementById("chat-messages-column").querySelector("[data-take-over]")?.focus();
+}
+
 /** The window ends a page nobody saw for a long time, also while it is in the tray. */
 function reviveSessionPage() {
   // Not at once again, should a page end by itself.
@@ -4928,7 +5097,8 @@ function renderSessionPage() {
 }
 
 function onSessionPageAction(act) {
-  if (act === "browser") sendSessionPage({ action: "browser" });
+  if (act === "back") leaveClaudePage();
+  else if (act === "browser") sendSessionPage({ action: "browser" });
   else if (act === "reload" && sessionPage.open && !sessionPage.page?.error) sendSessionPage({ action: "reload" });
   else {
     // The button in the note goes with the note; the one in the title bar does the same.
@@ -5040,7 +5210,7 @@ function showNewCloudChat(open) {
     form.innerHTML = "";
     return;
   }
-  const projects = state.folders.filter((f) => f.working_dir);
+  const projects = state.folders.filter((f) => f.working_dir && !f.computer);
   form.innerHTML = `
     <label class="remote-label" for="remote-input">Project</label>
     <div class="remote-row">
@@ -5171,7 +5341,8 @@ async function submitCloudAdd(link) {
 /** The agent of the open cloud chat and where it works. */
 function cloudLabel(agent) {
   if (!isRemoteCopy(state.activeThread)) return `${agent.name} · Cloud`;
-  return joined(agent.name, REMOTE_PLACES[openRemoteSessionOfChat()?.place] || "Remote");
+  const session = openRemoteSessionOfChat();
+  return joined(agent.name, session?.computer || REMOTE_PLACES[session?.place] || "Remote");
 }
 
 /** A chat that takes no message from here: why, and what to do instead. */
@@ -5204,6 +5375,7 @@ function syncCloudComposer() {
   const input = document.getElementById("composer-input");
   const banner = document.getElementById("readonly-banner");
   if (!box || !input || !banner) return;
+  renderConnectPill();
   const readOnly = readOnlyReason(agent);
   box.classList.toggle("is-cloud", Boolean(agent));
   box.hidden = Boolean(readOnly);
@@ -5260,7 +5432,7 @@ function folderOfSession(s) {
   const plain = (path) =>
     String(path || "").replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "").toLowerCase();
   const dir = plain(s.cwd);
-  const project = dir && state.folders.find((f) => plain(f.working_dir) === dir);
+  const project = dir && state.folders.find((f) => !f.computer && plain(f.working_dir) === dir);
   return project ? project.folder_name : splitPathParts(String(s.cwd || "").replace(/[\\/]+$/, "")).base;
 }
 
@@ -5326,6 +5498,8 @@ function renderFolderTree(remote = remoteRows()) {
       }
       const isCollapsed = state.collapsedFolders.has(folder) && !q;
       const threadsMarkup = shown.map(chatRowHtml).join("");
+      const label = projectLabel(folder, fObj.computer);
+      const spoken = fObj.computer ? `${label} on ${fObj.computer}` : label;
 
       return `
         <div class="folder-group ${isCollapsed ? "is-collapsed" : ""} ${
@@ -5334,24 +5508,25 @@ function renderFolderTree(remote = remoteRows()) {
         folder
       )}">
           <div class="folder-header" data-toggle-folder="${escapeHtml(folder)}" title="${escapeHtml(
-        fObj.working_dir || folder
+        joined(fObj.working_dir || folder, fObj.computer)
       )}">
             <div class="folder-left" role="button" tabindex="0" data-fold="${escapeHtml(folder)}" data-kbd-click aria-expanded="${isCollapsed ? "false" : "true"}">
               <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
               <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              <span class="folder-name">${escapeHtml(folder)}</span>
+              <span class="folder-name">${escapeHtml(label)}</span>
+              ${fObj.computer ? computerBadge(fObj.computer) : ""}
               ${allInFolder.length ? `<span class="folder-count">${allInFolder.length}</span>` : ""}
             </div>
             <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
               folder
-            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(folder)}">
+            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(spoken)}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
             ${
               allInFolder.length === 0
                 ? `<button type="button" class="folder-add-btn folder-remove-btn" data-remove-folder="${escapeHtml(
                     folder
-                  )}" title="Remove project from the list (files stay on disk)" aria-label="Remove project ${escapeHtml(folder)}">
+                  )}" title="Remove project from the list (files stay on disk)" aria-label="Remove project ${escapeHtml(spoken)}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
             </button>`
                 : ""
@@ -5541,6 +5716,7 @@ function applyThreadPayload(data) {
 
   state.activeThread = data.thread;
   state.activeThreadId = data.thread.thread_id;
+  syncComputer();
   if (prevThreadId !== data.thread.thread_id) {
     // What was streaming belongs to the other chat.
     state.liveStreamDraft = null;
@@ -5575,6 +5751,12 @@ function applyThreadPayload(data) {
   if (isLookingForSession()) loadRemoteSessions(5000);
   state.tasks = data.tasks || [];
   state.sessionState = data.session?.state || "IDLE";
+  // An answer without a plan says nothing about it.
+  if ("plan" in data || prevThreadId !== data.thread.thread_id) {
+    state.plan = data.plan || null;
+    const isCurrent = Boolean(state.plan?.task_id) && data.session?.active_task?.task_id === state.plan.task_id;
+    state.planIsLive = isCurrent && isSessionWorking();
+  }
   state.pendingQueue = nextQueue;
   appliedSessionStamp = sessionStamp(data.session);
 
@@ -5583,18 +5765,21 @@ function applyThreadPayload(data) {
   const stageFolder = document.getElementById("immersive-folder-tag");
 
   syncCrumb();
-  if (stageFolder) stageFolder.textContent = data.thread.folder;
-  if (drawerLabel) drawerLabel.textContent = `${data.thread.folder} tasks`;
+  const project = projectLabel(data.thread.folder, openComputer());
+  if (stageFolder) stageFolder.textContent = joined(project, openComputer());
+  if (drawerLabel) drawerLabel.textContent = `${project} tasks`;
 
   const openClaudeBtn = document.getElementById("open-in-claude-btn");
   if (openClaudeBtn) {
-    openClaudeBtn.style.display = claudeSessionOf(data.thread) ? "inline-flex" : "none";
+    // The Claude app of this computer has no session of another one.
+    openClaudeBtn.style.display = claudeSessionOf(data.thread) && !openComputer() ? "inline-flex" : "none";
   }
 
   if (cliPill) {
     if (data.thread.resume_cmd) {
       cliPill.style.display = "";
-      cliPill.title = `Copy terminal command: ${data.thread.resume_cmd}`;
+      const where = openComputer() ? ` for ${openComputer()}` : "";
+      cliPill.title = `Copy terminal command${where}: ${data.thread.resume_cmd}`;
       cliPill.setAttribute("data-copy-cmd", data.thread.resume_cmd);
     } else {
       cliPill.style.display = "none";
@@ -5783,6 +5968,24 @@ function judgeFindingsOf(arb) {
     .map((t) => ({ severity: fallback, text: String(t), fix: "" }));
 }
 
+const TEST_STATES = {
+  passed: ["is-pass", "Tests passed"],
+  failed: ["is-fail", "Tests failed"],
+  unverified: ["", "Not verified"],
+};
+
+/** What Mirk itself saw of the tests, or "" when there was nothing to test. */
+function testsPill(tests) {
+  const [look, label] = TEST_STATES[tests?.status] || [];
+  if (!label) return "";
+  const runs = Array.isArray(tests.runs) ? tests.runs : [];
+  const why = runs.length
+    ? runs.map((run) => `${run.command}: ${run.status === "unverified" ? "no clear result" : run.status}`).join("\n")
+    : "The files changed, and no test was run.";
+  const more = tests.changed_since ? "\nFiles changed after the last passing run." : "";
+  return `<span class="arbiter-score-pill tests-pill ${look}" title="${escapeHtml(why + more)}">${label}</span>`;
+}
+
 function renderArbiterVerdictCard(arb, msgIdx = -1) {
   if (!arb || typeof arb !== "object") return "";
   const isInternalOnly = arb.judge_model_slug === "mirk-internal-arbiter";
@@ -5790,8 +5993,9 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
   const hasIssues = Array.isArray(arb.issues) && arb.issues.filter(Boolean).length > 0;
   // Don't clutter normal un-judged chat replies with a yellow "No judge model reviewed this reply" box
   // unless an actual issue/warning was flagged or an external Judge model reviewed the turn.
+  const testsHtml = testsPill(arb.tests);
   if (isInternalOnly && !hasIssues && rawVerdict !== "needs_changes") {
-    return "";
+    return testsHtml ? `<div class="tests-note">${testsHtml}</div>` : "";
   }
   const judgeBrand = isInternalOnly
     ? providerBrand("mirk")
@@ -5803,10 +6007,11 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
     statusLabel = "Not reviewed";
   } else if (rawVerdict === "approved") {
     statusCls = "is-approved";
-    statusLabel = "Verified";
+    // The Judge read the answer. Whether the code works is what the tests beside it say.
+    statusLabel = "Approved";
   } else if (rawVerdict === "needs_changes") {
     statusCls = "is-needs-changes";
-    statusLabel = "Needs review";
+    statusLabel = "Needs changes";
   }
   const minGate = Number.isFinite(Number(arb.min_required)) ? Math.round(Number(arb.min_required)) : 95;
   // The Judge may review without giving a number; Mirk then shows none instead of guessing.
@@ -5892,6 +6097,7 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
         </span>
         <span class="arbiter-verdict-badges">
           ${refinedHtml}
+          ${testsHtml}
           <span class="arbiter-status-pill ${statusCls}">${statusLabel}</span>
           ${
             scoreNum !== null && !notReviewed
@@ -5938,7 +6144,9 @@ function renderMessages() {
       sdk: '<path d="M9 7H7a5 5 0 0 0 0 10h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><line x1="8" y1="12" x2="16" y2="12"/>',
       sync: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/>',
       folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+      computer: COMPUTER_ICON_PATHS,
     };
+    const host = openComputer();
     const card = (act, title, sub, done) => `
       <button type="button" class="starter-card ${done ? "is-done" : ""}" data-empty-action="${act}">
         <span class="starter-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${
@@ -5954,8 +6162,12 @@ function renderMessages() {
           <path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--logo-secondary)"/>
           <path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--logo-primary)"/>
         </svg>
-        <h2 class="welcome-title">${escapeHtml(state.activeFolder || "What are we building?")}</h2>
-        <p class="welcome-sub">Mirk picks the model and effort for each message from your connected providers.</p>
+        <h2 class="welcome-title">${escapeHtml(folderLabel(state.activeFolder) || "What are we building?")}</h2>
+        <p class="welcome-sub">${
+          host
+            ? `This chat works on ${escapeHtml(host)}. Mirk picks the model and effort for each message from the tools there.`
+            : "Mirk picks the model and effort for each message from your connected providers."
+        }</p>
         <div class="action-card-grid">
           ${card(
             "sdk",
@@ -5967,6 +6179,7 @@ function renderMessages() {
           )}
           ${card("sync", synced ? "History synced" : "Sync chat history", "Chats from the agents on this computer", synced)}
           ${card("folder", "Add a project folder", "Work in a real folder on this computer", false)}
+          ${card("computer", "Connect a computer", "Work on another computer through your ssh", false)}
         </div>
       </div>`;
 
@@ -5979,6 +6192,8 @@ function renderMessages() {
           document.getElementById("sync-external-btn")?.click();
         } else if (act === "folder") {
           await openFolderModal();
+        } else if (act === "computer") {
+          openConnectDialog();
         }
       });
     });
@@ -6286,6 +6501,7 @@ async function updateLivePreview() {
   const input = document.getElementById("composer-input");
   const rawVal = input?.value.trim() || "";
   const prompt = rawVal || "Code analysis";
+  const computer = openComputer();
 
   const body = {
     prompt,
@@ -6295,7 +6511,7 @@ async function updateLivePreview() {
     arbiter_mode: state.arbiterMode,
     permission_mode: state.permissionMode || "auto_edit",
     // The page has the list already; it only changes with the providers.
-    include_models: state.activeModels.length === 0,
+    include_models: computer ? !state.modelsThere.get(computer)?.fresh : state.activeModels.length === 0,
   };
 
   const seq = ++livePreviewSeq;
@@ -6325,8 +6541,12 @@ async function updateLivePreview() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (computer) noteModelsThere(computer, { problem: await responseErrorText(res, `${computer} did not answer`) });
+      return;
+    }
     const data = await res.json();
+    if (computer && Array.isArray(data.active_models)) noteModelsThere(computer, { models: data.active_models, fresh: true });
     // A slower answer for older text must not overwrite the answer for what is typed now.
     if (seq !== livePreviewSeq) return;
     state.livePreviewRouting = data.routing;
@@ -6334,7 +6554,7 @@ async function updateLivePreview() {
     state.livePreviewDecomposition = rawVal ? data.decomposition || null : null;
     state.livePreviewTaskProfile = data.task_profile || null;
     state.livePreviewArbiterWillRun = Boolean(data.arbiter_will_run);
-    if (Array.isArray(data.active_models)) {
+    if (!computer && Array.isArray(data.active_models)) {
       state.activeModels = data.active_models;
     }
 
@@ -6359,13 +6579,19 @@ function renderComposerPills() {
   const permLabelEl = document.getElementById("permissions-pill-label");
 
   const catLabel = formatTaskCategory(state.livePreviewTaskProfile?.category);
+  const models = activeModels();
+  const computer = openComputer();
 
-  if (state.activeModels.length === 0) {
+  if (computer && models.length === 0) {
+    if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
+    if (modelLabelEl) modelLabelEl.textContent = "Auto";
+    if (modelPillBtn) modelPillBtn.title = modelsThereNote(computer);
+  } else if (models.length === 0) {
     if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
     if (modelLabelEl) modelLabelEl.textContent = "Connect a provider";
     if (modelPillBtn) modelPillBtn.title = "Connect an AI provider to route tasks";
   } else if (state.modelOverride !== "auto") {
-    const picked = state.activeModels.find((m) => m.slug === state.modelOverride);
+    const picked = models.find((m) => m.slug === state.modelOverride);
     const b = providerBrand(picked?.provider_id || picked?.company || "");
     if (modelIconEl) modelIconEl.innerHTML = b.svg;
     if (modelLabelEl) modelLabelEl.textContent = picked?.name || state.modelOverride;
@@ -6382,10 +6608,10 @@ function renderComposerPills() {
     if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
     if (modelLabelEl) modelLabelEl.textContent = "Auto";
     if (modelPillBtn) {
-      modelPillBtn.title = `Mirk picks the best of ${state.activeModels.length} connected models for each message. Start typing to see which one.`;
+      modelPillBtn.title = `Mirk picks the best of ${models.length} ${computer ? `models on ${computer}` : "connected models"} for each message. Start typing to see which one.`;
     }
   } else {
-    const matched = state.activeModels.find((m) => m.slug === r.selected_model_slug);
+    const matched = models.find((m) => m.slug === r.selected_model_slug);
     const b = providerBrand(matched?.provider_id || r.selected_model_name);
     if (modelIconEl) modelIconEl.innerHTML = b.svg;
     if (modelLabelEl) modelLabelEl.textContent = `Auto · ${r.selected_model_name}`;
@@ -6400,10 +6626,10 @@ function renderComposerPills() {
     const effortPillBtn = document.getElementById("effort-pill-btn");
     const automaticModel = state.modelOverride === "auto";
     const modelSlug = automaticModel ? r?.selected_model_slug : state.modelOverride;
-    const model = state.activeModels.find((m) => m.slug === modelSlug);
+    const model = models.find((m) => m.slug === modelSlug);
     const providerDefault = model?.supports_effort === false;
     const unavailable = automaticModel
-      ? state.activeModels.length > 0 && state.activeModels.every((m) => m.supports_effort === false)
+      ? models.length > 0 && models.every((m) => m.supports_effort === false)
       : providerDefault;
     if (state.effortOverride === "auto") {
       const level =
@@ -6443,6 +6669,7 @@ function renderComposerPills() {
       arbiterLabelEl.textContent =
         state.arbiterMode === "always" ? "Judge: Always" : "Judge: Auto";
       arbiterPillBtn.classList.remove("is-armed");
+      // The Judge is always a model of this computer.
       arbiterPillBtn.title =
         state.activeModels.length <= 1 && state.arbiterMode === "auto"
           ? "Connect a dedicated Judge (e.g. Claude Fable) or a second model to enable external review (≥95/100 gate)"
@@ -6524,6 +6751,18 @@ function renderBackgroundSkillSuggestions() {
       </span>`,
     )
     .join("");
+  // Mirk installs skills into the folders of this computer.
+  const canInstall = !openComputer();
+  const installButton = (s) =>
+    installedRepoSet().has(s.name.toLowerCase())
+      ? `<button type="button" class="skill-install-btn is-installed" data-install-skill="${escapeHtml(s.name)}"
+          title="Installed. Click to see or update it" aria-label="${escapeHtml(`${s.name} is installed: details`)}">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+        </button>`
+      : `<button type="button" class="skill-install-btn" data-install-skill="${escapeHtml(s.name)}"
+          title="Install for Claude Code" aria-label="${escapeHtml(`Install ${s.name}`)}">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m6 11 6 6 6-6"/><path d="M5 20h14"/></svg>
+        </button>`;
   const skillChips = skills
     .map((s) => {
       const attached = state.attachedSkills.has(s.name);
@@ -6544,17 +6783,7 @@ function renderBackgroundSkillSuggestions() {
         owner ? `<span class="skill-owner">${escapeHtml(owner)}</span>` : ""
       }${s.stars ? `<span class="skill-stars">★ ${escapeHtml(formatCompactCount(s.stars))}</span>` : ""}
           </button>
-          ${
-            installedRepoSet().has(s.name.toLowerCase())
-              ? `<button type="button" class="skill-install-btn is-installed" data-install-skill="${escapeHtml(s.name)}"
-                  title="Installed. Click to see or update it" aria-label="${escapeHtml(`${s.name} is installed: details`)}">
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-                </button>`
-              : `<button type="button" class="skill-install-btn" data-install-skill="${escapeHtml(s.name)}"
-                  title="Install for Claude Code" aria-label="${escapeHtml(`Install ${s.name}`)}">
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m6 11 6 6 6-6"/><path d="M5 20h14"/></svg>
-                </button>`
-          }
+          ${canInstall ? installButton(s) : ""}
           <a class="skill-open" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"
             title="Open on DevSly" aria-label="Open ${escapeHtml(s.name)} on DevSly">↗</a>
         </span>`;
@@ -6599,6 +6828,7 @@ function installedRepoSet() {
 
 /** Which skills are installed for this chat's project and for all projects (once per chat). */
 async function refreshInstalledSkills(force = false) {
+  if (openComputer()) return;
   const key = state.activeThreadId || "";
   if (!force && (installedSkills.key === key || installedSkills.loading)) return;
   installedSkills.loading = true;
@@ -7039,7 +7269,7 @@ function startingTool() {
   const source =
     state.liveStageSource ||
     (cloudAgentOf(state.activeThread) ? state.activeThread.source_agent : null) ||
-    state.activeModels.find((m) => m.slug === slug)?.provider_id;
+    activeModels().find((m) => m.slug === slug)?.provider_id;
   return TOOL_NAMES[providerKey(source)] || "";
 }
 
@@ -7174,7 +7404,7 @@ function buildPendingHeaderMeta() {
     };
   }
   const slug = state.modelOverride !== "auto" ? state.modelOverride : r?.selected_model_slug;
-  const model = state.activeModels.find((m) => m.slug === slug);
+  const model = activeModels().find((m) => m.slug === slug);
   const name = state.liveStageModel || model?.name || r?.selected_model_name || "Mirk";
   const b = providerBrand(model?.provider_id || name);
   return {
@@ -7705,7 +7935,63 @@ async function taskRequest(path, method, body) {
   return null;
 }
 
+const PLAN_STEP_LOOKS = {
+  completed: ["is-done", "Done", '<svg viewBox="0 0 16 16"><path d="M4.4 8.3l2.4 2.4 4.8-5.2"/></svg>'],
+  in_progress: ["is-now", "Now", ""],
+  pending: ["", "Next", ""],
+};
+
+/** The agent's own task list in the Workflow tab; without one, an example of a plan is there. */
+function renderPlan() {
+  const card = document.getElementById("plan-card");
+  if (!card) return;
+  const steps = state.plan?.steps || [];
+  const has = steps.length > 0;
+  const done = steps.filter((step) => step.status === "completed").length;
+  // The list may be from an earlier message.
+  const working = isSessionWorking() && state.planIsLive;
+  card.hidden = !has;
+  document.getElementById("workflow-example").hidden = has;
+  document.getElementById("drawer-tab-workflow").textContent = has ? `Workflow ${done}/${steps.length}` : "Workflow";
+  if (!has) return;
+  const now = steps.find((step) => step.status === "in_progress");
+  const over = done === steps.length;
+  document.getElementById("plan-title").textContent = over ? "All steps done" : working ? "Working on it" : "Paused";
+  document.getElementById("plan-count").textContent = `${done} of ${steps.length}`;
+  document.getElementById("plan-fill").style.width = `${(done / steps.length) * 100}%`;
+  document.getElementById("plan-who").textContent = state.plan.model_name ? `Task list of ${state.plan.model_name}` : "";
+  const list = document.getElementById("plan-steps");
+  const html = steps
+    .map((step) => {
+      const [look, word, icon] = PLAN_STEP_LOOKS[step.status] || PLAN_STEP_LOOKS.pending;
+      const spins = step === now && working ? "is-live" : "";
+      return `<li class="plan-step ${look} ${spins}"${step === now ? ' aria-current="step"' : ""}>
+        <span class="plan-mark" role="img" aria-label="${word}">${icon}</span>
+        <span>${escapeHtml(step.title)}</span>
+      </li>`;
+    })
+    .join("");
+  // The spinner starts again with new HTML, so only real news may replace it.
+  if (renderPlan._html === html) return;
+  renderPlan._html = html;
+  list.innerHTML = html;
+  if (working) list.querySelector(".is-now")?.scrollIntoView?.({ block: "nearest" });
+}
+
+function showDrawerTab(target) {
+  document.querySelectorAll("[data-dtab]").forEach((tab) => {
+    const isOn = tab.getAttribute("data-dtab") === target;
+    tab.classList.toggle("is-active", isOn);
+    tab.setAttribute("aria-selected", String(isOn));
+    tab.tabIndex = isOn ? 0 : -1;
+  });
+  for (const name of ["tasks", "workflow"]) {
+    document.getElementById(`drawer-pane-${name}`).style.display = name === target ? "flex" : "none";
+  }
+}
+
 function renderTasksDrawer() {
+  renderPlan();
   const listEl = document.getElementById("tasks-list-container");
   const progText = document.getElementById("tasks-progress-text");
   const progFill = document.getElementById("tasks-progress-fill");
@@ -7776,6 +8062,7 @@ function renderTasksDrawer() {
                 <div class="task-title" style="flex:1;min-width:0;">${escapeHtml(t.title)}</div>
                 ${isRunning ? '<span class="task-status-badge is-running">Running</span>' : ""}
               </div>
+              ${t.status === "needs_changes" ? '<span class="task-status-badge is-open">Needs changes</span>' : ""}
               ${t.status === "failed" ? '<span class="subtle-meta-pill">Failed</span>' : ""}
               ${t.status === "cancelled" ? '<span class="subtle-meta-pill">Not run</span>' : ""}
               ${
@@ -7911,6 +8198,7 @@ function openBrainModal(tab = "companies", provider = null) {
   pointedProvider = provider;
   openModal(modal);
   loadDevslyStatus();
+  if (tab === "companies") loadComputers();
   document.querySelectorAll("[data-mtab]").forEach((b) => {
     b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
   });
@@ -7931,6 +8219,10 @@ function openProviderCard(id) {
 }
 
 async function openFolderModal(threadId = null) {
+  if (threadId && openComputer()) {
+    openConnectDialog({ host: openComputer(), step: "folder", threadId });
+    return;
+  }
   const modal = document.getElementById("folder-modal-backdrop");
   const list = document.getElementById("discovered-projects-list");
   if (!modal || !list) return;
@@ -7939,6 +8231,7 @@ async function openFolderModal(threadId = null) {
     threadId ? "Reconnect this chat to its project directory" : "Add Project Folder";
   modal.querySelector("button[type=submit]").textContent =
     threadId ? "Use this directory" : "Add & open folder";
+  document.getElementById("folder-elsewhere-btn").hidden = Boolean(threadId);
   openModal(modal);
   list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Scanning projects on this computer...</div>`;
 
@@ -8008,6 +8301,592 @@ async function attachRealProjectFolder(folderName, workingDir, threadId) {
   await loadFoldersAndThreads(false);
   await createNewThread(rec.folder_name);
   return true;
+}
+
+/* ---------- Other computers, connected through the person's own ssh ---------- */
+
+const computerPath = (host) => `/api/v1/computers/${encodeURIComponent(host)}`;
+const computerOf = (host) => state.computers.list?.find((c) => c.host === host);
+
+/** What the daemon answers: { data }, or { problem } in words for the person. */
+async function askMirk(path, method = "GET", body) {
+  try {
+    const res = await fetch(path, {
+      method,
+      ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    });
+    if (!res.ok) return { problem: await responseErrorText(res, "That did not work") };
+    return { data: res.status === 204 ? {} : await res.json() };
+  } catch (_) {
+    return { problem: "Could not reach the Mirk service." };
+  }
+}
+
+async function loadComputers() {
+  const { data, problem } = await askMirk("/api/v1/computers");
+  state.computers = data
+    ? { list: data.computers || [], suggestions: data.suggestions || [], problem: "" }
+    : { ...state.computers, problem };
+  drawComputers();
+}
+
+/** Takes over what the daemon just said about one computer. */
+function keepComputer(computer) {
+  const list = state.computers.list || [];
+  const isKnown = list.some((c) => c.host === computer.host);
+  state.computers.list = isKnown ? list.map((c) => (c.host === computer.host ? computer : c)) : [...list, computer];
+}
+
+function onComputersUpdated() {
+  if (state.computers.list) loadComputers();
+  state.modelsThere.forEach((known) => (known.fresh = false));
+  if (openComputer()) scheduleLivePreview();
+  // Its rows name the connected computers.
+  if (remoteList.tools) loadRemoteSessions(5000);
+}
+
+/** What is being done with a computer right now, and what went wrong with it last. */
+const computerWork = new Map();
+const computerProblems = new Map();
+
+function drawComputers() {
+  renderComputers();
+  renderConnect();
+}
+
+/** Runs one request about a computer; the next click waits for its answer. */
+async function workOnComputer(host, doing, path, method) {
+  if (computerWork.has(host)) return null;
+  computerWork.set(host, doing);
+  computerProblems.delete(host);
+  drawComputers();
+  const answer = await askMirk(path, method);
+  computerWork.delete(host);
+  if (answer.problem) {
+    computerProblems.set(host, answer.problem);
+    announce(answer.problem);
+  }
+  return answer;
+}
+
+async function checkComputer(host) {
+  const answer = await workOnComputer(host, `Looking at ${host}. This can take a minute.`, `${computerPath(host)}/check`, "POST");
+  if (!answer) return;
+  if (answer.data) {
+    keepComputer(answer.data);
+    announce(answer.data.message || `${host} is ready.`);
+  }
+  drawComputers();
+}
+
+async function disconnectComputer(host) {
+  const answer = await workOnComputer(host, `Disconnecting ${host}…`, computerPath(host), "DELETE");
+  if (!answer) return;
+  if (answer.data) {
+    state.computers.list = (state.computers.list || []).filter((c) => c.host !== host);
+    state.modelsThere.delete(host);
+    announce(`${host} is disconnected. Its chats stay in Mirk.`);
+    document.getElementById("computers-add").focus();
+  }
+  drawComputers();
+}
+
+/** What Mirk can do with one tool there: [tone, words, details]. */
+function toolStateThere(tool) {
+  if (!tool.installed) return ["no", "Not installed", "Install it there, then check again."];
+  if (!tool.enabled) return ["no", "Switched off in Mirk", ""];
+  if (!tool.signed_in) return ["warn", "Sign in there", tool.message];
+  const models = `${tool.models} model${tool.models === 1 ? "" : "s"}`;
+  return ["ok", "Ready", joined(tool.version, models)];
+}
+
+function toolsThereHtml(computer) {
+  if (!computer.tools.length) return "";
+  return `<ul class="tools-there">${computer.tools
+    .map((tool) => {
+      const [tone, words, details] = toolStateThere(tool);
+      return `<li class="is-${tone}">
+        <span class="thread-icon" aria-hidden="true">${providerBrand(tool.provider_id).svg}</span>
+        <span class="tool-there-text"><strong>${escapeHtml(tool.name)}</strong>${
+          details ? `<span class="tool-there-more">${escapeHtml(details)}</span>` : ""
+        }</span>
+        <span class="tool-there-state">${words}</span>
+      </li>`;
+    })
+    .join("")}</ul>`;
+}
+
+const problemHtml = (text) => (text ? `<p class="remote-hint remote-error" role="alert">${escapeHtml(text)}</p>` : "");
+
+function computerProblem(computer) {
+  return computerProblems.get(computer.host) || (computer.state === "error" ? computer.message : "");
+}
+
+const COMPUTER_STATES = {
+  ready: '<span class="sdk-status-badge is-ok"><i class="status-dot" aria-hidden="true"></i>Connected</span>',
+  error: '<span class="sdk-status-badge is-warn">Not reachable</span>',
+  unknown: '<span class="sdk-status-badge">Not checked yet</span>',
+};
+
+function computerCardHtml(computer) {
+  const host = escapeHtml(computer.host);
+  const work = computerWork.get(computer.host);
+  const checked = relTime(computer.checked_at);
+  const facts = joined(computer.os, checked && `checked ${checked === "now" ? "just now" : `${checked} ago`}`);
+  const button = (act, text, title) =>
+    `<button type="button" class="selector-pill" data-computer-key="${act} ${host}" data-computer-act="${act}" data-host="${host}" title="${title}" aria-label="${text}: ${host}"${
+      work ? ' aria-disabled="true"' : ""
+    }>${text}</button>`;
+  return `
+    <div class="company-sdk-card computer-card" role="group" aria-label="${host}">
+      <div class="computer-head">
+        <span class="provider-mini-badge" aria-hidden="true">${computerIcon(14)}</span>
+        <div class="computer-name"><strong>${host}</strong>${
+          facts ? `<span class="company-sdk-sub">${escapeHtml(facts)}</span>` : ""
+        }</div>
+        ${COMPUTER_STATES[computer.state] || ""}
+      </div>
+      ${toolsThereHtml(computer)}
+      ${problemHtml(computerProblem(computer))}
+      ${work ? `<p class="connect-status"><span class="skill-spin" aria-hidden="true"></span>${escapeHtml(work)}</p>` : ""}
+      <div class="computer-acts">
+        ${button("folder", "New project", "Choose a folder there and start a chat in it")}
+        ${button("sessions", "Sessions", "Go on with a session that was begun there")}
+        ${button("check", "Check again", "Look for the tools there again")}
+        ${button("disconnect", "Disconnect", "Its chats stay in Mirk and can be read")}
+      </div>
+    </div>`;
+}
+
+let lastComputersHtml = "";
+
+/** The part "Computers" of the Providers dialog. */
+function renderComputers() {
+  if (!isBrainTabOpen("companies")) return;
+  const box = document.getElementById("computers-list");
+  const { list, problem } = state.computers;
+  const html = problemHtml(problem) + (list || []).map(computerCardHtml).join("");
+  if (html === lastComputersHtml) return;
+  lastComputersHtml = html;
+  const restoreFocus = keepFocus(box);
+  box.innerHTML = html;
+  restoreFocus();
+}
+
+function onComputerAction(btn) {
+  const { computerAct: act, host } = btn.dataset;
+  if (computerWork.has(host)) return;
+  if (act === "check") checkComputer(host);
+  else if (act === "disconnect") {
+    if (!armDestructive(btn, "Disconnect")) return;
+    disarmDestructive(btn);
+    disconnectComputer(host);
+  } else openConnectDialog({ host, step: act });
+}
+
+/** The Connect dialog. `step` is "host" (which computer), "computer" (its tools), "folder" or
+    "sessions". `turn` goes up with every step, so that a late answer is known as one. */
+const connect = { step: "host", turn: 0 };
+const SESSIONS_PAGE = 50;
+const CONNECT_BACK = { computer: "host", folder: "computer", sessions: "computer" };
+
+const isConnectOpen = () => document.getElementById("connect-modal-backdrop").classList.contains("is-open");
+
+function setConnect(patch) {
+  Object.assign(connect, patch);
+  renderConnect();
+}
+
+/** Opens the dialog at `step` of a connected computer, or at the question which one it is. `session` is
+    a Claude session to go on with afterwards, `threadId` a chat that needs a new folder there. */
+async function openConnectDialog({ host = "", step = "computer", session = null, threadId = null } = {}) {
+  ["brain-modal-backdrop", "folder-modal-backdrop"].forEach((id) => closeModal(document.getElementById(id)));
+  Object.assign(connect, { host, session, threadId, path: "", folder: null, sessions: null, errors: [], shown: SESSIONS_PAGE });
+  document.getElementById("connect-host").value = host;
+  openModal(document.getElementById("connect-modal-backdrop"));
+  const isKnown = Boolean(computerOf(host));
+  goToConnectStep(isKnown ? step : "host");
+  focusConnect();
+  const { turn } = connect;
+  await loadComputers();
+  if (!isKnown && turn === connect.turn && computerOf(host)) goToConnectStep(step);
+}
+
+function closeConnectDialog() {
+  connect.turn += 1;
+  closeModal(document.getElementById("connect-modal-backdrop"));
+}
+
+function goToConnectStep(step) {
+  connect.turn += 1;
+  setConnect({ step, busy: "", problem: "" });
+  if (step === "folder") openFolderThere(connect.path);
+  if (step === "sessions") loadSessionsThere();
+  if (step === "computer" && computerOf(connect.host)?.state === "unknown") checkComputer(connect.host);
+}
+
+/** Shows what is being done, asks, and returns the answer; null when the person has gone on meanwhile. */
+async function askInDialog(busy, path, method, body) {
+  const turn = ++connect.turn;
+  setConnect({ busy, problem: "" });
+  const answer = await askMirk(path, method, body);
+  if (turn !== connect.turn) return null;
+  setConnect({ busy: "", problem: answer.problem || "" });
+  return answer;
+}
+
+async function connectComputer(typed) {
+  const host = typed.trim();
+  if (connect.busy) return;
+  if (!host) {
+    setConnect({ problem: "Type the name of the computer first." });
+    document.getElementById("connect-host").focus();
+    return;
+  }
+  const turn = ++connect.turn;
+  setConnect({ busy: `Connecting to ${host} and looking for Claude Code, Codex and Antigravity. This can take a minute.`, problem: "" });
+  const { data, problem } = await askMirk("/api/v1/computers", "POST", { host });
+  if (data) keepComputer(data);
+  drawComputers();
+  if (turn !== connect.turn) {
+    showToast(problem || `${data.host} is connected.`, Boolean(problem));
+    return;
+  }
+  if (problem) {
+    setConnect({ busy: "", problem });
+    document.getElementById("connect-host").focus();
+    return;
+  }
+  announce(`${data.host} is connected.`);
+  await useComputer(data.host);
+}
+
+/** Goes on with a connected computer: to the session the dialog was opened for, else to its tools. */
+async function useComputer(host) {
+  setConnect({ host, path: "", folder: null, sessions: null, errors: [], shown: SESSIONS_PAGE });
+  goToConnectStep("computer");
+  if (connect.session) await takeOverSession();
+}
+
+/** Opens the session once more, now that its computer may be connected. */
+async function takeOverSession() {
+  const turn = ++connect.turn;
+  setConnect({ busy: "Opening the session…", problem: "" });
+  const threadId = await openRemoteSession(connect.session, { again: true });
+  if (turn !== connect.turn) return;
+  if (threadId && !isRemoteCopy(state.activeThread)) {
+    leaveConnectForChat();
+    return;
+  }
+  const problem = threadId
+    ? `Mirk did not find this session on ${connect.host}. It may run on another computer.`
+    : "The session could not be opened.";
+  setConnect({ busy: "", session: null, problem });
+}
+
+function leaveConnectForChat() {
+  closeConnectDialog();
+  document.getElementById("composer-input").focus();
+}
+
+async function openFolderThere(path) {
+  connect.path = path;
+  const query = path ? `?path=${encodeURIComponent(path)}` : "";
+  const answer = await askInDialog("Opening the folder…", `${computerPath(connect.host)}/folders${query}`);
+  if (answer?.data) setConnect({ folder: answer.data, path: answer.data.path });
+}
+
+/** Makes a project of the folder and starts a chat in it, or gives the folder to the waiting chat. */
+async function takeFolderThere(path) {
+  const { host, threadId } = connect;
+  connect.path = path;
+  const answer = threadId
+    ? await askInDialog("Changing the folder…", `/api/v1/threads/${encodeURIComponent(threadId)}`, "PATCH", { working_dir: path })
+    : await askInDialog("Adding the project…", "/api/v1/folders", "POST", { computer: host, working_dir: path });
+  // Whoever closed the dialog finds the project in the list.
+  if (!answer) loadFoldersAndThreads(false);
+  if (!answer?.data) return;
+  if (threadId) {
+    await loadFoldersAndThreads(false);
+    if (state.activeThreadId === threadId) await openThread(threadId);
+    showToast("Project directory updated. You can resend the request.");
+    leaveConnectForChat();
+    return;
+  }
+  // Known at once: the new chat needs its folder also when the list cannot be read now.
+  state.folders = [...state.folders.filter((f) => f.folder_name !== answer.data.folder_name), answer.data];
+  if (await createNewThread(answer.data.folder_name)) leaveConnectForChat();
+}
+
+async function loadSessionsThere({ refresh = false } = {}) {
+  const answer = await askInDialog(
+    "Looking for sessions. This can take a moment.",
+    `${computerPath(connect.host)}/sessions${refresh ? "?refresh=1" : ""}`
+  );
+  if (answer?.data) setConnect({ sessions: answer.data.sessions || [], errors: answer.data.errors || [] });
+}
+
+async function openSessionThere(kind, id) {
+  const answer = await askInDialog("Opening the session…", `${computerPath(connect.host)}/sessions/open`, "POST", { kind, id });
+  if (!answer) loadFoldersAndThreads(false);
+  if (!answer?.data) return;
+  setHistoryTab("local");
+  await loadFoldersAndThreads(false);
+  await showThread(answer.data.thread_id);
+  leaveConnectForChat();
+}
+
+/** Computers that need no typing: the connected ones, then the names of the ssh settings. */
+function knownHostsHtml() {
+  const group = (title, names, does) =>
+    names.length
+      ? `<div class="connect-chips" role="group" aria-label="${title}"><span class="remote-label">${title}</span>${names
+          .map((name) => `<button type="button" class="selector-pill" data-${does}="${escapeHtml(name)}">${escapeHtml(name)}</button>`)
+          .join("")}</div>`
+      : "";
+  const connected = (state.computers.list || []).map((c) => c.host);
+  return group("Connected", connected, "use-host") + group("From your ssh settings", state.computers.suggestions, "connect-host");
+}
+
+let lastKnownHostsHtml = "";
+
+function renderHostStep() {
+  const { busy, problem } = connect;
+  const field = document.getElementById("connect-host");
+  const go = document.getElementById("connect-go");
+  document.getElementById("connect-intro").hidden = !connect.session;
+  field.readOnly = Boolean(busy);
+  field.setAttribute("aria-invalid", problem ? "true" : "false");
+  go.setAttribute("aria-disabled", busy ? "true" : "false");
+  go.textContent = busy ? "Connecting…" : "Connect";
+  document.getElementById("connect-problem").textContent = problem || state.computers.problem;
+  const html = busy ? "" : knownHostsHtml();
+  if (html === lastKnownHostsHtml) return;
+  lastKnownHostsHtml = html;
+  const known = document.getElementById("connect-known");
+  const restoreFocus = keepFocus(known);
+  known.innerHTML = html;
+  restoreFocus();
+}
+
+function computerStepHtml() {
+  const computer = computerOf(connect.host);
+  if (!computer) return problemHtml(`${connect.host} is not connected any more.`);
+  const choice = (act, title, sub) => `
+    <button type="button" class="starter-card" data-connect-act="${act}"${act === "folder" ? " data-connect-first" : ""}>
+      <span class="starter-text"><strong>${title}</strong><span>${sub}</span></span>
+    </button>`;
+  return `
+    ${toolsThereHtml(computer)}
+    ${problemHtml(connect.problem || computerProblem(computer))}
+    <div class="connect-choices">
+      ${choice("folder", "Choose a folder", "Start a new chat in a project there")}
+      ${choice("sessions", "Continue a session", "Go on here with a chat that was begun there")}
+    </div>
+    <div><button type="button" class="quiet-btn" data-connect-act="check">Check again</button></div>`;
+}
+
+const FOLDERS_AT_MOST = 500;
+
+function folderStepHtml() {
+  const { folder, path, problem, threadId } = connect;
+  const row = (target, name, mark = "", first = false) => `
+    <button type="button" class="connect-item" data-connect-folder="${escapeHtml(target)}"${first ? " data-connect-first" : ""}>
+      <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${mark || '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>'}</svg>
+      <span class="connect-item-title">${escapeHtml(name)}</span>
+    </button>`;
+  const inside = (name) => `${folder.path.replace(/\/$/, "")}/${name}`;
+  const list = folder
+    ? `<div class="connect-list" role="group" aria-label="Folders in ${escapeHtml(folder.path)}">
+        ${folder.parent ? row(folder.parent, "Up one folder", '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>', true) : ""}
+        ${folder.folders.map((name, i) => row(inside(name), name, "", !folder.parent && i === 0)).join("")}
+        ${folder.folders.length ? "" : '<p class="remote-hint">There are no folders in here.</p>'}
+      </div>
+      ${folder.folders.length >= FOLDERS_AT_MOST ? '<p class="remote-hint">Not all folders are listed. Type the path of another one.</p>' : ""}`
+    : "";
+  return `
+    <form class="remote-row connect-row" data-connect-path-form autocomplete="off" novalidate>
+      <input id="connect-path" class="remote-input is-path" data-connect-path type="text" spellcheck="false" aria-label="Folder on ${escapeHtml(connect.host)}" value="${escapeHtml(path)}" />
+      <button type="submit" class="quiet-btn">Open</button>
+    </form>
+    ${problemHtml(problem)}
+    ${list}
+    <div class="connect-foot">
+      <button type="button" class="quiet-btn is-solid" data-connect-act="take-folder"${folder ? "" : ' aria-disabled="true"'}>${
+        threadId ? "Use this folder" : "Use this folder and start a chat"
+      }</button>
+    </div>`;
+}
+
+function sessionRowHtml(session) {
+  const row = rowOfSession(session);
+  const mark = sessionState(session);
+  const tool = REMOTE_TOOLS.find((t) => t.kind === session.kind);
+  const folder = splitPathParts(String(session.cwd || "").replace(/\/+$/, "")).base;
+  const sub = joined(tool?.name, folder, CHAT_STATE_LABELS[mark], session.thread_id && "In Mirk already");
+  return `
+    <button type="button" class="connect-item has-more" data-connect-session="${escapeHtml(session.id)}" data-kind="${escapeHtml(session.kind)}" title="${escapeHtml(
+      joined(row.title, session.cwd)
+    )}">
+      <span class="thread-icon" aria-hidden="true">${sourceAgentMeta(row.source).brand.svg}</span>
+      <span class="connect-item-title">${escapeHtml(row.title)}</span>
+      <span class="thread-time">${escapeHtml(relTime(row.updatedAt))}</span>
+      <span class="connect-item-sub">${escapeHtml(sub)}</span>
+    </button>`;
+}
+
+function sessionsStepHtml() {
+  const { sessions, errors, shown, problem } = connect;
+  const left = (sessions?.length || 0) - shown;
+  const toolProblem = ({ kind, message }) => joined(REMOTE_TOOLS.find((t) => t.kind === kind)?.name, message);
+  const list = !sessions
+    ? ""
+    : sessions.length
+      ? `<div class="connect-list" role="group" aria-label="Sessions on ${escapeHtml(connect.host)}">${sessions
+          .slice(0, shown)
+          .map(sessionRowHtml)
+          .join("")}</div>`
+      : '<p class="remote-hint">Mirk found no sessions there.</p>';
+  return `
+    ${problemHtml(problem)}
+    ${errors.map((error) => problemHtml(toolProblem(error))).join("")}
+    ${list}
+    <div class="connect-foot">
+      ${left > 0 ? `<button type="button" class="quiet-btn" data-connect-act="more">Show ${Math.min(left, SESSIONS_PAGE)} more</button>` : ""}
+      <button type="button" class="quiet-btn" data-connect-act="refresh">Refresh</button>
+    </div>`;
+}
+
+const CONNECT_STEPS = {
+  computer: { title: (host) => host, html: computerStepHtml },
+  folder: { title: (host) => `Choose a folder on ${host}`, html: folderStepHtml },
+  sessions: { title: (host) => `Sessions on ${host}`, html: sessionsStepHtml },
+};
+
+let lastConnectHtml = "";
+let lastConnectStatus = "";
+
+function renderConnect() {
+  if (!isConnectOpen()) return;
+  const { step, host } = connect;
+  const isHostStep = step === "host";
+  const busy = connect.busy || (!isHostStep && computerWork.get(host)) || "";
+  document.getElementById("connect-title").textContent = isHostStep ? "Connect a computer" : CONNECT_STEPS[step].title(host);
+  // A chat that needs a new folder has nothing to go back to.
+  document.getElementById("connect-back").hidden = isHostStep || Boolean(connect.threadId);
+  document.getElementById("connect-form").hidden = !isHostStep;
+  renderHostStep();
+  const body = document.getElementById("connect-body");
+  body.hidden = isHostStep;
+  body.setAttribute("aria-busy", busy ? "true" : "false");
+  const html = isHostStep ? "" : CONNECT_STEPS[step].html();
+  if (html !== lastConnectHtml) {
+    lastConnectHtml = html;
+    const restoreFocus = keepFocus(body);
+    body.innerHTML = html;
+    restoreFocus();
+    focusConnect({ onlyIfLost: true });
+  }
+  if (busy !== lastConnectStatus) {
+    lastConnectStatus = busy;
+    document.getElementById("connect-status").innerHTML = busy
+      ? `<span class="skill-spin" aria-hidden="true"></span><span>${escapeHtml(busy)}</span>`
+      : "";
+  }
+}
+
+/** Gives the focus to what the person most likely wants next in this step. */
+function focusConnect({ onlyIfLost = false } = {}) {
+  const sheet = document.getElementById("connect-modal-backdrop").querySelector(".modal-sheet");
+  const now = document.activeElement;
+  if (onlyIfLost && now !== sheet && sheet.contains(now) && !now.closest("[hidden]")) return;
+  const first =
+    connect.step === "host"
+      ? document.getElementById("connect-host")
+      : document.getElementById("connect-body").querySelector("[data-connect-first]");
+  (first || sheet).focus();
+}
+
+function onConnectAction(btn) {
+  // The row stays as it is, so the focus does too; a second click waits for the first.
+  if (connect.busy || btn.getAttribute("aria-disabled") === "true") return;
+  const { connectAct: act, connectFolder: folder, connectSession: session, kind } = btn.dataset;
+  if (folder) openFolderThere(folder);
+  else if (session) openSessionThere(kind, session);
+  else if (act === "check") checkComputer(connect.host);
+  else if (act === "take-folder") takeFolderThere(document.getElementById("connect-path").value.trim() || connect.path);
+  else if (act === "more") setConnect({ shown: connect.shown + SESSIONS_PAGE });
+  else if (act === "refresh") loadSessionsThere({ refresh: true });
+  else goToConnectStep(act);
+}
+
+/** The person wants to go on in Mirk with a Claude session of another computer. */
+async function onTakeOver(id) {
+  const session = allRemoteSessions().find((s) => s.id === id);
+  if (!session?.computer) {
+    openConnectDialog({ session: id });
+    return;
+  }
+  const threadId = await openRemoteSession(id, { again: true });
+  if (threadId && isRemoteCopy(state.activeThread)) showToast(`Mirk did not find this session on ${session.computer}.`, true);
+}
+
+/** The way to other computers next to the message box. In a chat of one it says where the chat works. */
+function renderConnectPill() {
+  const pill = document.getElementById("connect-pill-btn");
+  const host = openComputer();
+  const session = openRemoteSessionOfChat();
+  // Without messages the card in their place has this button.
+  const isOffer = session?.place === "computer" && state.messages.length > 0;
+  pill.classList.toggle("is-there", Boolean(host));
+  pill.classList.toggle("is-offer", isOffer);
+  pill.dataset.takeOver = isOffer ? session.id : "";
+  pill.title = host ? `This chat works on ${host}` : "Work on another computer through your ssh";
+  document.getElementById("connect-pill-label").textContent =
+    host || (!isOffer ? "Connect" : session.computer ? "Continue in Mirk" : "Connect this computer");
+}
+
+function initConnect() {
+  const on = (id, type, does) => document.getElementById(id).addEventListener(type, does);
+  const onButton = (id, selector, does) =>
+    on(id, "click", (ev) => {
+      const btn = ev.target.closest(selector);
+      if (btn) does(btn);
+    });
+  on("connect-form", "submit", (ev) => {
+    ev.preventDefault();
+    connectComputer(document.getElementById("connect-host").value);
+  });
+  onButton("connect-known", "[data-use-host]", (btn) => useComputer(btn.dataset.useHost));
+  onButton("connect-known", "[data-connect-host]", (btn) => {
+    document.getElementById("connect-host").value = btn.dataset.connectHost;
+    // The chips make way for the state of the connection.
+    document.getElementById("connect-host").focus();
+    connectComputer(btn.dataset.connectHost);
+  });
+  onButton("connect-body", "[data-connect-act], [data-connect-folder], [data-connect-session]", onConnectAction);
+  on("connect-body", "submit", (ev) => {
+    ev.preventDefault();
+    if (!connect.busy) openFolderThere(document.getElementById("connect-path").value.trim());
+  });
+  on("connect-back", "click", () => {
+    goToConnectStep(CONNECT_BACK[connect.step]);
+    focusConnect();
+  });
+  on("connect-close", "click", closeConnectDialog);
+  on("connect-modal-backdrop", "click", (ev) => {
+    if (ev.target === ev.currentTarget) closeConnectDialog();
+  });
+  on("connect-pill-btn", "click", (ev) => {
+    const { takeOver } = ev.currentTarget.dataset;
+    if (takeOver) onTakeOver(takeOver);
+    else openConnectDialog({ host: openComputer() });
+  });
+  on("folder-elsewhere-btn", "click", () => openConnectDialog());
+  on("computers-add", "click", () => openConnectDialog());
+  onButton("computers-list", "[data-computer-act]", onComputerAction);
+  onButton("chat-messages-column", "[data-take-over]", (btn) => onTakeOver(btn.dataset.takeOver));
+  onButton("chat-messages-column", "[data-claude-page]", showClaudePage);
 }
 
 /* ---------- WebSocket Live Sync ---------- */
@@ -8084,6 +8963,7 @@ function resyncAfterLostEvents() {
     loadOpenApprovals();
     loadToolSessions();
     loadRemoteSessions();
+    onComputersUpdated();
     if (termState.open) syncTerminalForActiveThread();
   }, 400);
 }
@@ -8159,6 +9039,10 @@ function connectWebSocket() {
         if (remoteList.tools?.some((tool) => tool.state === "setup")) loadRemoteSessions(5000, { refresh: true });
         return;
       }
+      if (msg.event === "computers_updated") {
+        onComputersUpdated();
+        return;
+      }
       if (msg.event === "agent_approval") {
         addApproval(msg.thread_id, msg);
         if (msg.thread_id === state.activeThreadId) stageOnApproval(msg.approval);
@@ -8225,6 +9109,14 @@ function connectWebSocket() {
         renderTasksDrawer();
         stageOnTasks(msg.tasks);
       }
+      if (msg.event === "plan_updated" && msg.thread_id === state.activeThreadId) {
+        state.plan = msg.plan;
+        state.planIsLive = true;
+        renderPlan();
+        // Shown by itself as long as the person has not chosen a tab and does nothing in the other one.
+        const inUse = document.getElementById("drawer-pane-tasks").contains(document.activeElement);
+        if (isSessionWorking() && !showDrawerTab.chosen && !inUse) showDrawerTab("workflow");
+      }
       if (msg.session_id === state.activeSessionId && msg.event === "state_transitioned") {
         stageOnSessionState(msg.state);
       }
@@ -8237,9 +9129,10 @@ function connectWebSocket() {
           queueChanged = prevQ !== nextQ;
           state.pendingQueue = msg.pending_queue;
         }
-        const over = ["COMPLETED", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state);
+        const over = ["COMPLETED", "NEEDS_CHANGES", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state);
         if (over && approvalsOf(state.activeThreadId).length) setApprovals(state.activeThreadId, []);
         if (over) noteToolState(state.activeThreadId, "idle");
+        if (over) state.planIsLive = false;
         if (over || (msg.state === "WAITING_APPROVAL" && !approvalsOf(state.activeThreadId).length)) {
           state.liveStreamDraft = null;
         }
@@ -8260,7 +9153,7 @@ function connectWebSocket() {
           if (!isSessionWorking() && cloudAgentOf(state.activeThread)) refreshActiveChat(msg.session_id);
         }
         if (msg.event === "state_transitioned" &&
-            ["PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
+            ["PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "NEEDS_CHANGES", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
           if (["PLANNING", "EXECUTING"].includes(msg.state) && isSessionWorking()) {
             updateLivePendingDom();
           } else {
@@ -8303,6 +9196,7 @@ function updateSessionPill(st) {
     VERIFYING: "var(--status-warn)",
     WAITING_APPROVAL: "var(--status-warn)",
     COMPLETED: "var(--status-ok)",
+    NEEDS_CHANGES: "var(--status-warn)",
     FAILED: "var(--status-err)",
     ROLLED_BACK: "var(--text-muted)",
   };
@@ -8880,6 +9774,10 @@ function bindEvents() {
         closeModal(folderModal);
         return;
       }
+      if (document.getElementById("connect-modal-backdrop").classList.contains("is-open")) {
+        closeConnectDialog();
+        return;
+      }
       const skillModal = document.getElementById("skill-install-backdrop");
       if (skillModal?.classList.contains("is-open")) {
         closeModal(skillModal);
@@ -9037,9 +9935,9 @@ function bindEvents() {
         disarmDestructive(removeFolderBtn);
         return;
       }
+      showToast(`Removed “${folderLabel(name)}” from projects`);
       state.folders = state.folders.filter((f) => f.folder_name !== name);
       if (state.activeFolder === name) state.activeFolder = state.folders[0]?.folder_name || null;
-      showToast(`Removed “${name}” from projects`);
       await loadFoldersAndThreads(true);
       return;
     }
@@ -9060,11 +9958,13 @@ function bindEvents() {
       if (state.activeThreadId === id) {
         state.activeThreadId = null;
         state.activeThread = null;
+        syncComputer();
         syncCloudComposer();
         updateSessionPage();
         state.activeSessionId = null;
         state.messages = [];
         state.tasks = [];
+        state.plan = null;
         state.pendingQueue = [];
         state.liveStreamDraft = null;
         stageLive.turn = null;
@@ -9339,13 +10239,8 @@ function bindEvents() {
   document.querySelectorAll("[data-dtab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.getAttribute("data-dtab");
-      document
-        .querySelectorAll("[data-dtab]")
-        .forEach((b) => b.classList.toggle("is-active", b === btn));
-      document.getElementById("drawer-pane-tasks").style.display =
-        target === "tasks" ? "flex" : "none";
-      document.getElementById("drawer-pane-workflow").style.display =
-        target === "workflow" ? "flex" : "none";
+      showDrawerTab.chosen = true;
+      showDrawerTab(target);
       // The plan routes each step over the connected models, which may have changed since boot.
       if (target === "workflow") loadWorkflowDrawer().catch(() => {});
     });
@@ -9377,7 +10272,7 @@ function bindEvents() {
   });
 
   document.getElementById("run-pending-tasks-btn")?.addEventListener("click", async () => {
-    if (state.activeModels.length === 0) {
+    if (!openComputer() && state.activeModels.length === 0) {
       openBrainModal("companies");
       return;
     }
@@ -9407,12 +10302,12 @@ function bindEvents() {
   });
 
   document.getElementById("run-folder-workflow-btn")?.addEventListener("click", async () => {
-    if (state.activeModels.length === 0) {
+    if (!openComputer() && state.activeModels.length === 0) {
       openBrainModal("companies");
       return;
     }
     if (isWrittenOnItsPage()) return;
-    const target = state.activeFolder || "the project";
+    const target = folderLabel(state.activeFolder) || "the project";
     document.getElementById("drawer-tab-tasks")?.click();
     await sendPrompt({
       forceAutoFinish: true,
@@ -9626,6 +10521,8 @@ function latestFailedTerminalEntry() {
   return null;
 }
 
+const noTerminalNote = (host) => `The terminal works on this computer only, and this chat works on ${host}.`;
+
 function syncTerminalChrome() {
   const dock = document.getElementById("workspace-terminal-dock");
   const topBtn = document.getElementById("toggle-terminal-top-btn");
@@ -9638,12 +10535,22 @@ function syncTerminalChrome() {
   const fixBtn = document.getElementById("terminal-fix-ai-btn");
   const shellSel = document.getElementById("terminal-shell-select");
 
+  // It runs on this computer, so a chat of another one has none.
+  const computer = openComputer();
+  const isOpen = termState.open && !computer;
   if (dock) {
-    dock.hidden = !termState.open;
+    dock.hidden = !isOpen;
     dock.style.height = `${termState.height}px`;
   }
-  topBtn?.setAttribute("aria-expanded", termState.open ? "true" : "false");
-  pillBtn?.setAttribute("aria-expanded", termState.open ? "true" : "false");
+  if (topBtn) {
+    topBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    topBtn.setAttribute("aria-disabled", computer ? "true" : "false");
+    topBtn.title = computer ? noTerminalNote(computer) : "Toggle workspace terminal (Ctrl+`)";
+  }
+  if (pillBtn) {
+    pillBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    pillBtn.hidden = Boolean(computer);
+  }
 
   const anyRunning = Boolean(termState.runningCmdId) || termState.entries.some((e) => e.running);
   const failedEntry = latestFailedTerminalEntry();
@@ -9799,6 +10706,11 @@ async function syncTerminalForActiveThread() {
   const tid = state.activeThreadId;
   if (!tid) return;
   termState.threadId = tid;
+  if (openComputer()) {
+    Object.assign(termState, { entries: [], runningCmdId: null, cwd: "" });
+    renderTerminalEntries();
+    return;
+  }
   try {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal`);
     if (!res.ok) {
@@ -9836,6 +10748,10 @@ function setTerminalDockOpen(nextOpen, focusInput = true) {
 }
 
 function toggleTerminalDock() {
+  if (openComputer()) {
+    showToast(noTerminalNote(openComputer()));
+    return;
+  }
   setTerminalDockOpen(!termState.open, true);
 }
 
@@ -10099,6 +11015,7 @@ async function bootstrapStudioBeforeReveal() {
     bindChatCopyControls();
     initRemotePanel();
     initSessionPage();
+    initConnect();
     initAttention();
     syncWorkingChrome();
     connectWebSocket();

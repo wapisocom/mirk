@@ -52,6 +52,8 @@ flowchart LR
 1. **Local Workstation Mode (`mirkd --mode local`):** Runs on `127.0.0.1:7420` backed by ACID SQLite WAL (Studio: `~/.mirk/mirk.db`; `mirkd`: `./.mirk/mirk.db` unless overridden). Both the `mirk` CLI and the Mirk Desktop Studio connect to the exact same `session_id` state machine in real time.
 2. **Cloud Hub Mode (`mirkd --mode hub`) — experimental, NOT safe to expose:** Runs the same daemon backed by SQLite WAL (PostgreSQL is planned, not implemented). Remote workstations can attach via `mirk agent` outbound WebSocket tunnels. The hub and tunnel currently have **no authentication or TLS requirement**; do not run them on an untrusted network. The Mobile/Web/Voice approval flow described in the design is not built.
 
+**Connected computers.** The local daemon can also use the coding tools of another Linux or macOS computer. It starts the user's own `ssh` program (never a password prompt, no forwarding) and speaks the same protocol with `claude`, `codex` or `agy` there as it does with a local process. A chat belongs to one computer for good: its folder, tools, models, changes and transcripts are those of that computer. Routing uses the models found there, while the state machine, the queue, the approvals and the Judge stay in the local daemon. Transcripts are read there and mirrored in `~/.mirk/computers`, from which the normal session sync imports them.
+
 ---
 
 ## 2. Deterministic Session State Machine ($S_{t+1} = \delta(S_t, E_t)$)
@@ -60,7 +62,7 @@ Every session $S_i$ exists as a single authoritative finite-state machine. All a
 
 ### 2.1 State Space $\mathcal{S}$
 
-$$\mathcal{S} = \{\texttt{IDLE}, \texttt{PLANNING}, \texttt{WAITING\_SKILL\_CONFIRM}, \texttt{EXECUTING}, \texttt{VERIFYING}, \texttt{WAITING\_APPROVAL}, \texttt{COMPLETED}, \texttt{FAILED}, \texttt{ROLLED\_BACK}\}$$
+$$\mathcal{S} = \{\texttt{IDLE}, \texttt{PLANNING}, \texttt{WAITING\_SKILL\_CONFIRM}, \texttt{EXECUTING}, \texttt{VERIFYING}, \texttt{WAITING\_APPROVAL}, \texttt{COMPLETED}, \texttt{NEEDS\_CHANGES}, \texttt{FAILED}, \texttt{ROLLED\_BACK}\}$$
 
 ### 2.2 Formal Transition Function & Hard Safety Invariants
 
@@ -78,13 +80,14 @@ Let $\delta: \mathcal{S} \times \mathcal{E} \to \mathcal{S} \cup \{\bot\}$ be th
 | `VERIFYING` | `VerificationPassed` | $\text{ArbiterScore} \ge 95.0 \land \neg\text{needs\_approval}$ | `COMPLETED` |
 | `VERIFYING` | `VerificationPassed` | $\text{ArbiterScore} \ge 95.0 \land \text{needs\_approval}$ | `WAITING_APPROVAL` |
 | `VERIFYING` | `VerificationPassed` | $\text{ArbiterScore} < 95.0$ | Auto-coerced to `VerificationFailed` |
+| `VERIFYING` | `ChangesNeeded` | The answer is saved, but a test Mirk saw failed or the Judge asks for changes | `NEEDS_CHANGES` |
 | `VERIFYING` | `VerificationFailed` | $\neg\text{CircuitBroken}$ (retry / failover) | `EXECUTING` |
 | `VERIFYING` | `VerificationFailed` | $\text{CircuitBroken} \land \text{approval\_escalation}$ | `WAITING_APPROVAL` |
 | `VERIFYING` | `VerificationFailed` | $\text{CircuitBroken} \land \text{terminal}$ | `FAILED` |
 | `WAITING_APPROVAL` | `ApproveAction` | Human confirmation (design: signed; v0.3.x: client-asserted, unsigned) | `COMPLETED` |
 | `WAITING_APPROVAL` | `RejectAction` | Human rejected diff / action | `ROLLED_BACK` |
 | `FAILED` / `WAITING_APPROVAL` | `TriggerRollback` | Git worktree / checkpoint restored | `ROLLED_BACK` |
-| `COMPLETED` / `FAILED` / `ROLLED_BACK` | `ResetToIdle` | Auto-drains `PENDING_QUEUE` if non-empty | `IDLE` (or `PLANNING` on dequeue) |
+| `COMPLETED` / `NEEDS_CHANGES` / `FAILED` / `ROLLED_BACK` | `ResetToIdle` | Auto-drains `PENDING_QUEUE` if non-empty | `IDLE` (or `PLANNING` on dequeue) |
 
 ### 2.3 Mutual Exclusion & Strict FIFO Queue (`PENDING_QUEUE`)
 
@@ -96,7 +99,7 @@ Whenever $S_t \in \mathcal{S}_{\text{locked}}$ (and strictly enforced during $\m
 1. $c$ receives monotonic sequence number $q_{\text{next}} = \max(q) + 1$.
 2. $c$ is persisted to `pending_queue(session_id, seq_no, client_origin, payload)`.
 3. A `QueueUpdated` event is broadcast to all subscribers.
-4. When the active run reaches `COMPLETED` or `ROLLED_BACK` and settles, the head item $\arg\min_{\text{seq\_no}} \texttt{PENDING\_QUEUE}(\text{session\_id})$ is atomically popped and transitions the session into `PLANNING`.
+4. When the active run reaches `COMPLETED`, `NEEDS_CHANGES` or `ROLLED_BACK` and settles, the head item $\arg\min_{\text{seq\_no}} \texttt{PENDING\_QUEUE}(\text{session\_id})$ is atomically popped and transitions the session into `PLANNING`.
 
 ---
 

@@ -6310,7 +6310,7 @@ html.theme-switching *::after {
 }
 
 /* A cloud chat's composer: the agent's name instead of the local model controls. */
-.composer-box.is-cloud .composer-pills-left > .selector-pill {
+.composer-box.is-cloud .composer-pills-left > .selector-pill:not(.is-offer) {
   display: none;
 }
 
@@ -7503,6 +7503,7 @@ label.approval-option:hover {
     .live-step-spinner,
     .terminal-pill-dot.is-running,
     .task-ring,
+    .plan-mark,
     .slp-phase-dot,
     .slp-progress.is-indeterminate > span,
     .remote-skeleton,
@@ -7612,3 +7613,467 @@ label.approval-option:hover {
 .sdk-loading-card span { width: 38%; height: 12px; }
 @keyframes sdk-loading { 50% { opacity: 0.5; } }
 @media (prefers-reduced-motion: reduce) { .sdk-loading-card, .remote-skeleton { animation: none; } }
+
+/* ---------- Test results and open tasks ---------- */
+.tests-note {
+  margin-top: 8px;
+}
+
+.tests-pill.is-pass {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--status-ok);
+}
+
+.tests-pill.is-fail {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--status-err);
+}
+
+.task-status-badge.is-open {
+  background: rgba(251, 191, 36, 0.14);
+  color: var(--status-warn);
+}
+
+.slp-phase.is-warn .slp-phase-dot {
+  background-color: var(--status-warn);
+}
+
+/* ---------- The agent's task list (Workflow tab) ---------- */
+.plan-card,
+.workflow-example {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.plan-card[hidden],
+.workflow-example[hidden] {
+  display: none;
+}
+
+.plan-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+}
+
+#plan-count {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 4px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.plan-step.is-done {
+  color: var(--text-muted);
+}
+
+.plan-step.is-now {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.plan-mark {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 1.5px;
+  border: 1.5px dashed var(--text-muted);
+  border-radius: 50%;
+}
+
+.plan-step.is-done .plan-mark {
+  border: none;
+  background-color: var(--status-ok);
+}
+
+.plan-mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: var(--bg-canvas);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.plan-step.is-now .plan-mark {
+  border: 1.5px solid var(--text-muted);
+}
+
+.plan-step.is-live .plan-mark {
+  border-color: var(--border-strong);
+  border-top-color: var(--text-primary);
+  animation: spinOrbit 0.9s linear infinite;
+}
+
+.plan-who {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plan-step.is-live .plan-mark {
+    animation: none;
+  }
+}
+
+/* ---------- Other computers ---------- */
+.selector-pill[hidden],
+.computer-badge[hidden],
+.crumb-computer[hidden],
+.connect-form[hidden],
+.connect-body[hidden],
+.folder-elsewhere[hidden] {
+  display: none;
+}
+
+.computer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 32px;
+  max-width: 130px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.computer-badge svg {
+  flex-shrink: 0;
+}
+
+.computer-badge > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.crumb-computer {
+  display: inline-flex;
+  min-width: 0;
+}
+
+.connect-pill > span {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.connect-pill.is-there {
+  border-color: var(--border-strong);
+  background-color: var(--bg-active);
+}
+
+.tb-icon-btn[aria-disabled="true"],
+.selector-pill[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* A second choice next to a button: only words. */
+.text-btn {
+  appearance: none;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.text-btn:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.folder-elsewhere {
+  margin-right: auto;
+}
+
+.computers-part,
+.computers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.computers-part {
+  padding: 4px 0;
+}
+
+.computers-part .devsly-title {
+  margin: 0;
+}
+
+.computers-list:empty,
+.connect-known:empty,
+.connect-status:empty {
+  display: none;
+}
+
+/* Drawn again with every check, so it does not come in anew each time. */
+.computer-card {
+  animation: none;
+}
+
+.computer-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.computer-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.computer-name strong {
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.computer-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tools-there {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tools-there li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+  font-size: 12.5px;
+}
+
+.tools-there li + li {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.tool-there-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tool-there-text strong {
+  font-weight: 500;
+}
+
+.tool-there-more {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.tool-there-state {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.tools-there .is-ok .tool-there-state {
+  color: var(--status-ok);
+}
+
+.tools-there .is-warn .tool-there-state {
+  color: var(--status-warn);
+}
+
+.connect-sheet {
+  max-width: 520px;
+}
+
+.connect-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.connect-head strong {
+  font-size: 14.5px;
+  overflow-wrap: anywhere;
+}
+
+.connect-form,
+.connect-body,
+.connect-known {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.connect-intro {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.connect-row .remote-input {
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.connect-row .remote-input.is-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.connect-row .remote-input[aria-invalid="true"] {
+  border-color: var(--status-err);
+}
+
+.connect-row .quiet-btn {
+  min-width: 78px;
+}
+
+.connect-sheet .remote-hint,
+.computer-card .remote-hint {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.connect-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.connect-chips .remote-label {
+  width: 100%;
+}
+
+.connect-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.connect-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.connect-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(320px, 42vh);
+  margin: 0 -8px;
+  overflow-y: auto;
+}
+
+.connect-list .remote-hint {
+  padding: 8px;
+}
+
+.connect-item {
+  appearance: none;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1px 9px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.connect-item:hover {
+  background-color: var(--bg-hover);
+}
+
+.connect-body[aria-busy="true"] .connect-list {
+  opacity: 0.55;
+}
+
+.connect-item-title,
+.connect-item-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connect-item-sub {
+  grid-area: 2 / 2 / auto / -1;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.connect-foot {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.connect-item:focus-visible,
+.text-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.empty-welcome .action-card-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 560px;
+}
+
+@media (max-width: 760px) {
+  .empty-welcome .action-card-grid,
+  .connect-choices {
+    grid-template-columns: 1fr;
+  }
+}

@@ -44,12 +44,17 @@ pub fn claude(parts: &[Vec<Value>]) -> FakeAgent {
 }
 
 pub fn claude_with(models: &[&str], parts: &[Vec<Value>]) -> FakeAgent {
+    let model = |id: &&str| json!({"value": id, "displayName": id});
+    claude_menu(models.iter().map(model).collect(), parts)
+}
+
+/// Models as Claude Code describes them itself.
+pub fn claude_menu(models: Vec<Value>, parts: &[Vec<Value>]) -> FakeAgent {
     let before = [
         says(&["--version"], "2.1.400 (Claude Code)"),
         says(&["auth"], r#"{"loggedIn":true,"authMethod":"claude.ai"}"#),
+        says(&["--help"], "  --effort <level>  Effort level"),
     ];
-    let model = |id: &&str| json!({"value": id, "displayName": id});
-    let models: Vec<Value> = models.iter().map(model).collect();
     let menu = json!({"type": "control_response", "response": {"subtype": "success",
         "request_id": "r", "response": {"models": models}}});
     let menu = says(&["--input-format"], &menu.to_string());

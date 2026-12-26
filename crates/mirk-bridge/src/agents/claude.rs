@@ -16,8 +16,8 @@ mod words;
 
 use super::child::find_program;
 use super::{
-    file_stamp, Access, AgentError, AgentEvent, AgentKind, Decision, FileStamp, SessionInfo,
-    SessionState, Turn, TurnCommand, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
+    file_stamp, Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, FileStamp,
+    SessionInfo, SessionState, Turn, TurnCommand, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
     EVENT_BUFFER,
 };
 use crate::auth_detect::{parse_claude_auth_status, AuthState};
@@ -28,7 +28,7 @@ use base64::Engine;
 use pool::{Hold, Kept, Taken};
 use process::Process;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -77,7 +77,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     let content = message_content(&req).await?;
     let args = arguments(&req)?;
     let program = find_program(AgentKind::Claude, req.program.clone()).await?;
-    let config = transcript::config_dir(&req.cwd);
+    let config = config_of(&program, &req.cwd);
     let launch = Launch {
         args,
         cwd: req.cwd.clone(),
@@ -117,10 +117,23 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         answer: Answer::default(),
         open: BTreeMap::new(),
         error_kind: String::new(),
+        commands: BTreeMap::new(),
+        edits: BTreeSet::new(),
+        new_tasks: BTreeMap::new(),
         arrived: false,
         stopping: None,
     };
     Ok((handle, receiver, tokio::spawn(running.run(commands))))
+}
+
+/// Claude's own folder. That of another computer cannot be looked into: its address is a path that
+/// never exists here, so nothing of this computer is taken for it.
+fn config_of(program: &Path, cwd: &Path) -> PathBuf {
+    if crate::ssh::is_address(program) {
+        program.to_path_buf()
+    } else {
+        transcript::config_dir(cwd)
+    }
 }
 
 /// Everything except `--resume`, which depends on the state of the session.
@@ -358,6 +371,9 @@ async fn start_with(launch: &Launch, args: &[String]) -> Result<Process, AgentEr
         Ok(First::Ended) => {
             let (status, errors) = process.ended().await;
             let said = errors.text();
+            if let Some(why) = errors.connection_problem(AgentKind::Claude, status) {
+                return Err(AgentError::Unreachable(why));
+            }
             return Err(if said.is_empty() {
                 AgentError::Failed(errors.ended_message(AgentKind::Claude, status))
             } else {
@@ -478,6 +494,12 @@ struct Running {
     open: BTreeMap<String, Ask>,
     /// The kind of error in Claude's last message; empty when there was none.
     error_kind: String,
+    /// Commands without a result yet, by the id of their step.
+    commands: BTreeMap<String, String>,
+    /// Steps without a result yet that change a file.
+    edits: BTreeSet<String>,
+    /// Titles of new tasks whose id is not known yet, by the id of their step.
+    new_tasks: BTreeMap<String, String>,
     /// Claude has shown that it got the message.
     arrived: bool,
     /// Until when Claude may end by itself after Stop.
@@ -539,6 +561,10 @@ impl Running {
 
     async fn end(mut self, end: End) -> TurnResult {
         let (result, time) = match end {
+            // Mirk could not see that somebody goes on with the session on the other computer.
+            End::Ready(result) if crate::ssh::is_address(&self.launch.program) => {
+                (result, Duration::ZERO)
+            }
             End::Ready(result) => (result, IDLE_TIME),
             End::Close(result) => (result, Duration::ZERO),
             End::Kill => {
@@ -607,6 +633,7 @@ impl Running {
                 }
             }
             "assistant" => self.on_assistant(message, own).await,
+            "user" => self.on_results(message).await,
             "control_request" => self.on_request(message).await,
             "control_cancel_request" => {
                 let id = message["request_id"].as_str()?;
@@ -677,8 +704,57 @@ impl Running {
         }
         for step in blocks(message, "tool_use") {
             let tool = step["name"].as_str().unwrap_or_default();
+            if let (true, Some(id), Some(command)) = (
+                matches!(tool, "Bash" | "PowerShell"),
+                step["id"].as_str(),
+                step["input"]["command"].as_str(),
+            ) {
+                // One that goes on in the background is not over when its result comes.
+                if step["input"]["run_in_background"] != true {
+                    self.commands.insert(id.to_string(), command.to_string());
+                }
+            }
+            // Claude's own notes are not part of the project.
+            let path = step["input"]["file_path"].as_str().unwrap_or_default();
+            let is_note = words::is_own_note(path);
+            if let ("Edit" | "MultiEdit" | "Write" | "NotebookEdit", Some(id), false) =
+                (tool, step["id"].as_str(), is_note)
+            {
+                self.edits.insert(id.to_string());
+            }
+            // Helpers have lists of their own.
+            if own {
+                if let Some(news) = words::plan_news(tool, &step["input"]) {
+                    self.emit(AgentEvent::Plan(news)).await;
+                }
+                if let ("TaskCreate", Some(id), Some(title)) =
+                    (tool, step["id"].as_str(), step["input"]["subject"].as_str())
+                {
+                    self.new_tasks.insert(id.to_string(), title.to_string());
+                }
+            }
             if let Some(line) = activity(tool, &step["input"], &self.launch.cwd) {
                 self.emit(AgentEvent::Activity(line)).await;
+            }
+        }
+    }
+
+    /// What Claude's tools answered. Of interest are the ends of commands and the ids of new tasks.
+    async fn on_results(&mut self, message: &Value) {
+        for result in blocks(message, "tool_result") {
+            let id = result["tool_use_id"].as_str().unwrap_or_default();
+            if let Some(command) = self.commands.remove(id) {
+                let (exit_code, output) = words::command_result(result);
+                let ended = EndedCommand::new(&command, exit_code, &output);
+                self.emit(AgentEvent::Command(ended)).await;
+            }
+            if self.edits.remove(id) && result["is_error"] != true {
+                self.emit(AgentEvent::Edited).await;
+            }
+            if let Some(title) = self.new_tasks.remove(id) {
+                if let Some(news) = words::created_task(result, title) {
+                    self.emit(AgentEvent::Plan(news)).await;
+                }
             }
         }
     }
@@ -818,7 +894,7 @@ pub(super) async fn live_sessions(
     program: Option<PathBuf>,
 ) -> Result<Vec<SessionInfo>, AgentError> {
     let program = find_program(AgentKind::Claude, program).await?;
-    let config = transcript::config_dir(program.parent().unwrap_or(&program));
+    let config = config_of(&program, program.parent().unwrap_or(&program));
     let List {
         began,
         mut sessions,
@@ -982,12 +1058,18 @@ async fn ask_for_sessions(program: &Path) -> Result<Vec<SessionInfo>, AgentError
             "Claude Code did not list its sessions in time.".to_string(),
         ));
     };
-    match serde_json::from_str::<Vec<Value>>(&said.stdout) {
+    let far = crate::ssh::is_address(program);
+    // The shell of another computer may greet first.
+    let list = match said.stdout.lines().position(|line| line.starts_with('[')) {
+        Some(at) if far => said.stdout.split_inclusive('\n').skip(at).collect(),
+        _ => said.stdout.clone(),
+    };
+    match serde_json::from_str::<Vec<Value>>(&list) {
         Ok(entries) => {
             // Claude Code counts the helper that lists the remote sessions as a session too.
             let is_helper = |entry: &&Value| {
                 let id = entry["pid"].as_u64();
-                id.is_some_and(super::claude_cloud::is_own_process)
+                !far && id.is_some_and(super::claude_cloud::is_own_process)
             };
             let entries = entries.iter().filter(|entry| !is_helper(entry));
             Ok(entries.filter_map(session_info).collect())

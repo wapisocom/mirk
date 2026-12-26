@@ -1064,7 +1064,7 @@ test("a session on another computer shows a card instead of an empty chat", asyn
   const page = await openListedPage([session()]);
   const column = withContents(page.element("chat-messages-column"), page.document);
   showCopy(page);
-  assert.match(column.innerHTML, /Weekly &lt;report&gt;[^]*Working[^]*Reads &lt;files&gt;[^]*Claude shows the messages of this session on its own page\./);
+  assert.match(column.innerHTML, /Weekly &lt;report&gt;[^]*Working[^]*Reads &lt;files&gt;[^]*runs on another computer[^]*>Connect this computer</);
   assert.match(column.innerHTML, /href="https:\/\/claude\.ai\/code\/session_x" target="_blank" rel="noopener noreferrer">Open on claude\.ai</);
   const input = page.element("composer-input");
   assert.equal(input.placeholder, "Message Claude on the other computer…");
@@ -1086,7 +1086,12 @@ async function openDesktopPage(sessions, answer) {
   page.window.setTimeout = (callback, ms) => (ms === 90 ? void callback() : 0);
   page.run("initSessionPage()");
   assert.deepEqual(page.sent.splice(0), [{ action: "hide" }], "a page from before Mirk's own page was loaded again");
-  page.open = (id) => showCopy(page, [], `copy-${id}`);
+  page.choose = (id) => showCopy(page, [], `copy-${id}`);
+  /** Opens the chat and asks for Claude's page in it. */
+  page.open = (id) => {
+    page.choose(id);
+    page.run("showClaudePage()");
+  };
   page.tell = (session, more) =>
     page.window.__mirkRemote({
       session, open: true, visible: true, loading: false, host: "claude.ai", onSession: true, signIn: false, error: null, ...more,
@@ -1114,13 +1119,20 @@ test("everything the page of a session needs is in index.html", () => {
   assert.match(tools, /data-session-act="browser" title="Open in your browser" aria-label="Open in your browser"/);
 });
 
-test("a click on a session of another computer shows its page in place of the chat", async () => {
+test("Claude's page of a session on another computer takes the place of the chat only when asked for", async () => {
   const page = await openDesktopPage([cloudSession("A1", { place: "computer", state: "working" })], (_, path) => {
     if (path === "/api/v1/remote/claude/open") return { thread_id: "copy" };
     if (path === "/api/v1/threads/copy")
       return { ...chat("copy", "IDLE"), thread: { ...chat("copy").thread, title: "Listed A1", source_agent: "claude_remote" } };
   });
+  const column = withContents(page.element("chat-messages-column"), page.document);
+  page.run("initConnect()");
   await page.click('[data-remote-id="A1"]');
+  assert.deepEqual(page.news(), [], "never by itself");
+  assert.notEqual(page.isShown(), true);
+  assert.notEqual(page.document.querySelector(".composer-zone").inert, true);
+  assert.match(column.innerHTML, /data-take-over="A1">Connect this computer</);
+  await column.fire("click", column.querySelector("[data-claude-page]"));
   const [message, ...more] = page.news();
   assert.deepEqual(more, []);
   assert.deepEqual(Object.keys(message).sort(), ["action", "area", "dark", "keyboard", "session"]);
@@ -1186,7 +1198,7 @@ test("the next session takes the place at once, and late news of the one before 
   page.tell("A");
   page.news();
   page.open("B");
-  assert.deepEqual(page.news().map((m) => [m.action, m.session]), [["open", "B"]]);
+  assert.deepEqual(page.news().map((m) => [m.action, m.session]), [["hide", undefined], ["open", "B"]]);
   assert.match(page.note(), /Opening the session…/);
   page.tell("A", { error: "network" });
   assert.match(page.note(), /Opening the session…/);
@@ -1290,10 +1302,12 @@ test("a page that is still loading never takes the keyboard from someone who use
   });
   const told = () => page.news().map((m) => (m.action === "open" ? [m.session, m.keyboard] : m.action));
   page.open("A");
-  assert.deepEqual(told(), [["A", false]], "nobody chose it, as when Mirk starts");
+  assert.deepEqual(told(), [["A", true]]);
   page.window.fire("keydown");
   assert.deepEqual(told(), ["used"]);
   await page.run('showThread("copy-B")');
+  assert.deepEqual(told(), ["hide"]);
+  page.run("showClaudePage()");
   assert.deepEqual(told(), [["B", true]]);
   page.tell("B", { visible: false, loading: true });
   page.window.fire("pointerdown");
@@ -1320,6 +1334,7 @@ test("a session chosen right after a menu closed keeps the keyboard", async () =
   page.news();
   page.window.fire("pointerdown");
   await page.run('showThread("copy-B")');
+  page.run("showClaudePage()");
   waiting.forEach((callback) => callback());
   assert.deepEqual(page.news().map((m) => [m.action, m.keyboard]), [["open", true]]);
 });
@@ -1435,8 +1450,9 @@ test("the page follows light and dark, also while it is out of sight", async () 
 test("Mirk does not ask for messages that the page shows itself", async () => {
   const page = await openDesktopPage([elsewhere("A", { state: "working" }), elsewhere("C", { place: "cloud" })]);
   const asked = async (id) => {
-    page.requests.length = 0;
     page.open(id);
+    await settled();
+    page.requests.length = 0;
     page.run("remoteChat.at -= 600000");
     await page.run("refreshRemoteChat()");
     return page.requests.filter(({ path }) => path.endsWith("/refresh")).length;
@@ -1770,4 +1786,423 @@ test("every endless animation stands still while the person is in another window
   page.window.focused = true;
   page.window.fire("focus");
   assert.ok(!root.classList.contains("is-away"));
+});
+
+const PLAN = {
+  model_name: "Opus",
+  steps: [
+    { title: "Read <the> code", status: "completed" },
+    { title: "Fix the bug", status: "in_progress" },
+    { title: "Run the tests", status: "pending" },
+  ],
+};
+
+test("the Workflow tab shows the agent's own task list while it works", () => {
+  const page = openPage();
+  const news = (plan) => page.run(`state.plan = ${JSON.stringify(plan)}; state.sessionState = "EXECUTING"; state.planIsLive = true; renderPlan()`);
+  news(PLAN);
+  const list = page.element("plan-steps").innerHTML;
+  assert.equal(page.element("plan-card").hidden, false);
+  assert.equal(page.element("workflow-example").hidden, true);
+  assert.equal(page.element("drawer-tab-workflow").textContent, "Workflow 1/3");
+  assert.match(list, /Read &lt;the&gt; code/);
+  assert.equal(list.match(/is-live/g).length, 1, "only the step that runs turns");
+  // A new message is worked on, but this list belongs to an earlier one.
+  page.run("state.planIsLive = false; renderPlan()");
+  assert.doesNotMatch(page.element("plan-steps").innerHTML, /is-live/);
+  assert.equal(page.element("plan-title").textContent, "Paused");
+  page.run("state.planIsLive = true; renderPlan()");
+  // Nothing turns when nobody works any more.
+  page.run('state.sessionState = "COMPLETED"; renderPlan()');
+  assert.doesNotMatch(page.element("plan-steps").innerHTML, /is-live/);
+  assert.equal(page.element("plan-title").textContent, "Paused");
+  news(null);
+  assert.equal(page.element("plan-card").hidden, true);
+  assert.equal(page.element("drawer-tab-workflow").textContent, "Workflow");
+});
+
+test("an answer says what the tests showed", () => {
+  const page = openPage();
+  const card = (arbiter) => page.run(`renderArbiterVerdictCard(${JSON.stringify(arbiter)})`);
+  const own = { judge_model_slug: "mirk-internal-arbiter", issues: [], score: 100 };
+  const run = { command: "npm test", exit_code: 1, status: "failed" };
+  const failed = card({ ...own, verdict: "needs_changes", issues: ["Failed: npm test"], tests: { status: "failed", runs: [run] } });
+  assert.match(failed, /Tests failed/);
+  assert.match(failed, /Needs changes/);
+  assert.match(card({ ...own, verdict: "unverified", tests: { status: "unverified", runs: [] } }), /Not verified/);
+  assert.match(card({ ...own, verdict: "unverified", tests: { status: "passed", runs: [{ ...run, status: "passed" }] } }), /Tests passed/);
+  assert.equal(card({ ...own, verdict: "unverified" }), "", "nothing was changed and nothing was tested");
+});
+
+/* ---------- Other computers ---------- */
+
+const DEVBOX = {
+  host: "me@dev:box%1", state: "ready", message: null, os: "Linux", checked_at: null,
+  tools: [
+    { provider_id: "claude_code", name: "Claude Code", installed: true, signed_in: true, enabled: true, version: "2.1.400", models: 3, message: "" },
+    { provider_id: "openai_codex", name: "Codex", installed: true, signed_in: false, enabled: true, version: "0.9", models: 0, message: "Run codex <login> there." },
+    { provider_id: "antigravity", name: "Antigravity", installed: false, signed_in: false, enabled: true, version: null, models: 0, message: "" },
+  ],
+};
+const HOST_PATH = `/api/v1/computers/${encodeURIComponent(DEVBOX.host)}`;
+const FAR_FOLDER = { folder_name: `api · ${DEVBOX.host}`, working_dir: "/home/me/api", created_at: "2026-12-25T10:00:00Z", computer: DEVBOX.host };
+const farChat = (id, more) => ({
+  ...chat(id, "IDLE"),
+  thread: { ...chat(id).thread, folder: FAR_FOLDER.folder_name, working_dir: "/home/me/api", computer: DEVBOX.host, ...more },
+});
+
+/** A page whose Connect dialog can be used; `computers` is what the daemon has connected. */
+function withConnect(page) {
+  page.body = withContents(page.element("connect-body"), page.document);
+  page.known = withContents(page.element("connect-known"), page.document);
+  page.run("initConnect()");
+  page.isOpen = () => page.element("connect-modal-backdrop").classList.has("is-open");
+  page.pick = (selector, box = page.body) => box.fire("click", box.querySelector(selector));
+  page.type = (host) => {
+    page.element("connect-host").value = host;
+    return page.element("connect-form").fire("submit");
+  };
+  return page;
+}
+
+function openConnectPage(answer, { computers = [], suggestions = [] } = {}) {
+  const connected = [...computers];
+  return withConnect(
+    openPage((method, path, body) => {
+      const own = answer?.(method, path, body);
+      if (own) return own;
+      if (path === "/api/v1/computers" && method === "GET") return { computers: connected, suggestions };
+      if (path === "/api/v1/computers") {
+        connected.push(DEVBOX);
+        return [201, DEVBOX];
+      }
+    })
+  );
+}
+
+test("everything the Connect dialog needs is in index.html", () => {
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const ids = new Set(fs.readFileSync(SCRIPT, "utf8").match(/(?<=(?:getElementById|on|onButton)\(")(?:connect|computers|crumb-computer|folder-elsewhere)[\w-]*(?=")/g));
+  assert.ok(ids.size >= 15);
+  // The path field is part of a step that is drawn.
+  ids.delete("connect-path");
+  ids.forEach((id) => assert.ok(html.includes(`id="${id}"`), id));
+  assert.match(html, /<label [^>]*for="connect-host">Computer, as you type it after ssh</);
+  assert.match(html, /Mirk uses your own ssh\. It never asks for or stores a password or key\./);
+  assert.match(html, /<p id="connect-problem"[^>]* role="alert">/);
+  assert.match(html, /<p id="connect-status"[^>]* role="status">/);
+});
+
+test("connecting a computer shows its tools, and that it can take a while", async () => {
+  let connected;
+  const page = openConnectPage((method, path) => method === "POST" && path === "/api/v1/computers" && new Promise((done) => (connected = done)));
+  await page.element("connect-pill-btn").fire("click");
+  assert.ok(page.isOpen());
+  const done = page.type(` ${DEVBOX.host} `);
+  await settled();
+  assert.deepEqual(page.requests.at(-1), { path: "/api/v1/computers", body: { host: DEVBOX.host } });
+  assert.equal(page.element("connect-go").textContent, "Connecting…");
+  assert.match(page.element("connect-status").innerHTML, /can take a minute/);
+  const asked = page.requests.length;
+  await page.type("other");
+  assert.equal(page.requests.length, asked, "a second Enter waits");
+  connected([201, DEVBOX]);
+  await done;
+  await settled();
+  assert.equal(page.element("connect-status").innerHTML, "");
+  assert.equal(page.element("connect-title").textContent, DEVBOX.host);
+  assert.equal(page.element("connect-form").hidden, true);
+  assert.match(page.body.innerHTML, /Claude Code[^]*2\.1\.400 · 3 models[^]*Ready[^]*Codex[^]*Run codex &lt;login&gt; there\.[^]*Sign in there[^]*Antigravity[^]*Not installed/);
+});
+
+test("a computer that cannot be connected says why at the field", async () => {
+  const page = openConnectPage((method, path) => method === "POST" && path === "/api/v1/computers" && [502, { error: "ssh cannot sign in to <b>." }], {
+    suggestions: ["build<1>"],
+  });
+  await page.run("openConnectDialog()");
+  assert.match(page.known.innerHTML, /data-connect-host="build&lt;1&gt;">build&lt;1&gt;</);
+  await page.type("");
+  assert.equal(page.element("connect-problem").textContent, "Type the name of the computer first.");
+  await page.pick("[data-connect-host]", page.known);
+  await settled();
+  assert.equal(page.element("connect-problem").textContent, "ssh cannot sign in to <b>.");
+  assert.equal(page.element("connect-form").hidden, false);
+  assert.equal(page.element("connect-go").textContent, "Connect");
+  assert.ok(page.isOpen());
+});
+
+test("whoever closes the dialog while a computer is connected hears of it later", async () => {
+  let connected;
+  const page = openConnectPage((method, path) => method === "POST" && path === "/api/v1/computers" && new Promise((done) => (connected = done)));
+  await page.run("openConnectDialog()");
+  const done = page.type(DEVBOX.host);
+  await settled();
+  await page.element("connect-close").fire("click");
+  connected([201, DEVBOX]);
+  await done;
+  await settled();
+  assert.equal(page.isOpen(), false);
+  assert.equal(page.element("mirk-toast").textContent, `${DEVBOX.host} is connected.`);
+});
+
+test("a folder there becomes a project with a chat in it", async () => {
+  const page = openConnectPage(
+    (method, path, body) => {
+      if (path === `${HOST_PATH}/folders`) return { path: "/home/me", parent: "/home", folders: ["api", "a & b"] };
+      if (path === `${HOST_PATH}/folders?path=${encodeURIComponent("/home/me/a & b")}`) return [400, { error: "Not allowed there." }];
+      if (path === `${HOST_PATH}/folders?path=${encodeURIComponent("/home/me/api")}`) return { path: "/home/me/api", parent: "/home/me", folders: [] };
+      if (path === "/api/v1/folders") return method === "POST" ? [201, FAR_FOLDER] : { folders: [{ folder_name: "demo" }, FAR_FOLDER] };
+      if (path === "/api/v1/threads" && method === "POST") return [201, { thread_id: "far" }];
+      if (path === "/api/v1/threads/far") return farChat("far");
+    },
+    { computers: [DEVBOX] }
+  );
+  await page.run(`openConnectDialog({ host: "${DEVBOX.host}" })`);
+  await page.pick('[data-connect-act="folder"]');
+  await settled();
+  assert.match(page.body.innerHTML, /value="\/home\/me"[^]*Up one folder[^]*>a &amp; b</);
+  // The stand-in keeps attributes as they are written.
+  await page.run('openFolderThere("/home/me/a & b")');
+  assert.match(page.body.innerHTML, /role="alert">Not allowed there\.</);
+  await page.pick('[data-connect-folder="/home/me/api"]');
+  await settled();
+  assert.match(page.body.innerHTML, /There are no folders in here/);
+  page.requests.length = 0;
+  page.element("connect-path").value = "/home/me/api";
+  await page.pick('[data-connect-act="take-folder"]');
+  await settled();
+  const sent = page.requests.filter(({ body }) => body);
+  assert.deepEqual(sent[0], { path: "/api/v1/folders", body: { computer: DEVBOX.host, working_dir: "/home/me/api" } });
+  assert.deepEqual([sent[1].path, sent[1].body.folder], ["/api/v1/threads", FAR_FOLDER.folder_name]);
+  assert.equal(page.run("state.activeThreadId"), "far");
+  assert.equal(page.isOpen(), false);
+});
+
+test("a chat whose folder is gone gets another one on its own computer", async () => {
+  const page = openConnectPage(
+    (method, path) => {
+      if (path === `${HOST_PATH}/folders`) return { path: "/home/me", parent: "/home", folders: [] };
+      if (path === "/api/v1/threads/far") return method === "PATCH" ? {} : farChat("far");
+    },
+    { computers: [DEVBOX] }
+  );
+  page.run(`applyThreadPayload(${JSON.stringify(farChat("far"))})`);
+  await page.run('openFolderModal("far")');
+  await settled();
+  assert.ok(page.isOpen() && !page.element("folder-modal-backdrop").classList.has("is-open"));
+  page.element("connect-path").value = "/srv/app";
+  await page.pick('[data-connect-act="take-folder"]');
+  await settled();
+  assert.ok(page.requests.some(({ path, body }) => path === "/api/v1/threads/far" && body?.working_dir === "/srv/app"));
+});
+
+test("a session there opens as a chat, and a tool that has none says why", async () => {
+  const session = {
+    kind: "codex", id: "s1", title: "Fix <it>", cwd: "/home/me/api", updated_at_ms: 1, state: "working",
+    open_elsewhere: false, remote: false, thread_id: null,
+  };
+  const page = openConnectPage(
+    (method, path) => {
+      if (path === `${HOST_PATH}/sessions`) return { sessions: [session], errors: [{ kind: "claude", message: "Too <old>." }] };
+      if (path === `${HOST_PATH}/sessions/open`) return { thread_id: "far" };
+      if (path === "/api/v1/threads/far") return farChat("far");
+    },
+    { computers: [DEVBOX] }
+  );
+  await page.run(`openConnectDialog({ host: "${DEVBOX.host}", step: "sessions" })`);
+  await settled();
+  assert.match(page.body.innerHTML, /Claude · Too &lt;old&gt;\.[^]*Fix &lt;it&gt;[^]*Codex · api · Working/);
+  await page.pick("[data-connect-session]");
+  await settled();
+  assert.ok(page.requests.some(({ path, body }) => path.endsWith("/sessions/open") && body.kind === "codex" && body.id === "s1"));
+  assert.equal(page.run("state.activeThreadId"), "far");
+  assert.equal(page.isOpen(), false);
+});
+
+test("each computer has its own models and its own pinned model", async () => {
+  const model = (slug) => ({ slug, name: `Name ${slug}`, provider_id: "claude_code" });
+  const page = openPage((_, path, body) => {
+    if (path === "/api/v1/route/preview") return { routing: null, active_models: body.include_models ? [model("there")] : undefined };
+  });
+  page.run(`state.providers = [{ provider_id: "claude_code", company_name: "Claude", ready: true, models: [] }]`);
+  page.run(`state.activeModels = ${JSON.stringify([model("here")])}; pinModel(HERE, "here"); renderComposerPills()`);
+  const label = page.element("model-pill-label");
+  assert.equal(label.textContent, "Name here");
+
+  page.run(`applyThreadPayload(${JSON.stringify(farChat("far"))})`);
+  assert.equal(label.textContent, "Auto", "the model from here may not exist there");
+  assert.match(page.element("model-pill-btn").title, /Asking me@dev:box%1/);
+  await page.run("updateLivePreview()");
+  assert.deepEqual(page.requests.at(-1).body.model_override, null);
+  assert.equal(page.run("state.activeModels.map((m) => m.slug).join()"), "here");
+  assert.equal(page.run("activeModels().map((m) => m.slug).join()"), "there");
+  const list = page.element("model-list").innerHTML;
+  assert.match(list, /Models on me@dev:box%1[^]*Name there/);
+  assert.doesNotMatch(list, /Name here/);
+  await page.run("updateLivePreview()");
+  assert.equal(page.requests.at(-1).body.include_models, false, "the list is known now");
+
+  page.run(`pinModel("${DEVBOX.host}", "there"); renderComposerPills()`);
+  assert.equal(label.textContent, "Name there");
+  // A limit of this computer's account says nothing about the account there.
+  page.run('applyUsageSnapshot([], { there: { exhausted: true } })');
+  assert.equal(label.textContent, "Name there");
+  page.show("a");
+  assert.equal(label.textContent, "Name here");
+  assert.match(page.element("model-list").innerHTML, /data-model-pick="auto"/);
+  assert.doesNotMatch(page.element("model-list").innerHTML, /Name there/);
+});
+
+test("a computer that does not answer says so at the model", async () => {
+  const page = openPage((_, path) => path === "/api/v1/route/preview" && [409, { error: "box cannot be reached." }]);
+  page.run(`applyThreadPayload(${JSON.stringify(farChat("far"))})`);
+  await page.run("updateLivePreview()");
+  assert.equal(page.element("model-pill-btn").title, "box cannot be reached.");
+});
+
+test("a project there stands in Local with its folder and a badge for the computer", () => {
+  const page = openPage();
+  const second = { ...FAR_FOLDER, folder_name: `${FAR_FOLDER.folder_name} (2)`, working_dir: "/srv/api" };
+  page.run(`state.folders = ${JSON.stringify([FAR_FOLDER, second])}; state.threads = ${JSON.stringify([farChat("far").thread])}; renderFolderTree()`);
+  const html = page.element("folder-tree-container").innerHTML;
+  assert.match(html, /<span class="folder-name">api<\/span>\s*<span class="computer-badge" title="On me@dev:box%1">/);
+  assert.match(html, /<span class="folder-name">api \(2\)<\/span>/);
+  assert.match(html, /aria-label="New chat in api on me@dev:box%1"/);
+  assert.match(html, /data-thread-id="far"/);
+  page.run(`applyThreadPayload(${JSON.stringify(farChat("far"))})`);
+  assert.equal(page.element("crumb-folder-text").textContent, "api");
+  assert.match(page.element("crumb-computer").innerHTML, /me@dev:box%1/);
+  assert.equal(page.element("connect-pill-label").textContent, DEVBOX.host);
+  page.show("a");
+  assert.equal(page.element("crumb-computer").hidden, true);
+  assert.equal(page.element("connect-pill-label").textContent, "Connect");
+});
+
+test("a chat of another computer offers nothing that needs the files of this one", async () => {
+  const page = openPage();
+  const skills = page.element("skill-suggest-chips");
+  const suggest = () => page.run('state.recommendedSkills = [{ name: "owner/repo" }]; renderBackgroundSkillSuggestions()');
+  page.run("termState.open = true; syncTerminalChrome()");
+  suggest();
+  assert.equal(page.element("workspace-terminal-dock").hidden, false);
+  assert.match(skills.innerHTML, /data-install-skill/);
+  page.requests.length = 0;
+  page.run(`applyThreadPayload(${JSON.stringify(farChat("far", { resume_cmd: "claude --resume x" }))})`);
+  suggest();
+  await settled();
+  assert.equal(page.element("workspace-terminal-dock").hidden, true);
+  assert.equal(page.element("toggle-terminal-pill-btn").hidden, true);
+  assert.match(page.element("toggle-terminal-top-btn").title, /works on this computer only/);
+  page.run("toggleTerminalDock()");
+  assert.equal(page.element("workspace-terminal-dock").hidden, true);
+  assert.equal(page.element("open-in-claude-btn").style.display, "none");
+  assert.match(skills.innerHTML, /data-skill-name="owner\/repo"/, "it can still go with the message");
+  assert.doesNotMatch(skills.innerHTML, /data-install-skill/);
+  assert.ok(!page.requests.some(({ path }) => /\/terminal|\/skills\/installed/.test(path)));
+  page.show("a");
+  assert.equal(page.element("workspace-terminal-dock").hidden, false);
+  assert.equal(page.element("toggle-terminal-pill-btn").hidden, false);
+});
+
+/** The window of Mirk with the copy of session "A" open; the daemon says `opened` is its chat. */
+async function openUnconnectedPage(opened) {
+  const page = await openDesktopPage([elsewhere("A")], (method, path) => {
+    if (path === "/api/v1/computers") return method === "POST" ? [201, DEVBOX] : { computers: [], suggestions: [] };
+    if (path === "/api/v1/remote/claude/open") return { thread_id: opened };
+    if (path === "/api/v1/threads/far") return farChat("far");
+    if (path === "/api/v1/threads/copy-A")
+      return { ...chat("copy-A", "IDLE"), thread: { ...chat("copy-A").thread, source_agent: "claude_remote" } };
+  });
+  page.column = withContents(page.element("chat-messages-column"), page.document);
+  withConnect(page);
+  page.choose("A");
+  await page.pick("[data-take-over]", page.column);
+  assert.ok(page.isOpen());
+  assert.equal(page.element("connect-intro").hidden, false);
+  await page.type(DEVBOX.host);
+  await settled();
+  return page;
+}
+
+test("connecting the computer of a session makes it a chat of Mirk", async () => {
+  const page = await openUnconnectedPage("far");
+  assert.deepEqual(page.requests.find(({ path }) => path === "/api/v1/remote/claude/open").body, { id: "A" });
+  assert.equal(page.run("state.activeThreadId"), "far");
+  assert.equal(page.isOpen(), false);
+  assert.deepEqual(page.actions(), [], "Claude's page was never opened");
+});
+
+test("a session that is not on the connected computer keeps its card, and the dialog says so", async () => {
+  const page = await openUnconnectedPage("copy-A");
+  assert.ok(page.isOpen());
+  assert.match(page.body.innerHTML, /role="alert">Mirk did not find this session on me@dev:box%1\./);
+  assert.match(page.column.innerHTML, /Connect this computer/);
+  assert.deepEqual(page.actions(), []);
+});
+
+test("the way back from Claude's page leads to Mirk's card", async () => {
+  const page = await openDesktopPage([elsewhere("A"), elsewhere("B")]);
+  page.open("A");
+  assert.deepEqual(page.actions(), ["open"]);
+  await page.press("back", "session-page-tools");
+  assert.deepEqual(page.actions(), ["hide"]);
+  assert.equal(page.isShown(), false);
+  page.open("A");
+  page.news();
+  page.choose("B");
+  page.choose("A");
+  assert.deepEqual(page.actions(), ["hide"], "coming back shows the card");
+});
+
+test("a row in Remote names the connected computer, and its old copy becomes a real chat", async () => {
+  const page = await openListedPage([elsewhere("A", { computer: DEVBOX.host })], (_, path) => {
+    if (path === "/api/v1/remote/claude/open") return { thread_id: "far" };
+    if (path === "/api/v1/threads/far") return farChat("far");
+  });
+  assert.match(page.list.innerHTML, /class="thread-sub">me@dev:box%1 · garden</);
+  page.run(`state.threads.push(${JSON.stringify({ thread_id: "copy-A", title: "x", folder: "demo", source_agent: "claude_remote", origin: "cloud" })})`);
+  await page.click('[data-remote-id="A"]');
+  assert.equal(page.run("state.activeThreadId"), "far");
+});
+
+test("Providers lists the computers; Disconnect asks once more and says why it cannot", async () => {
+  let working = true;
+  const page = openConnectPage(
+    (method, path) => {
+      if (method === "DELETE") return working ? [409, { error: "A chat still works there." }] : {};
+      if (path === `${HOST_PATH}/check`) return { ...DEVBOX, state: "error", message: "It cannot be <reached>." };
+    },
+    { computers: [DEVBOX] }
+  );
+  page.element("brain-modal-backdrop").classList.add("is-open");
+  page.document.querySelector('[data-mtab="companies"]').classList.add("is-active");
+  const box = withContents(page.element("computers-list"), page.document);
+  await page.run("loadComputers()");
+  assert.match(box.innerHTML, /me@dev:box%1[^]*Connected[^]*Claude Code/);
+  await page.pick('[data-computer-act="check"]', box);
+  await settled();
+  assert.match(box.innerHTML, /Not reachable[^]*It cannot be &lt;reached&gt;\./);
+  const disconnect = async () => {
+    const btn = box.querySelector('[data-computer-act="disconnect"]');
+    await box.fire("click", btn);
+    const asked = page.requests.length;
+    await box.fire("click", btn);
+    await settled();
+    return page.requests.length - asked;
+  };
+  assert.equal(await disconnect(), 1, "only the second click");
+  assert.match(box.innerHTML, /A chat still works there\./);
+  working = false;
+  await disconnect();
+  assert.equal(box.innerHTML, "");
+});
+
+test("news about the computers asks for the list and the models again", async () => {
+  const page = openConnectPage(null, { computers: [DEVBOX] });
+  page.run("onComputersUpdated()");
+  assert.ok(!page.requests.some(({ path }) => path === "/api/v1/computers"), "nobody looked at them yet");
+  await page.run("loadComputers()");
+  page.run(`noteModelsThere("${DEVBOX.host}", { models: [], fresh: true }); onComputersUpdated()`);
+  assert.equal(page.requests.filter(({ path }) => path === "/api/v1/computers").length, 2);
+  assert.equal(page.run(`state.modelsThere.get("${DEVBOX.host}").fresh`), false);
 });

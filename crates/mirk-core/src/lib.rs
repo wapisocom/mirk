@@ -1,14 +1,18 @@
+pub mod agent_plan;
 pub mod arbiter;
 pub mod benchlm;
 pub mod circuit_breaker;
 pub mod decomposition;
+pub mod followup;
 pub mod protocol;
 pub mod router;
 pub mod skills;
 pub mod state_machine;
+pub mod test_runs;
 pub mod token_engine;
 pub mod workflow;
 
+pub use agent_plan::{AgentPlan, PlanNews, PlanStep, StepStatus};
 pub use arbiter::{
     ArbiterInput, ArbiterReport, JudgeCriterion, JudgeFinding, MirkArbiter, TurnExecutionMetrics,
     TurnQualityScorecard, JUDGE_CRITERIA, MIN_ARBITER_SCORE,
@@ -28,6 +32,7 @@ pub use decomposition::{
     DecompositionPlan, PlannedAgentStep, MAX_PIPELINE_STEPS, MIN_NET_SPLIT_GAIN,
     RELAY_HANDOFF_PENALTY,
 };
+pub use followup::{classify_in_chat, message_kind, MessageKind};
 pub use router::{
     asks_for_changes, classify_task, infer_model_archetype, requires_approval_for_mode,
     score_task_categories, should_invoke_arbiter, ArbiterCandidate, ArbiterMode, CandidateScore,
@@ -39,6 +44,7 @@ pub use state_machine::{
     ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionMachine, SessionState,
     StateMachineError, TransitionRecord,
 };
+pub use test_runs::{TestReport, TestRunSummary, TestRuns, TestStatus};
 pub use token_engine::{
     estimate_tokens, pack_context_within_budget, skeletonize_source, ContextFileInput, ContextTier,
     StateCapsule, StepTokenPlan,

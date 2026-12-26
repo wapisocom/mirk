@@ -95,7 +95,11 @@ pub(super) async fn running(program: &Path) -> Option<Arc<Server>> {
 
 /// Codex keeps the sign-in here, unless it is in the keyring of the system.
 #[cfg(not(test))]
-fn sign_in_file(_program: &Path) -> PathBuf {
+fn sign_in_file(program: &Path) -> PathBuf {
+    if crate::ssh::is_address(program) {
+        // Never exists here.
+        return program.with_file_name("auth.json");
+    }
     let home = crate::sdk_bin::user_home_dir();
     crate::auth_detect::codex_home_dir(&crate::auth_detect::AuthEnv::real(&home)).join("auth.json")
 }

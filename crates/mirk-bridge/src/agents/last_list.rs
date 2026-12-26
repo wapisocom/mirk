@@ -68,7 +68,9 @@ fn lists() -> MutexGuard<'static, HashMap<PathBuf, Last>> {
 pub(super) fn still_good(program: &Path, chats: FolderStamp) -> Option<Answer> {
     let lists = lists();
     let last = lists.get(program)?;
-    let limit = if last.chats == chats && last.answer.is_ok() {
+    // The chats of another computer cannot be looked at from outside.
+    let unchanged = last.chats == chats && !crate::ssh::is_address(program);
+    let limit = if unchanged && last.answer.is_ok() {
         MAX_AGE
     } else {
         START_PAUSE

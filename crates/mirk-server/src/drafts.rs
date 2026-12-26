@@ -169,5 +169,7 @@ fn relay_only(pipeline_steps: Vec<PipelineStepSummary>) -> ArbiterVerdictData {
         judge_unscored: true,
         findings: Vec::new(),
         initial_score: None,
+        tests: None,
+        only_tests_failed: false,
     }
 }

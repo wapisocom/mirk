@@ -12,6 +12,7 @@ use crate::sdk_bin::apply_no_window_tokio;
 use crate::session_importer::{
     redact_sensitive_text, ExternalAgentSource, ImportedAgentSession, ImportedTurn,
 };
+use crate::turn_diff::FileChange;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -897,14 +898,7 @@ impl WorkspaceEditTracker {
         if changed.is_empty() {
             return None;
         }
-        let primary_path = if changed.len() == 1 {
-            changed[0].clone()
-        } else {
-            format!("{} (+{} more)", changed[0], changed.len() - 1)
-        };
-        let mut additions = 0usize;
-        let mut deletions = 0usize;
-        let mut diff_lines: Vec<String> = Vec::new();
+        let mut files = Vec::with_capacity(changed.len());
 
         for rel in &changed {
             let before_norm = self
@@ -946,53 +940,30 @@ impl WorkspaceEditTracker {
 
             let del_slice = &b_lines[prefix..b_end];
             let add_slice = &a_lines[prefix..a_end];
-            deletions += del_slice.len();
-            additions += add_slice.len();
-
-            if changed.len() > 1 && diff_lines.len() < 36 {
-                diff_lines.push(redact_sensitive_text(&format!("@@ {rel} @@")));
-            } else if diff_lines.len() < 36 {
-                diff_lines.push(format!(
-                    "@@ -{},{} +{},{} @@",
-                    prefix + 1,
-                    del_slice.len(),
-                    prefix + 1,
-                    add_slice.len()
-                ));
+            // Only this call's part: git may not be there, so nothing else is known of the file.
+            let mut file = FileChange::new(rel, false);
+            file.push(&format!(
+                "@@ -{},{} +{},{} @@",
+                prefix + 1,
+                del_slice.len(),
+                prefix + 1,
+                add_slice.len()
+            ));
+            for ctx in &b_lines[prefix.saturating_sub(1)..prefix] {
+                file.push(&format!(" {ctx}"));
             }
-            let ctx_start = prefix.saturating_sub(1);
-            for &ctx in &b_lines[ctx_start..prefix] {
-                if diff_lines.len() < 36 {
-                    diff_lines.push(redact_sensitive_text(&format!(" {ctx}")));
-                }
+            for line in del_slice {
+                file.push(&format!("-{line}"));
             }
-            for &d in del_slice {
-                if diff_lines.len() < 36 {
-                    diff_lines.push(redact_sensitive_text(&format!("-{d}")));
-                }
+            for line in add_slice {
+                file.push(&format!("+{line}"));
             }
-            for &a in add_slice {
-                if diff_lines.len() < 36 {
-                    diff_lines.push(redact_sensitive_text(&format!("+{a}")));
-                }
+            for ctx in &a_lines[a_end..(a_end + 1).min(a_lines.len())] {
+                file.push(&format!(" {ctx}"));
             }
-            let ctx_after_end = (a_end + 1).min(a_lines.len());
-            for &ctx in &a_lines[a_end..ctx_after_end] {
-                if diff_lines.len() < 36 {
-                    diff_lines.push(redact_sensitive_text(&format!(" {ctx}")));
-                }
-            }
+            files.push(file);
         }
-
-        if additions == 0 && deletions == 0 {
-            return None;
-        }
-        Some(RealGitDiff {
-            file_path: redact_sensitive_text(&primary_path),
-            additions,
-            deletions,
-            lines: diff_lines,
-        })
+        RealGitDiff::of(files)
     }
 }
 
@@ -1669,6 +1640,9 @@ async fn execute_workspace_tool(
             match write_and_verify_on_disk(&file, raw_content) {
                 Ok(()) => {
                     tracker.record_verified_write(&rel_disp, raw_content.to_string());
+                    if let Some(cb) = on_progress {
+                        cb(MorseLiveProgress::Edited);
+                    }
                     json!({
                         "ok": true,
                         "saved_on_disk": true,
@@ -1781,6 +1755,9 @@ async fn execute_workspace_tool(
             match write_and_verify_on_disk(&file, &updated) {
                 Ok(()) => {
                     tracker.record_verified_write(&rel_disp, updated);
+                    if let Some(cb) = on_progress {
+                        cb(MorseLiveProgress::Edited);
+                    }
                     json!({
                         "ok": true,
                         "saved_on_disk": true,
@@ -2202,6 +2179,9 @@ async fn execute_workspace_tool(
             match std::fs::remove_file(&file) {
                 Ok(()) => {
                     tracker.record_verified_write(&rel_disp, String::new());
+                    if let Some(cb) = on_progress {
+                        cb(MorseLiveProgress::Edited);
+                    }
                     json!({
                         "ok": true,
                         "deleted_on_disk": true,
@@ -2333,6 +2313,8 @@ pub enum MorseLiveProgress {
     TasksChanged {
         tasks: Vec<MorseTaskStep>,
     },
+    /// A file was changed.
+    Edited,
 }
 
 pub type MorseProgressCallback<'a> = &'a (dyn Fn(MorseLiveProgress) + Send + Sync);

@@ -117,6 +117,7 @@ impl Player {
                 let _ = std::io::stdin().read_to_string(&mut input);
                 self.log("text", input.into());
             }
+            "run_last" => run_last(value),
             _ => std::process::exit(value.as_i64().unwrap_or(1) as i32),
         }
     }
@@ -176,7 +177,21 @@ impl Player {
     }
 }
 
-const ACTIONS: [&str; 8] = [
+/// Plays `ssh`: a shell runs the last argument and gets this program's input and output.
+fn run_last(how: &Value) -> ! {
+    let shell = how["shell"].as_str().expect("a shell");
+    let mut command = std::process::Command::new(shell);
+    command.arg("-c").args(std::env::args().next_back());
+    for (name, value) in how["env"].as_object().into_iter().flatten() {
+        command.env(name, value.as_str().expect("text"));
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let ended = command.status().expect("the shell runs");
+    std::process::exit(ended.code().unwrap_or(255));
+}
+
+const ACTIONS: [&str; 9] = [
     "expect",
     "send",
     "raw",
@@ -184,6 +199,7 @@ const ACTIONS: [&str; 8] = [
     "note",
     "wait_ms",
     "read_text",
+    "run_last",
     "exit",
 ];
 

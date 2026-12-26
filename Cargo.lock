@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-adapters"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-bridge"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-cli"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-core"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-server"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "mirk-store"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",

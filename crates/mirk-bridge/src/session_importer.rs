@@ -755,8 +755,7 @@ pub fn parse_claude_code_jsonl_file(path: &Path) -> Result<Option<ImportedAgentS
 fn is_new_conversation(session: &ImportedAgentSession) -> bool {
     // A chat's own Claude session is linked to it; only runs outside of one are left out here.
     let first = session.turns.iter().find(|t| t.role == "user");
-    let is_run = first
-        .is_some_and(|t| is_mirk_run(&t.content) && !t.content.starts_with(MIRK_CONTEXT_PREFIX));
+    let is_run = first.is_some_and(|t| is_run_outside_chats(&t.content));
     !session.turns.is_empty() && !is_run
 }
 
@@ -1223,6 +1222,11 @@ fn is_mirk_run(first_user_text: &str) -> bool {
     ]
     .iter()
     .any(|marker| first_user_text.trim_start().starts_with(marker))
+}
+
+/// A run of Mirk that is no chat, such as one of the Judge.
+pub(crate) fn is_run_outside_chats(first_user_text: &str) -> bool {
+    is_mirk_run(first_user_text) && !first_user_text.starts_with(MIRK_CONTEXT_PREFIX)
 }
 
 /// Instruction / environment preambles Codex records as ordinary user messages.

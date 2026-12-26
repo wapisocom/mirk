@@ -674,6 +674,8 @@ pub enum ArgError {
     Nul,
     #[error("argument contains a character that cmd.exe would interpret (`{0}`)")]
     CmdMeta(char),
+    #[error("the program is on another computer")]
+    OtherComputer,
 }
 
 /// Characters that stay active for `cmd.exe` even in a quoted argument (`%` expansion) or that
@@ -700,32 +702,37 @@ pub fn validate_arg(arg: &str, via_cmd_script: bool) -> Result<(), ArgError> {
 
 /// Validates `args` for starting `bin` on `plat` (the Windows rule is testable everywhere).
 pub fn check_launch_args(bin: &Path, args: &[&str], plat: Platform) -> Result<(), ArgError> {
+    // Only `ssh` can start it; see `crate::ssh`.
+    if crate::ssh::is_address(bin) {
+        return Err(ArgError::OtherComputer);
+    }
     let via_cmd = plat == Platform::Windows && is_cmd_script(bin);
     args.iter().try_for_each(|a| validate_arg(a, via_cmd))
 }
 
+pub(crate) const PARENT_SESSION_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+    "CLAUDE_CODE_TERMINAL_MCP_TOOLS",
+    "CLAUDE_CODE_ACCOUNT_UUID",
+    "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_USER_EMAIL",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+];
+pub(crate) const PARENT_SESSION_PREFIXES: &[&str] = &[
+    "CLAUDE_CODE_HOST_",
+    "CLAUDE_CODE_CHILD_",
+    "CLAUDE_CODE_MESSAGING_",
+    "CLAUDE_AGENT_SDK_",
+];
+
 /// Variables that describe a running Claude Code session, not the user's own setup.
 pub fn is_parent_session_var(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "CLAUDECODE",
-        "CLAUDE_PID",
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SESSION_ATTENDED",
-        "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
-        "CLAUDE_CODE_TERMINAL_MCP_TOOLS",
-        "CLAUDE_CODE_ACCOUNT_UUID",
-        "CLAUDE_CODE_ORGANIZATION_UUID",
-        "CLAUDE_CODE_USER_EMAIL",
-        "CLAUDE_CODE_DESKTOP_APP_VERSION",
-    ];
-    const PREFIXES: &[&str] = &[
-        "CLAUDE_CODE_HOST_",
-        "CLAUDE_CODE_CHILD_",
-        "CLAUDE_CODE_MESSAGING_",
-        "CLAUDE_AGENT_SDK_",
-    ];
-    EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+    PARENT_SESSION_VARS.contains(&key) || PARENT_SESSION_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
 /// The names of those variables that are set right now.

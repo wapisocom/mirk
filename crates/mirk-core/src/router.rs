@@ -53,6 +53,13 @@ impl EffortLevel {
         }
     }
 
+    /// The opposite of [`Self::label`].
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.label().eq_ignore_ascii_case(label.trim()))
+    }
+
     /// Output/thinking token multiplier $\rho(e)$.
     pub fn token_multiplier(self) -> f64 {
         match self {
@@ -391,7 +398,7 @@ pub(crate) fn fold_text(text: &str) -> String {
 }
 
 /// Splits folded text (see [`fold_text`]) into alphanumeric words (punctuation, `-`, `_`, `/` act as separators).
-fn tokenize_words(lower: &str) -> Vec<&str> {
+pub(crate) fn tokenize_words(lower: &str) -> Vec<&str> {
     lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -420,7 +427,7 @@ fn word_matches_keyword(word: &str, kw: &str) -> bool {
 
 /// Word-boundary keyword / phrase matcher (`"git push"` matches `git   push` but `"ui"` never
 /// matches inside `build`). A phrase matches when its parts match consecutive words.
-fn has_keyword(words: &[&str], kw: &str) -> bool {
+pub(crate) fn has_keyword(words: &[&str], kw: &str) -> bool {
     let parts: Vec<&str> = kw.split_whitespace().collect();
     if parts.is_empty() || words.len() < parts.len() {
         return false;
@@ -974,6 +981,116 @@ fn weak_local_signal(lower: &str, words: &[&str]) -> bool {
         && !has_keyword(words, "fix bug in")
 }
 
+/// Turkish verbs in the present tense that tell a wish or a thought, not what the software does.
+const NO_FAULT_VERBS: [&str; 8] = [
+    "istiyor",
+    "biliyor",
+    "seviyor",
+    "dusunuyor",
+    "gerekiyor",
+    "bekliyor",
+    "soruyor",
+    "diyor",
+];
+/// What goes wrong when there is no word such as "bug" (after [`fold_text`]).
+const FAULT_SIGNS_TR: [&str; 15] = [
+    "iki kez",
+    "iki kere",
+    "iki defa",
+    "uc kez",
+    "bazen",
+    "ara sira",
+    "rastgele",
+    "yanlis",
+    "eksik",
+    "baskasinin",
+    "baskalarinin",
+    "baska kullanici",
+    "kendi kendine",
+    "bosuna",
+    "tekrar",
+];
+const FAULT_SIGNS_EN: [&str; 25] = [
+    "fail",
+    "twice",
+    "duplicate",
+    "duplicated",
+    "disappear",
+    "disappears",
+    "vanishes",
+    "vanish",
+    "wrong",
+    "missing",
+    "lost",
+    "stuck",
+    "freezes",
+    "hangs",
+    "intermittently",
+    "randomly",
+    "someone else",
+    "other users",
+    "another user",
+    "other people",
+    "doesn t",
+    "does not",
+    "won t",
+    "stops",
+    "fails",
+];
+/// Somebody gets at what belongs to others.
+const OTHERS_DATA: [&str; 9] = [
+    "baskasinin",
+    "baskalarinin",
+    "baska kullanici",
+    "baska kullanicinin",
+    "diger kullanici",
+    "someone else",
+    "other users",
+    "another user",
+    "other people",
+];
+
+/// A report of a fault that never says "bug" or "error": "the same order is processed twice",
+/// "ürünler sayfa yenilenince kayboluyor". It tells what the software does; a request tells what to
+/// do.
+fn fault_category(prompt: &str, words: &[&str]) -> Option<TaskCategory> {
+    if words.len() < 3 {
+        return None;
+    }
+    let present = |word: &&str| {
+        ["yor", "yorlar"].iter().any(|end| word.ends_with(end))
+            && !NO_FAULT_VERBS.iter().any(|verb| word.starts_with(verb))
+    };
+    let past = |word: &&str| {
+        word.len() > 4
+            && ["di", "du", "ti", "tu", "mis", "mus"]
+                .iter()
+                .any(|end| word.ends_with(end))
+    };
+    let sign = |signs: &[&str]| signs.iter().any(|sign| has_keyword(words, sign));
+    let asks = prompt.contains('?')
+        || words
+            .iter()
+            .any(|word| ["nasil", "hangi", "ne", "how", "what", "which"].contains(word));
+    let turkish = words.iter().any(present) && (!asks || sign(&FAULT_SIGNS_TR))
+        || words.iter().any(past) && sign(&FAULT_SIGNS_TR);
+    if !turkish && !sign(&FAULT_SIGNS_EN) {
+        return None;
+    }
+    Some(if sign(&OTHERS_DATA) {
+        TaskCategory::SecurityAudit
+    } else {
+        TaskCategory::Debugging
+    })
+}
+
+/// Whether `prompt` reports a fault without naming a category itself, see [`classify_task`].
+pub(crate) fn describes_a_fault(prompt: &str) -> bool {
+    let lower = fold_text(prompt);
+    let words = tokenize_words(&lower);
+    category_scores(prompt, &words).is_empty() && fault_category(prompt, &words).is_some()
+}
+
 /// Zero-LLM-token deterministic lexical & structural task analyzer.
 ///
 /// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
@@ -999,6 +1116,8 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
 
     let word_count = prompt.split_whitespace().count();
     let category = if let Some((cat, _)) = best {
+        cat
+    } else if let Some(cat) = fault_category(prompt, &words) {
         cat
     } else if word_count <= 14 && (!requires_local_access || weak_local_signal(&lower, &words)) {
         // A short request whose only workspace hint is a single word is quick work ("only
@@ -2878,6 +2997,51 @@ mod tests {
         let math =
             |p: &str| crate::benchlm::project_task_to_benchlm_axes(&classify_task(p, 100))[7];
         assert!((math("matematik problemi") - math("math problem")).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_fault_told_without_the_word_bug_is_no_quick_edit() {
+        for (text, expected) in [
+            (
+                "Kullanıcı bazen başkasının siparişlerini görüyor",
+                TaskCategory::SecurityAudit,
+            ),
+            (
+                "Sepetteki ürünler sayfa yenilenince kayboluyor",
+                TaskCategory::Debugging,
+            ),
+            ("aynı sipariş iki kez işleniyor", TaskCategory::Debugging),
+            ("AYNI SİPARİŞ İKİ KEZ İŞLENİYOR", TaskCategory::Debugging),
+            (
+                "Neden aynı sipariş iki kez işleniyor?",
+                TaskCategory::Debugging,
+            ),
+            ("Sipariş iki kez kaydedildi", TaskCategory::Debugging),
+            ("The same order is processed twice", TaskCategory::Debugging),
+            (
+                "Users can see someone else's orders",
+                TaskCategory::SecurityAudit,
+            ),
+            (
+                "Items disappear from the cart after a refresh",
+                TaskCategory::Debugging,
+            ),
+        ] {
+            assert_eq!(classify_task(text, 0).category, expected, "{text}");
+        }
+        for text in [
+            "butonu mavi yap",
+            "kullanıcı dark mode istiyor",
+            "hello",
+            "bu nasıl oluyor?",
+            "başlığı kalın yaz",
+        ] {
+            assert_eq!(
+                classify_task(text, 0).category,
+                TaskCategory::FastEdit,
+                "{text}"
+            );
+        }
     }
 
     #[test]

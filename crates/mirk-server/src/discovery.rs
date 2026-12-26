@@ -486,10 +486,13 @@ impl AppState {
         pinned: Option<&str>,
         is_exhausted: &dyn Fn(&str) -> bool,
     ) -> HashSet<String> {
-        let enabled = self
-            .store
-            .enabled_available_provider_model_slugs()
-            .unwrap_or_default();
+        let enabled = if self.computer.is_some() {
+            self.models_on_there(active_models)
+        } else {
+            self.store
+                .enabled_available_provider_model_slugs()
+                .unwrap_or_default()
+        };
         let mut set: HashSet<String> = active_models
             .iter()
             .filter(|m| router_runnable(m) && enabled.contains(&m.slug) && !is_exhausted(&m.slug))

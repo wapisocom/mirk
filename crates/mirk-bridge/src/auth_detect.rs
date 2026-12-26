@@ -780,7 +780,7 @@ pub fn gemini_key_from_dotenv(env: &AuthEnv) -> Option<String> {
 /// Reads the exit code of `agy login --status`: 0 = signed in, 1 = not. Everything else (a crash, an
 /// old version without the command) says nothing. What it prints may name the account, so it is
 /// not looked at.
-fn antigravity_report(code: Option<i32>) -> AuthReport {
+pub(crate) fn antigravity_report(code: Option<i32>) -> AuthReport {
     match code {
         Some(0) => AuthReport::new(
             AuthState::Authenticated,

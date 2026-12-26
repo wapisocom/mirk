@@ -3,6 +3,7 @@ pub mod auth_detect;
 pub mod claude_export;
 mod claude_rows;
 pub mod cloud;
+pub mod computers;
 pub mod devsly;
 pub mod executor;
 pub mod gentle_reading;
@@ -19,8 +20,10 @@ pub mod sdk_bin;
 pub mod session_importer;
 pub mod shell_text;
 pub mod skill_install;
+pub mod ssh;
 pub mod tool_install;
 pub mod tunnel;
+mod turn_diff;
 pub mod usage;
 
 pub use auth_detect::{AuthReport, AuthSource, AuthState, GeminiAuthKind};
@@ -66,8 +69,8 @@ pub use providers::{
     execute_arbiter_review_turn_with_creds, execute_provider_chat_turn,
     execute_provider_chat_turn_streaming, execute_provider_chat_turn_streaming_with_perms,
     execute_provider_chat_turn_streaming_with_tasks, execute_provider_chat_turn_with_creds,
-    extract_real_git_diff, install_provider_sdk, launch_provider_sdk_login, locate_sdk_binary,
-    open_claude_session_in_desktop, parse_arbiter_verdict, probe_all_providers,
+    extract_real_git_diff, install_provider_sdk, is_safe_session_id, launch_provider_sdk_login,
+    locate_sdk_binary, open_claude_session_in_desktop, parse_arbiter_verdict, probe_all_providers,
     probe_all_providers_detailed, probe_all_providers_detailed_with,
     probe_all_providers_with_discovery, specs_from_discovered, take_finished_steps,
     ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,

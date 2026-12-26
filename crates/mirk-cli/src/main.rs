@@ -9,7 +9,7 @@ use mirk_bridge::{
 };
 use mirk_core::{
     arbiter::MIN_ARBITER_SCORE, classify_task, pack_context_within_budget, ContextFileInput,
-    RoutingMode, SkillEngine, SmartRouter, WorkflowBlueprint,
+    EffortLevel, RoutingMode, SkillEngine, SmartRouter, WorkflowBlueprint,
 };
 use mirk_server::{
     default_agent_id_path, default_benchlm_cache_path, default_token_path, default_user_db_path,
@@ -70,6 +70,25 @@ impl From<ModePreset> for RoutingMode {
             ModePreset::Balanced => RoutingMode::Balanced,
             ModePreset::Economy => RoutingMode::EconomyUltraToken,
             ModePreset::Speed => RoutingMode::HyperSpeed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EffortPreset {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl From<EffortPreset> for EffortLevel {
+    fn from(val: EffortPreset) -> Self {
+        match val {
+            EffortPreset::Low => Self::Low,
+            EffortPreset::Medium => Self::Medium,
+            EffortPreset::High => Self::High,
+            EffortPreset::Max => Self::Max,
         }
     }
 }
@@ -201,6 +220,12 @@ enum SessionAction {
         mode: ModePreset,
         #[arg(long)]
         require_approval: bool,
+        /// The model to use, e.g. `claude-opus`. Without it Mirk chooses, as in Studio.
+        #[arg(long)]
+        model: Option<String>,
+        /// How hard the model thinks. Without it Mirk chooses, as in Studio.
+        #[arg(long, value_enum)]
+        effort: Option<EffortPreset>,
     },
     Approve {
         session_id: String,
@@ -255,8 +280,15 @@ fn open_native_desktop_window(url: &str) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // A question to a computer that does not answer must not hold up the end.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(6));
+    result
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -635,7 +667,13 @@ async fn main() -> Result<()> {
                     prompt,
                     mode,
                     require_approval,
+                    model,
+                    effort,
                 } => {
+                    let choice = session_client::Choice {
+                        model,
+                        effort: effort.map(Into::into),
+                    };
                     let resp = session_client::session_send(
                         &server,
                         token,
@@ -643,6 +681,7 @@ async fn main() -> Result<()> {
                         &prompt,
                         mode.into(),
                         require_approval,
+                        &choice,
                     )
                     .await?;
                     println!("{}", serde_json::to_string_pretty(&resp)?);

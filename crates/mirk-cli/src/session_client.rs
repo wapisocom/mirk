@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use mirk_core::{protocol::ClientWsRequest, ClientOrigin, RoutingMode};
+use mirk_core::{protocol::ClientWsRequest, ClientOrigin, EffortLevel, RoutingMode};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -121,6 +121,13 @@ pub async fn session_status(server: &str, token: Option<&str>, session_id: &str)
     .await
 }
 
+/// The person's own choice of model and effort. `None`: Mirk chooses.
+#[derive(Debug, Clone, Default)]
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<EffortLevel>,
+}
+
 pub async fn session_send(
     server: &str,
     token: Option<&str>,
@@ -128,6 +135,7 @@ pub async fn session_send(
     prompt: &str,
     mode: RoutingMode,
     require_approval: bool,
+    choice: &Choice,
 ) -> Result<Value> {
     let http = build_client(token)?;
     send(
@@ -141,6 +149,8 @@ pub async fn session_send(
             "origin": ClientOrigin::Cli,
             "mode": mode,
             "requires_approval_on_commit": require_approval,
+            "model_override": choice.model,
+            "effort_override": choice.effort,
         })),
     )
     .await
@@ -268,10 +278,12 @@ pub async fn watch_session(
                         serde_json::from_str::<mirk_core::protocol::ServerWsEvent>(&txt),
                         Ok(mirk_core::protocol::ServerWsEvent::ToolSetupUpdated { .. }
                             | mirk_core::protocol::ServerWsEvent::ProvidersUpdated
+                            | mirk_core::protocol::ServerWsEvent::ComputersUpdated
                             | mirk_core::protocol::ServerWsEvent::AgentSessionsUpdated
                             | mirk_core::protocol::ServerWsEvent::UsageUpdated { .. }
                             | mirk_core::protocol::ServerWsEvent::TerminalEvent { .. }
-                            | mirk_core::protocol::ServerWsEvent::TasksUpdated { .. })
+                            | mirk_core::protocol::ServerWsEvent::TasksUpdated { .. }
+                            | mirk_core::protocol::ServerWsEvent::PlanUpdated { .. })
                     ) {
                         continue;
                     }
@@ -419,6 +431,7 @@ mod tests {
             "hello world",
             RoutingMode::Balanced,
             true,
+            &Choice::default(),
         )
         .await
         .unwrap();
