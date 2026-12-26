@@ -342,6 +342,38 @@ impl KnownTranscripts {
         }
     }
 
+    /// The new messages at the end of the transcript were stored outside of a scan. `end` is all that
+    /// was read; what is known of the session as a whole stays. `file` and `mark` as above.
+    pub fn end_stored_elsewhere(
+        &self,
+        path: &Path,
+        file: (SystemTime, u64),
+        end: ImportedAgentSession,
+        mark: Option<u64>,
+    ) {
+        let now = SystemTime::now();
+        self.elsewhere().insert(path.to_path_buf(), (file.0, now));
+        if let Some(known) = self.lock().get_mut(path) {
+            let KnownTranscript { session, title, .. } = known;
+            let Ok(session) = session else { return };
+            if known.stamp.mtime > file.0 {
+                return;
+            }
+            if !end.title.is_empty() {
+                (session.title, *title) = (end.title, None);
+            }
+            session.subagent_count = end.subagent_count;
+            let mut stored = StoredAs::new(session, mark);
+            if let Some(title) = title.as_ref().filter(|_| session.title.is_empty()) {
+                stored.title.clone_from(title);
+            }
+            known.stored = Some(stored);
+            (known.stamp.mtime, known.stamp.len) = file;
+            known.read_at = now;
+            self.note_change();
+        }
+    }
+
     /// All of it. `proof` gets the source, the session id and the mark of a stored session, and
     /// answers what tells the next run of Mirk that its store still has it.
     pub fn save(

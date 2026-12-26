@@ -7,12 +7,14 @@ mod discovery;
 mod drafts;
 mod history_import;
 mod known_providers;
+mod live_chat;
 pub mod measure;
 mod ongoing_task;
 pub mod paths;
 mod provider_jobs;
 mod remote_sessions;
 mod session_sync;
+mod sign_ins;
 pub mod terminal;
 mod tool_setup;
 mod turn_checks;
@@ -245,9 +247,11 @@ pub struct AppState {
     /// What the running answers have shown so far.
     drafts: Arc<drafts::Drafts>,
     session_sync: Arc<session_sync::SessionSync>,
+    live_chats: Arc<live_chat::LiveChats>,
     history: Arc<HistoryImport>,
     /// The other computers that are connected.
     computers: Arc<computers::Computers>,
+    sign_ins: Arc<sign_ins::SignIns>,
     /// Set in a view for the chats of another computer, see [`AppState::on`].
     computer: Option<Arc<computers::Computer>>,
     /// The state such a view was made from.
@@ -360,8 +364,10 @@ impl AppState {
             remote_sessions: Arc::default(),
             drafts: Arc::default(),
             session_sync: Arc::default(),
+            live_chats: Arc::default(),
             history,
             computers: Arc::default(),
+            sign_ins: Arc::default(),
             computer: None,
             at_home: None,
         }
@@ -1637,6 +1643,13 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/computers/:host/sessions/open",
             post(computers::open_session_handler),
+        )
+        .route("/api/v1/computer-sign-ins", post(sign_ins::begin_handler))
+        .route(
+            "/api/v1/computer-sign-ins/:id",
+            get(sign_ins::look_handler)
+                .post(sign_ins::answer_handler)
+                .delete(sign_ins::end_handler),
         )
         .route("/api/v1/devsly/status", get(devsly_status_handler))
         .route(
@@ -3771,8 +3784,15 @@ async fn set_thread_directory_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct ThreadQuery {
+    /// Only so many of the last messages. For a page that has the others.
+    last: Option<usize>,
+}
+
 async fn get_thread_detail_handler(
     AxumPath(thread_id): AxumPath<String>,
+    Query(query): Query<ThreadQuery>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
@@ -3782,8 +3802,17 @@ async fn get_thread_detail_handler(
         )
             .into_response();
     };
-    state.sync_opened_thread(&thread_id).await;
-    let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+    let (messages, message_count) = if let Some(last) = query.last {
+        state.store.last_messages(&thread_id, last)
+    } else {
+        state.sync_opened_thread(&thread_id).await;
+        let messages = state.store.list_messages(&thread_id);
+        messages.map(|messages| {
+            let count = messages.len();
+            (messages, count)
+        })
+    }
+    .unwrap_or_default();
     let tasks = state
         .store
         .list_thread_tasks(&thread_id)
@@ -3795,6 +3824,8 @@ async fn get_thread_detail_handler(
         Json(serde_json::json!({
             "thread": thread,
             "messages": messages,
+            "message_count": message_count,
+            "outside_work": state.live_chats.work_in(&thread_id),
             "tasks": tasks,
             "plan": state.store.agent_plan(&thread_id).ok().flatten(),
             "session": session,
@@ -8366,6 +8397,11 @@ async fn handle_client_ws(
     let mut shutdown_read = state.shutdown_tx.subscribe();
     let subscribed_session = Arc::new(Mutex::new(None::<String>));
     let sub_reader = Arc::clone(&subscribed_session);
+    // Ends when this function does.
+    let (open_chat, open_rx) = watch::channel(live_chat::OpenChat::default());
+    if origin != ClientOrigin::Cli && state.mode != DaemonMode::Hub {
+        tokio::spawn(state.clone().follow_open_chat(open_rx));
+    }
 
     let send_origin = origin;
     let send_task = tokio::spawn(async move {
@@ -8388,6 +8424,7 @@ async fn handle_client_ws(
                                 | ServerWsEvent::TerminalEvent { .. }
                                 | ServerWsEvent::TasksUpdated { .. }
                                 | ServerWsEvent::PlanUpdated { .. }
+                                | ServerWsEvent::OutsideWork { .. }
                         ) && send_origin == ClientOrigin::Cli
                         {
                             continue;
@@ -8408,6 +8445,7 @@ async fn handle_client_ws(
                             | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. })
                             | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. })
                             | (Some(sid), ServerWsEvent::PlanUpdated { session_id, .. })
+                            | (Some(sid), ServerWsEvent::OutsideWork { session_id, .. })
                             | (Some(sid), ServerWsEvent::TasksUpdated { session_id, .. }) => {
                                 sid == session_id
                             }
@@ -8514,6 +8552,7 @@ async fn handle_client_ws(
                 if let Ok(mut guard) = subscribed_session.lock() {
                     *guard = Some(session_id.clone());
                 }
+                open_chat.send_modify(|open| open.session_id = Some(session_id.clone()));
                 if let Ok(machine) = state.store.get_or_create_session(&session_id) {
                     let _ = direct_tx
                         .send(ServerWsEvent::SessionSnapshot {
@@ -8525,6 +8564,9 @@ async fn handle_client_ws(
                         })
                         .await;
                 }
+            }
+            ClientWsRequest::Watch { is_visible } => {
+                open_chat.send_modify(|open| open.is_hidden = !is_visible);
             }
             ClientWsRequest::SubmitTask {
                 session_id,

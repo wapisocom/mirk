@@ -41,6 +41,8 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub(crate) struct Computers {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Held while a computer is being connected, and while Mirk's key for it is deleted.
+    keys: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -52,6 +54,8 @@ struct Slot {
     failures: Failures,
     /// One at a time writes the copies of the transcripts there. When each was fetched last.
     fetched: Mutex<HashMap<String, Instant>>,
+    /// When fetching failed last, and how often in a row.
+    not_fetched: Mutex<Option<(Instant, u32)>>,
     sessions: tokio::sync::Mutex<Option<(Instant, Arc<FarSessions>)>>,
 }
 
@@ -70,6 +74,12 @@ struct ToolProblem {
 
 /// An open chat asks at most this often whether its session has news there.
 pub(crate) const FETCH_PAUSE: Duration = Duration::from_secs(10);
+/// So long nobody asks by himself for news of an open chat after the computer did not answer. Each
+/// time it takes five times as long, up to the second one.
+const NOT_FETCHED_PAUSE: Duration = Duration::from_secs(60);
+const LONGEST_NOT_FETCHED: Duration = Duration::from_secs(30 * 60);
+/// A computer that somebody signed in to but never connected keeps Mirk's key for this long.
+const UNUSED_KEY: Duration = Duration::from_secs(10 * 60);
 const SESSIONS_GOOD_FOR: Duration = Duration::from_secs(5 * 60);
 /// The same when a tool did not answer.
 const PART_GOOD_FOR: Duration = Duration::from_secs(30);
@@ -94,6 +104,8 @@ struct Known {
     found: Option<Arc<FoundComputer>>,
     /// Why the last look failed.
     problem: Option<String>,
+    /// It is there, but the person has to sign in to it.
+    needs_sign_in: bool,
     looked: Option<Instant>,
     looked_at: Option<DateTime<Utc>>,
 }
@@ -125,6 +137,14 @@ impl Computers {
             .clone()
     }
 
+    async fn use_of_key(&self, host: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let of_host = lock(&self.keys)
+            .entry(host.to_string())
+            .or_default()
+            .clone();
+        of_host.lock_owned().await
+    }
+
     fn forget(&self, host: &str) -> Option<Arc<Slot>> {
         lock(&self.slots).remove(host)
     }
@@ -149,6 +169,7 @@ struct ComputerView {
     /// `ready`, `error`, or `unknown`: not looked at since Mirk started.
     state: &'static str,
     message: Option<String>,
+    needs_sign_in: bool,
     os: Option<String>,
     checked_at: Option<String>,
     tools: Vec<ToolView>,
@@ -184,7 +205,9 @@ impl AppState {
         let slot = self.computers.slot(host);
         let asked = Instant::now();
         let known = lock(&slot.known).clone();
-        if !now {
+        if now {
+            ssh::try_again(host);
+        } else {
             if let Some(answer) = known.answer().filter(|_| known.is_fresh()) {
                 return answer;
             }
@@ -226,10 +249,14 @@ impl AppState {
                     let found = Arc::new(found);
                     known.found = Some(found.clone());
                     known.problem = None;
+                    known.needs_sign_in = false;
+                    // It answers again.
+                    *lock(&slot.not_fetched) = None;
                     Ok(found)
                 }
                 Err(why) => {
                     known.problem = Some(why.to_string());
+                    known.needs_sign_in = matches!(why, AgentError::SignIn(_));
                     Err(why.to_string())
                 }
             }
@@ -259,7 +286,7 @@ impl AppState {
     pub(crate) async fn view_of(&self, host: &str) -> Result<Self> {
         anyhow::ensure!(
             self.is_connected(host),
-            "{host} is not connected to Mirk any more. Connect it again under Connections."
+            "{host} is not connected to Mirk any more. Press Connect to connect it again."
         );
         let found = self.look_at_computer(host, false).await;
         let found = found.map_err(anyhow::Error::msg)?;
@@ -363,15 +390,20 @@ impl AppState {
                 message: report.auth_detail.clone(),
             }
         });
+        // Something else than the last look may have been refused.
+        let refusal = ssh::refusal(host);
+        let needs_sign_in = known.needs_sign_in || refusal.is_some();
+        let problem = refusal.or(known.problem);
         ComputerView {
             host: host.to_string(),
-            state: match (&known.problem, found) {
+            state: match (&problem, found) {
                 (Some(_), _) => "error",
                 (None, Some(_)) => "ready",
                 (None, None) => "unknown",
             },
             tools: tools.collect(),
-            message: known.problem,
+            message: problem,
+            needs_sign_in,
             os: found.map(|found| found.os.clone()),
             checked_at: known.looked_at.map(|at| at.to_rfc3339()),
         }
@@ -393,7 +425,7 @@ impl AppState {
     }
 }
 
-fn not_here(state: &AppState) -> Option<Response> {
+pub(crate) fn not_here(state: &AppState) -> Option<Response> {
     (state.mode == DaemonMode::Hub).then(|| {
         json_error(
             StatusCode::FORBIDDEN,
@@ -438,23 +470,23 @@ pub(crate) async fn connect_handler(
     if let Some(refused) = not_here(&state) {
         return refused;
     }
-    let typed = body.host.trim();
-    // People also paste the whole command.
-    let host = typed.strip_prefix("ssh ").unwrap_or(typed).trim();
-    if !ssh::is_host(host) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Type the computer as you type it after ssh, for example me@example.com. A port or a \
-             key belongs in your ssh settings.",
-        );
-    }
+    let host = match ssh::typed_host(&body.host) {
+        Ok(host) => host,
+        Err(why) => return json_error(StatusCode::BAD_REQUEST, &why),
+    };
+    let host = host.as_str();
+    let _key = state.computers.use_of_key(host).await;
     let found = match state.look_at_computer(host, true).await {
         Ok(found) => found,
         Err(why) => {
+            let needs_sign_in = lock(&state.computers.slot(host).known).needs_sign_in;
             if !state.is_connected(host) {
                 state.computers.forget(host);
             }
-            return json_error(StatusCode::BAD_GATEWAY, &why);
+            let answer = serde_json::json!({
+                "error": why, "needs_sign_in": needs_sign_in, "host": host
+            });
+            return (StatusCode::BAD_GATEWAY, Json(answer)).into_response();
         }
     };
     if !found.has_tools() {
@@ -517,8 +549,9 @@ pub(crate) async fn disconnect_handler(
     }
     if let Some(slot) = state.computers.forget(&host) {
         let found = lock(&slot.known).found.clone();
-        // Its programs may wait for a next message.
+        let (here, host) = (state.clone(), host.clone());
         tokio::spawn(async move {
+            // Its programs may wait for a next message.
             for detail in found.iter().flat_map(|found| &found.tools) {
                 let report = &detail.report;
                 let kind = AgentKind::from_provider(report.provider_id);
@@ -526,6 +559,7 @@ pub(crate) async fn disconnect_handler(
                     agents::restart(kind, Path::new(program)).await;
                 }
             }
+            here.drop_unused_key(host).await;
         });
     }
     // Only copies; the messages stay in the chats.
@@ -552,18 +586,42 @@ pub(crate) async fn folders_handler(
     }
     match there::look_into_folder(&host, query.path.as_deref()).await {
         Ok(folder) => Json(folder).into_response(),
-        Err(why) => json_error(status_of(&why), &why.to_string()),
+        Err(why) => {
+            state.tell_if_refused(&why);
+            json_error(status_of(&why), &why.to_string())
+        }
     }
 }
 
 fn status_of(why: &AgentError) -> StatusCode {
     match why {
-        AgentError::Unreachable(_) => StatusCode::BAD_GATEWAY,
+        AgentError::Unreachable(_) | AgentError::SignIn(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::BAD_REQUEST,
     }
 }
 
 impl AppState {
+    /// The card of the computer then has a button for signing in.
+    fn tell_if_refused(&self, why: &AgentError) {
+        if matches!(why, AgentError::SignIn(_)) {
+            let _ = self.events_tx.send(ServerWsEvent::ComputersUpdated);
+        }
+    }
+
+    /// Deletes Mirk's key for a computer that is not connected, here and there.
+    async fn drop_unused_key(&self, host: String) {
+        let _key = self.computers.use_of_key(&host).await;
+        if !self.is_connected(&host) && !self.sign_ins.is_open(&host) {
+            let _ = tokio::task::spawn_blocking(move || ssh::drop_own_key(&host)).await;
+        }
+    }
+
+    /// After a sign-in. The person has some time to install one of the tools there.
+    pub(crate) async fn drop_key_if_never_used(self, host: String) {
+        tokio::time::sleep(UNUSED_KEY).await;
+        self.drop_unused_key(host).await;
+    }
+
     /// The real path of a folder there that a chat may use.
     pub(crate) async fn folder_there(&self, host: &str, path: &str) -> Result<FarFolder, Response> {
         if let Some(refused) = not_here(self) {
@@ -575,7 +633,10 @@ impl AppState {
         let refuse = |status, why: &str| Err(json_error(status, why));
         let folder = match there::look_into_folder(host, Some(path)).await {
             Ok(folder) => folder,
-            Err(why) => return refuse(status_of(&why), &why.to_string()),
+            Err(why) => {
+                self.tell_if_refused(&why);
+                return refuse(status_of(&why), &why.to_string());
+            }
         };
         match self.look_at_computer(host, false).await {
             Ok(found) if crate::paths::holds_credentials(&folder.path, &found.home) => refuse(
@@ -607,6 +668,14 @@ impl AppState {
 // ---------------------------------------------------------------------------------------------
 // Sessions that were begun there
 
+/// `times`: how often in a row fetching has failed. At most half an hour.
+fn pause_after(times: u32) -> Duration {
+    let factor = 5u32.saturating_pow(times.saturating_sub(1));
+    NOT_FETCHED_PAUSE
+        .saturating_mul(factor)
+        .min(LONGEST_NOT_FETCHED)
+}
+
 impl AppState {
     /// Brings the copy of a transcript up to date, unless that was done just now. Blocks.
     fn fetch_session(
@@ -622,9 +691,46 @@ impl AppState {
             return Ok(true);
         }
         let mirror = mirror_of(&self.discovery.home(), host);
-        let found = there::copy_transcript(host, kind, id, &mirror)?;
-        fetched.insert(id.to_string(), Instant::now());
-        Ok(found)
+        let had = there::copied(kind, id, &mirror);
+        let found = there::copy_transcript(host, kind, id, &mirror);
+        let mut failed = lock(&slot.not_fetched);
+        match &found {
+            Ok(_) => {
+                *failed = None;
+                fetched.insert(id.to_string(), Instant::now());
+            }
+            Err(why) => {
+                // A long one can need several times.
+                let goes_on = there::copied(kind, id, &mirror) > had;
+                let before = failed.filter(|_| !goes_on).map_or(0, |(_, times)| times);
+                *failed = Some((Instant::now(), before.saturating_add(1)));
+                self.tell_if_refused(why);
+            }
+        }
+        found
+    }
+
+    /// For a chat that stays open: in the background, because it can take a while, and seldom when
+    /// the computer does not answer.
+    pub(crate) fn follow_sessions_of(&self, thread: &ChatThreadSummary, pause: Duration) {
+        let Some(host) = thread.computer.as_deref() else {
+            return;
+        };
+        // Nothing connects before the person has signed in again.
+        if ssh::refusal(host).is_some() {
+            return;
+        }
+        let slot = self.computers.slot(host);
+        let failed = *lock(&slot.not_fetched);
+        if failed.is_some_and(|(at, times)| at.elapsed() < pause_after(times)) {
+            return;
+        }
+        // Somebody fetches right now.
+        if slot.fetched.try_lock().is_err() {
+            return;
+        }
+        let (state, thread) = (self.clone(), thread.clone());
+        tokio::task::spawn_blocking(move || state.fetch_sessions_of(&thread, pause));
     }
 
     /// The same for all sessions of a chat. Without an answer the chat stays as it is.

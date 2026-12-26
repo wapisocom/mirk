@@ -134,6 +134,12 @@ impl Gentle<File> {
     }
 }
 
+impl<R: Seek> Seek for Gentle<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
 impl<R: Read> Read for Gentle<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Also for the time in which the last part was used.

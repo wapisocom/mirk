@@ -286,7 +286,8 @@ impl ErrorTail {
                 host,
                 Some(code),
                 &String::from_utf8_lossy(&lock(&self.bytes)),
-            ),
+            )
+            .map(|why| why.to_string()),
         }
     }
 

@@ -1,5 +1,6 @@
 //! Tools on another computer, through the `ssh` program and the ssh settings the person already has.
-//! Mirk never asks for a password and never reads a key: `BatchMode` lets ssh fail instead of asking.
+//! Nothing here asks for a password: `BatchMode` lets ssh fail instead. A computer that asks gets a key
+//! of Mirk's own once the person has signed in, see [`crate::ssh_sign_in`].
 //!
 //! A program there has an address, `ssh://<host>/usr/local/bin/codex`, that fits wherever a program's
 //! path fits: in reports, in the names of running servers and in comparisons. Only this module knows
@@ -11,6 +12,7 @@ use crate::agents::AgentError;
 use crate::provider_setup::strip_ansi;
 use crate::sdk_bin::{self, CliRun, RunError};
 use crate::session_importer::redact_sensitive_text;
+use crate::ssh_sign_in::no_answers;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -21,10 +23,104 @@ pub const NO_FOLDER: i32 = 74;
 /// ssh's own exit code when it could not connect, or lost the connection.
 pub const SSH_FAILED: i32 = 255;
 
-/// What the person types after `ssh`: a name of their ssh settings, or `user@address`.
+/// A name of the person's ssh settings or `user@address`, and behind it `:port` where it is not the
+/// usual one. An address with colons then stands in brackets.
 pub fn is_host(name: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._@:%-".contains(c);
-    (1..=255).contains(&name.len()) && name.chars().all(plain) && !name.starts_with(['-', '@'])
+    let (host, _) = split_port(name);
+    let (user, address) = host.rsplit_once('@').unwrap_or(("", host));
+    let address = match address.strip_prefix('[') {
+        Some(rest) => rest.strip_suffix(']').unwrap_or("["),
+        None => address,
+    };
+    (1..=255).contains(&name.len())
+        && !address.is_empty()
+        && !address.starts_with('-')
+        && user.chars().chain(address.chars()).all(plain)
+        && !name.starts_with(['-', '@'])
+}
+
+/// The name for ssh, and the port behind it.
+fn split_port(host: &str) -> (&str, Option<&str>) {
+    let whole = (host, None);
+    let Some((name, port)) = host.rsplit_once(':') else {
+        return whole;
+    };
+    let is_port =
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0);
+    let address = name.rsplit_once('@').map_or(name, |(_, address)| address);
+    let is_whole = !address.contains(':') || (address.starts_with('[') && address.ends_with(']'));
+    if is_port && is_whole {
+        (name, Some(port))
+    } else {
+        whole
+    }
+}
+
+/// What a person types or pastes for a computer, as [`is_host`] wants it: also the whole command
+/// (`ssh root@host -p 2222`) and `ssh://root@host:2222`.
+pub fn typed_host(text: &str) -> Result<String, String> {
+    let wrong = || {
+        "Type the computer as you type it after ssh, for example me@example.com or \
+         me@example.com:2222."
+            .to_string()
+    };
+    let mut words = text.split_whitespace().peekable();
+    if words.peek().is_some_and(|word| *word == "ssh") {
+        words.next();
+    }
+    let (mut name, mut port, mut user) = (None, None, None);
+    while let Some(word) = words.next() {
+        let option = |short: &str| word.strip_prefix(short).map(str::to_string);
+        if let Some(value) = option("-p") {
+            port = Some(if value.is_empty() {
+                words.next().unwrap_or("").to_string()
+            } else {
+                value
+            });
+        } else if let Some(value) = option("-l") {
+            user = Some(if value.is_empty() {
+                words.next().unwrap_or("").to_string()
+            } else {
+                value
+            });
+        } else if word.starts_with('-') {
+            return Err(format!(
+                "Mirk does not take the option {word} here. Put it into your ssh settings, or leave it out."
+            ));
+        } else if name.replace(word).is_some() {
+            return Err(wrong());
+        }
+    }
+    let name = name.ok_or_else(wrong)?;
+    let name = name
+        .strip_prefix(SCHEME)
+        .unwrap_or(name)
+        .trim_end_matches('/');
+    let mut host = match user {
+        Some(user) if !name.contains('@') => format!("{user}@{name}"),
+        _ => name.to_string(),
+    };
+    if let Some(port) = port {
+        let (name, _) = split_port(&host);
+        let address = name.rsplit_once('@').map_or(name, |(_, address)| address);
+        host = if address.contains(':') && !address.starts_with('[') {
+            let user = &name[..name.len() - address.len()];
+            format!("{user}[{address}]:{port}")
+        } else {
+            format!("{name}:{port}")
+        };
+        if split_port(&host).1.is_none() {
+            return Err(format!("{port} is not a port."));
+        }
+    }
+    // With more colons it is an IPv6 address.
+    if let Some((_, port)) = host.split_once(':').filter(|(_, rest)| !rest.contains(':')) {
+        if split_port(&host).1.is_none() {
+            return Err(format!("{port} is not a port."));
+        }
+    }
+    is_host(&host).then_some(host).ok_or_else(wrong)
 }
 
 pub fn address(host: &str, path: &str) -> PathBuf {
@@ -78,11 +174,23 @@ fn find_ssh() -> Result<PathBuf, AgentError> {
     })
 }
 
-/// How ssh is called for one `command` there. Which key and which address belong to `host`, and
-/// whether its key is trusted, stays with the person's own ssh settings.
-fn ssh_args<'a>(host: &'a str, command: &'a str) -> Vec<&'a str> {
-    const OPTIONS: [&str; 9] = [
-        "BatchMode=yes",
+/// Which sign-in a call of ssh uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn<'a> {
+    /// Without a question: with Mirk's own key where it has let Mirk in, else as the person set it up.
+    Quiet,
+    /// With this key of Mirk only.
+    Key(&'a Path),
+    /// The same, but ssh may ask whether this is the right computer.
+    KeyAsking(&'a Path),
+    /// ssh asks whatever it needs.
+    Asking,
+}
+
+/// How ssh is called for one `command` there. Which address belongs to `host`, and whether its key is
+/// trusted, stays with the person's own ssh settings.
+fn ssh_args(host: &str, command: &str, sign_in: SignIn<'_>) -> Vec<String> {
+    const OPTIONS: [&str; 8] = [
         "ConnectTimeout=15",
         // Notices a dead connection within a minute.
         "ServerAliveInterval=15",
@@ -94,10 +202,282 @@ fn ssh_args<'a>(host: &'a str, command: &'a str) -> Vec<&'a str> {
         "LogLevel=ERROR",
     ];
     // Nothing there may use the keys or the screen of this computer.
-    let mut args = vec!["-T", "-a", "-x"];
-    args.extend(OPTIONS.iter().flat_map(|option| ["-o", option]));
-    args.extend(["--", host, command]);
+    let mut args: Vec<String> = ["-T", "-a", "-x"].map(String::from).to_vec();
+    let mut add = |words: &[&str]| args.extend(words.iter().map(ToString::to_string));
+    if let Ok(settings) = std::env::var("MIRK_SSH_CONFIG") {
+        add(&["-F", &settings]);
+    }
+    let own_key = own_key_folder(host).join(KEY);
+    match sign_in {
+        SignIn::Quiet | SignIn::Key(_) => add(&["-o", "BatchMode=yes"]),
+        SignIn::Asking | SignIn::KeyAsking(_) => {
+            for option in ASKING_OPTIONS {
+                add(&["-o", option]);
+            }
+        }
+    }
+    // Of an option that comes twice ssh takes the first.
+    for option in OPTIONS {
+        add(&["-o", option]);
+    }
+    let key = match sign_in {
+        SignIn::Key(key) | SignIn::KeyAsking(key) => {
+            add(&["-o", "ControlPath=none"]);
+            Some(key)
+        }
+        SignIn::Quiet => is_own_key_good(host).then_some(own_key.as_path()),
+        SignIn::Asking => None,
+    };
+    if let Some(key) = key {
+        // Also where the settings of the person say that this computer takes only a password.
+        add(&["-o", "PubkeyAuthentication=yes"]);
+        add(&["-o", "PreferredAuthentications=publickey"]);
+        add(&["-o", "IdentitiesOnly=yes", "-i", &key.to_string_lossy()]);
+    }
+    let (name, port) = split_port(host);
+    if let Some(port) = port {
+        add(&["-p", port]);
+    }
+    // ssh takes an address in brackets only in its own form for addresses.
+    let name = name.replace(['[', ']'], "");
+    add(&["--", &name, command]);
     args
+}
+
+/// Whatever the settings say: the person is asked, and nothing is taken for granted.
+const ASKING_OPTIONS: [&str; 6] = [
+    // With ERROR the ssh of Windows does not say why it could not connect.
+    "LogLevel=INFO",
+    "BatchMode=no",
+    "StrictHostKeyChecking=ask",
+    "PasswordAuthentication=yes",
+    "KbdInteractiveAuthentication=yes",
+    "ControlPath=none",
+];
+
+fn ssh_command(
+    host: &str,
+    command: &str,
+    sign_in: SignIn<'_>,
+) -> Result<tokio::process::Command, AgentError> {
+    let args = ssh_args(host, command, sign_in);
+    let mut cmd = sdk_bin::cli_command_owned(&find_ssh()?, &args)
+        .map_err(|err| AgentError::Failed(err.to_string()))?;
+    cmd.envs(no_answers());
+    Ok(cmd)
+}
+
+/// The keys that ssh may use while it asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keys {
+    /// Mirk's own, and no password.
+    Own,
+    /// Those of the person.
+    All,
+    None,
+}
+
+/// ssh that may ask, see [`crate::ssh_sign_in`].
+pub(crate) fn asking_command(
+    host: &str,
+    command: &str,
+    keys: Keys,
+) -> Result<tokio::process::Command, AgentError> {
+    let key = own_key_folder(host).join(KEY);
+    let sign_in = match keys {
+        Keys::Own => SignIn::KeyAsking(&key),
+        Keys::All | Keys::None => SignIn::Asking,
+    };
+    let mut args = ssh_args(host, command, sign_in);
+    if keys == Keys::None {
+        args.splice(0..0, ["-o", "PubkeyAuthentication=no"].map(String::from));
+    }
+    let ssh = find_ssh()?;
+    // Versions before 8.4 ask in the terminal that Mirk was started from, unless there is none.
+    let setsid = Path::new("/usr/bin/setsid");
+    let program = match cfg!(target_os = "linux") && setsid.is_file() {
+        true => {
+            args.insert(0, ssh.to_string_lossy().into_owned());
+            setsid.to_path_buf()
+        }
+        false => ssh,
+    };
+    sdk_bin::cli_command_owned(&program, &args).map_err(|err| AgentError::Failed(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mirk's own keys: one for each computer that asks for a password
+
+const KEY: &str = "key";
+/// Lies next to a key that has let Mirk in.
+const GOOD: &str = "works";
+/// What the key may be used for there: commands, and nothing else.
+const KEY_LIMITS: &str = "no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty";
+
+fn own_key_folder(host: &str) -> PathBuf {
+    use sha2::Digest;
+    // A host may have characters that no file name can have.
+    let hash = sha2::Sha256::digest(host.as_bytes());
+    let name: String = hash.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    let mirk = sdk_bin::user_home_dir().join(".mirk");
+    mirk.join("ssh").join(name)
+}
+
+fn is_own_key_good(host: &str) -> bool {
+    own_key_folder(host).join(GOOD).is_file()
+}
+
+/// The line for `authorized_keys` there, if Mirk has a key for `host`.
+pub(crate) fn own_key_line(host: &str) -> Option<String> {
+    let text =
+        std::fs::read_to_string(own_key_folder(host).join(KEY).with_extension("pub")).ok()?;
+    let mut words = text.split_whitespace();
+    let (kind, key) = (words.next()?, words.next()?);
+    let is_plain = |word: &str| {
+        word.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=-".contains(c))
+    };
+    (is_plain(kind) && is_plain(key)).then(|| format!("{KEY_LIMITS} {kind} {key} mirk"))
+}
+
+/// Makes the key for `host` unless there is one, and returns its [`own_key_line`]. Blocks.
+pub(crate) fn make_own_key(host: &str) -> Result<String, AgentError> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|err| err.into_inner());
+    let folder = own_key_folder(host);
+    let key = folder.join(KEY);
+    if key.is_file() {
+        if let Some(line) = own_key_line(host) {
+            return Ok(line);
+        }
+    }
+    let failed = |err: std::io::Error| {
+        AgentError::Failed(format!(
+            "Mirk cannot save its key in {}: {err}",
+            folder.display()
+        ))
+    };
+    // Half a key, from a Mirk that was ended meanwhile.
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let own = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&folder, own).map_err(failed)?;
+    }
+    keygen(&[
+        "-q",
+        "-t",
+        "ed25519",
+        "-N",
+        "",
+        "-C",
+        "mirk",
+        "-f",
+        &key.to_string_lossy(),
+    ])?;
+    own_key_line(host)
+        .ok_or_else(|| AgentError::Failed("ssh-keygen made no key for Mirk.".to_string()))
+}
+
+/// Runs the ssh-keygen that belongs to the ssh in use.
+pub(crate) fn keygen(args: &[&str]) -> Result<(), AgentError> {
+    let name = format!("ssh-keygen{}", std::env::consts::EXE_SUFFIX);
+    let next_to_ssh = find_ssh()?.with_file_name(&name);
+    let program = match next_to_ssh.is_file() {
+        true => next_to_ssh,
+        false => PathBuf::from(name),
+    };
+    let failed = |why: String| AgentError::Failed(format!("ssh-keygen did not work. {why}"));
+    let run =
+        sdk_bin::run_blocking_with_input(&program, args, Duration::from_secs(20), None, &[], None)
+            .map_err(|err| failed(err.to_string()))?;
+    match run.code {
+        Some(0) => Ok(()),
+        _ => Err(failed(strip_ansi(&run.stderr).trim().to_string())),
+    }
+}
+
+/// From now on ssh uses Mirk's own key for `host`, or not any more.
+pub(crate) fn set_own_key_good(host: &str, is_good: bool) -> Result<(), AgentError> {
+    let mark = own_key_folder(host).join(GOOD);
+    if !is_good {
+        let _ = std::fs::remove_file(mark);
+        return Ok(());
+    }
+    try_again(host);
+    std::fs::write(mark, "")
+        .map_err(|err| AgentError::Failed(format!("Mirk cannot save its key: {err}")))
+}
+
+/// Whether Mirk's own key alone opens `host`; then ssh uses it from now on. Blocks.
+pub(crate) fn prove_own_key(host: &str) -> Result<(), AgentError> {
+    let key = own_key_folder(host).join(KEY);
+    let limit = Duration::from_secs(40);
+    let answer = run_as(host, "return 0", limit, SignIn::Key(&key));
+    match answer {
+        Ok(_) => set_own_key_good(host, true),
+        Err(why) => {
+            if matches!(why, AgentError::SignIn(_)) && !is_on_the_way(&why) {
+                set_own_key_good(host, false)?;
+            }
+            Err(why)
+        }
+    }
+}
+
+/// Deletes Mirk's own key for `host`, there as well if it can be reached. Blocks.
+pub fn drop_own_key(host: &str) {
+    let folder = own_key_folder(host);
+    let was_good = is_own_key_good(host);
+    let line = own_key_line(host);
+    // Out of the way first: the person may connect the computer again meanwhile.
+    let old = folder.with_extension(uuid::Uuid::new_v4().simple().to_string());
+    if std::fs::rename(&folder, &old).is_err() {
+        let _ = std::fs::remove_dir_all(&folder);
+        return;
+    }
+    if let (true, Some(line)) = (was_good, line) {
+        let key = line.split(' ').nth(2).unwrap_or_default();
+        let script = format!(
+            "cd \"$HOME\" && f=.ssh/authorized_keys && [ -f \"$f\" ] || return 0\n\
+             umask 077; t=$(mktemp) || return 1\n\
+             grep -vF {} \"$f\" >\"$t\"; [ $? -le 1 ] && cat \"$t\" >\"$f\"; rm -f \"$t\"",
+            quote(key)
+        );
+        let limit = Duration::from_secs(25);
+        let _ = run_as(host, &script, limit, SignIn::Key(&old.join(KEY)));
+    }
+    let _ = std::fs::remove_dir_all(old);
+    try_again(host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Computers that did not let Mirk in
+
+/// Servers shut out an address that fails to sign in again and again. So Mirk does not try it again
+/// by itself, until the person does something or this time is over.
+const REFUSED_FOR: Duration = Duration::from_secs(30 * 60);
+
+type Refusals = std::collections::BTreeMap<String, (std::time::Instant, String)>;
+static REFUSED: std::sync::Mutex<Refusals> = std::sync::Mutex::new(Refusals::new());
+
+/// Why the last connection was refused, as long as Mirk does not try it again by itself.
+pub fn refusal(host: &str) -> Option<String> {
+    refused(host).map(|why| why.to_string())
+}
+
+fn refused(host: &str) -> Option<AgentError> {
+    let refused = REFUSED.lock().unwrap_or_else(|err| err.into_inner());
+    let (at, why) = refused.get(host)?;
+    (at.elapsed() < REFUSED_FOR).then(|| AgentError::SignIn(why.clone()))
+}
+
+/// The person wants it, or something has changed: the next call connects again.
+pub fn try_again(host: &str) {
+    let mut refused = REFUSED.lock().unwrap_or_else(|err| err.into_inner());
+    refused.remove(host);
 }
 
 /// Removes there what [`crate::agents::child::use_own_sign_in`] and [`sdk_bin::cli_command`] remove here.
@@ -185,33 +565,49 @@ pub(crate) fn tool_command(
     if args.iter().any(|arg| arg.chars().any(char::is_control)) {
         return Err(refused("An option with a line break cannot be passed on."));
     }
+    if let Some(why) = self::refused(host) {
+        return Err(why);
+    }
     let command = start_command(path, args, cwd, &search_path(host));
-    sdk_bin::cli_command(&find_ssh()?, &ssh_args(host, &command))
-        .map_err(|err| refused(&err.to_string()))
+    ssh_command(host, &command, SignIn::Quiet)
+}
+
+/// A shell reads its script while it runs. As a function it is there completely before anything in it
+/// can take the rest of the input.
+pub(crate) fn whole_script(script: &str) -> String {
+    format!("mirk() {{\n{script}\n}}\nmirk </dev/null\n")
 }
 
 /// Runs a short script there with `sh`. It may print what it likes, also to stderr; an exit code
 /// other than ssh's own is the script's.
 pub fn run(host: &str, script: &str, limit: Duration) -> Result<CliRun, AgentError> {
+    match refused(host) {
+        Some(why) => Err(why),
+        None => run_as(host, script, limit, SignIn::Quiet),
+    }
+}
+
+fn run_as(
+    host: &str,
+    script: &str,
+    limit: Duration,
+    sign_in: SignIn<'_>,
+) -> Result<CliRun, AgentError> {
     if !is_host(host) {
         return Err(AgentError::Unreachable(format!(
             "\"{host}\" is not a name for ssh."
         )));
     }
-    // A shell reads its script while it runs. As a function it is there completely before anything
-    // in it can take the rest of the input.
-    let script = format!("mirk() {{\n{script}\n}}\nmirk </dev/null\n");
-    let run = sdk_bin::run_blocking_with_input(
-        &find_ssh()?,
-        &ssh_args(host, "exec sh -s"),
-        limit,
-        None,
-        &[],
-        Some(&script),
-    );
+    let args = ssh_args(host, "exec sh -s", sign_in);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let script = Some(whole_script(script));
+    let env = no_answers();
+    let env: Vec<_> = env.iter().map(|(k, v)| (*k, Some(v.as_str()))).collect();
+    let run =
+        sdk_bin::run_blocking_with_input(&find_ssh()?, &args, limit, None, &env, script.as_deref());
     match run {
         Ok(run) => match problem(host, run.code, &run.stderr) {
-            Some(why) => Err(AgentError::Unreachable(why)),
+            Some(why) => Err(why),
             None => Ok(run),
         },
         Err(RunError::Timeout) => Err(AgentError::Unreachable(format!(
@@ -265,17 +661,34 @@ pub fn append_output(
     limit: Duration,
 ) -> Result<Option<i32>, AgentError> {
     let failed = |err: std::io::Error| AgentError::Failed(err.to_string());
+    if let Some(why) = refused(host) {
+        return Err(why);
+    }
     let command = format!("exec sh -c {}", quote(script));
-    let mut cmd = sdk_bin::cli_std_command(&find_ssh()?, &ssh_args(host, &command))
+    let args = ssh_args(host, &command, SignIn::Quiet);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cmd = sdk_bin::cli_std_command(&find_ssh()?, &args)
         .map_err(|err| AgentError::Failed(err.to_string()))?;
     // Not the file itself: not every ssh on Windows can write to one that it was given.
-    cmd.stdin(Stdio::null())
+    cmd.envs(no_answers())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     sdk_bin::apply_no_window_std(&mut cmd);
     let mut to = file.try_clone().map_err(failed)?;
     let mut child = cmd.spawn().map_err(failed)?;
     let from = child.stdout.take();
+    let errors = child.stderr.take();
+    let errors = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = Vec::new();
+        if let Some(mut errors) = errors {
+            let _ = errors.by_ref().take(64 << 10).read_to_end(&mut text);
+            // The rest must go somewhere, or ssh waits.
+            let _ = std::io::copy(&mut errors, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    });
     let mark = mark.to_string();
     let copying = std::thread::spawn(move || match from {
         Some(from) => copy_behind(from, &mark, most, &mut to),
@@ -290,8 +703,12 @@ pub fn append_output(
                 if copied >= most {
                     return Err(too_large(host));
                 }
-                if let Some(why) = problem(host, status.code(), "") {
-                    return Err(AgentError::Unreachable(why));
+                let errors = match status.code() {
+                    Some(SSH_FAILED) => errors.join().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if let Some(why) = problem(host, status.code(), &errors) {
+                    return Err(why);
                 }
                 if status.code() == Some(0) && !began {
                     return Err(AgentError::Unreachable(format!(
@@ -314,24 +731,130 @@ pub fn append_output(
     }
 }
 
-/// What to tell the person when ssh itself failed. `None`: ssh worked.
-pub fn problem(host: &str, code: Option<i32>, stderr: &str) -> Option<String> {
+/// Why ssh itself failed, for the person. `None`: ssh worked. A computer that did not let Mirk in is
+/// left alone from now on, see [`try_again`].
+pub(crate) fn problem(host: &str, code: Option<i32>, stderr: &str) -> Option<AgentError> {
     if code != Some(SSH_FAILED) {
         return None;
     }
+    let why = connection_problem(host, stderr);
+    if let AgentError::SignIn(text) = &why {
+        let mut refused = REFUSED.lock().unwrap_or_else(|err| err.into_inner());
+        refused.insert(host.to_string(), (std::time::Instant::now(), text.clone()));
+    }
+    Some(why)
+}
+
+const ON_THE_WAY: &str = "On the way to ";
+
+/// The computer in between (`ProxyJump`) that refused, as ssh names it. The one behind it was not
+/// reached then. Blocks for a moment, but does not connect.
+pub(crate) fn refused_on_the_way(host: &str, stderr: &str) -> Option<String> {
+    let who = who_refused(stderr)?;
+    way_to(host).is_before(who).then(|| who.to_string())
+}
+
+fn who_refused(stderr: &str) -> Option<&str> {
+    let mut lines = stderr.lines();
+    let name = lines.find_map(|line| Some(line.split_once(": Permission denied")?.0.trim()))?;
+    let is_name = name.contains('@') && name.len() < 200 && !name.contains(char::is_control);
+    is_name.then_some(name)
+}
+
+/// Whether [`connection_problem`] was about a computer in between.
+pub(crate) fn is_on_the_way(why: &AgentError) -> bool {
+    matches!(why, AgentError::SignIn(text) if text.starts_with(ON_THE_WAY))
+}
+
+/// How ssh gets to a computer.
+#[derive(Default)]
+struct Way {
+    /// The user and the address of the computer itself, as ssh names them in its messages.
+    target: Option<String>,
+    /// How many other computers are in between.
+    others: usize,
+}
+
+impl Way {
+    /// `settings`: what `ssh -G` prints.
+    fn read(settings: &str) -> Self {
+        let value = |name: &str| {
+            let mut lines = settings.lines().map(|line| line.trim().split_once(' '));
+            lines.find_map(|line| line.filter(|(n, _)| *n == name).map(|(_, v)| v.trim()))
+        };
+        let jump = value("proxyjump").filter(|way| *way != "none");
+        let command = value("proxycommand").filter(|command| command.contains("ssh"));
+        Self {
+            target: value("user")
+                .zip(value("hostname"))
+                .map(|(user, address)| format!("{user}@{address}")),
+            others: jump.map_or(usize::from(command.is_some()), |way| way.split(',').count()),
+        }
+    }
+
+    fn is_before(&self, who: &str) -> bool {
+        let is_other = |target: &String| !target.eq_ignore_ascii_case(who);
+        self.others > 0 && self.target.as_ref().is_some_and(is_other)
+    }
+}
+
+/// Asks ssh for its settings. Blocks, but does not connect.
+fn way_to(host: &str) -> Way {
+    let (name, port) = split_port(host);
+    let name = name.replace(['[', ']'], "");
+    let settings = std::env::var("MIRK_SSH_CONFIG").ok();
+    let mut args = vec!["-G"];
+    args.extend(settings.iter().flat_map(|file| ["-F", file]));
+    args.extend(port.iter().flat_map(|port| ["-p", port]));
+    args.extend(["--", &name]);
+    let limit = Duration::from_secs(10);
+    let run = find_ssh()
+        .ok()
+        .and_then(|ssh| sdk_bin::run_blocking_with_input(&ssh, &args, limit, None, &[], None).ok());
+    run.map_or_else(Way::default, |run| Way::read(&run.stdout))
+}
+
+pub(crate) fn computers_on_the_way(host: &str) -> usize {
+    way_to(host).others
+}
+
+pub(crate) fn connection_problem(host: &str, stderr: &str) -> AgentError {
     let has = |words: &[&str]| words.iter().any(|word| stderr.contains(word));
-    Some(
-        if has(&["Could not resolve hostname", "Name or service not known"]) {
+    if has(&["Host key verification failed", "IDENTIFICATION HAS CHANGED"]) {
+        return AgentError::SignIn(format!(
+            "{host} is new to this computer, or it has another key than before. Press \
+             Connect to sign in to it."
+        ));
+    }
+    if let Some(who) = refused_on_the_way(host, stderr) {
+        return AgentError::SignIn(format!(
+            "{ON_THE_WAY}{host}, {who} asks for a password or a passphrase every time, and Mirk \
+             cannot answer that by itself. Add your key for {who} to the ssh agent, or give it one \
+             without a passphrase in your ssh settings. Then try again."
+        ));
+    }
+    if has(&["Permission denied", "Too many authentication failures"]) {
+        return AgentError::SignIn(format!(
+            "{host} does not let Mirk in without a password. Press Connect to sign in to it."
+        ));
+    }
+    AgentError::Unreachable(
+        if has(&[
+            "Could not resolve hostname",
+            "Name or service not known",
+            "No such host is known",
+        ]) {
             format!("ssh does not know \"{host}\". Check the name, or your ssh settings.")
-        } else if has(&["Host key verification failed", "IDENTIFICATION HAS CHANGED"]) {
+        } else if has(&["timed out"]) {
             format!(
-                "You have not confirmed {host} yet, or its key has changed. Run `ssh {host}` once \
-                 in a terminal, then try again."
+                "{host} does not answer. Check that it is on, that the address is right and that \
+                 its firewall lets this computer in."
             )
-        } else if has(&["Permission denied", "Too many authentication failures"]) {
+        } else if has(&["Connection refused"]) || stderr.trim().is_empty() {
+            // The ssh of Windows says nothing at all when nobody answers at the port.
             format!(
-                "ssh cannot sign in to {host} without asking for a password. Set up a key for it \
-                 (or add yours to the ssh agent), then try again."
+                "No ssh server answers at {host}. Check that it is on and that the address is \
+                 right. Another port belongs behind the name, for example me@example.com:2222."
             )
         } else {
             let text = strip_ansi(stderr);
@@ -476,6 +999,7 @@ impl Sections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn only_whole_paths_are_searched() {
@@ -506,6 +1030,8 @@ mod tests {
             "me@10.0.0.5",
             "a-b.example.com",
             "me@fe80::1%eth0",
+            "me@10.0.0.5:2222",
+            "me@[fe80::1]:2222",
         ] {
             assert!(is_host(good), "{good}");
         }
@@ -519,9 +1045,103 @@ mod tests {
             "$(x)",
             "a\nb",
             "ş",
+            "me@-oX",
+            "me@",
+            "[x",
+            "a[b]",
         ] {
             assert!(!is_host(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_computer_on_the_way_is_not_taken_for_the_one_behind_it() {
+        let way =
+            Way::read("host inner\nuser root\nhostname Inner.test\nport 22\nproxyjump a@b,c\n");
+        assert_eq!(way.others, 2);
+        let who = |stderr: &str| who_refused(stderr).map(str::to_string);
+        let gate = "Permission denied, please try again.\r\n\
+                    root@gate: Permission denied (publickey,password).\r\n";
+        let gate = who(gate).unwrap();
+        assert_eq!(gate, "root@gate");
+        assert!(way.is_before(&gate));
+        let inner = who("root@inner.test: Permission denied (publickey).").unwrap();
+        assert!(!way.is_before(&inner));
+        assert_eq!(who("Connection closed by UNKNOWN port 65535"), None);
+
+        let way = Way::read("user root\nhostname gate\nproxycommand ssh -W %h:%p x\n");
+        assert_eq!(way.others, 1);
+        let way = Way::read("user root\nhostname 10.0.0.5\nproxyjump none\n");
+        assert_eq!(way.others, 0);
+        assert!(!way.is_before("root@gate"));
+    }
+
+    #[test]
+    fn a_computer_can_be_typed_in_many_ways() {
+        for (typed, host) in [
+            ("root@10.0.0.5", "root@10.0.0.5"),
+            ("  ssh root@10.0.0.5 ", "root@10.0.0.5"),
+            ("ssh root@10.0.0.5 -p 2222", "root@10.0.0.5:2222"),
+            ("ssh -p2222 -l root 10.0.0.5", "root@10.0.0.5:2222"),
+            ("ssh://root@10.0.0.5:2222/", "root@10.0.0.5:2222"),
+            ("root@10.0.0.5:22 -p 2222", "root@10.0.0.5:2222"),
+            ("me@fe80::1", "me@fe80::1"),
+            ("ssh me@fe80::1 -p 2222", "me@[fe80::1]:2222"),
+            ("devbox", "devbox"),
+        ] {
+            assert_eq!(typed_host(typed).as_deref(), Ok(host), "{typed}");
+        }
+        for wrong in [
+            "",
+            "ssh",
+            "a b",
+            "x -p",
+            "x -p 0",
+            "x -p 70000",
+            "x:99999",
+            "x; rm",
+        ] {
+            assert!(typed_host(wrong).is_err(), "{wrong}");
+        }
+        let option = typed_host("ssh -i key.pem root@x").unwrap_err();
+        assert!(option.contains("-i"), "{option}");
+    }
+
+    #[test]
+    fn the_port_is_an_option_of_its_own() {
+        let end = |host: &str| {
+            let args = ssh_args(host, "true", SignIn::Quiet);
+            let at = args.iter().position(|arg| arg == "--").unwrap();
+            let port = args
+                .iter()
+                .position(|arg| arg == "-p")
+                .map(|at| args[at + 1].clone());
+            (args[at + 1].clone(), port)
+        };
+        assert_eq!(end("me@devbox"), ("me@devbox".into(), None));
+        assert_eq!(end("me@devbox:22"), ("me@devbox".into(), Some("22".into())));
+        assert_eq!(end("me@[::1]:2222"), ("me@::1".into(), Some("2222".into())));
+        assert_eq!(end("me@fe80::1"), ("me@fe80::1".into(), None));
+    }
+
+    #[test]
+    fn a_computer_that_did_not_let_mirk_in_is_left_alone() {
+        let why = problem(
+            "refusing",
+            Some(255),
+            "me@refusing: Permission denied (password).",
+        );
+        assert!(matches!(why, Some(AgentError::SignIn(_))));
+        let left = Instant::now();
+        assert_eq!(run("refusing", "true", Duration::from_secs(9)).err(), why);
+        assert!(
+            left.elapsed() < Duration::from_secs(1),
+            "ssh was not started"
+        );
+        try_again("refusing");
+        assert!(refused("refusing").is_none());
+        problem("away", Some(255), "Connection refused");
+        assert!(refused("away").is_none(), "it may be back at any time");
     }
 
     #[test]
@@ -548,13 +1168,16 @@ mod tests {
 
     #[test]
     fn ssh_problems_are_said_in_plain_words() {
-        let said = |stderr: &str| problem("devbox", Some(255), stderr).unwrap();
+        let said = |stderr: &str| connection_problem("devbox", stderr).to_string();
         assert!(said("ssh: Could not resolve hostname devbox: x").contains("does not know"));
-        assert!(said("Host key verification failed.").contains("`ssh devbox` once"));
-        assert!(said("me@devbox: Permission denied (publickey).").contains("Set up a key"));
+        assert!(said("Host key verification failed.").contains("another key"));
+        assert!(said("me@devbox: Permission denied (publickey).").contains("sign in to it"));
+        assert!(said("connect to host devbox port 22: Connection refused").contains(":2222"));
+        assert!(said("\n").contains("No ssh server answers"));
+        assert!(said("connect to host devbox port 22: Connection timed out").contains("firewall"));
         assert_eq!(
-            said("ssh: connect to host devbox port 22: Connection refused\n"),
-            "devbox cannot be reached. ssh: connect to host devbox port 22: Connection refused"
+            said("ssh: connect to host devbox port 22: No route to host\n"),
+            "devbox cannot be reached. ssh: connect to host devbox port 22: No route to host"
         );
         assert_eq!(problem("devbox", Some(1), "Permission denied"), None);
         assert_eq!(problem("devbox", None, ""), None);

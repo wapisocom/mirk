@@ -240,6 +240,7 @@
         <div id="calm-workspace-pane" class="calm-workspace-pane">
           <div id="chat-scroller" class="chat-scroller" role="region" aria-label="Conversation" tabindex="0">
             <div id="chat-messages-column" class="chat-column"></div>
+            <div id="chat-outside" class="chat-column chat-tail outside-work" hidden></div>
             <div id="chat-approvals" class="chat-column chat-tail"></div>
             <div id="chat-queue" class="chat-column chat-tail"></div>
           </div>
@@ -622,12 +623,12 @@
           <p id="connect-intro" class="connect-intro" hidden>Connect the computer this session runs on. Mirk then opens the session here.</p>
           <label class="remote-label" for="connect-host">Computer, as you type it after ssh</label>
           <div class="remote-row connect-row">
-            <input id="connect-host" class="remote-input" type="text" spellcheck="false" autocapitalize="off" placeholder="me@example.com" aria-describedby="connect-problem connect-note" />
+            <input id="connect-host" class="remote-input" type="text" spellcheck="false" autocapitalize="off" placeholder="me@example.com or me@example.com:2222" aria-describedby="connect-problem connect-note" />
             <button id="connect-go" type="submit" class="quiet-btn is-solid">Connect</button>
           </div>
           <p id="connect-problem" class="remote-hint remote-error" role="alert"></p>
           <div id="connect-known" class="connect-known"></div>
-          <p id="connect-note" class="remote-hint">Mirk uses your own ssh. It never asks for or stores a password or key.</p>
+          <p id="connect-note" class="remote-hint">Mirk uses your own ssh. If the computer asks for a password, you type it here once; Mirk does not save it.</p>
         </form>
         <div id="connect-body" class="connect-body" hidden></div>
         <p id="connect-status" class="connect-status" role="status"></p>

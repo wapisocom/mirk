@@ -5,9 +5,10 @@
 //! only what is written later is added. A session without a note, from an older version, first gets
 //! one: nobody can tell which of its old messages the chat already has.
 //!
-//! A transcript is read as a whole, and it can grow all day. So a session has one reader at a time,
-//! and a large transcript is left alone for a while after it was read. Then a timer looks at it
-//! again, until nobody writes in it any more.
+//! A transcript can grow all day. Of a long one of Claude Code only the end is read, back to a message
+//! that the chat has. All others are read as a whole. So a session has one reader at a time, and a
+//! large transcript is left alone for a while after it was read. Then a timer looks at it again,
+//! until nobody writes in it any more.
 
 use super::*;
 use crate::agent_turns::tool_name;
@@ -17,7 +18,7 @@ use chrono::DateTime;
 use mirk_bridge::agents::is_remote_antigravity_transcript;
 use mirk_bridge::gentle_reading;
 use mirk_bridge::known_transcripts::{wait_left, without_messages, LONG_TRANSCRIPT};
-use mirk_bridge::session_importer::{read_claude_code_end, MAX_TRANSCRIPT_BYTES};
+use mirk_bridge::session_importer::{read_claude_code_news, ImportedTurn, MAX_TRANSCRIPT_BYTES};
 use mirk_bridge::{
     parse_generic_agent_jsonl_file, parse_raw_transcript_payload, read_claude_code_jsonl_file,
     TooLarge,
@@ -30,12 +31,22 @@ use std::time::SystemTime;
 /// How long a page waits for the transcript of the chat it opens. Later news reach it as an event.
 const PAGE_WAITS: Duration = Duration::from_millis(400);
 
+/// From this size on, only the end of a transcript is read if that is enough.
+const NOT_SHORT: u64 = 1 << 20;
 /// Larger transcripts are not read again right after they were read.
 const LARGE: u64 = 8 << 20;
 /// How long they are left alone at least. Nobody works in one that did not change for so long.
 const PAUSE: Duration = Duration::from_secs(60);
 /// The pause is at least so many times as long as the reading was.
 const PAUSE_PER_COST: u32 = 20;
+/// The same for one that is not large.
+const PAUSE_PER_SHORT: u32 = 5;
+/// The clock can go on while the computer sleeps in the middle of a reading.
+const LONGEST_SHORT_PAUSE: Duration = Duration::from_secs(10);
+/// How often a transcript that could not be read is tried again before it changes.
+const MOST_TRIES: u32 = 5;
+/// The person waits for the news of the chat that is open.
+const SHORT_PAUSE: Duration = Duration::from_secs(2);
 /// The reading can seem long because the computer slept meanwhile.
 const LONGEST_PAUSE: Duration = Duration::from_secs(10 * 60);
 
@@ -66,6 +77,8 @@ pub(crate) struct SessionSync {
     files: Mutex<HashMap<String, (PathBuf, Option<Stamp>)>>,
     /// Sessions with more conversation than Mirk reads, with the state of their transcript then.
     too_large: Mutex<HashMap<String, Stamp>>,
+    /// Transcripts that could not be read, and how often that was tried.
+    not_read: Mutex<HashMap<String, (Option<Stamp>, u32)>>,
     /// When a session was last read, and how long that took.
     reads: Mutex<HashMap<String, LastRead>>,
     turns: Mutex<HashMap<String, Arc<Turns>>>,
@@ -76,7 +89,8 @@ pub(crate) struct SessionSync {
     pause: Duration,
 }
 
-type Stamp = (SystemTime, u64);
+/// The time of change and the size.
+pub(crate) type Stamp = (SystemTime, u64);
 
 /// How much of a hurry there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +146,7 @@ impl Default for SessionSync {
             last_number: AtomicU64::new(0),
             files: Mutex::default(),
             too_large: Mutex::default(),
+            not_read: Mutex::default(),
             reads: Mutex::default(),
             turns: Mutex::default(),
             looks: Mutex::default(),
@@ -154,7 +169,7 @@ impl SessionSync {
         self.files().insert(id.to_string(), (path, stamp));
     }
 
-    fn find(&self, kind: AgentKind, home: &Path, id: &str) -> Option<PathBuf> {
+    pub(crate) fn find(&self, kind: AgentKind, home: &Path, id: &str) -> Option<PathBuf> {
         let known = self.files().get(id).map(|(path, _)| path.clone());
         let path = known
             .filter(|path| path.is_file())
@@ -217,6 +232,13 @@ impl SessionSync {
         Some(gentle_reading::also_stopped_by(stop, work))
     }
 
+    fn pause_for(&self, reading: Reading) -> Duration {
+        match reading {
+            Reading::Opened => self.pause.min(SHORT_PAUSE),
+            _ => self.pause,
+        }
+    }
+
     /// How long this transcript is left alone although it changed. `None`: it can be read.
     fn wait_left(
         &self,
@@ -228,9 +250,14 @@ impl SessionSync {
         let pause = match SystemTime::now().duration_since(last.0) {
             Ok(passed) if len > LARGE => {
                 let pause = last.1.saturating_mul(PAUSE_PER_COST).min(LONGEST_PAUSE);
-                let pause = self.pause.max(pause);
-                pause.saturating_sub(passed)
+                pause.max(self.pause_for(reading)).saturating_sub(passed)
             }
+            // An open chat is looked at every second.
+            Ok(passed) => last
+                .1
+                .saturating_mul(PAUSE_PER_SHORT)
+                .min(LONGEST_SHORT_PAUSE)
+                .saturating_sub(passed),
             _ => Duration::ZERO,
         };
         let wait = match reading {
@@ -310,7 +337,32 @@ impl SessionSync {
             }
             _ => too_large().remove(id),
         };
+        let mut not_read = self.not_read();
+        match &read {
+            Err(err) if !err.is::<TooLarge>() => {
+                let tried = not_read.entry(id.to_string()).or_insert((stamp, 0));
+                if tried.0 != stamp {
+                    *tried = (stamp, 0);
+                }
+                tried.1 += 1;
+            }
+            _ => {
+                not_read.remove(id);
+            }
+        }
         read.ok()
+    }
+
+    fn not_read(&self) -> MutexGuard<'_, HashMap<String, (Option<Stamp>, u32)>> {
+        self.not_read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last reading failed. Another program can hold a file for a moment.
+    pub(crate) fn wants_another_try(&self, id: &str) -> bool {
+        let not_read = self.not_read();
+        not_read
+            .get(id)
+            .is_some_and(|(_, tries)| *tries < MOST_TRIES)
     }
 }
 
@@ -487,8 +539,17 @@ fn rows_of(session: ImportedAgentSession, id: &str) -> Vec<Row> {
 }
 
 /// Only tool calls, without an answer.
-fn is_only_tools(row: &Row) -> bool {
-    row.message.key.ends_with(":tools")
+/// What the chat does not have yet.
+fn new_messages(mut rows: Vec<Row>, seen: &Covered) -> Vec<ImportedMessageInput> {
+    // Only tool calls so far: the answer that follows takes their place.
+    if rows
+        .last()
+        .is_some_and(|row| row.message.key.ends_with(":tools"))
+    {
+        rows.pop();
+    }
+    let new = rows.into_iter().filter(|row| row.is_new(seen));
+    new.map(|row| row.message).collect()
 }
 
 fn keys_without_time(rows: &[Row]) -> impl Iterator<Item = String> + '_ {
@@ -758,13 +819,15 @@ impl AppState {
             false => Reading::Later,
         };
         if self.is_busy(&thread) {
-            // The turn may run in the session of another tool.
+            // The turn may run in the session of another tool. It has read this one before.
             self.look_again(id, thread_id, self.session_sync.pause, reading);
         } else if is_open {
             let _one = self.session_sync.looking.lock().await;
             let (state, stop) = (self.clone(), self.stop_reading(None));
             let work = move || {
-                gentle_reading::run(true, stop, || state.sync_thread_here(&thread, reading));
+                gentle_reading::run(true, stop, || {
+                    state.sync_thread_here(&thread, reading);
+                });
             };
             let _ = tokio::task::spawn_blocking(work).await;
         } else {
@@ -802,28 +865,31 @@ impl AppState {
         let waits = file.is_none_or(|(_, len)| len <= LARGE);
         let done = sync.alone(id, reading, waits, work);
         done.unwrap_or_else(|| {
-            self.look_again(id, thread_id, sync.pause, reading);
+            self.look_again(id, thread_id, sync.pause_for(reading), reading);
             Ok(0)
         })
     }
 
-    /// The last messages of a long Claude Code transcript of which nothing is noted, which is so
-    /// after an update of Mirk. If the chat has them, the rest does not have to be read.
-    fn end_of(
+    /// The last messages of a Claude Code transcript, back to one that the chat has: that is all to
+    /// read of a long one. A chat always gets a session as a whole, so it has what is before.
+    fn news_of(
         &self,
         kind: AgentKind,
         id: &str,
         path: &Path,
         file: Option<Stamp>,
+        is_known: impl Fn(&ImportedTurn) -> bool,
     ) -> Option<ImportedAgentSession> {
-        let is_long = file.is_some_and(|(_, len)| len >= LONG_TRANSCRIPT);
+        let is_short = file.is_none_or(|(_, len)| len < NOT_SHORT);
         let known = &self.history.known;
-        let is_noted =
-            self.session_sync.last_stamp(id).is_some() || known.last_read(path).is_some();
-        if kind != AgentKind::Claude || !is_long || is_noted || !known.trusts_ends() {
+        // An earlier Mirk may have understood the transcript less well.
+        let is_trusted = known.trusts_ends()
+            || self.session_sync.last_stamp(id).is_some()
+            || known.last_read(path).is_some();
+        if kind != AgentKind::Claude || is_short || !is_trusted {
             return None;
         }
-        let mut end = read_claude_code_end(path).ok().flatten()?;
+        let mut end = read_claude_code_news(path, is_known).ok().flatten()?;
         end.external_session_id = id.to_string();
         Some(end)
     }
@@ -862,30 +928,33 @@ impl AppState {
         if has_note && turn.is_none() && sync.is_unchanged(&session.id, file) {
             return Ok(0);
         }
+        if let Some(seen) = seen.as_ref().filter(|_| has_note && turn.is_none()) {
+            let is_known = |turn: &ImportedTurn| {
+                let time = turn.timestamp.as_deref().and_then(utc_time);
+                let key = turn.key.as_deref().unwrap_or_default();
+                match time.zip(seen.until) {
+                    Some((time, until)) if time <= until => true,
+                    None if seen.keys.contains(key) => true,
+                    _ => store
+                        .has_message(&session.thread_id, key)
+                        .unwrap_or_default(),
+                }
+            };
+            if let Some(news) = self.news_of(kind, &session.id, &path, file, is_known) {
+                let (remote, reason) = (remote_mark_of(&news), imported_from(news.source));
+                let new = new_messages(rows_of(news, &session.id), seen);
+                if let Some(added) = store.add_session_messages(session, seen, &reason, &new)? {
+                    agent_sessions::mark_remote(store, remote.as_slice());
+                    sync.nothing_left(&session.id, path, file);
+                    self.look_until_quiet(&session.id, &session.thread_id, file);
+                    return Ok(added);
+                }
+            }
+        }
         let last = sync.reads().get(&session.id).copied();
         if let Some(wait) = file.and_then(|file| sync.wait_left(file, last, reading)) {
             self.look_again(&session.id, &session.thread_id, wait, reading);
             return Ok(0);
-        }
-        if let Some(seen) = seen.as_ref().filter(|_| has_note && turn.is_none()) {
-            if let Some(end) = self.end_of(kind, &session.id, &path, file) {
-                let remote = remote_mark_of(&end);
-                let mut rows = rows_of(end, &session.id);
-                // This one is not added yet, see below.
-                if rows.last().is_some_and(is_only_tools) {
-                    rows.pop();
-                }
-                let has_rows = !rows.is_empty();
-                rows.retain(|row| row.is_new(seen));
-                let new = rows.iter().map(|row| &row.message);
-                let new = new.map(|m| (m.key.as_str(), m.content.as_str()));
-                if has_rows && store.has_messages(&session.thread_id, new)? {
-                    agent_sessions::mark_remote(store, remote.as_slice());
-                    sync.nothing_left(&session.id, path, file);
-                    self.look_until_quiet(&session.id, &session.thread_id, file);
-                    return Ok(0);
-                }
-            }
         }
         if self.is_put_off(&session.thread_id, file, reading) {
             return Ok(0);
@@ -932,15 +1001,7 @@ impl AppState {
             seen = store.covered(session)?;
         }
         let Some(seen) = seen else { return Ok(0) };
-        let last = rows.len().saturating_sub(1);
-        let new: Vec<_> = rows
-            .into_iter()
-            .enumerate()
-            // Only tool calls so far: the answer that follows takes their place.
-            .filter(|(n, row)| !(*n == last && is_only_tools(row)))
-            .filter(|(_, row)| row.is_new(&seen))
-            .map(|(_, row)| row.message)
-            .collect();
+        let new = new_messages(rows, &seen);
         let added = store.add_session_messages(session, &seen, &reason, &new)?;
         if added.is_some() {
             sync.nothing_left(&session.id, path, stamp);
@@ -995,22 +1056,32 @@ impl AppState {
         {
             return 0;
         }
+        let is_known = |turn: &ImportedTurn| {
+            let key = turn.key.as_deref().unwrap_or_default();
+            self.store.has_message(thread_id, key).unwrap_or_default()
+        };
+        if let Some(news) = self.news_of(kind, id, &path, file, is_known) {
+            let (remote, about) = (remote_mark_of(&news), without_messages(&news));
+            let _storing = self.history.storing();
+            if !self.takes_from(kind) {
+                return 0;
+            }
+            if let Ok(Some(outcome)) = self.store.add_imported_end(&import_input(news, false)) {
+                agent_sessions::mark_remote(&self.store, remote.as_slice());
+                if let Some(file) = file {
+                    known.end_stored_elsewhere(&path, file, about, outcome.mark);
+                }
+                self.session_sync.nothing_left(id, path, file);
+                self.look_until_quiet(id, thread_id, file);
+                return outcome.appended + outcome.updated;
+            }
+        }
         // The usual import reads this transcript as well.
         let last = self.session_sync.reads().get(id).copied();
         let last = last.max(known.last_read(&path));
         if let Some(wait) = file.and_then(|f| self.session_sync.wait_left(f, last, reading)) {
             self.look_again(id, thread_id, wait, reading);
             return 0;
-        }
-        if let Some(end) = self.end_of(kind, id, &path, file) {
-            let remote = remote_mark_of(&end);
-            let same = self.store.unchanged_end(&import_input(end, false));
-            if same.is_ok_and(|same| same.is_some()) {
-                agent_sessions::mark_remote(&self.store, remote.as_slice());
-                self.session_sync.nothing_left(id, path, file);
-                self.look_until_quiet(id, thread_id, file);
-                return 0;
-            }
         }
         if self.is_put_off(thread_id, file, reading) {
             return 0;
@@ -1028,10 +1099,7 @@ impl AppState {
         let about = without_messages(&read);
         let _storing = self.history.storing();
         // The chat may have been deleted while its session was read.
-        let prefs = self.store.provider_preferences().unwrap_or_default();
-        if !history_source_allowed(source_of(kind).as_str(), &prefs)
-            || !matches!(self.store.get_thread(thread_id), Ok(Some(_)))
-        {
+        if !self.takes_from(kind) || !matches!(self.store.get_thread(thread_id), Ok(Some(_))) {
             return 0;
         }
         let Some(outcome) = persist_imported_session(&self.store, read, false) else {
@@ -1045,27 +1113,36 @@ impl AppState {
         outcome.appended + outcome.updated
     }
 
-    fn sync_and_tell(&self, thread: &mirk_store::ChatThreadSummary, reading: Reading) {
+    /// Whether the person wants the chats of this tool.
+    fn takes_from(&self, kind: AgentKind) -> bool {
+        let prefs = self.store.provider_preferences().unwrap_or_default();
+        history_source_allowed(source_of(kind).as_str(), &prefs)
+    }
+
+    /// Returns whether it worked.
+    fn sync_and_tell(&self, thread: &mirk_store::ChatThreadSummary, reading: Reading) -> bool {
         match self.sync_thread_now(thread, reading) {
             Ok(0) => {}
             Ok(_) => self.tell_chat_changed(thread),
-            Err(err) => warn!("reading the session of a chat failed: {err}"),
+            Err(err) => {
+                warn!("reading the session of a chat failed: {err}");
+                return false;
+            }
         }
+        true
     }
 
-    /// Does nothing while a turn runs in the chat. Blocks.
+    /// Does nothing while a turn runs in the chat. Blocks. Returns whether it worked.
     pub(crate) fn sync_thread_here(
         &self,
         thread: &mirk_store::ChatThreadSummary,
         reading: Reading,
-    ) {
-        if !self.is_busy(thread) {
-            self.sync_and_tell(thread, reading);
-        }
+    ) -> bool {
+        self.is_busy(thread) || self.sync_and_tell(thread, reading)
     }
 
     /// Whether a turn runs in the chat.
-    fn is_busy(&self, thread: &mirk_store::ChatThreadSummary) -> bool {
+    pub(crate) fn is_busy(&self, thread: &mirk_store::ChatThreadSummary) -> bool {
         let session = self.store.get_or_create_session(&thread.session_id);
         session.is_ok_and(|session| session.state.is_locked())
     }
@@ -1309,6 +1386,32 @@ mod tests {
     }
 
     #[test]
+    fn a_transcript_that_cannot_be_read_now_is_tried_again() {
+        let home = std::env::temp_dir().join(new_id("mirk-transcript"));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join(format!("{ID}.jsonl"));
+        let sync = SessionSync::default();
+        let read = || sync.read(AgentKind::Claude, ID, &path, None);
+        assert!(!sync.wants_another_try(ID));
+        for tries in 1..=MOST_TRIES {
+            assert!(read().is_none());
+            assert_eq!(sync.wants_another_try(ID), tries < MOST_TRIES);
+        }
+        let line = serde_json::json!({"type": "user", "uuid": "a", "sessionId": ID,
+            "message": {"role": "user", "content": "In the terminal"}});
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        assert!(read().is_some());
+        assert!(sync.not_read().is_empty());
+
+        // A reading during which the computer slept.
+        let last = Some((SystemTime::now(), Duration::from_secs(8 * 3600)));
+        let file = stamp(&path).unwrap();
+        let wait = sync.wait_left(file, last, Reading::Opened).unwrap();
+        assert!(wait <= LONGEST_SHORT_PAUSE, "{wait:?}");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_session_that_is_too_large_is_read_once_until_it_changes() {
         let home = std::env::temp_dir().join(new_id("mirk-transcript"));
         std::fs::create_dir_all(&home).unwrap();
@@ -1370,10 +1473,14 @@ mod tests {
         let large = LARGE + 1;
         let opened = Reading::Opened;
         assert_eq!(wait(large, None, opened), None, "never read");
-        assert_eq!(wait(large, Some((ago(10), cost(1))), opened), Some(50));
+        assert_eq!(wait(large, Some((ago(10), cost(1))), opened), Some(10));
         assert_eq!(wait(large, Some((ago(10), cost(5))), opened), Some(90));
-        assert_eq!(wait(large, Some((ago(61), cost(1))), opened), None);
-        assert_eq!(wait(LARGE, Some((ago(10), cost(5))), opened), None);
+        assert_eq!(wait(large, Some((ago(21), cost(1))), opened), None);
+        assert_eq!(wait(large, Some((ago(1), cost(0))), opened), Some(1));
+        let passing = Reading::InPassing;
+        assert_eq!(wait(large, Some((ago(10), cost(1))), passing), Some(50));
+        assert_eq!(wait(LARGE, Some((ago(10), cost(2))), opened), None);
+        assert_eq!(wait(LARGE, Some((ago(1), cost(1))), opened), Some(4));
         let later = now + Duration::from_secs(9_000);
         assert_eq!(wait(large, Some((later, cost(5))), opened), None);
         // A turn needs the messages, and what nobody looks at can wait longer.
@@ -1513,6 +1620,168 @@ mod tests {
             "timestamp": Utc::now().to_rfc3339(), "message": {"role": "user", "content": text}})
     }
 
+    fn answered(
+        id: &str,
+        tool: Option<(&str, serde_json::Value)>,
+        text: &str,
+    ) -> serde_json::Value {
+        let (part, reason) = match tool {
+            Some((name, input)) => {
+                let part = serde_json::json!({"type": "tool_use", "id": "c", "name": name,
+                    "input": input});
+                (part, "tool_use")
+            }
+            None => (
+                serde_json::json!({"type": "text", "text": text}),
+                "end_turn",
+            ),
+        };
+        serde_json::json!({"type": "assistant", "uuid": new_id("u"), "sessionId": ID,
+            "cwd": "/w/demo", "timestamp": Utc::now().to_rfc3339(),
+            "message": {"id": id, "role": "assistant", "stop_reason": reason, "content": [part]}})
+    }
+
+    /// The chat of a session that goes on elsewhere, from a page that has it open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_chat_follows_a_very_long_session_within_moments() {
+        let demo = Demo::new(40, PAUSE);
+        demo.write("begin");
+        let (state, sync) = (&demo.state, &demo.state.session_sync);
+        let chat = state.import_opened_session(AgentKind::Claude, ID).unwrap();
+        let session = demo.thread(&chat).session_id;
+        let reads = || sync.reads()[ID].0;
+        let first = reads();
+
+        let mut events = state.events_tx.subscribe();
+        let (open, page) = watch::channel(crate::live_chat::OpenChat::default());
+        let follower = tokio::spawn(state.clone().follow_open_chat(page));
+        open.send_modify(|open| open.session_id = Some(session.clone()));
+
+        // The first look goes through all of it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let begin = Instant::now();
+        demo.write("Please fix it");
+        demo.until(&chat, 3).await;
+        assert!(
+            begin.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            begin.elapsed()
+        );
+
+        let list = serde_json::json!({"items": [{"content": "Look", "status": "in_progress"},
+            {"content": "Fix", "status": "pending"}]});
+        demo.add(&answered(
+            "m1",
+            Some(("mcp__ccd_turn__update_plan", list)),
+            "",
+        ));
+        let run = serde_json::json!({"command": "npm test"});
+        demo.add(&answered("m2", Some(("Bash", run)), ""));
+        let (mut plan, mut doing) = (None, None);
+        let told = async {
+            while plan.is_none() || doing.is_none() {
+                match events.recv().await.unwrap() {
+                    ServerWsEvent::PlanUpdated { plan: news, .. } => plan = Some(news),
+                    ServerWsEvent::OutsideWork {
+                        doing: Some(line), ..
+                    } => doing = Some(line),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), told)
+            .await
+            .unwrap();
+        assert_eq!(plan.unwrap().steps.len(), 2);
+        assert_eq!(
+            state.store.agent_plan(&chat).unwrap().unwrap().steps[0].title,
+            "Look"
+        );
+        assert_eq!(doing.unwrap(), "Running: npm test");
+        demo.until(&chat, 4).await;
+        assert!(demo.texts(&chat)[3].starts_with("Tools run: "));
+
+        // The answer takes the place of the tools.
+        demo.add(&answered("m3", None, "All is well."));
+        let answer = async {
+            while demo.texts(&chat).last().unwrap() != "All is well." {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            while state.live_chats.work_in(&chat).is_working {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .unwrap();
+        assert_eq!(
+            demo.texts(&chat),
+            ["first", "begin", "Please fix it", "All is well."]
+        );
+        assert_eq!(reads(), first, "it was never read as a whole again");
+
+        // Nobody can see the page.
+        open.send_modify(|open| open.is_hidden = true);
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        demo.write("unseen");
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(demo.texts(&chat).len(), 4);
+        open.send_modify(|open| open.is_hidden = false);
+        demo.until(&chat, 5).await;
+        drop(open);
+        tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A session broke off last week in the middle of a command, and its transcript was copied now.
+    #[tokio::test]
+    async fn what_a_session_did_long_ago_is_not_shown_as_news() {
+        let demo = Demo::new(0, PAUSE);
+        let state = &demo.state;
+        let chat = state.import_opened_session(AgentKind::Claude, ID).unwrap();
+        let session = demo.thread(&chat).session_id;
+        let newer = mirk_core::AgentPlan {
+            steps: vec![mirk_core::PlanStep {
+                id: None,
+                title: "Newer".into(),
+                status: mirk_core::StepStatus::InProgress,
+            }],
+            session: "another".into(),
+            ..Default::default()
+        };
+        state.store.save_agent_plan(&chat, &newer).unwrap();
+        let list = serde_json::json!({"items": [{"content": "Old", "status": "in_progress"}]});
+        let run = serde_json::json!({"command": "npm test"});
+        std::fs::write(&demo.path, "").unwrap();
+        for (id, tool, input) in [
+            ("m1", "mcp__ccd_turn__update_plan", list.clone()),
+            ("m2", "Bash", run.clone()),
+        ] {
+            let mut row = answered(id, Some((tool, input)), "");
+            let week = Utc::now() - chrono::Duration::days(7);
+            row["timestamp"] = week.to_rfc3339().into();
+            demo.add(&row);
+        }
+        let title = || {
+            let plan = state.store.agent_plan(&chat).unwrap().unwrap();
+            plan.steps[0].title.clone()
+        };
+        state.look_at_open_chat(&session);
+        assert!(!state.live_chats.work_in(&chat).is_working);
+        assert_eq!(title(), "Newer");
+
+        // Now it goes on.
+        let list = serde_json::json!({"items": [{"content": "Now", "status": "in_progress"}]});
+        let tool = Some(("mcp__ccd_turn__update_plan", list));
+        demo.add(&answered("m3", tool, ""));
+        demo.add(&answered("m4", Some(("Bash", run)), ""));
+        state.look_at_open_chat(&session);
+        assert!(state.live_chats.work_in(&chat).is_working);
+        assert_eq!(title(), "Now");
+    }
+
     #[tokio::test]
     async fn an_open_chat_gets_the_news_of_a_large_transcript_after_the_pause() {
         let demo = Demo::new(9, Duration::from_secs(2));
@@ -1522,8 +1791,10 @@ mod tests {
         let last_read = || sync.reads()[ID].0;
         let first = last_read();
 
-        // Somebody writes in it now, and goes on with it.
+        // Somebody writes in it now, and so much that its end does not reach back to the chat.
         let soon = |secs| SystemTime::now() + Duration::from_secs(secs);
+        let much = "x".repeat(17 << 20);
+        demo.add(&serde_json::json!({"type": "user", "toolUseResult": much}));
         demo.write("second");
         demo.touch(soon(1_000));
         for _ in 0..3 {
@@ -1577,17 +1848,18 @@ mod tests {
         demo.write("new");
         assert_eq!(look(Reading::Opened), 1);
         assert_eq!(demo.texts("t1"), ["new"]);
-        assert_eq!(sync.reads().len(), 1);
+        assert!(sync.reads().is_empty(), "the end was enough");
         // After an update, with a message that the chat got from the transcript.
         sync.files().clear();
         sync.reads().clear();
         assert_eq!(look(Reading::Opened), 0);
         assert!(sync.reads().is_empty());
-        // Another one that it does not have.
+        // Another one that it does not have. The end is enough for that.
         demo.write("newer");
         sync.files().clear();
         assert_eq!(look(Reading::Opened), 1);
         assert_eq!(demo.texts("t1"), ["new", "newer"]);
+        assert!(sync.reads().is_empty());
     }
 
     #[test]

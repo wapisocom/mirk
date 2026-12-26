@@ -15,6 +15,10 @@ pub enum ClientWsRequest {
         session_id: String,
         origin: ClientOrigin,
     },
+    /// Whether the person can see the page. The chat it shows is followed only then.
+    Watch {
+        is_visible: bool,
+    },
     SubmitTask {
         session_id: String,
         task_id: String,
@@ -140,6 +144,15 @@ pub enum ServerWsEvent {
         session_id: String,
         thread_id: String,
         plan: crate::agent_plan::AgentPlan,
+    },
+    /// An agent works in the session of a chat, or no longer does, outside of Mirk.
+    OutsideWork {
+        session_id: String,
+        thread_id: String,
+        /// The name of the tool, e.g. "Claude Code".
+        tool: String,
+        is_working: bool,
+        doing: Option<String>,
     },
     Error {
         code: String,

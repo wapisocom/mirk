@@ -443,6 +443,14 @@ const MOST_COPIED: u64 = 2 * crate::session_importer::MAX_TRANSCRIPT_BYTES as u6
 const NO_TRANSCRIPT: i32 = 75;
 const WAS_REPLACED: i32 = 76;
 
+/// How much of a transcript is here already.
+pub fn copied(kind: AgentKind, id: &str, mirror: &Path) -> u64 {
+    if !providers::is_safe_session_id(id) {
+        return 0;
+    }
+    std::fs::metadata(copy_of(kind, mirror, id)).map_or(0, |file| file.len())
+}
+
 /// Brings the copy of a transcript up to date: only what was added there is sent. Returns whether
 /// there is a transcript. Blocks.
 pub fn copy_transcript(

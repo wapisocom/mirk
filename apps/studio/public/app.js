@@ -5757,6 +5757,9 @@ function applyThreadPayload(data) {
     const isCurrent = Boolean(state.plan?.task_id) && data.session?.active_task?.task_id === state.plan.task_id;
     state.planIsLive = isCurrent && isSessionWorking();
   }
+  if ("outside_work" in data || prevThreadId !== data.thread.thread_id) {
+    state.outsideWork = data.outside_work || null;
+  }
   state.pendingQueue = nextQueue;
   appliedSessionStamp = sessionStamp(data.session);
 
@@ -5811,6 +5814,8 @@ function applyThreadPayload(data) {
     stageOnJudge(reply.arbiter);
   }
   renderTasksDrawer();
+  renderOutsideWork();
+  showPlanInWork();
   ensureSessionWatchdog();
   refreshRemoteChat();
 }
@@ -6418,7 +6423,8 @@ function renderMessages() {
   });
 
   // A refresh in the background must not pull someone away from what they are reading.
-  const ownNewMessage = state.messages.length > freshFrom && lastMsg?.role === "user";
+  // One that was written here has no id yet; one from a terminal has.
+  const ownNewMessage = state.messages.length > freshFrom && lastMsg?.role === "user" && !lastMsg.message_id;
   if (scroller && (rebuilt || wasNearBottom || ownNewMessage)) scrollChatToEnd(scroller);
 }
 
@@ -7949,7 +7955,7 @@ function renderPlan() {
   const has = steps.length > 0;
   const done = steps.filter((step) => step.status === "completed").length;
   // The list may be from an earlier message.
-  const working = isSessionWorking() && state.planIsLive;
+  const working = isSessionWorking() ? state.planIsLive : Boolean(state.outsideWork?.is_working);
   card.hidden = !has;
   document.getElementById("workflow-example").hidden = has;
   document.getElementById("drawer-tab-workflow").textContent = has ? `Workflow ${done}/${steps.length}` : "Workflow";
@@ -7976,6 +7982,14 @@ function renderPlan() {
   renderPlan._html = html;
   list.innerHTML = html;
   if (working) list.querySelector(".is-now")?.scrollIntoView?.({ block: "nearest" });
+}
+
+/** The task list of an agent at work is shown by itself, as long as the person has not chosen a tab and
+    does nothing in the other one. */
+function showPlanInWork() {
+  const works = isSessionWorking() ? state.planIsLive : state.outsideWork?.is_working;
+  if (!works || !state.plan?.steps?.length || showDrawerTab.chosen) return;
+  if (!document.getElementById("drawer-pane-tasks").contains(document.activeElement)) showDrawerTab("workflow");
 }
 
 function showDrawerTab(target) {
@@ -8308,14 +8322,18 @@ async function attachRealProjectFolder(folderName, workingDir, threadId) {
 const computerPath = (host) => `/api/v1/computers/${encodeURIComponent(host)}`;
 const computerOf = (host) => state.computers.list?.find((c) => c.host === host);
 
-/** What the daemon answers: { data }, or { problem } in words for the person. */
+/** What the daemon answers: { data }, or { problem } in words for the person, with all it said in
+    `details`. */
 async function askMirk(path, method = "GET", body) {
   try {
     const res = await fetch(path, {
       method,
       ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
     });
-    if (!res.ok) return { problem: await responseErrorText(res, "That did not work") };
+    if (!res.ok) {
+      const problem = await responseErrorText(res, "That did not work");
+      return { problem, details: await res.json().catch(() => ({})) };
+    }
     return { data: res.status === 204 ? {} : await res.json() };
   } catch (_) {
     return { problem: "Could not reach the Mirk service." };
@@ -8425,6 +8443,7 @@ function computerProblem(computer) {
 const COMPUTER_STATES = {
   ready: '<span class="sdk-status-badge is-ok"><i class="status-dot" aria-hidden="true"></i>Connected</span>',
   error: '<span class="sdk-status-badge is-warn">Not reachable</span>',
+  signin: '<span class="sdk-status-badge is-warn">Sign-in needed</span>',
   unknown: '<span class="sdk-status-badge">Not checked yet</span>',
 };
 
@@ -8444,12 +8463,13 @@ function computerCardHtml(computer) {
         <div class="computer-name"><strong>${host}</strong>${
           facts ? `<span class="company-sdk-sub">${escapeHtml(facts)}</span>` : ""
         }</div>
-        ${COMPUTER_STATES[computer.state] || ""}
+        ${COMPUTER_STATES[computer.needs_sign_in ? "signin" : computer.state] || ""}
       </div>
       ${toolsThereHtml(computer)}
       ${problemHtml(computerProblem(computer))}
       ${work ? `<p class="connect-status"><span class="skill-spin" aria-hidden="true"></span>${escapeHtml(work)}</p>` : ""}
       <div class="computer-acts">
+        ${computer.needs_sign_in ? button("signin", "Sign in", "Answer what the computer asks") : ""}
         ${button("folder", "New project", "Choose a folder there and start a chat in it")}
         ${button("sessions", "Sessions", "Go on with a session that was begun there")}
         ${button("check", "Check again", "Look for the tools there again")}
@@ -8484,11 +8504,11 @@ function onComputerAction(btn) {
   } else openConnectDialog({ host, step: act });
 }
 
-/** The Connect dialog. `step` is "host" (which computer), "computer" (its tools), "folder" or
-    "sessions". `turn` goes up with every step, so that a late answer is known as one. */
+/** The Connect dialog. `step` is "host" (which computer), "signin" (what its ssh asks), "computer" (its
+    tools), "folder" or "sessions". `turn` goes up with every step, so that a late answer is known as one. */
 const connect = { step: "host", turn: 0 };
 const SESSIONS_PAGE = 50;
-const CONNECT_BACK = { computer: "host", folder: "computer", sessions: "computer" };
+const CONNECT_BACK = { signin: "host", computer: "host", folder: "computer", sessions: "computer" };
 
 const isConnectOpen = () => document.getElementById("connect-modal-backdrop").classList.contains("is-open");
 
@@ -8514,15 +8534,20 @@ async function openConnectDialog({ host = "", step = "computer", session = null,
 
 function closeConnectDialog() {
   connect.turn += 1;
+  endSignIn();
+  // What was typed goes as well.
+  renderConnect();
   closeModal(document.getElementById("connect-modal-backdrop"));
 }
 
 function goToConnectStep(step) {
   connect.turn += 1;
+  endSignIn();
   setConnect({ step, busy: "", problem: "" });
   if (step === "folder") openFolderThere(connect.path);
   if (step === "sessions") loadSessionsThere();
   if (step === "computer" && computerOf(connect.host)?.state === "unknown") checkComputer(connect.host);
+  if (step === "signin") signInThere(connect.host);
 }
 
 /** Shows what is being done, asks, and returns the answer; null when the person has gone on meanwhile. */
@@ -8545,14 +8570,21 @@ async function connectComputer(typed) {
   }
   const turn = ++connect.turn;
   setConnect({ busy: `Connecting to ${host} and looking for Claude Code, Codex and Antigravity. This can take a minute.`, problem: "" });
-  const { data, problem } = await askMirk("/api/v1/computers", "POST", { host });
+  const { data, problem, details } = await askMirk("/api/v1/computers", "POST", { host });
   if (data) keepComputer(data);
   drawComputers();
   if (turn !== connect.turn) {
     showToast(problem || `${data.host} is connected.`, Boolean(problem));
     return;
   }
+  // Right after a sign-in the same question would only go round in circles.
+  if (details?.needs_sign_in && connect.step !== "signin") {
+    setConnect({ host: details.host });
+    goToConnectStep("signin");
+    return;
+  }
   if (problem) {
+    if (connect.step !== "host") goToConnectStep("host");
     setConnect({ busy: "", problem });
     document.getElementById("connect-host").focus();
     return;
@@ -8561,10 +8593,146 @@ async function connectComputer(typed) {
   await useComputer(data.host);
 }
 
+/* What ssh asks while the person signs in. The daemon passes each question on, and the answer goes
+   straight to ssh: it is not kept here either. */
+
+const signInPath = (id) => `/api/v1/computer-sign-ins/${encodeURIComponent(id)}`;
+
+/** Nobody waits for the open sign-in any more. */
+function endSignIn() {
+  const { signIn } = connect;
+  connect.signIn = null;
+  if (signIn && signIn.state !== "done" && signIn.state !== "failed") askMirk(signInPath(signIn.id), "DELETE");
+}
+
+/** `replaces`: a sign-in that failed because the computer has a new key, which the person trusts. */
+async function signInThere(host, replaces) {
+  const turn = ++connect.turn;
+  setConnect({ busy: `Connecting to ${host}…`, problem: "", signIn: null });
+  let answer = await askMirk("/api/v1/computer-sign-ins", "POST", { host, replaces });
+  let missed = 0;
+  while (turn === connect.turn) {
+    const { data, problem } = answer;
+    // One lost answer is not the end: the daemon keeps the question.
+    if (problem && connect.signIn && !answer.details && ++missed < 4) {
+      await sleepMs(1000);
+    } else if (problem) {
+      setConnect({ busy: "", signIn: { state: "failed", kind: "other", message: problem } });
+      return;
+    } else {
+      missed = 0;
+      showSignIn(data);
+      if (data.state === "failed") return;
+      if (data.state === "done") {
+        await connectComputer(host);
+        return;
+      }
+    }
+    if (turn !== connect.turn) return;
+    answer = await askMirk(`${signInPath(connect.signIn.id)}?after=${connect.signIn.version}`);
+  }
+  // Closed before the daemon had said which one it is.
+  if (answer.data?.id && answer.data.version === 0) askMirk(signInPath(answer.data.id), "DELETE");
+}
+
+function showSignIn(view) {
+  const before = connect.signIn;
+  if (before && view.version <= before.version) return;
+  const busy = view.state === "working" ? (view.version ? "Checking…" : connect.busy) : "";
+  setConnect({ signIn: view, busy });
+}
+
+async function answerSignIn(text) {
+  const { signIn } = connect;
+  if (signIn?.state !== "asking") return;
+  const { turn } = connect;
+  // The question goes away at once, and with it what was typed.
+  setConnect({ signIn: { ...signIn, state: "working" }, busy: "Checking…" });
+  const { problem } = await askMirk(signInPath(signIn.id), "POST", { question: signIn.question, answer: text });
+  if (problem && turn === connect.turn) setConnect({ signIn: { state: "failed", kind: "other", message: problem }, busy: "" });
+}
+
+/** On the way to a computer another one can ask, so the names are those of the question. */
+function signInField() {
+  const { text, kind, from } = connect.signIn;
+  const plain = text.replace(/^\([^)]*\) /, "").replace(/:$/, "");
+  if (kind === "password") {
+    const at = (from || "").lastIndexOf("@");
+    const label = at > 0 ? `Password of ${from.slice(0, at)} on ${from.slice(at + 1)}` : `Password for ${connect.host}`;
+    return { label, type: "password", go: "Sign in" };
+  }
+  if (kind === "passphrase") return { label: plain.replace(/^Enter p/, "P"), type: "password", go: "Unlock" };
+  const isCode = /code|otp|token|one-time/i.test(text) && !/password/i.test(text);
+  return { label: plain || "Answer", type: isCode ? "text" : "password", go: "Continue" };
+}
+
+const SIGN_IN_HINTS = {
+  password: "Used once, and not saved. Mirk leaves a key of its own there, so it does not ask again.",
+  passphrase: "It opens a key on this computer. If you do not know it, skip it: the computer may take a password.",
+};
+
+function signInQuestionHtml() {
+  const { kind, from, fingerprint, again, question } = connect.signIn;
+  if (kind === "trust") {
+    return `
+      <div id="connect-trust" class="connect-trust" tabindex="-1" data-connect-first>
+        <p class="connect-intro">Your ssh does not know <strong>${escapeHtml(from || connect.host)}</strong> yet. If you know its fingerprint, for example from your hosting provider, compare it.</p>
+        ${fingerprint ? `<code class="connect-code">${escapeHtml(fingerprint)}</code>` : ""}
+      </div>
+      <div class="connect-foot">
+        <button type="button" class="quiet-btn" data-connect-act="host">Cancel</button>
+        <button type="button" class="quiet-btn is-solid" data-connect-act="trust" aria-describedby="connect-trust">Yes, connect</button>
+      </div>`;
+  }
+  const { label, type, go } = signInField();
+  return `
+    <form class="connect-form" data-sign-in-form autocomplete="off" novalidate>
+      <label class="remote-label" for="connect-secret">${escapeHtml(label)}</label>
+      <div class="remote-row connect-row">
+        <input id="connect-secret" class="remote-input" data-connect-first data-question="${question}" type="${type}" spellcheck="false" autocapitalize="off" autocomplete="${
+          type === "password" ? "off" : "one-time-code"
+        }" aria-invalid="${again}" aria-describedby="connect-again connect-secret-note" />
+        <button type="submit" class="quiet-btn is-solid">${go}</button>
+      </div>
+      <p id="connect-again" class="remote-hint remote-error" role="alert">${again ? "That was not right. Try it once more." : ""}</p>
+      <p id="connect-secret-note" class="remote-hint">${SIGN_IN_HINTS[kind] || `${escapeHtml(from || connect.host)} asks for this.`}</p>
+      ${kind === "passphrase" ? '<div><button type="button" class="quiet-btn" data-connect-act="skip">Skip this key</button></div>' : ""}
+    </form>`;
+}
+
+function signInStepHtml() {
+  const { signIn } = connect;
+  if (signIn?.state === "asking") return signInQuestionHtml();
+  if (signIn?.state !== "failed") return "";
+  const { kind, message, fingerprint, command, can_replace: canReplace } = signIn;
+  const code = (text) => `<code class="connect-code">${escapeHtml(text)}</code>`;
+  const again = (text, act, isFirst) =>
+    `<button type="button" class="quiet-btn${isFirst ? " is-solid" : ""}" data-connect-act="${act}"${isFirst ? " data-connect-first" : ""}>${text}</button>`;
+  const more =
+    kind === "changed"
+      ? `${fingerprint ? `<span class="remote-label">Its key now</span>${code(fingerprint)}` : ""}
+         <p class="remote-hint">${
+           canReplace
+             ? "Go on only if you know why the key has changed."
+             : "If you know why, remove the old entry of this computer from the file known_hosts in your .ssh folder, then try again."
+         }</p>`
+      : command
+        ? `<span class="remote-label">Run this there once to add Mirk's key, for example in the console of your hosting provider</span>${code(command)}`
+        : "";
+  return `
+    ${problemHtml(message)}
+    ${more}
+    <div class="connect-foot">
+      ${command ? again("Copy the command", "copy-command", false) : ""}
+      ${canReplace ? again("Trust the new key", "trust-new", false) : ""}
+      ${again("Try again", "signin", !canReplace)}
+    </div>`;
+}
+
 /** Goes on with a connected computer: to the session the dialog was opened for, else to its tools. */
 async function useComputer(host) {
   setConnect({ host, path: "", folder: null, sessions: null, errors: [], shown: SESSIONS_PAGE });
-  goToConnectStep("computer");
+  goToConnectStep(connect.threadId ? "folder" : "computer");
   if (connect.session) await takeOverSession();
 }
 
@@ -8676,6 +8844,11 @@ function computerStepHtml() {
     <button type="button" class="starter-card" data-connect-act="${act}"${act === "folder" ? " data-connect-first" : ""}>
       <span class="starter-text"><strong>${title}</strong><span>${sub}</span></span>
     </button>`;
+  if (computer.needs_sign_in) {
+    return `
+      ${problemHtml(connect.problem || computerProblem(computer))}
+      <div><button type="button" class="quiet-btn is-solid" data-connect-act="signin" data-connect-first>Sign in</button></div>`;
+  }
   return `
     ${toolsThereHtml(computer)}
     ${problemHtml(connect.problem || computerProblem(computer))}
@@ -8758,6 +8931,7 @@ function sessionsStepHtml() {
 }
 
 const CONNECT_STEPS = {
+  signin: { title: (host) => `Sign in to ${host}`, html: signInStepHtml },
   computer: { title: (host) => host, html: computerStepHtml },
   folder: { title: (host) => `Choose a folder on ${host}`, html: folderStepHtml },
   sessions: { title: (host) => `Sessions on ${host}`, html: sessionsStepHtml },
@@ -8808,6 +8982,14 @@ function focusConnect({ onlyIfLost = false } = {}) {
 }
 
 function onConnectAction(btn) {
+  const { connectAct: does } = btn.dataset;
+  if (does === "trust") return void answerSignIn("yes");
+  if (does === "skip") return void answerSignIn("");
+  if (does === "trust-new") return void signInThere(connect.host, connect.signIn.id);
+  if (does === "copy-command") {
+    copyTextToClipboard(connect.signIn.command).then((ok) => showToast(ok ? "The command is copied." : "The command could not be copied.", !ok));
+    return;
+  }
   // The row stays as it is, so the focus does too; a second click waits for the first.
   if (connect.busy || btn.getAttribute("aria-disabled") === "true") return;
   const { connectAct: act, connectFolder: folder, connectSession: session, kind } = btn.dataset;
@@ -8867,7 +9049,8 @@ function initConnect() {
   onButton("connect-body", "[data-connect-act], [data-connect-folder], [data-connect-session]", onConnectAction);
   on("connect-body", "submit", (ev) => {
     ev.preventDefault();
-    if (!connect.busy) openFolderThere(document.getElementById("connect-path").value.trim());
+    if (connect.step === "signin") answerSignIn(document.getElementById("connect-secret").value);
+    else if (!connect.busy) openFolderThere(document.getElementById("connect-path").value.trim());
   });
   on("connect-back", "click", () => {
     goToConnectStep(CONNECT_BACK[connect.step]);
@@ -8891,15 +9074,84 @@ function initConnect() {
 
 /* ---------- WebSocket Live Sync ---------- */
 let sessionRefreshSeq = 0;
+/** How many messages a page asks for that has the others already. */
+const NEWS_COUNT = 60;
+
+/** The messages of the chat with the last ones as they are now. `null`: something else has changed as
+    well, so all of them have to be loaded. */
+function withLastMessages(messages, last, count) {
+  if (!last.length) return count ? null : [];
+  const at = messages.findIndex((m) => m.message_id === last[0].message_id);
+  return at >= 0 && at + last.length === count ? [...messages.slice(0, at), ...last] : null;
+}
+
+/** Goes up with every event about the task list or the work outside. */
+let toldOfWork = 0;
+
+/** An answer that was asked for before the last event may not take its news back. */
+function withoutOldNews({ plan, outside_work: work, ...data }, told) {
+  return told === toldOfWork ? { ...data, ...(plan !== undefined && { plan }), ...(work !== undefined && { outside_work: work }) } : data;
+}
+
+/** The chat got messages from outside. A long one is not loaded again for each of them. */
+async function loadChatNews(sessionId) {
+  const threadId = state.activeThreadId;
+  const navigation = openThreadSeq;
+  const refresh = ++sessionRefreshSeq;
+  const told = toldOfWork;
+  if (!threadId || sessionId !== state.activeSessionId) return;
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}?last=${NEWS_COUNT}`);
+    if (!res.ok) return;
+    const data = withoutOldNews(await res.json(), told);
+    if (refresh !== sessionRefreshSeq || navigation !== openThreadSeq || threadId !== state.activeThreadId) return;
+    const messages = withLastMessages(state.messages, data.messages || [], data.message_count);
+    if (messages) applyThreadPayload({ ...data, messages });
+    else await refreshActiveChat(sessionId);
+  } catch (_) {
+    /* the next event tries again */
+  }
+}
+
+/** An agent works in the session of this chat in another window, a terminal or on a phone. */
+function renderOutsideWork() {
+  const box = document.getElementById("chat-outside");
+  if (!box) return;
+  const work = state.outsideWork;
+  const scroller = document.getElementById("chat-scroller");
+  const wasAtEnd = box.hidden && scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
+  box.hidden = !work?.is_working || isSessionWorking();
+  if (box.hidden) return;
+  const steps = state.plan?.steps || [];
+  const now = steps.findIndex((step) => step.status === "in_progress");
+  const step = now >= 0 ? `Step ${now + 1} of ${steps.length}: ${steps[now].title}` : "";
+  const text = joined(step, work.doing || "Thinking…");
+  if (box._text !== text) {
+    box._text = text;
+    box.innerHTML = `<span class="outside-dot" aria-hidden="true"></span>
+      <span class="outside-who">Working outside Mirk</span>
+      <span class="outside-doing">${escapeHtml(text)}</span>`;
+  }
+  if (wasAtEnd) scrollChatToEnd(scroller);
+}
+
+/** The daemon follows the open chat only while somebody can see it. */
+function tellVisibility() {
+  if (state.ws?.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ op: "watch", is_visible: !document.hidden }));
+  }
+}
+
 async function refreshActiveChat(sessionId) {
   const threadId = state.activeThreadId;
   const navigation = openThreadSeq;
   const refresh = ++sessionRefreshSeq;
+  const told = toldOfWork;
   if (!threadId || sessionId !== state.activeSessionId) return;
   try {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
     if (!res.ok) return;
-    const data = await res.json();
+    const data = withoutOldNews(await res.json(), told);
     if (refresh === sessionRefreshSeq && navigation === openThreadSeq &&
         threadId === state.activeThreadId && sessionId === state.activeSessionId) {
       applyThreadPayload(data);
@@ -8910,12 +9162,12 @@ async function refreshActiveChat(sessionId) {
 let chatListTimer = 0;
 
 /** Several chats often change together: one new list is enough for all of them. */
-function refreshChatListSoon() {
+function refreshChatListSoon(wait = 500) {
   if (chatListTimer) return;
   chatListTimer = setTimeout(() => {
     chatListTimer = 0;
     loadFoldersAndThreads(false).catch(() => {});
-  }, 500);
+  }, wait);
 }
 
 let sessionWatchdogTimer = null;
@@ -9009,6 +9261,7 @@ function connectWebSocket() {
   state.ws = ws;
 
   ws.addEventListener("open", () => {
+    if (document.hidden) tellVisibility();
     if (state.activeSessionId) {
       subscribeWebSocketSession(state.activeSessionId);
     }
@@ -9054,8 +9307,10 @@ function connectWebSocket() {
       }
       if (msg.event === "chat_changed") {
         // Written in a terminal, or the part of an answer that was kept after Stop.
-        if (msg.thread_id === state.activeThreadId) refreshActiveChat(msg.session_id);
-        refreshChatListSoon();
+        const isOpen = msg.thread_id === state.activeThreadId;
+        if (isOpen) loadChatNews(msg.session_id);
+        // While somebody works in the open chat there is news every second.
+        refreshChatListSoon(isOpen ? 5000 : 500);
         if (stillReading.count) showStillReading(stillReading.count);
         return;
       }
@@ -9109,13 +9364,21 @@ function connectWebSocket() {
         renderTasksDrawer();
         stageOnTasks(msg.tasks);
       }
-      if (msg.event === "plan_updated" && msg.thread_id === state.activeThreadId) {
-        state.plan = msg.plan;
-        state.planIsLive = true;
+      if (msg.event === "outside_work" && msg.thread_id === state.activeThreadId) {
+        toldOfWork += 1;
+        state.outsideWork = msg;
+        renderOutsideWork();
         renderPlan();
-        // Shown by itself as long as the person has not chosen a tab and does nothing in the other one.
-        const inUse = document.getElementById("drawer-pane-tasks").contains(document.activeElement);
-        if (isSessionWorking() && !showDrawerTab.chosen && !inUse) showDrawerTab("workflow");
+        showPlanInWork();
+      }
+      if (msg.event === "plan_updated" && msg.thread_id === state.activeThreadId) {
+        toldOfWork += 1;
+        state.plan = msg.plan;
+        // The list can also be one of a session outside of Mirk.
+        state.planIsLive = isSessionWorking();
+        renderOutsideWork();
+        renderPlan();
+        showPlanInWork();
       }
       if (msg.session_id === state.activeSessionId && msg.event === "state_transitioned") {
         stageOnSessionState(msg.state);
@@ -9186,6 +9449,7 @@ function subscribeWebSocketSession(sessionId) {
 
 function updateSessionPill(st) {
   state.sessionState = st;
+  renderOutsideWork();
   syncWorkingChrome();
   const dot = document.getElementById("session-live-dot");
   if (!dot) return;
@@ -9875,6 +10139,7 @@ function bindEvents() {
   renderSyncStatus();
   window.addEventListener("focus", quietHistorySync);
   document.addEventListener("visibilitychange", quietHistorySync);
+  document.addEventListener("visibilitychange", tellVisibility);
   setInterval(quietHistorySync, 60000);
 
   document.querySelectorAll("[data-history-tab]").forEach((btn) =>
@@ -9965,6 +10230,7 @@ function bindEvents() {
         state.messages = [];
         state.tasks = [];
         state.plan = null;
+        state.outsideWork = null;
         state.pendingQueue = [];
         state.liveStreamDraft = null;
         stageLive.turn = null;

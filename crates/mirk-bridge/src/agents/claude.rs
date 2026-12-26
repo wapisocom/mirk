@@ -12,7 +12,7 @@ mod process;
 #[cfg(test)]
 mod tests;
 mod transcript;
-mod words;
+pub(super) mod words;
 
 use super::child::find_program;
 use super::{

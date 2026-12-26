@@ -6219,6 +6219,55 @@ html.theme-switching *::after {
   animation: msgInAi 420ms var(--ease-out-soft) both;
 }
 
+/* An agent works in this chat's session somewhere else. */
+.chat-column.outside-work {
+  flex-direction: row;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-block: 4px 10px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.chat-column.outside-work[hidden] {
+  display: none;
+}
+
+.outside-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-ok);
+  animation: outsidePulse 1.8s ease-in-out infinite;
+}
+
+.outside-who {
+  flex: none;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.outside-doing {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@keyframes outsidePulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .outside-dot {
+    animation: none;
+  }
+}
+
 /* Model scores: rows Auto can actually route to. */
 .bench-mine {
   margin-left: 2px;
@@ -7504,6 +7553,7 @@ label.approval-option:hover {
     .terminal-pill-dot.is-running,
     .task-ring,
     .plan-mark,
+    .outside-dot,
     .slp-phase-dot,
     .slp-progress.is-indeterminate > span,
     .remote-skeleton,
@@ -7993,6 +8043,28 @@ label.approval-option:hover {
   margin: 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.connect-trust {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  outline: none;
+}
+
+.connect-code {
+  display: block;
+  max-height: 120px;
+  padding: 9px 11px;
+  overflow: auto;
+  border-radius: 8px;
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: all;
 }
 
 .connect-choices {

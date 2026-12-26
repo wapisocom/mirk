@@ -143,10 +143,16 @@ imported from a small sample Claude Code transcript.
   or continue a session that was begun there. The chat then works as it does here: the router chooses among the
   models of that computer, questions come to you, the answer shows what changed in the folder there, and the
   Judge of this computer looks at it.
-  - Mirk uses your own `ssh` with its settings and keys. It never asks for or stores a password or key, and it
-    installs nothing there. `ssh <computer>` must work without a question first.
+  - Mirk uses your own `ssh` with its settings and keys, and installs no program there. You can type
+    `root@example.com`, `root@example.com:2222`, `ssh root@example.com -p 2222` or a name of your ssh settings.
+  - If ssh has a question, the dialog shows it: whether the computer is the right one, its password, the
+    passphrase of your key or a one-time code. The answer goes to ssh and is not saved. After a sign-in with a
+    password, Mirk leaves a key of its own in `~/.ssh/authorized_keys` there, so that you sign in only once.
+    *Disconnect* removes the key again. A computer that takes only keys gets a command to run there once.
   - The other computer must run Linux or macOS. Terminal, skill installation and usage meters are only for this
     computer.
+  - An open chat follows its session: what is written in a terminal or on the phone, the task list and what the
+    agent is doing appear within seconds.
   - While a computer is connected, Mirk keeps copies of the transcripts of its chats in `~/.mirk/computers`.
 - **Codex cloud chats.** Start one in the *Remote* tab, or add one by its link or ID on the *OpenAI (Codex)*
   card in *Providers*, and continue it as a normal chat.

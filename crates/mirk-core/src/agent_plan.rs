@@ -43,6 +43,15 @@ pub enum PlanNews {
         /// `Some(None)` takes the step off the list.
         status: Option<Option<StepStatus>>,
     },
+    /// The step that runs is done, and the next one begins.
+    Next,
+    /// Steps by their place on the list, from 1.
+    Marked {
+        done: Vec<usize>,
+        start: Option<usize>,
+    },
+    /// The work is over: the step that ran is done.
+    Over,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,11 +77,19 @@ impl AgentPlan {
         steps.all(|step| step.status == StepStatus::Completed)
     }
 
+    fn end_running(&mut self) {
+        for step in &mut self.steps {
+            if step.status == StepStatus::InProgress {
+                step.status = StepStatus::Completed;
+            }
+        }
+    }
+
     /// `session`: whose news it is. Returns whether anything is different now.
     pub fn apply(&mut self, session: &str, news: PlanNews) -> bool {
         let before = self.steps.clone();
         if self.session != session {
-            if matches!(news, PlanNews::Changed { .. }) {
+            if !matches!(news, PlanNews::All(_) | PlanNews::Added(_)) {
                 return false;
             }
             self.steps.clear();
@@ -106,6 +123,23 @@ impl AgentPlan {
                     None => {}
                 }
             }
+            PlanNews::Next => {
+                self.end_running();
+                let mut steps = self.steps.iter_mut();
+                if let Some(next) = steps.find(|step| step.status == StepStatus::Pending) {
+                    next.status = StepStatus::InProgress;
+                }
+            }
+            PlanNews::Marked { done, start } => {
+                let done = done.into_iter().map(|at| (at, StepStatus::Completed));
+                let start = start.map(|at| (at, StepStatus::InProgress));
+                for (at, status) in done.chain(start) {
+                    if let Some(step) = at.checked_sub(1).and_then(|at| self.steps.get_mut(at)) {
+                        step.status = status;
+                    }
+                }
+            }
+            PlanNews::Over => self.end_running(),
         }
         self.steps.retain(|step| !step.title.trim().is_empty());
         self.steps.truncate(MAX_STEPS);
@@ -172,6 +206,29 @@ mod tests {
         assert!(!plan.apply("b", change("5", "completed")));
         assert!(plan.apply("b", PlanNews::Added(step("1", Pending))));
         assert_eq!(view(&plan), [("Step 1", Pending)]);
+    }
+
+    #[test]
+    fn a_list_goes_on_step_by_step() {
+        use StepStatus::*;
+        let mut plan = AgentPlan::default();
+        assert!(!plan.apply("a", PlanNews::Next), "there is no list");
+        let steps = ["1", "2", "3", "4"].map(|id| step(id, Pending));
+        plan.apply("a", PlanNews::All(steps.to_vec()));
+        let looks = |plan: &AgentPlan| plan.steps.iter().map(|s| s.status).collect::<Vec<_>>();
+        plan.apply("a", PlanNews::Next);
+        plan.apply("a", PlanNews::Next);
+        assert_eq!(looks(&plan), [Completed, InProgress, Pending, Pending]);
+        let marked = PlanNews::Marked {
+            done: vec![2, 3, 0, 99],
+            start: Some(4),
+        };
+        assert!(plan.apply("a", marked));
+        assert_eq!(looks(&plan), [Completed, Completed, Completed, InProgress]);
+        assert!(!plan.apply("b", PlanNews::Over), "the list of another one");
+        assert!(plan.apply("a", PlanNews::Over));
+        assert_eq!(looks(&plan), [Completed; 4]);
+        assert!(!plan.apply("a", PlanNews::Next), "nothing is left");
     }
 
     #[test]

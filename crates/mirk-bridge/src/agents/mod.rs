@@ -17,6 +17,7 @@ mod codex_server;
 mod last_list;
 mod remote;
 pub mod rpc;
+pub mod session_watch;
 
 pub(crate) use remote::{add_claude_bridges, antigravity_chat_of};
 pub use remote::{is_remote_antigravity_transcript, remote_sessions, running_claude_bridges};
@@ -246,6 +247,10 @@ pub enum AgentError {
     /// The other computer cannot be reached, so no other tool there can help: nothing was sent.
     #[error("{0}")]
     Unreachable(String),
+    /// The other computer is there but does not let Mirk in: the person has to sign in to it, see
+    /// [`crate::ssh_sign_in`]. Nothing was sent.
+    #[error("{0}")]
+    SignIn(String),
     #[error("{0}")]
     Failed(String),
 }

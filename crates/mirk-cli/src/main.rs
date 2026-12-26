@@ -281,6 +281,9 @@ fn open_native_desktop_window(url: &str) {
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = mirk_bridge::ssh_sign_in::help_ssh() {
+        std::process::exit(code);
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run());
     // A question to a computer that does not answer must not hold up the end.

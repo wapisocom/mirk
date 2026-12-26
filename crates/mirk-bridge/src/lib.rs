@@ -21,6 +21,7 @@ pub mod session_importer;
 pub mod shell_text;
 pub mod skill_install;
 pub mod ssh;
+pub mod ssh_sign_in;
 pub mod tool_install;
 pub mod tunnel;
 mod turn_diff;

@@ -849,6 +849,9 @@ fn run_native_frameless_window(
 #[cfg(target_os = "windows")]
 fn main() -> Result<()> {
     use single_instance::Start;
+    if let Some(code) = mirk_bridge::ssh_sign_in::help_ssh() {
+        std::process::exit(code);
+    }
     set_taskbar_identity();
 
     let token_path = default_token_path();
@@ -890,6 +893,9 @@ fn main() -> Result<()> {
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> Result<()> {
+    if let Some(code) = mirk_bridge::ssh_sign_in::help_ssh() {
+        std::process::exit(code);
+    }
     let bind = bind_address(std::env::var("MIRK_BIND").ok().as_deref());
     let service = ensure_service(bind, None)?;
     let opener = if cfg!(target_os = "macos") {

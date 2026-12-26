@@ -173,6 +173,7 @@ pub(crate) fn note_plan(
         PlanNews::All(steps) => steps.iter_mut().for_each(|step| clean(&mut step.title)),
         PlanNews::Added(step) => clean(&mut step.title),
         PlanNews::Changed { title, .. } => title.iter_mut().for_each(clean),
+        PlanNews::Next | PlanNews::Marked { .. } | PlanNews::Over => {}
     }
     let (store, id) = (&state.store, &thread.thread_id);
     let mut plan = store.agent_plan(id).ok().flatten().unwrap_or_default();
@@ -196,7 +197,12 @@ pub(crate) fn note_plan(
 pub(crate) fn must_stay_here(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<AgentError>(),
-        Some(AgentError::MaybeSent(_) | AgentError::Busy(_) | AgentError::Unreachable(_))
+        Some(
+            AgentError::MaybeSent(_)
+                | AgentError::Busy(_)
+                | AgentError::Unreachable(_)
+                | AgentError::SignIn(_)
+        )
     )
 }
 
@@ -260,7 +266,7 @@ impl TurnScope<'_> {
         if let Some(computer) = &self.state.computer {
             anyhow::bail!(
                 "{} on {} is too old for Mirk or cannot be used there. Update it on {2}, then \
-                 check the computer again under Connections.",
+                 check the computer again under Providers.",
                 kind.name(),
                 computer.host,
                 computer.host

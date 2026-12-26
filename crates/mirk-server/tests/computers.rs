@@ -365,10 +365,9 @@ async fn a_computer_that_does_not_answer_is_explained() {
     assert!(ssh.starts().is_empty());
     let (status, body) = connect(&app).await;
     assert_eq!(status, 502);
-    assert!(
-        body["error"].as_str().unwrap().contains("Set up a key"),
-        "{body}"
-    );
+    assert_eq!(body["needs_sign_in"], true, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("without a password"), "{body}");
     assert_eq!(app.get("/computers").await["computers"], json!([]));
 }
 

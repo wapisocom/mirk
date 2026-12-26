@@ -1546,10 +1546,14 @@ test("the focus stays on Add while a cloud chat is added, also when that fails",
 });
 
 test("what is written in a terminal shows in the open chat", async () => {
+  const old = { message_id: "m0", role: "user", content: "Before" };
+  const news = { message_id: "m1", role: "user", content: "From the terminal" };
+  const all = [old, news];
+  let [last, work] = [[news], { is_working: true, doing: "Running: npm test" }];
   const page = openPage((_, path) => {
-    if (path !== "/api/v1/threads/a") return;
-    const news = { message_id: "m1", role: "user", content: "From the terminal" };
-    return { ...chat("a", "IDLE"), messages: [news] };
+    if (path === "/api/v1/threads/a") return { ...chat("a", "IDLE"), messages: all };
+    if (path !== "/api/v1/threads/a?last=60") return;
+    return { ...chat("a", "IDLE"), messages: last, message_count: all.length, outside_work: work };
   });
   const sockets = [];
   page.window.WebSocket = class {
@@ -1564,14 +1568,61 @@ test("what is written in a terminal shows in the open chat", async () => {
   page.run("connectWebSocket()");
   const tell = (id) =>
     sockets[0].on.message({ data: JSON.stringify({ event: "chat_changed", session_id: `s-${id}`, thread_id: id }) });
-  const loaded = () => page.requests.filter(({ path }) => path === "/api/v1/threads/a").length;
+  const loaded = (end = "") => page.requests.filter(({ path }) => path === `/api/v1/threads/a${end}`).length;
   page.requests.length = 0;
   tell("b");
-  assert.equal(loaded(), 0, "another chat");
+  assert.equal(loaded() + loaded("?last=60"), 0, "another chat");
   tell("a");
-  await new Promise((done) => setTimeout(done, 20));
-  assert.equal(loaded(), 1);
-  assert.match(page.run("applyThreadPayload._fp"), /^a:1:m1/);
+  await settled();
+  assert.deepEqual([loaded("?last=60"), loaded()], [1, 1], "the page has none of them yet");
+  assert.match(page.run("applyThreadPayload._fp"), /^a:2:m1/);
+
+  // The page has all but the last ones: a long chat is not loaded again.
+  all.push({ message_id: "m2", role: "assistant", content: "Tools run: Bash" });
+  last = all.slice(1);
+  tell("a");
+  await settled();
+  assert.deepEqual([loaded("?last=60"), loaded()], [2, 1]);
+  assert.equal(page.run("state.messages.map((m) => m.message_id).join()"), "m0,m1,m2");
+  assert.equal(page.element("chat-outside").hidden, false);
+  assert.match(page.element("chat-outside").innerHTML, /Running: npm test/);
+
+  // The answer takes the place of the tools, and the work is over.
+  all.splice(2, 1, { message_id: "m3", role: "assistant", content: "Done" });
+  last = all.slice(1);
+  work = { is_working: false, doing: null };
+  tell("a");
+  await settled();
+  assert.equal(page.run("state.messages.map((m) => m.message_id).join()"), "m0,m1,m3");
+  assert.equal(page.element("chat-outside").hidden, true);
+
+  const works = { event: "outside_work", session_id: "s-a", thread_id: "a", is_working: true, doing: null };
+  const steps = [{ title: "Read", status: "completed" }, { title: "Fix <it>", status: "in_progress" }];
+  const plan = { event: "plan_updated", session_id: "s-a", thread_id: "a", plan: { steps } };
+  page.run('showDrawerTab("tasks")');
+  sockets[0].on.message({ data: JSON.stringify(plan) });
+  assert.equal(page.element("drawer-pane-workflow").style.display, "none", "nobody works on it");
+  sockets[0].on.message({ data: JSON.stringify(works) });
+  assert.equal(page.element("chat-outside").hidden, false);
+  assert.match(page.element("chat-outside").innerHTML, /Step 2 of 2: Fix &lt;it&gt; · Thinking…/);
+  assert.equal(page.element("drawer-pane-workflow").style.display, "flex");
+
+  // An answer that was asked for before an event does not take its news back.
+  const [over, done] = [{ ...works, is_working: false }, [{ title: "Read", status: "completed" }]];
+  work = { is_working: true, doing: "Running: old" };
+  tell("a");
+  sockets[0].on.message({ data: JSON.stringify({ ...plan, plan: { steps: done } }) });
+  sockets[0].on.message({ data: JSON.stringify(over) });
+  await settled();
+  assert.equal(page.element("chat-outside").hidden, true);
+  assert.equal(page.run("state.plan.steps.length"), 1);
+
+  // The list from outside is not the one of a turn that begins in Mirk later.
+  sockets[0].on.message({ data: JSON.stringify(plan) });
+  assert.equal(page.run("state.planIsLive"), false);
+  page.run('state.sessionState = "EXECUTING"');
+  sockets[0].on.message({ data: JSON.stringify(plan) });
+  assert.equal(page.run("state.planIsLive"), true);
 });
 
 const SCAN = "/api/v1/external-sessions/scan";
@@ -1886,9 +1937,10 @@ test("everything the Connect dialog needs is in index.html", () => {
   assert.ok(ids.size >= 15);
   // The path field is part of a step that is drawn.
   ids.delete("connect-path");
+  ids.delete("connect-secret");
   ids.forEach((id) => assert.ok(html.includes(`id="${id}"`), id));
   assert.match(html, /<label [^>]*for="connect-host">Computer, as you type it after ssh</);
-  assert.match(html, /Mirk uses your own ssh\. It never asks for or stores a password or key\./);
+  assert.match(html, /you type it here once; Mirk does not save it\./);
   assert.match(html, /<p id="connect-problem"[^>]* role="alert">/);
   assert.match(html, /<p id="connect-status"[^>]* role="status">/);
 });
@@ -1929,6 +1981,104 @@ test("a computer that cannot be connected says why at the field", async () => {
   assert.equal(page.element("connect-form").hidden, false);
   assert.equal(page.element("connect-go").textContent, "Connect");
   assert.ok(page.isOpen());
+});
+
+/** A computer that asks. `views` are what the daemon says one after the other; "wait" stands still. */
+function openSignInPage(views, computers) {
+  const NEEDS = [502, { error: "It asks for a password.", needs_sign_in: true, host: DEVBOX.host }];
+  const said = views.map((view, i) => ({ id: "s1", host: DEVBOX.host, version: i, ...view }));
+  let isIn = false;
+  const page = openConnectPage((method, path, body) => {
+    if (method === "POST" && path === "/api/v1/computers" && !isIn) return NEEDS;
+    if (path === "/api/v1/computer-sign-ins") return [201, said.shift()];
+    if (!path.startsWith("/api/v1/computer-sign-ins/")) return null;
+    if (method === "DELETE") return [204, {}];
+    if (method === "POST") {
+      page.answers.push(body);
+      page.goOn?.();
+      return [204, {}];
+    }
+    const next = () => {
+      const view = said.shift();
+      isIn = view?.state === "done";
+      return view || new Promise(() => {});
+    };
+    // After a question the daemon waits for the answer.
+    return page.isAsking() ? new Promise((go) => (page.goOn = () => go(next()))) : next();
+  }, { computers });
+  page.answers = [];
+  page.isAsking = () => page.run("connect.signIn?.state") === "asking";
+  page.enter = async (text) => {
+    page.element("connect-secret").value = text;
+    await page.body.fire("submit");
+    await settled();
+  };
+  return page;
+}
+
+const ASKS = { state: "asking", again: false, fingerprint: null };
+
+test("a computer that asks for a password is signed in to in the dialog", async () => {
+  const page = openSignInPage([
+    { state: "working" },
+    { ...ASKS, question: 1, kind: "trust", text: "Are you sure?", fingerprint: "SHA256:abc<" },
+    { ...ASKS, question: 2, kind: "password", text: "me@10.0.0.5's password:", from: "me@10.0.0.5" },
+    { ...ASKS, question: 3, kind: "password", text: "me@dev's password:", again: true },
+    { state: "done" },
+  ]);
+  await page.run("openConnectDialog()");
+  await page.type(DEVBOX.host);
+  await settled();
+  assert.equal(page.element("connect-title").textContent, `Sign in to ${DEVBOX.host}`);
+  assert.equal(page.element("connect-form").hidden, true);
+  assert.match(page.body.innerHTML, /does not know[^]*SHA256:abc&lt;/);
+  await page.pick('[data-connect-act="trust"]');
+  await settled();
+  assert.match(page.body.innerHTML, /Password of me on 10\.0\.0\.5[^]*type="password"[^]*not saved/);
+  assert.doesNotMatch(page.body.innerHTML, /not right/);
+  await page.enter("first <try>");
+  assert.match(page.body.innerHTML, /aria-invalid="true"[^]*not right/);
+  await page.enter("");
+  await settled();
+  assert.deepEqual(page.answers, [
+    { question: 1, answer: "yes" },
+    { question: 2, answer: "first <try>" },
+    { question: 3, answer: "" },
+  ]);
+  assert.doesNotMatch(page.run("JSON.stringify(connect)"), /try/, "the password is not kept");
+  assert.equal(page.element("connect-title").textContent, DEVBOX.host);
+  assert.match(page.body.innerHTML, /Choose a folder/);
+});
+
+test("a sign-in that nobody wants any more is ended", async () => {
+  const page = openSignInPage([{ state: "working" }, { ...ASKS, question: 1, kind: "password", text: "x" }]);
+  await page.run("openConnectDialog()");
+  await page.type(DEVBOX.host);
+  await settled();
+  assert.match(page.body.innerHTML, /connect-secret/);
+  await page.element("connect-close").fire("click");
+  await settled();
+  assert.doesNotMatch(page.body.innerHTML, /connect-secret/, "nor what was typed");
+  assert.equal(page.requests.at(-1).path, "/api/v1/computer-sign-ins/s1");
+  assert.equal(page.run("connect.signIn"), null);
+});
+
+test("a failed sign-in says what can be done", async () => {
+  const failed = { state: "failed", fingerprint: null, command: null, can_replace: false };
+  const page = openSignInPage(
+    [{ ...failed, version: 1, kind: "refused", message: "It takes only keys.", command: "echo 'key' >> x" }],
+    [{ ...DEVBOX, state: "error", needs_sign_in: true, message: "It asks." }]
+  );
+  await page.run("loadComputers()");
+  await page.run(`openConnectDialog({ host: ${JSON.stringify(DEVBOX.host)} })`);
+  await page.pick('[data-connect-act="signin"]');
+  await settled();
+  assert.match(page.body.innerHTML, /only keys[^]*echo &#39;key&#39; &gt;&gt; x[^]*Copy the command[^]*Try again/);
+  page.run(`connect.signIn = { state: "failed", kind: "changed", message: "New key.", fingerprint: "SHA256:n", can_replace: true, id: "old" }; renderConnect()`);
+  await page.pick('[data-connect-act="trust-new"]');
+  await settled();
+  const begun = page.requests.filter((r) => r.path === "/api/v1/computer-sign-ins");
+  assert.equal(begun.at(-1).body.replaces, "old");
 });
 
 test("whoever closes the dialog while a computer is connected hears of it later", async () => {

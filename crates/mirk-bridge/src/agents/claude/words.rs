@@ -46,7 +46,7 @@ pub(super) fn cut(text: &str, max: usize) -> String {
 }
 
 /// The first line of `text`, not longer than `max`.
-pub(super) fn one_line(text: &str, max: usize) -> String {
+pub(in crate::agents) fn one_line(text: &str, max: usize) -> String {
     let text = plain(text);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines.next().unwrap_or_default();
@@ -94,7 +94,7 @@ pub(super) fn command_result(result: &Value) -> (Option<i32>, String) {
 }
 
 /// What a step says about Claude's own task list. A new task gets its id with the result.
-pub(super) fn plan_news(tool: &str, input: &Value) -> Option<PlanNews> {
+pub(in crate::agents) fn plan_news(tool: &str, input: &Value) -> Option<PlanNews> {
     let status = |of: &Value| StepStatus::from_tool(of["status"].as_str().unwrap_or_default());
     match tool {
         "TodoWrite" => {
@@ -113,12 +113,28 @@ pub(super) fn plan_news(tool: &str, input: &Value) -> Option<PlanNews> {
             title: input["subject"].as_str().map(str::to_string),
             status: input["status"].is_string().then(|| status(input)),
         }),
+        // The list of the Claude app, which it keeps under the chat.
+        "mcp__ccd_turn__update_plan" => {
+            let place = |at: &Value| usize::try_from(at.as_u64()?).ok();
+            if input["items"].is_array() {
+                Some(super::super::plan_of(&input["items"], "content"))
+            } else if input["advance"] == true {
+                Some(PlanNews::Next)
+            } else {
+                let done = input["done"].as_array().into_iter().flatten();
+                Some(PlanNews::Marked {
+                    done: done.filter_map(place).collect(),
+                    start: place(&input["start"]),
+                })
+            }
+        }
+        "mcp__ccd_turn__wrap_up" => Some(PlanNews::Over),
         _ => None,
     }
 }
 
 /// `Task #3 created successfully: ...`
-pub(super) fn created_task(result: &Value, title: String) -> Option<PlanNews> {
+pub(in crate::agents) fn created_task(result: &Value, title: String) -> Option<PlanNews> {
     let (_, text) = command_result(result);
     let after = text.split_once("Task #")?.1;
     let id: String = after.chars().take_while(char::is_ascii_digit).collect();
@@ -131,7 +147,7 @@ pub(super) fn created_task(result: &Value, title: String) -> Option<PlanNews> {
 }
 
 /// One short line for a step, e.g. "Running: npm test".
-pub(super) fn activity(tool: &str, input: &Value, cwd: &Path) -> Option<String> {
+pub(in crate::agents) fn activity(tool: &str, input: &Value, cwd: &Path) -> Option<String> {
     let text = |field: &str| input[field].as_str().unwrap_or_default();
     let path = |field: &str| short_path(text(field), cwd);
     let (doing, what) = match tool {
@@ -149,7 +165,11 @@ pub(super) fn activity(tool: &str, input: &Value, cwd: &Path) -> Option<String> 
         "AskUserQuestion" | "ExitPlanMode" => return None,
         // Looking for its own tools is of no interest.
         "ToolSearch" => return None,
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" => return Some("Updating the task list".into()),
+        "TodoWrite"
+        | "TaskCreate"
+        | "TaskUpdate"
+        | "mcp__ccd_turn__update_plan"
+        | "mcp__ccd_turn__wrap_up" => return Some("Updating the task list".into()),
         _ => {
             let name = mcp_tool(tool).map_or(tool.to_string(), |(server, tool)| {
                 format!("{tool} ({server})")

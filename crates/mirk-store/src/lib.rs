@@ -1852,6 +1852,180 @@ impl MirkStore {
         }))
     }
 
+    /// Adds the last messages of a session to its imported chat and brings those up to date that
+    /// have grown. Nothing else changes: where the session works is not in the end of its source.
+    /// `None`: the first of them is not in the chat, so some may be missing before it, and the whole
+    /// source has to be read.
+    pub fn add_imported_end(&self, end: &ImportedThreadInput) -> Result<Option<ImportOutcome>> {
+        let digest = end.source_digest();
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ext = end.external_session_id.as_str();
+        if let Some(skipped) = Self::skipped_import_in(&tx, ext)? {
+            return Ok(Some(skipped));
+        }
+        let chat: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT t.thread_id, t.title, s.imported_title
+                   FROM chat_threads t JOIN imported_sources s
+                     ON s.external_session_id = ?1 AND s.thread_id = t.thread_id
+                  WHERE t.external_session_id = ?1 AND t.source_agent = ?2
+                  ORDER BY t.created_at ASC LIMIT 1",
+                params![ext, end.source_agent],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((tid, title, imported_title)) = chat else {
+            return Ok(None);
+        };
+        let stored = |key: &str| -> Result<Option<(String, String)>> {
+            let mut stmt = tx.prepare_cached(
+                "SELECT message_id, content FROM chat_messages
+                  WHERE thread_id = ?1 AND external_message_key = ?2",
+            )?;
+            let found = stmt.query_row(params![tid, key], |r| Ok((r.get(0)?, r.get(1)?)));
+            Ok(found.optional()?)
+        };
+        let is_joined = match end.messages.first() {
+            Some(first) => stored(&first.key)?.is_some(),
+            None => false,
+        };
+        if !is_joined {
+            return Ok(None);
+        }
+        let mut outcome = ImportOutcome {
+            thread_id: Some(tid.clone()),
+            mark: Some(digest),
+            ..Default::default()
+        };
+        let now = Utc::now().to_rfc3339();
+        let mut next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )?;
+        for m in &end.messages {
+            match stored(&m.key)? {
+                Some((_, content)) if content == m.content => {}
+                Some((mid, _)) => {
+                    tx.execute(
+                        "UPDATE chat_messages SET content = ?2 WHERE message_id = ?1",
+                        params![mid, m.content],
+                    )?;
+                    outcome.updated += 1;
+                }
+                None => {
+                    Self::add_imported_message(&tx, &tid, next_seq, end, m, &now)?;
+                    next_seq += 1;
+                    outcome.appended += 1;
+                }
+            }
+        }
+        outcome.updated += Self::drop_old_placeholders(&tx, &tid, end)?;
+        if !end.title.is_empty() && end.title != imported_title {
+            // Unless the person gave it another name.
+            if title == imported_title {
+                tx.execute(
+                    "UPDATE chat_threads SET title = ?2 WHERE thread_id = ?1",
+                    params![tid, end.title],
+                )?;
+            }
+            tx.execute(
+                "UPDATE imported_sources SET imported_title = ?2 WHERE external_session_id = ?1",
+                params![ext, end.title],
+            )?;
+            outcome.updated += 1;
+        }
+        let newest = end.messages.iter().filter_map(|m| m.created_at.as_ref());
+        tx.execute(
+            "UPDATE chat_threads
+                SET updated_at = MAX(updated_at, COALESCE(?2, updated_at)), subagent_count = ?3
+              WHERE thread_id = ?1",
+            params![tid, newest.max(), end.subagent_count as i64],
+        )?;
+        for path in &end.touched_files {
+            tx.execute(
+                "INSERT OR IGNORE INTO imported_thread_files (thread_id, file_path) VALUES (?1, ?2)",
+                params![tid, path],
+            )?;
+        }
+        let mark = Self::import_mark_in(&tx, &tid, digest)?;
+        tx.commit()?;
+        self.lock_import_marks()
+            .insert((end.source_agent.clone(), ext.to_string()), mark);
+        Ok(Some(outcome))
+    }
+
+    /// Whether the chat has the message of its session with this key.
+    pub fn has_message(&self, thread_id: &str, key: &str) -> Result<bool> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key = ?2)",
+        )?;
+        Ok(stmt.query_row(params![thread_id, key], |r| r.get(0))?)
+    }
+
+    fn add_imported_message(
+        tx: &Transaction<'_>,
+        thread_id: &str,
+        seq: i64,
+        input: &ImportedThreadInput,
+        m: &ImportedMessageInput,
+        now: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO chat_messages (
+                message_id, thread_id, seq, role, content, model_slug, model_name, effort,
+                selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
+                needs_approval, created_at, external_message_key
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, NULL, NULL, NULL, 0, ?8, ?9)",
+            params![
+                m.message_id,
+                thread_id,
+                seq,
+                m.role,
+                m.content,
+                m.model_name.as_ref().unwrap_or(&input.default_model_name),
+                input.selection_reason,
+                m.created_at.as_deref().unwrap_or(now),
+                m.key,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the "Tools run" messages that the source no longer has, see
+    /// [`Self::upsert_imported_session`]. Returns how many there were.
+    fn drop_old_placeholders(
+        tx: &Transaction<'_>,
+        thread_id: &str,
+        input: &ImportedThreadInput,
+    ) -> Result<usize> {
+        let times = input.messages.iter().filter_map(|m| m.created_at.as_ref());
+        let Some(oldest) = times.min() else {
+            return Ok(0);
+        };
+        let keys: HashSet<&str> = input.messages.iter().map(|m| m.key.as_str()).collect();
+        let mut stmt = tx.prepare_cached(
+            "SELECT message_id, external_message_key FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key LIKE '%:tools' AND created_at >= ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, oldest], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        let old = rows.iter().filter(|(_, key)| !keys.contains(key.as_str()));
+        let mut dropped = 0;
+        for (message_id, _) in old {
+            dropped += tx.execute(
+                "DELETE FROM chat_messages WHERE message_id = ?1",
+                params![message_id],
+            )?;
+        }
+        Ok(dropped)
+    }
+
     /// The outcome when [`Self::upsert_imported_session`] would leave every row as it is. Each
     /// check mirrors a write there; `None` whenever one of them could change something. The cheap
     /// thread facts come first, and messages are compared only when this process has not stored
@@ -2284,26 +2458,7 @@ impl MirkStore {
                     continue;
                 }
             }
-            tx.execute(
-                "INSERT INTO chat_messages (
-                    message_id, thread_id, seq, role, content, model_slug, model_name, effort,
-                    selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                    needs_approval, created_at, external_message_key
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, NULL, NULL, NULL, 0, ?8, ?9)",
-                params![
-                    m.message_id,
-                    tid,
-                    next_seq,
-                    m.role,
-                    m.content,
-                    m.model_name
-                        .clone()
-                        .unwrap_or_else(|| input.default_model_name.clone()),
-                    input.selection_reason,
-                    m.created_at.clone().unwrap_or_else(|| now.clone()),
-                    m.key,
-                ],
-            )?;
+            Self::add_imported_message(&tx, &tid, next_seq, input, m, &now)?;
             known.insert(m.key.clone(), (m.message_id.clone(), m.content.clone()));
             next_seq += 1;
             outcome.appended += 1;
@@ -2314,34 +2469,7 @@ impl MirkStore {
         // the placeholder's key is gone from the source, so drop it here. Only placeholders inside
         // the span this scan covers qualify: a source trimmed at the front never loses old turns.
         if !created {
-            if let Some(oldest) = oldest_ts.as_deref() {
-                let keys: HashSet<&str> = input.messages.iter().map(|m| m.key.as_str()).collect();
-                let stale: Vec<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT message_id, external_message_key FROM chat_messages
-                          WHERE thread_id = ?1 AND external_message_key LIKE '%:tools'
-                            AND created_at >= ?2",
-                    )?;
-                    let rows = stmt.query_map(params![tid, oldest], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?;
-                    let mut out = Vec::new();
-                    for row in rows {
-                        let (mid, key) = row?;
-                        if !keys.contains(key.as_str()) {
-                            out.push(mid);
-                        }
-                    }
-                    out
-                };
-                for mid in &stale {
-                    tx.execute(
-                        "DELETE FROM chat_messages WHERE message_id = ?1",
-                        params![mid],
-                    )?;
-                }
-                outcome.updated += stale.len();
-            }
+            outcome.updated += Self::drop_old_placeholders(&tx, &tid, input)?;
         }
 
         if !created {
@@ -2757,16 +2885,44 @@ impl MirkStore {
     }
 
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ChatMessageRecord>> {
-        let guard = self.lock();
-        let mut stmt = guard.prepare(
-            "SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
+        Self::messages_in(&self.lock(), thread_id, None)
+    }
+
+    /// The last so many messages, and how many there are in all.
+    pub fn last_messages(
+        &self,
+        thread_id: &str,
+        count: usize,
+    ) -> Result<(Vec<ChatMessageRecord>, usize)> {
+        let mut guard = self.lock();
+        let view = guard.transaction()?;
+        let all: i64 = view.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        let last = Self::messages_in(&view, thread_id, Some(count))?;
+        Ok((last, all as usize))
+    }
+
+    fn messages_in(
+        conn: &Connection,
+        thread_id: &str,
+        last: Option<usize>,
+    ) -> Result<Vec<ChatMessageRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT * FROM (
+                SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
                     effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
                     arbiter_json, needs_approval, created_at
-             FROM chat_messages
-             WHERE thread_id = ?1
-             ORDER BY seq ASC",
+                FROM chat_messages
+                WHERE thread_id = ?1
+                ORDER BY seq DESC LIMIT ?2
+             ) ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map(params![thread_id], |row| {
+        // SQLite takes a negative limit for none.
+        let limit = last.map_or(-1, |last| last as i64);
+        let rows = stmt.query_map(params![thread_id, limit], |row| {
             let diff_str: Option<String> = row.get(10)?;
             let code_diff = diff_str
                 .map(|s| serde_json::from_str(&s))
