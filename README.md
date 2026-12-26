@@ -173,37 +173,36 @@ imported from a small sample Claude Code transcript.
 
 ## Install
 
-Installers are **pinned to a release tag** and verify what they download. They prefer the prebuilt
-binary from the GitHub release (checked against `SHA256SUMS`) and otherwise build the same tag with
+### Windows
+
+Download **Mirk-Studio-Windows-x64.exe** from the [latest release](https://github.com/wapisocom/mirk/releases/latest)
+with your browser and open it. It is one signed file and needs no installation. For the command line there is
+`mirk-cli-windows-x64.exe`.
+
+Prefer the browser to a PowerShell script that downloads and starts Mirk: antivirus programs can take that
+pattern for an attack, whatever the program is (Norton and Avast call it `IDP.HELU.PSD11`).
+
+### macOS and Linux
+
+The installer is **pinned to a release tag** and verifies what it downloads. It prefers the prebuilt
+binary from the GitHub release (checked against `SHA256SUMS`) and otherwise builds the same tag with
 `cargo install --locked`. Rust is only installed after you confirm.
 
 Recommended (download, read, then run):
 
 ```bash
-# macOS / Linux
-curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.5.0/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.8.1/scripts/install.sh
 less install.sh
 bash install.sh
 ```
 
-```powershell
-# Windows (PowerShell)
-Invoke-WebRequest https://raw.githubusercontent.com/wapisocom/mirk/v0.5.0/scripts/install.ps1 -OutFile install.ps1
-notepad install.ps1
-.\install.ps1
-```
-
-One-liners pinned to the same tag (only if you trust the repository and the tag):
+One-liner pinned to the same tag (only if you trust the repository and the tag):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.5.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.8.1/scripts/install.sh | bash
 ```
 
-```powershell
-irm https://raw.githubusercontent.com/wapisocom/mirk/v0.5.0/scripts/install.ps1 | iex
-```
-
-Options: `--version <tag>`, `--from-source`, `--yes` (`-Version`, `-FromSource`, `-Yes` on Windows).
+Options: `--version <tag>`, `--from-source`, `--yes`.
 
 The Windows x64 programs are code-signed (Authenticode, `CN=WAPI Solutions LLC`, since v0.7.2) and listed in
 `SHA256SUMS.txt`. SmartScreen may still warn until a new version is widely used. When a release also has macOS

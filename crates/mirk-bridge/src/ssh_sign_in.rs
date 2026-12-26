@@ -26,6 +26,9 @@ const HELPER_VARIABLE: &str = "MIRK_ASKPASS";
 const PATIENCE: Duration = Duration::from_secs(150);
 /// For everything between two questions.
 const STEP_LIMIT: Duration = Duration::from_secs(60);
+/// The ssh of Windows sometimes does not end after a command that failed at once, as long as it could
+/// still get input.
+const SILENCE: Duration = Duration::from_secs(if cfg!(windows) { 12 } else { 3600 });
 const LONGEST_MESSAGE: u64 = 16 * 1024;
 const LONGEST_TEXT: usize = 600;
 const LONGEST_OUTPUT: usize = 256 * 1024;
@@ -222,6 +225,20 @@ fn asker(prompt: &str) -> Option<String> {
     (is_name && (named.contains('@') || text.starts_with("The auth"))).then(|| named.to_string())
 }
 
+/// ssh names no more than the first 100 bytes of a key in its question.
+fn is_key_here(key: &str) -> bool {
+    let path = windows_path(key);
+    if path.is_file() {
+        return true;
+    }
+    let begin = path.file_name().and_then(|name| name.to_str());
+    let (Some(folder), Some(begin), true) = (path.parent(), begin, key.len() >= 100) else {
+        return false;
+    };
+    let mut files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files.any(|file| file.file_name().to_string_lossy().starts_with(begin))
+}
+
 /// Only what is certainly such a question. Everything else, also a new password that a server wants, is
 /// shown in the words of the server.
 fn kind_of(prompt: &str) -> Asks {
@@ -233,7 +250,7 @@ fn kind_of(prompt: &str) -> Asks {
     if let Some(rest) = text.strip_prefix("Enter passphrase for key '") {
         let is_here = rest
             .rsplit_once('\'')
-            .is_some_and(|(key, _)| windows_path(key).is_file());
+            .is_some_and(|(key, _)| is_key_here(key));
         return if is_here {
             Asks::Passphrase
         } else {
@@ -476,6 +493,7 @@ async fn ask(
     questions: &mpsc::Sender<Question>,
 ) -> Result<Ended, Failed> {
     let failed = |err: std::io::Error| Failed::other(format!("Mirk cannot start ssh: {err}"));
+    let too_late = || Failed::other(format!("{host} did not answer in time."));
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(failed)?;
     let port = listener.local_addr().map_err(failed)?.port();
     let secret = format!(
@@ -508,8 +526,11 @@ async fn ask(
         .stdout
         .take()
         .map(|out| BufReader::new(out).split(b'\n'));
-    let stderr = tokio::spawn(read_all(child.stderr.take()));
+    let (says, mut said) = mpsc::channel(1);
+    let stderr = tokio::spawn(read_all(child.stderr.take(), says));
 
+    // Since when nothing followed on what was said there after the last answer.
+    let mut silent: Option<Instant> = None;
     let mut asked: Vec<Secret> = Vec::new();
     let mut stdout = String::new();
     let mut is_in = false;
@@ -518,9 +539,15 @@ async fn ask(
             line = next_line(&mut output) => match line {
                 Some(line) if line == SIGNED_IN => {
                     is_in = true;
+                    silent = None;
                     // Without the script the shell there comes to its end.
-                    if let Some(mut input) = input.take().filter(|_| !asked.is_empty()) {
-                        let _ = input.write_all(script.as_bytes()).await;
+                    match input.take() {
+                        Some(mut input) if !asked.is_empty() => {
+                            let _ = input.write_all(script.as_bytes()).await;
+                        }
+                        // The shell came after the silence.
+                        None => return Err(too_late()),
+                        _ => {}
                     }
                 }
                 Some(line) if stdout.len() < LONGEST_OUTPUT => {
@@ -528,17 +555,27 @@ async fn ask(
                     stdout.push('\n');
                 }
                 Some(_) => {}
-                None => output = None,
+                None => {
+                    output = None;
+                    // Nothing listens there any more.
+                    input = None;
+                }
             },
+            Some(()) = said.recv() => silent = Some(Instant::now()),
             status = child.wait(), if output.is_none() => break status.map_err(failed)?,
             helper = listener.accept() => {
                 if let Ok((helper, _)) = helper {
                     answer(host, helper, &secret, questions, &mut asked).await?;
+                    // What was said before this answer does not count.
+                    while said.try_recv().is_ok() {}
+                    silent = None;
                 }
             }
-            () = tokio::time::sleep(STEP_LIMIT) => {
-                return Err(Failed::other(format!("{host} did not answer in time.")));
+            () = wait_for_silence(silent), if input.is_some() && !asked.is_empty() => {
+                input = None;
+                silent = None;
             }
+            () = tokio::time::sleep(STEP_LIMIT) => return Err(too_late()),
         }
     };
     guard.disarm();
@@ -569,10 +606,24 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-async fn read_all(from: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+async fn wait_for_silence(since: Option<Instant>) {
+    match since {
+        Some(since) => tokio::time::sleep_until((since + SILENCE).into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Everything until the end. `says` hears of each part.
+async fn read_all(
+    from: Option<impl tokio::io::AsyncRead + Unpin>,
+    says: mpsc::Sender<()>,
+) -> String {
     let mut text = Vec::new();
     if let Some(from) = from {
-        let _ = from.take(256 * 1024).read_to_end(&mut text).await;
+        let mut from = from.take(256 * 1024);
+        while from.read_buf(&mut text).await.is_ok_and(|read| read > 0) {
+            let _ = says.try_send(());
+        }
     }
     String::from_utf8_lossy(&text).into_owned()
 }
@@ -671,6 +722,21 @@ mod tests {
         ED25519 key fingerprint is SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU.\n\
         This key is not known by any other names.\n\
         Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
+    #[test]
+    fn a_key_with_a_long_name_is_found_although_ssh_cuts_it() {
+        let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let key = folder.join("k".repeat(100));
+        std::fs::write(&key, "").unwrap();
+        let cut = &key.to_str().unwrap()[..folder.to_str().unwrap().len() + 40];
+        let ask = |key: &str| kind_of(&format!("Enter passphrase for key '{key}': "));
+        assert_eq!(ask(key.to_str().unwrap()), Asks::Passphrase);
+        let is_cut_by_ssh = cut.len() >= 100;
+        assert_eq!(ask(cut) == Asks::Passphrase, is_cut_by_ssh, "{cut}");
+        assert_eq!(ask(&cut.replace("kkk", "nnn")), Asks::Other);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn the_questions_of_ssh_are_told_apart() {

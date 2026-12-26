@@ -16,7 +16,7 @@
   Do not ask before installing Rust (rustup) when it is missing.
 #>
 param(
-    [string]$Version = $(if ($env:MIRK_VERSION) { $env:MIRK_VERSION } else { "v0.5.0" }),
+    [string]$Version = $(if ($env:MIRK_VERSION) { $env:MIRK_VERSION } else { "v0.8.1" }),
     [switch]$FromSource,
     [switch]$Yes
 )
@@ -24,12 +24,12 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = "wapisocom/mirk"
 
-if ($Version -notmatch '^v\d') { throw "Version must be a release tag such as v0.5.0 (got: $Version)" }
+if ($Version -notmatch '^v\d') { throw "Version must be a release tag such as v0.8.1 (got: $Version)" }
 
 Write-Host "==> Installing Mirk $Version (Windows)" -ForegroundColor Cyan
 
 function Install-Prebuilt {
-    $asset = "mirk-x86_64-pc-windows-msvc.exe"
+    $asset = "mirk-cli-windows-x64.exe"
     $base = "https://github.com/$Repo/releases/download/$Version"
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("mirk-install-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $work | Out-Null
@@ -37,7 +37,7 @@ function Install-Prebuilt {
         Write-Host "==> Downloading $asset"
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $work $asset)
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile (Join-Path $work "SHA256SUMS")
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $work "SHA256SUMS")
         } catch {
             Write-Host "==> No prebuilt release found for $Version; falling back to a source build." -ForegroundColor Yellow
             return $false
