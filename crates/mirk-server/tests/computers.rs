@@ -33,6 +33,16 @@ fn there(path: &Path) -> String {
     }
 }
 
+/// The folder by its real name: the one for temporary files can be a link (macOS) or a short name
+/// such as `RUNNER~1` (Windows), and Mirk shows the real one.
+fn real(path: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(path).unwrap();
+    match real.to_str().unwrap().strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => real,
+    }
+}
+
 fn write_script(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -62,8 +72,9 @@ impl Far {
     /// `work`: what Claude does there in a turn, as shell commands.
     fn new(app: &App, shell: &Path, claude: FakeAgent, work: &str) -> Self {
         let home = app.root.join("far home");
+        std::fs::create_dir_all(home.join("api")).unwrap();
+        let home = real(&home);
         let project = home.join("api");
-        std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("app.txt"), "one\n").unwrap();
         git(&project, &["init", "-q"]);
         git(&project, &["add", "."]);
