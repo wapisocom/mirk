@@ -199,7 +199,7 @@ impl MirkStore {
             changed += Self::drop_vanished(&tx, thread_id, read, Some((until, reason)))?;
         }
         if is_longer {
-            Self::follow_source_order(&tx, thread_id, read)?;
+            Self::follow_source_order(&tx, thread_id, read, false)?;
         }
         let newest = messages.iter().filter_map(|m| m.created_at.as_ref()).max();
         if let Some(newest) = newest.filter(|_| changed > 0) {

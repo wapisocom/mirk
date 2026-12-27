@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 mod agent_sessions;
 mod chat_parts;
@@ -27,6 +28,11 @@ pub use token_use::{ChatTokens, TokenReport, TokenShare, TokenSums, TokenUse};
 use chat_parts::ARCHIVED_SQL;
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
+
+/// How long a write waits for another process that writes.
+const BUSY_LIMIT: Duration = Duration::from_secs(5);
+/// The same while the database gets its new form. The app gives up on its start after 90 seconds.
+const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
 pub const LATEST_SCHEMA_VERSION: i64 = 12;
@@ -319,6 +325,134 @@ impl<'a> Span<'a> {
     }
 }
 
+/// By this the same message of two versions is found: Mirk has left out the marks around the pictures
+/// of Codex since 0.8.3.
+fn said_in(text: &str) -> String {
+    let words = chat_parts::bare(text);
+    match words.is_empty() {
+        true => "[Image]".into(),
+        false => words,
+    }
+}
+
+fn time_in(at: &str) -> Option<DateTime<Utc>> {
+    let time = DateTime::parse_from_rfc3339(at).ok()?;
+    Some(time.with_timezone(&Utc))
+}
+
+/// A message that an older build imported without a key.
+struct OldMessage {
+    id: String,
+    seq: i64,
+    role: String,
+    content: String,
+    at: Option<DateTime<Utc>>,
+}
+
+/// See [`MirkStore::older_form_in`].
+#[derive(Default)]
+struct OlderForm {
+    /// They have another form now, which is there or comes with this import.
+    gone: Vec<OldMessage>,
+    copied: Vec<Copied>,
+}
+
+/// An old message that came once more.
+struct Copied {
+    old: String,
+    copy: String,
+    key: String,
+    content: String,
+}
+
+impl OlderForm {
+    fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.copied.is_empty()
+    }
+}
+
+/// A transcript of a tool that keeps every message, so all that was said between the first and the
+/// last one is in there.
+struct WholeSource<'a> {
+    first: DateTime<Utc>,
+    newest: DateTime<Utc>,
+    last: &'a ImportedMessageInput,
+}
+
+impl<'a> WholeSource<'a> {
+    fn of(input: &'a ImportedThreadInput) -> Option<Self> {
+        let named = input.messages.iter();
+        let named = named.filter(|m| Span::names_a_row(&m.key));
+        let timed = named.filter_map(|m| Some((time_in(m.created_at.as_deref()?)?, m)));
+        let timed: Vec<_> = timed.collect();
+        let (newest, last) = *timed.iter().max_by_key(|(at, _)| *at)?;
+        Some(Self {
+            first: timed.iter().map(|(at, _)| *at).min()?,
+            newest,
+            last,
+        })
+    }
+
+    /// For each of the old messages, in their order, whether it is in there.
+    fn has(&self, old: &[OldMessage]) -> Vec<bool> {
+        // The parts of the last answer had a message and a time each.
+        let framed = |text: &str| format!("\n\n{}\n\n", text.trim());
+        let answer = framed(&self.last.content);
+        let mut is_same_answer = true;
+        let is_in_there = |m: &OldMessage| {
+            let Some(at) = m.at.filter(|at| *at >= self.first) else {
+                return false;
+            };
+            if at <= self.newest {
+                return true;
+            }
+            is_same_answer &= m.role == self.last.role;
+            let is_part = || {
+                at - self.newest < chrono::Duration::minutes(10)
+                    && answer.contains(&framed(&m.content))
+            };
+            is_same_answer && (m.content.starts_with(TOOLS_RUN) || is_part())
+        };
+        old.iter().map(is_in_there).collect()
+    }
+}
+
+/// Whether nothing is lost when `input` takes the place of all these messages.
+fn has_them_all(input: &ImportedThreadInput, old: &[OldMessage]) -> bool {
+    if let Some(whole) = WholeSource::of(input) {
+        return whole.has(old).into_iter().all(|is_there| is_there);
+    }
+    let mut prompts: HashMap<String, usize> = HashMap::new();
+    let mut answers = String::new();
+    for m in &input.messages {
+        if m.role == "user" {
+            *prompts.entry(said_in(&m.content)).or_default() += 1;
+        } else {
+            answers.push_str(&m.content);
+            answers.push('\n');
+        }
+    }
+    // Each answer behind the one before it: the same words can be there more than once.
+    let mut answers = answers.as_str();
+    let mut has_answer = |text: &str| match answers.split_once(text) {
+        Some((_, rest)) => {
+            answers = rest;
+            true
+        }
+        None => false,
+    };
+    old.iter().all(|m| match m.role.as_str() {
+        "user" => match prompts.get_mut(&said_in(&m.content)) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        },
+        _ => m.content.starts_with(TOOLS_RUN) || has_answer(m.content.trim()),
+    })
+}
+
 /// A whole imported conversation, applied atomically by [`MirkStore::upsert_imported_session`].
 #[derive(Debug, Clone)]
 pub struct ImportedThreadInput {
@@ -382,6 +516,9 @@ const PROMPT_LISTS: [(&str, &str, &str); 2] = [
     ("claude_code", "h:", "cc:"),
     ("gemini_cli", "gmlog:", "gm:"),
 ];
+
+/// What stands for tools whose answer is not there.
+pub(crate) const TOOLS_RUN: &str = "Tools run: ";
 
 /// If `input` has nothing but such prompts: how the keys of the messages in the transcript begin.
 fn transcript_of_prompts(input: &ImportedThreadInput) -> Option<&'static str> {
@@ -577,6 +714,10 @@ fn purge_freed_pages(conn: &Connection) -> Result<()> {
 /// bumps `PRAGMA user_version` atomically with the schema change.
 fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= version {
+        // Another Mirk has done it meanwhile.
+        return Ok(());
+    }
     match version {
         1 => {
             tx.execute_batch(SQLITE_SCHEMA)?;
@@ -799,11 +940,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "database schema version {current} is newer than this build supports ({LATEST_SCHEMA_VERSION}); upgrade Mirk"
         );
     }
+    if current == LATEST_SCHEMA_VERSION {
+        return Ok(());
+    }
+    // With a large database it takes a while, and another Mirk may be at it.
+    conn.busy_timeout(MIGRATION_LIMIT)?;
     for version in (current + 1)..=LATEST_SCHEMA_VERSION {
         apply_migration(conn, version)
             .with_context(|| format!("schema migration to version {version} failed"))?;
     }
-    Ok(())
+    Ok(conn.busy_timeout(BUSY_LIMIT)?)
 }
 
 /// Surfaces a corrupt JSON column as a SQL conversion error instead of silently dropping it.
@@ -924,12 +1070,12 @@ impl MirkStore {
     }
 
     fn init_conn(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(BUSY_LIMIT)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA secure_delete = ON;",
         )?;
         add_search_function(&conn)?;
         migrate(&mut conn)?;
@@ -2301,44 +2447,73 @@ impl MirkStore {
 
     /// Puts the messages into the order of the source. New ones were added at the end, but some can
     /// belong between those that were there: Mirk reads more of a source than it did before.
+    /// `by_time`: the messages behind which the others stood are gone, so their time says where they
+    /// belong.
     fn follow_source_order(
         tx: &Transaction<'_>,
         thread_id: &str,
         read: &[ImportedMessageInput],
+        by_time: bool,
     ) -> Result<()> {
         let mut stmt = tx.prepare_cached(
-            "SELECT message_id, external_message_key FROM chat_messages
+            "SELECT message_id, external_message_key, created_at FROM chat_messages
               WHERE thread_id = ?1 ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let stored: Vec<(String, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, time_in(&r.get::<_, String>(2)?)))
+        })?;
+        let stored: Vec<(String, Option<String>, Option<DateTime<Utc>>)> =
+            rows.collect::<rusqlite::Result<_>>()?;
         let place: HashMap<&str, usize> = stored
             .iter()
             .enumerate()
-            .filter_map(|(i, (_, key))| Some((key.as_deref()?, i)))
+            .filter_map(|(i, (_, key, _))| Some((key.as_deref()?, i)))
             .collect();
-        let of_source: Vec<usize> = read
+        let read = read
             .iter()
-            .filter_map(|m| place.get(m.key.as_str()).copied())
-            .collect();
-        if of_source.is_sorted() {
+            .filter_map(|m| Some((*place.get(m.key.as_str())?, m)));
+        let read: Vec<(usize, &ImportedMessageInput)> = read.collect();
+        let of_source: Vec<usize> = read.iter().map(|(i, _)| *i).collect();
+        if of_source.is_sorted() && !by_time {
             return Ok(());
         }
-        // The others stay behind the message that they stand behind now.
-        let is_of_source: HashSet<usize> = of_source.iter().copied().collect();
+        // The others stay behind all those of the source that they stand behind now.
+        let in_source = of_source.iter().enumerate().map(|(nth, i)| (*i, nth));
+        let in_source: HashMap<usize, usize> = in_source.collect();
+        // How far the conversation is with each of them. One can have an earlier time than those
+        // before it, such as that of its session.
+        let mut newest = None;
+        let times = read.iter().map(|(_, m)| {
+            newest = newest.max(m.created_at.as_deref().and_then(time_in));
+            newest
+        });
+        let times: Vec<Option<DateTime<Utc>>> = times.collect();
         let mut order = Vec::with_capacity(stored.len());
         let mut behind: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut last = None;
-        for i in 0..stored.len() {
-            match last {
-                _ if is_of_source.contains(&i) => last = Some(i),
-                Some(last) => behind.entry(last).or_default().push(i),
+        for (i, (_, _, at)) in stored.iter().enumerate() {
+            if let Some(nth) = in_source.get(&i) {
+                last = last.max(Some(*nth));
+                continue;
+            }
+            let after = match at.filter(|_| by_time) {
+                Some(at) => times
+                    .iter()
+                    .rposition(|other| other.is_some_and(|other| other <= at)),
+                None => last,
+            };
+            let after = after.map(|nth| of_source[nth]);
+            match after {
+                Some(after) => behind.entry(after).or_default().push(i),
                 None => order.push(i),
             }
         }
         for i in of_source {
             order.push(i);
             order.extend(behind.remove(&i).into_iter().flatten());
+        }
+        if order.is_sorted() {
+            return Ok(());
         }
         // Two messages never have the same place, not even for a moment.
         for sign in ["-", ""] {
@@ -2409,6 +2584,12 @@ impl MirkStore {
             .transpose()?
             == Some(true)
         {
+            return Ok(Some(ImportOutcome {
+                thread_id: Some(tid),
+                ..Default::default()
+            }));
+        }
+        if Self::has_only_the_prompts_of(conn, &tid, input)? {
             return Ok(Some(ImportOutcome {
                 thread_id: Some(tid),
                 ..Default::default()
@@ -2558,45 +2739,95 @@ impl MirkStore {
         Ok(stored.into_iter().map(|(id, _)| id).collect())
     }
 
-    /// Messages without a key that an older build imported from this source, although they are in
-    /// `input` too, in the form that they have now.
+    /// Whether `input` is no transcript and has no answers, although an older build imported some
+    /// for this chat. The transcript is gone then, so nothing else has these answers any more.
+    fn has_only_the_prompts_of(
+        conn: &Connection,
+        thread_id: &str,
+        input: &ImportedThreadInput,
+    ) -> Result<bool> {
+        let is_answered = |m: &ImportedMessageInput| m.role != "user" || Span::names_a_row(&m.key);
+        if transcript_of_prompts(input).is_none() && input.messages.iter().any(is_answered) {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key IS NULL AND role <> 'user'
+                AND selection_reason LIKE 'Imported from %')",
+            params![thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The messages that an older build imported and that have no key yet, in their order.
+    fn old_messages_in(conn: &Connection, thread_id: &str) -> Result<Vec<OldMessage>> {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, seq, role, content, created_at FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key IS NULL
+                AND selection_reason LIKE 'Imported from %' ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok(OldMessage {
+                id: r.get(0)?,
+                seq: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                at: time_in(&r.get::<_, String>(4)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Which of those are in `input` too, in the form that they have now.
     fn older_form_in(
         conn: &Connection,
         thread_id: &str,
         input: &ImportedThreadInput,
-    ) -> Result<Vec<String>> {
-        let mut stmt = conn.prepare(
-            "SELECT message_id, role, content, created_at FROM chat_messages
-              WHERE thread_id = ?1 AND external_message_key IS NULL
-                AND selection_reason LIKE 'Imported from %'",
-        )?;
-        let rows = stmt.query_map(params![thread_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        let mut stored: Vec<(String, String, String, String)> =
-            rows.collect::<rusqlite::Result<_>>()?;
-        if stored.is_empty() {
-            return Ok(Vec::new());
-        }
-        let texts = input
-            .messages
-            .iter()
-            .map(|m| (m.role.as_str(), m.content.as_str()));
-        let texts: HashSet<(&str, &str)> = texts.collect();
-        let time = |at: &str| DateTime::parse_from_rfc3339(at).ok();
-        // These tools keep every message, so all that was said since the first one is in there.
-        let is_whole = |m: &&ImportedMessageInput| Span::names_a_row(&m.key);
-        let times = input.messages.iter().filter(is_whole);
-        let oldest = times.filter_map(|m| time(m.created_at.as_deref()?)).min();
-        let is_later = |at: &str| {
-            oldest
-                .zip(time(at))
-                .is_some_and(|(oldest, at)| at >= oldest)
+    ) -> Result<OlderForm> {
+        let mut found = OlderForm::default();
+        let old = Self::old_messages_in(conn, thread_id)?;
+        let Some(last_old) = old.last().map(|m| m.seq) else {
+            return Ok(found);
         };
-        stored.retain(|(_, role, content, at)| {
-            texts.contains(&(role.as_str(), content.as_str())) || is_later(at)
-        });
-        Ok(stored.into_iter().map(|(id, ..)| id).collect())
+        if let Some(whole) = WholeSource::of(input) {
+            let is_there = whole.has(&old);
+            let both = old.into_iter().zip(is_there);
+            found.gone = both
+                .filter_map(|(m, is_there)| is_there.then_some(m))
+                .collect();
+            return Ok(found);
+        }
+        // The next import put them all behind the old ones.
+        let mut stmt = conn.prepare(
+            "SELECT message_id, external_message_key, role, content FROM chat_messages
+              WHERE thread_id = ?1 AND external_message_key IS NOT NULL AND seq > ?2
+                AND selection_reason LIKE 'Imported from %' ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, last_old], |r| {
+            let copy = Copied {
+                old: String::new(),
+                copy: r.get(0)?,
+                key: r.get(1)?,
+                content: r.get(3)?,
+            };
+            Ok((r.get::<_, String>(2)?, copy))
+        })?;
+        let read: HashSet<&str> = input.messages.iter().map(|m| m.key.as_str()).collect();
+        let mut copies: HashMap<(String, String), Vec<Copied>> = HashMap::new();
+        for row in rows {
+            let (role, copy) = row?;
+            if read.contains(copy.key.as_str()) {
+                let text = (role, said_in(&copy.content));
+                copies.entry(text).or_default().push(copy);
+            }
+        }
+        for m in old {
+            let text = (m.role, said_in(&m.content));
+            if let Some(copy) = copies.get_mut(&text).and_then(Vec::pop) {
+                found.copied.push(Copied { old: m.id, ..copy });
+            }
+        }
+        Ok(found)
     }
 
     /// Every message of `input` is stored with the same text, and nothing is left that an import
@@ -2655,10 +2886,11 @@ impl MirkStore {
     /// * `updated_at` follows the session's real last message time, not the import time and not a
     ///   newer time that the source gives to messages which are here already.
     /// * Threads imported by an older build (no keys) are rebuilt when they hold only imported
-    ///   messages, otherwise their identical turns are matched by role and content, and the others
-    ///   go when the source has them in another form.
+    ///   messages and `input` has them all, otherwise their identical turns are matched by role and
+    ///   content, and the others go only when the source has them in another form.
     /// * A Claude Code transcript takes the place of prompts that came from Claude's prompt history,
-    ///   and that history adds nothing to a chat that has the transcript.
+    ///   and that history changes nothing in a chat that has the transcript, or its answers from an
+    ///   older build.
     /// * Deleted (tombstoned) and Mirk-linked sessions are skipped unless `force` is set.
     /// * An unchanged session is only read: no write lock, no write.
     pub fn upsert_imported_session(&self, input: &ImportedThreadInput) -> Result<ImportOutcome> {
@@ -2770,21 +3002,21 @@ impl MirkStore {
                     input.computer,
                 ],
             )?;
+        } else if Self::has_only_the_prompts_of(&tx, &tid, input)? {
+            tx.commit()?;
+            return Ok(ImportOutcome {
+                thread_id: Some(tid),
+                ..Default::default()
+            });
         } else {
             // Legacy (pre-key) imported rows.
-            let legacy_total: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM chat_messages
-                  WHERE thread_id = ?1 AND external_message_key IS NULL
-                    AND selection_reason LIKE 'Imported from %'",
-                params![tid],
-                |r| r.get(0),
-            )?;
+            let old = Self::old_messages_in(&tx, &tid)?;
             let total: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM chat_messages WHERE thread_id = ?1",
                 params![tid],
                 |r| r.get(0),
             )?;
-            if legacy_total > 0 && legacy_total == total {
+            if !old.is_empty() && old.len() as i64 == total && has_them_all(input, &old) {
                 tx.execute(
                     "DELETE FROM chat_messages WHERE thread_id = ?1",
                     params![tid],
@@ -2799,38 +3031,39 @@ impl MirkStore {
             }
         }
 
+        // Of an old message that came once more, the old one stays: it has its place before what was
+        // written in Mirk after it.
+        let mut is_moved = false;
+        if !created {
+            for m in Self::older_form_in(&tx, &tid, input)?.copied {
+                outcome.updated += tx.execute(
+                    "DELETE FROM chat_messages WHERE message_id = ?1",
+                    params![m.copy],
+                )?;
+                tx.execute(
+                    "UPDATE chat_messages SET external_message_key = ?2, content = ?3
+                      WHERE message_id = ?1",
+                    params![m.old, m.key, m.content],
+                )?;
+                is_moved = true;
+            }
+        }
+
         // Existing keyed messages: key -> (message_id, content).
         let mut known: HashMap<String, (String, String)> = HashMap::new();
-        // Unclaimed legacy imported messages: (role, content) -> message ids.
-        let mut legacy: HashMap<(String, String), Vec<String>> = HashMap::new();
+        // Unclaimed legacy imported messages: (role, content) -> messages in their order.
+        let mut legacy: HashMap<(String, String), Vec<OldMessage>> = HashMap::new();
+        let whole = WholeSource::of(input);
         if !created {
             let mut stmt = tx.prepare(
-                "SELECT message_id, external_message_key, role, content, selection_reason
-                   FROM chat_messages WHERE thread_id = ?1 ORDER BY seq ASC",
+                "SELECT external_message_key, message_id, content FROM chat_messages
+                  WHERE thread_id = ?1 AND external_message_key IS NOT NULL",
             )?;
-            let rows = stmt.query_map(params![tid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?;
-            for row in rows {
-                let (mid, key, role, content, reason) = row?;
-                match key {
-                    Some(k) => {
-                        known.insert(k, (mid, content));
-                    }
-                    None if reason
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with("Imported from ")) =>
-                    {
-                        legacy.entry((role, content)).or_default().push(mid);
-                    }
-                    None => {}
-                }
+            let rows = stmt.query_map(params![tid], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            known = rows.collect::<rusqlite::Result<_>>()?;
+            for m in Self::old_messages_in(&tx, &tid)? {
+                let text = (m.role.clone(), said_in(&m.content));
+                legacy.entry(text).or_default().push(m);
             }
         }
 
@@ -2850,11 +3083,23 @@ impl MirkStore {
                 }
                 continue;
             }
-            if let Some(ids) = legacy.get_mut(&(m.role.clone(), m.content.clone())) {
-                if let Some(mid) = ids.pop() {
+            let same = match legacy.is_empty() {
+                true => None,
+                false => legacy.get_mut(&(m.role.clone(), said_in(&m.content))),
+            };
+            if let Some(old) = same {
+                let at = m.created_at.as_deref().and_then(time_in);
+                let place = match (&whole, at) {
+                    // The same words can be there more than once. One of another time goes below.
+                    (Some(_), Some(at)) => old.iter().position(|old| old.at == Some(at)),
+                    _ => (!old.is_empty()).then_some(0),
+                };
+                if let Some(place) = place {
+                    let mid = old.remove(place).id;
                     tx.execute(
-                        "UPDATE chat_messages SET external_message_key = ?2 WHERE message_id = ?1",
-                        params![mid, m.key],
+                        "UPDATE chat_messages SET external_message_key = ?2, content = ?3
+                          WHERE message_id = ?1",
+                        params![mid, m.key, m.content],
                     )?;
                     known.insert(m.key.clone(), (mid, m.content.clone()));
                     continue;
@@ -2873,15 +3118,17 @@ impl MirkStore {
         // that was read is dropped: a source trimmed at the front never loses old turns.
         if !created {
             outcome.updated += Self::drop_vanished(&tx, &tid, &input.messages, None)?;
-            for mid in Self::older_form_in(&tx, &tid, input)? {
+            let gone = Self::older_form_in(&tx, &tid, input)?.gone;
+            for m in &gone {
                 outcome.updated += tx.execute(
                     "DELETE FROM chat_messages WHERE message_id = ?1",
-                    params![mid],
+                    params![m.id],
                 )?;
             }
-        }
-        if !created && outcome.appended > 0 {
-            Self::follow_source_order(&tx, &tid, &input.messages)?;
+            let by_time = !gone.is_empty();
+            if outcome.appended > 0 || is_moved || by_time {
+                Self::follow_source_order(&tx, &tid, &input.messages, by_time)?;
+            }
         }
 
         if !created {
@@ -5162,10 +5409,10 @@ mod tests {
             "th-ext-NEWHASH",
             "sess-old",
             &[(
-                "u2",
+                "cc:u2",
                 "user",
                 "real question",
-                Some("2024-01-03T00:00:00+00:00"),
+                Some("2024-01-01T00:00:00+00:00"),
             )],
         );
         let out = store.upsert_imported_session(&a).unwrap();
@@ -5181,44 +5428,16 @@ mod tests {
         assert!(store.get_thread("th-ext-NEWHASH").unwrap().is_none());
     }
 
-    /// The first versions marked what they imported in Turkish and kept no names of messages. The next
-    /// import did not know them and put the whole conversation beside them.
-    #[test]
-    fn the_messages_of_the_first_versions_go_when_the_transcript_has_them() {
-        let store = MirkStore::open_in_memory().unwrap();
-        let t = |s: u8| format!("2024-01-01T10:00:{s:02}+00:00");
-        let (t1, t5, t8) = (t(1), t(5), t(8));
-        let read = imp_input(
-            "th",
-            "sess",
-            &[
-                ("cc:u1", "user", "one", Some(&t1)),
-                ("cc:a1", "assistant", "I look\n\nDone", Some(&t5)),
-                ("cc:u2", "user", "two", Some(&t8)),
-            ],
-        );
-        store.upsert_imported_session(&read).unwrap();
-        let old = "Claude Code yerel geçmişinden içe aktarıldı";
-        for (i, (role, content, at, reason)) in [
-            ("assistant", "of a part that is gone", t(0), Some(old)),
-            ("user", "one", t(1), Some(old)),
-            ("assistant", "I look", t(2), Some(old)),
-            ("assistant", "Araç çalıştırıldı: Bash", t(3), Some(old)),
-            ("assistant", "Done", t(5), Some(old)),
-            ("user", "two", t(8), Some(old)),
-            ("user", "said in Mirk", t(6), None),
-            ("assistant", "Araç çalıştırıldı: is a text", t(7), None),
-            ("assistant", "Araç çalıştırıldı: Read", t(9), Some(old)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+    /// Adds messages the way the first versions did, which kept no names of them.
+    fn add_old(store: &MirkStore, thread_id: &str, rows: &[(&str, &str, &str, Option<&str>)]) {
+        let before = store.list_messages(thread_id).unwrap().len();
+        for (i, (role, content, at, reason)) in rows.iter().enumerate() {
             let message = ChatMessageRecord {
-                message_id: format!("old-{i}"),
-                thread_id: "th".into(),
+                message_id: format!("old-{}", before + i),
+                thread_id: thread_id.into(),
                 seq: 0,
-                role: role.into(),
-                content: content.into(),
+                role: role.to_string(),
+                content: content.to_string(),
                 model_slug: None,
                 model_name: None,
                 effort: None,
@@ -5228,36 +5447,487 @@ mod tests {
                 handoff: None,
                 arbiter: None,
                 needs_approval: false,
-                created_at: at,
+                created_at: at.to_string(),
             };
             store.append_message(&message).unwrap();
         }
-        {
-            let mut guard = store.lock();
-            let tx = guard.transaction().unwrap();
-            chat_parts::tidy(&tx).unwrap();
-            tx.commit().unwrap();
-        }
+    }
+
+    /// The migration, and a start after it.
+    fn tidy(store: &MirkStore) {
+        let mut guard = store.lock();
+        let tx = guard.transaction().unwrap();
+        chat_parts::tidy(&tx).unwrap();
+        tx.commit().unwrap();
+        drop(guard);
         store.lock_import_marks().clear();
-        let again = store.upsert_imported_session(&read).unwrap();
-        assert_eq!((again.appended, again.updated), (0, 6));
-        let texts = || {
-            let messages = store.list_messages("th").unwrap().into_iter();
-            messages.map(|m| m.content).collect::<Vec<_>>()
-        };
-        let left = [
-            "one",
-            "I look\n\nDone",
-            "two",
-            "of a part that is gone",
-            "said in Mirk",
-            "Araç çalıştırıldı: is a text",
+    }
+
+    fn texts_of(store: &MirkStore, thread_id: &str) -> Vec<String> {
+        let messages = store.list_messages(thread_id).unwrap().into_iter();
+        messages.map(|m| m.content).collect()
+    }
+
+    /// The first versions marked what they imported in Turkish, in two ways. The next import did not
+    /// know these messages and put the whole conversation beside them.
+    #[test]
+    fn the_messages_of_the_first_versions_go_when_the_transcript_has_them() {
+        for mark in ["içe aktarıldı", "aktarıldı"] {
+            let store = MirkStore::open_in_memory().unwrap();
+            let t = |s: u8| format!("2024-01-01T10:00:{s:02}+00:00");
+            let (t0, t1, t2, t3, t5) = (t(0), t(1), t(2), t(3), t(5));
+            let (t6, t7, t8, t9) = (t(6), t(7), t(8), t(9));
+            let read = imp_input(
+                "th",
+                "sess",
+                &[
+                    ("cc:u1", "user", "one", Some(&t1)),
+                    ("cc:a1", "assistant", "I look\n\nDone", Some(&t5)),
+                    ("cc:u2", "user", "two", Some(&t6)),
+                    ("cc:a2", "assistant", "Well\n\nThat is all", Some(&t7)),
+                ],
+            );
+            store.upsert_imported_session(&read).unwrap();
+            let old = format!("Claude Code yerel geçmişinden {mark}");
+            let old = Some(old.as_str());
+            add_old(
+                &store,
+                "th",
+                &[
+                    ("assistant", "of a part that is gone", &t0, old),
+                    ("user", "one", &t1, old),
+                    ("assistant", "I look", &t2, old),
+                    ("assistant", "Araç çalıştırıldı: Bash", &t3, old),
+                    ("assistant", "Done", &t5, old),
+                    ("user", "two", &t6, old),
+                    ("user", "said in Mirk", &t6, None),
+                    ("assistant", "Araç çalıştırıldı: is a text", &t7, None),
+                    ("assistant", "Well", &t7, old),
+                    ("assistant", "That is all", &t8, old),
+                    ("assistant", "Araç çalıştırıldı: Read", &t9, old),
+                    ("user", "after the end of this copy", &t9, old),
+                ],
+            );
+            tidy(&store);
+            let again = store.upsert_imported_session(&read).unwrap();
+            assert_eq!((again.appended, again.updated), (0, 8));
+            // What stays has its place by its time.
+            let left = [
+                "of a part that is gone",
+                "one",
+                "I look\n\nDone",
+                "two",
+                "said in Mirk",
+                "Well\n\nThat is all",
+                "Araç çalıştırıldı: is a text",
+                "after the end of this copy",
+            ];
+            assert_eq!(texts_of(&store, "th"), left);
+            store.lock_import_marks().clear();
+            let again = store.upsert_imported_session(&read).unwrap();
+            assert_eq!((again.appended, again.updated), (0, 0));
+            assert_eq!(texts_of(&store, "th"), left);
+        }
+    }
+
+    /// The person can import an older copy of a transcript that is gone. It does not have what came
+    /// after it, and the same words can be in both parts.
+    #[test]
+    fn a_shorter_copy_takes_nothing_away_from_an_old_chat() {
+        let t = |s: u8| format!("2024-01-01T10:{s:02}:00+00:00");
+        let (t1, t2, t3, t4, t5) = (t(1), t(2), t(3), t(4), t(5));
+        let old = Some("Claude Code yerel geçmişinden aktarıldı");
+        for (source, keys) in [("claude_code", "cc:"), ("codex_cli", "codex_cli:")] {
+            for own in [None, Some("said in Mirk")] {
+                let store = MirkStore::open_in_memory().unwrap();
+                store
+                    .create_thread_full("th", "proj", None, "x", source, Some("sess"), None, 0)
+                    .unwrap();
+                let rows = [
+                    ("user", "go on", t1.as_str(), old),
+                    ("assistant", "Done.", &t2, old),
+                    ("user", "go on", &t3, old),
+                    ("assistant", "Done.", &t4, old),
+                ];
+                add_old(&store, "th", &rows);
+                let own = own.map(|own| ("user", own, t5.as_str(), None));
+                add_old(&store, "th", own.as_slice());
+                tidy(&store);
+                let whole = texts_of(&store, "th");
+                let (one, two) = (format!("{keys}1"), format!("{keys}2"));
+                let three = format!("{keys}3");
+                let mut copy = imp_input(
+                    "th",
+                    "sess",
+                    &[
+                        (&one, "user", "go on", Some(&t1)),
+                        (&two, "assistant", "Done.", Some(&t2)),
+                    ],
+                );
+                copy.source_agent = source.into();
+                for force in [true, false, false] {
+                    copy.force = force;
+                    store.lock_import_marks().clear();
+                    let read = store.upsert_imported_session(&copy).unwrap();
+                    assert_eq!((read.appended, read.updated), (0, 0), "{source}");
+                    assert_eq!(texts_of(&store, "th"), whole, "{source}");
+                }
+                assert!(store.message_keys("th").unwrap().contains_key(&two));
+
+                // One that ends before the last answer, which has the words of the first one.
+                let mut longer = imp_input(
+                    "th",
+                    "sess",
+                    &[
+                        (&one, "user", "go on", Some(&t1)),
+                        (&two, "assistant", "Done.", Some(&t2)),
+                        (&three, "user", "go on", Some(&t3)),
+                    ],
+                );
+                longer.source_agent = source.into();
+                let store = MirkStore::open_in_memory().unwrap();
+                store
+                    .create_thread_full("th", "proj", None, "x", source, Some("sess"), None, 0)
+                    .unwrap();
+                add_old(&store, "th", &rows);
+                add_old(&store, "th", own.as_slice());
+                tidy(&store);
+                store.upsert_imported_session(&longer).unwrap();
+                assert_eq!(texts_of(&store, "th"), whole, "{source}");
+            }
+        }
+    }
+
+    /// Tools whose messages have no times of their own: the old message gets the key of its copy, so
+    /// that it stays before what was written in Mirk after it.
+    #[test]
+    fn a_copy_behind_the_old_message_gives_it_its_key() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let old = Some("Codex CLI yerel geçmişinden aktarıldı");
+        let at = "2024-01-01T10:00:00+00:00";
+        store
+            .create_thread_full("th", "proj", None, "x", "codex_cli", Some("sess"), None, 0)
+            .unwrap();
+        let rows = [
+            ("user", "go on", at, old),
+            ("assistant", "done", at, old),
+            ("user", "go on", at, old),
+            ("user", "said in Mirk", at, None),
         ];
-        assert_eq!(texts(), left);
+        add_old(&store, "th", &rows);
+        let mut read = imp_input(
+            "th",
+            "sess",
+            &[
+                ("codex_cli:1", "user", "go on", Some(at)),
+                ("codex_cli:2", "assistant", "done", Some(at)),
+                ("codex_cli:3", "user", "go on", Some(at)),
+                ("codex_cli:4", "assistant", "all done", Some(at)),
+            ],
+        );
+        read.source_agent = "codex_cli".into();
+        // As the versions did that did not know the old mark.
+        assert_eq!(store.upsert_imported_session(&read).unwrap().appended, 4);
+        assert_eq!(texts_of(&store, "th").len(), 8);
+        tidy(&store);
+        let again = store.upsert_imported_session(&read).unwrap();
+        assert_eq!((again.appended, again.updated), (0, 3));
+        let left = ["go on", "done", "go on", "said in Mirk", "all done"];
+        assert_eq!(texts_of(&store, "th"), left);
         store.lock_import_marks().clear();
         let again = store.upsert_imported_session(&read).unwrap();
         assert_eq!((again.appended, again.updated), (0, 0));
-        assert_eq!(texts(), left);
+    }
+
+    /// The same with a picture, whose marks are no longer part of the message.
+    #[test]
+    fn an_old_message_with_a_picture_is_there_once_and_in_its_place() {
+        let t = |s: u8| format!("2024-01-01T10:00:{s:02}+00:00");
+        let (t1, t2, t3, t4) = (t(1), t(2), t(3), t(4));
+        let old = Some("Codex CLI yerel geçmişinden aktarıldı");
+        let marked = "<image name=[Image #1]>\n</image>\nlook at this";
+        let only = "<image name=[Image #1]>\n</image>";
+        let notes = "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>";
+        let messages = |look: &'static str, only: &'static str| {
+            let mut read = imp_input(
+                "th",
+                "sess",
+                &[
+                    ("codex_cli:1", "user", look, Some(&t1)),
+                    ("codex_cli:2", "assistant", "done", Some(&t2)),
+                    ("codex_cli:3", "user", only, Some(&t3)),
+                    ("codex_cli:4", "assistant", "all done", Some(&t4)),
+                ],
+            );
+            read.source_agent = "codex_cli".into();
+            read
+        };
+        let shown = ["look at this", "done", "[Image]", "all done"];
+        for (is_doubled, own) in [(false, None), (true, None), (true, Some("said in Mirk"))] {
+            let store = MirkStore::open_in_memory().unwrap();
+            store
+                .create_thread_full("th", "proj", None, "x", "codex_cli", Some("sess"), None, 0)
+                .unwrap();
+            let rows = [
+                ("user", notes, t1.as_str(), old),
+                ("user", marked, &t1, old),
+                ("assistant", "done", &t2, old),
+                ("user", only, &t3, old),
+                ("assistant", "all done", &t4, old),
+            ];
+            add_old(&store, "th", &rows);
+            let row = own.map(|own| ("user", own, t4.as_str(), None));
+            add_old(&store, "th", row.as_slice());
+            if is_doubled {
+                let read = store.upsert_imported_session(&messages(marked, only));
+                assert_eq!(read.unwrap().appended, 4);
+            }
+            tidy(&store);
+            let read = messages("look at this", "[Image]");
+            store.upsert_imported_session(&read).unwrap();
+            let left: Vec<_> = shown.into_iter().chain(own).collect();
+            assert_eq!(texts_of(&store, "th"), left);
+            store.lock_import_marks().clear();
+            let again = store.upsert_imported_session(&read).unwrap();
+            assert_eq!((again.appended, again.updated), (0, 0));
+            assert_eq!(texts_of(&store, "th"), left);
+        }
+    }
+
+    /// Versions up to 0.8.2 gave the last of the messages with the same words the first key.
+    #[test]
+    fn what_was_written_in_mirk_stays_behind_the_messages_before_it() {
+        let t = |s: u8| format!("2024-01-01T10:{s:02}:00+00:00");
+        let (t1, t2, t3, t4, t5, t9) = (t(1), t(2), t(3), t(4), t(5), t(9));
+        for (source, keys) in [("claude_code", "cc:"), ("codex_cli", "codex_cli:")] {
+            let key = |nth: u8| format!("{keys}{nth}");
+            let (k1, k2, k3, k4) = (key(1), key(2), key(3), key(4));
+            let whole = [
+                (k1.as_str(), "user", "go on", Some(t1.as_str())),
+                (&k2, "assistant", "done", Some(&t2)),
+                (&k3, "user", "go on", Some(&t3)),
+                (&k4, "assistant", "all done", Some(&t9)),
+            ];
+            let store = MirkStore::open_in_memory().unwrap();
+            let import = |count: usize| {
+                let mut read = imp_input("th", "sess", &whole[..count]);
+                read.source_agent = source.into();
+                store.upsert_imported_session(&read).unwrap()
+            };
+            import(3);
+            for (from, to) in [(&k1, "x"), (&k3, &k1), (&"x".to_string(), &k3)] {
+                let set = "UPDATE chat_messages SET external_message_key = ?2
+                            WHERE external_message_key = ?1";
+                store.lock().execute(set, [from.as_str(), to]).unwrap();
+            }
+            let own = [("user", "said in Mirk", t4.as_str(), None)];
+            add_old(&store, "th", &own);
+            assert_eq!(import(4).appended, 1);
+            let left = ["go on", "done", "go on", "said in Mirk", "all done"];
+            assert_eq!(texts_of(&store, "th"), left, "{source}");
+        }
+
+        // The same words later in the conversation are another message.
+        let store = MirkStore::open_in_memory().unwrap();
+        let first = [
+            ("cc:1", "user", "go on", Some(t1.as_str())),
+            ("cc:2", "assistant", "done", Some(&t2)),
+        ];
+        let read = imp_input("th", "sess", &first);
+        store.upsert_imported_session(&read).unwrap();
+        let old = Some("Claude Code yerel geçmişinden aktarıldı");
+        let rows = [
+            ("user", "go on", t1.as_str(), old),
+            ("assistant", "done", &t2, old),
+            ("user", "said in Mirk", &t4, None),
+        ];
+        add_old(&store, "th", &rows);
+        tidy(&store);
+        let more = [
+            first[0],
+            first[1],
+            ("cc:3", "user", "go on", Some(&t5)),
+            ("cc:4", "assistant", "all done", Some(&t9)),
+        ];
+        let read = imp_input("th", "sess", &more);
+        assert_eq!(store.upsert_imported_session(&read).unwrap().appended, 2);
+        let left = ["go on", "done", "said in Mirk", "go on", "all done"];
+        assert_eq!(texts_of(&store, "th"), left);
+        let messages = store.list_messages("th").unwrap();
+        assert_eq!(messages[3].created_at, t5);
+    }
+
+    /// The same words come again in a session that went on, and a source can end with a message that
+    /// has the time of its beginning.
+    #[test]
+    fn what_was_written_in_mirk_stays_before_what_came_later() {
+        let t = |s: u8| format!("2024-01-01T10:{s:02}:00+00:00");
+        let (t0, t1, t2, t4, t5, t6) = (t(0), t(1), t(2), t(4), t(5), t(6));
+        for (source, keys) in [("codex_cli", "codex_cli:"), ("gemini_cli", "gm:")] {
+            let key = |nth: u8| format!("{keys}{nth}");
+            let (k1, k2, k3, k4) = (key(1), key(2), key(3), key(4));
+            let all = [
+                (k1.as_str(), "user", "go on", Some(t1.as_str())),
+                (&k2, "assistant", "done", Some(&t2)),
+                (&k3, "user", "go on", Some(&t5)),
+                (&k4, "assistant", "all done", Some(&t6)),
+                ("h:5", "assistant", "Tools run: Read", Some(&t0)),
+            ];
+            let import = |store: &MirkStore, count: usize| {
+                let mut read = imp_input("th", "sess", &all[..count]);
+                read.source_agent = source.into();
+                store.lock_import_marks().clear();
+                store.upsert_imported_session(&read).unwrap()
+            };
+            let store = MirkStore::open_in_memory().unwrap();
+            store
+                .create_thread_full("th", "proj", None, "x", source, Some("sess"), None, 0)
+                .unwrap();
+            let old = Some("Codex CLI yerel geçmişinden aktarıldı");
+            let rows = [
+                ("user", "go on", t1.as_str(), old),
+                ("assistant", "done", &t2, old),
+                ("user", "said in Mirk", &t4, None),
+            ];
+            add_old(&store, "th", &rows);
+            assert_eq!(import(&store, 2).appended, 2);
+            tidy(&store);
+            import(&store, 5);
+            let left = [
+                "go on",
+                "done",
+                "said in Mirk",
+                "go on",
+                "all done",
+                "Tools run: Read",
+            ];
+            assert_eq!(texts_of(&store, "th"), left, "{source}");
+            let again = import(&store, 5);
+            assert_eq!((again.appended, again.updated), (0, 0), "{source}");
+        }
+    }
+
+    /// The tools keep their list of prompts longer than the transcripts.
+    #[test]
+    fn a_list_of_prompts_never_takes_the_answers_of_an_older_build_away() {
+        let t = |s: u8| format!("2024-01-01T10:00:{s:02}+00:00");
+        let (t1, t2, t3, t4, t9) = (t(1), t(2), t(3), t(4), t(9));
+        for (source, key, reason) in [
+            (
+                "claude_code",
+                "h:",
+                "Claude Code yerel geçmişinden içe aktarıldı",
+            ),
+            (
+                "claude_code",
+                "h:",
+                "Claude Code yerel geçmişinden aktarıldı",
+            ),
+            (
+                "claude_code",
+                "h:",
+                "Imported from Claude Code local history",
+            ),
+            ("codex_cli", "h:", "Codex CLI yerel geçmişinden aktarıldı"),
+            (
+                "gemini_cli",
+                "gmlog:",
+                "Gemini CLI yerel geçmişinden aktarıldı",
+            ),
+        ] {
+            let store = MirkStore::open_in_memory().unwrap();
+            let (one, two, three) = (format!("{key}1"), format!("{key}2"), format!("{key}3"));
+            let four = format!("{key}4");
+            let mut prompts = imp_input(
+                "th",
+                "sess",
+                &[
+                    (&one, "user", "one", Some(&t1)),
+                    (&two, "user", "two", Some(&t3)),
+                ],
+            );
+            prompts.source_agent = source.into();
+            let add_chat = |id: &str| {
+                store
+                    .create_thread_full(id, "proj", None, "one", source, Some("sess"), None, 0)
+                    .unwrap();
+                let old = Some(reason);
+                let rows = [
+                    ("user", "one", t1.as_str(), old),
+                    ("assistant", "first answer", &t2, old),
+                    ("user", "two", &t3, old),
+                    ("assistant", "second answer", &t4, old),
+                ];
+                add_old(&store, id, &rows);
+            };
+            let whole = ["one", "first answer", "two", "second answer"];
+            add_chat("th");
+            tidy(&store);
+            for force in [false, true] {
+                prompts.force = force;
+                let read = store.upsert_imported_session(&prompts).unwrap();
+                assert_eq!((read.appended, read.updated), (0, 0), "{reason}");
+                assert_eq!(read.thread_id.as_deref(), Some("th"));
+                assert_eq!(texts_of(&store, "th"), whole, "{reason}");
+            }
+            // A build that did not know the old mark has put the prompts behind them.
+            // One was sent while the tool worked, which they did not see: it is there once.
+            let again = [
+                (&one, "one", &t1),
+                (&two, "two", &t3),
+                (&four, "two", &t3),
+                (&three, "two", &t9),
+            ];
+            for (key, text, at) in again {
+                let reason = format!("Imported from {source} local history");
+                add_old(&store, "th", &[("user", text, at, Some(&reason))]);
+                let set = "UPDATE chat_messages SET external_message_key = ?1
+                            WHERE seq = (SELECT MAX(seq) FROM chat_messages)";
+                store.lock().execute(set, [key]).unwrap();
+            }
+            tidy(&store);
+            prompts.force = false;
+            store.upsert_imported_session(&prompts).unwrap();
+            let left = [&whole[..], &["two", "two"]].concat();
+            assert_eq!(texts_of(&store, "th"), left, "{reason}");
+
+            // In a chat that goes on in Mirk, the old prompt itself got the key.
+            let set = "UPDATE chat_messages SET content = 'go on',
+                              external_message_key = CASE seq WHEN 3 THEN ?1 END
+                        WHERE role = 'user' AND seq < 4";
+            store.lock().execute(set, [&two]).unwrap();
+            tidy(&store);
+            let left = [
+                "go on",
+                "first answer",
+                "go on",
+                "second answer",
+                "two",
+                "two",
+            ];
+            assert_eq!(texts_of(&store, "th"), left, "{reason}");
+        }
+    }
+
+    /// Two windows that start at the same time after an update.
+    #[test]
+    fn two_can_open_an_old_database_at_the_same_time() {
+        let path = std::env::temp_dir().join(format!("mirk-both-{}.db", std::process::id()));
+        drop(MirkStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 11).unwrap();
+        // The first one is at it. The other one waits and then has nothing to do.
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let other = {
+            let path = path.clone();
+            std::thread::spawn(move || MirkStore::open(path).unwrap().schema_version().unwrap())
+        };
+        std::thread::sleep(BUSY_LIMIT + Duration::from_secs(1));
+        conn.pragma_update(None, "user_version", 12).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(other.join().unwrap(), 12);
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

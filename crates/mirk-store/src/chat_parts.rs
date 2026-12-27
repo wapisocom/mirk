@@ -540,7 +540,7 @@ pub(crate) fn is_named_in(conn: &Connection, thread_id: &str) -> Result<bool> {
 }
 
 /// The words of a message without spaces and without the lines that mark a picture.
-fn bare(text: &str) -> String {
+pub(crate) fn bare(text: &str) -> String {
     let is_mark = |line: &&str| {
         let line = line.trim();
         line == "</image>" || (line.starts_with("<image") && line.ends_with('>'))
@@ -579,18 +579,53 @@ fn drop_doubled_pictures(tx: &Transaction<'_>, codex: &str) -> Result<()> {
 pub(crate) fn tidy(tx: &Transaction<'_>) -> Result<()> {
     // The first ones marked what they imported in Turkish. Nothing knew these messages as imported
     // any more, so the next import put the same conversation beside them.
-    let mark = " yerel geçmişinden içe aktarıldı";
-    tx.execute(
-        "UPDATE chat_messages SET content = replace(content, 'Araç çalıştırıldı: ', 'Tools run: ')
-          WHERE role = 'assistant' AND external_message_key IS NULL
-            AND selection_reason LIKE '%' || ?1 AND content LIKE 'Araç çalıştırıldı: %'",
-        [mark],
-    )?;
+    // One look at all messages for both marks: there can be hundreds of megabytes.
     tx.execute(
         "UPDATE chat_messages
-            SET selection_reason = 'Imported from ' || replace(selection_reason, ?1, ' local history')
-          WHERE selection_reason LIKE '%' || ?1",
-        [mark],
+            SET selection_reason = 'Imported from ' ||
+                    replace(replace(selection_reason, ?1, ' local history'), ?2, ' local history'),
+                content = CASE
+                    WHEN role = 'assistant' AND external_message_key IS NULL
+                         AND substr(content, 1, length(?3)) = ?3
+                    THEN ?4 || substr(content, length(?3) + 1) ELSE content END
+          WHERE selection_reason LIKE '%' || ?1 OR selection_reason LIKE '%' || ?2",
+        [
+            " yerel geçmişinden içe aktarıldı",
+            " yerel geçmişinden aktarıldı",
+            "Araç çalıştırıldı: ",
+            crate::TOOLS_RUN,
+        ],
+    )?;
+    // Where the transcript was gone by then, only the prompts came once more, from the tool's list
+    // of them, and nothing would take them away. They stand behind the old messages. One between
+    // these is the old message itself, which has got a key.
+    tx.execute(
+        "WITH old AS (
+            SELECT thread_id, MAX(seq) AS last,
+                   MAX(CASE WHEN role <> 'user' THEN created_at END) AS last_answer
+              FROM chat_messages
+             WHERE external_message_key IS NULL AND selection_reason LIKE 'Imported from %'
+             GROUP BY thread_id),
+         again AS MATERIALIZED (
+            SELECT m.message_id, m.thread_id, m.content,
+                   ROW_NUMBER() OVER (PARTITION BY m.thread_id, m.content ORDER BY m.seq) AS nth
+              FROM chat_messages m JOIN old ON old.thread_id = m.thread_id
+             WHERE m.role = 'user' AND m.selection_reason LIKE 'Imported from %'
+               AND (m.external_message_key GLOB 'h:*' OR m.external_message_key GLOB 'gmlog:*')
+               AND m.seq > old.last AND m.created_at <= old.last_answer
+               AND m.thread_id NOT IN (SELECT thread_id FROM chat_messages
+                    WHERE role <> 'user' AND external_message_key IS NOT NULL)),
+         prompts AS MATERIALIZED (
+            SELECT thread_id, content, COUNT(*) AS times FROM chat_messages
+             WHERE external_message_key IS NULL AND role = 'user'
+               AND selection_reason LIKE 'Imported from %'
+               AND thread_id IN (SELECT thread_id FROM again)
+             GROUP BY thread_id, content)
+         DELETE FROM chat_messages WHERE message_id IN (
+            SELECT again.message_id FROM again JOIN prompts
+                ON prompts.thread_id = again.thread_id AND prompts.content = again.content
+             WHERE again.nth <= prompts.times)",
+        [],
     )?;
     // They cut titles shorter, and then took their own for one that the person had chosen. Nobody
     // could give an imported chat a name.
@@ -613,27 +648,62 @@ pub(crate) fn tidy(tx: &Transaction<'_>) -> Result<()> {
     // What the tools note for themselves between the messages, and pictures: a message with one was
     // stored with and without the marks around it. One that was really sent twice has another time.
     let of_tool = |tool: &str| {
-        format!(
-            "role = 'user' AND selection_reason LIKE 'Imported from %' AND thread_id IN
-             (SELECT thread_id FROM chat_threads WHERE source_agent = '{tool}')"
-        )
+        format!("thread_id IN (SELECT thread_id FROM chat_threads WHERE source_agent = '{tool}')")
     };
-    let codex = &of_tool("codex_cli");
-    let claude = &of_tool("claude_code");
-    for (tool, note) in [
-        (codex, "<turn_aborted>"),
-        (codex, "<skill>"),
-        (codex, "<user_shell_command>"),
-        (codex, "<subagent_notification>"),
-        (claude, "<task-notification>"),
-        (claude, "[Request interrupted by user"),
-    ] {
-        tx.execute(
-            &format!("DELETE FROM chat_messages WHERE {tool} AND substr(content, 1, ?1) = ?2"),
-            params![note.len() as i64, note],
-        )?;
-    }
-    drop_doubled_pictures(tx, codex)?;
+    let notes = [
+        ("codex_cli", "<turn_aborted>", ""),
+        ("codex_cli", "<skill>", ""),
+        ("codex_cli", "<user_shell_command>", ""),
+        ("codex_cli", "<subagent_notification>", ""),
+        ("claude_code", "<task-notification>", ""),
+        ("claude_code", "[Request interrupted by user", ""),
+        // The first versions took these for messages of the person. With the end, so that nothing
+        // goes that was written behind them.
+        ("codex_cli", "# AGENTS.md instructions", "</INSTRUCTIONS>"),
+        (
+            "codex_cli",
+            "# AGENTS.md instructions",
+            "</environment_context>",
+        ),
+        ("codex_cli", "<user_instructions>", "</user_instructions>"),
+        (
+            "codex_cli",
+            "<environment_context>",
+            "</environment_context>",
+        ),
+        (
+            "claude_code",
+            "<local-command-caveat>",
+            "</local-command-caveat>",
+        ),
+        (
+            "claude_code",
+            "<local-command-stdout>",
+            "</local-command-stdout>",
+        ),
+        (
+            "claude_code",
+            "<command-name>/exit</command-name>",
+            "</command-args>",
+        ),
+    ];
+    let is_note = notes.map(|(tool, note, end)| {
+        let ends = format!(
+            "substr(rtrim(content, ' ' || char(10)), -{0}) = '{end}'",
+            end.len()
+        );
+        let ends = if end.is_empty() { "1" } else { &ends };
+        let is_there = format!("substr(content, 1, {}) = '{note}' AND {ends}", note.len());
+        format!("({} AND {is_there})", of_tool(tool))
+    });
+    let imported = "role = 'user' AND selection_reason LIKE 'Imported from %'";
+    let mut stmt = tx.prepare(&format!(
+        "DELETE FROM chat_messages WHERE {imported} AND ({}) RETURNING thread_id",
+        is_note.join(" OR ")
+    ))?;
+    let of_notes = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let of_notes: HashSet<String> = of_notes.collect::<rusqlite::Result<_>>()?;
+    drop_doubled_pictures(tx, &format!("{imported} AND {}", of_tool("codex_cli")))?;
     // Chats without a message: of the above, and of every press on "New chat" that led to nothing.
     let mut stmt = tx.prepare(&format!(
         "SELECT thread_id FROM chat_threads
@@ -644,7 +714,15 @@ pub(crate) fn tidy(tx: &Transaction<'_>) -> Result<()> {
     ))?;
     let yesterday = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
     let empty = stmt.query_map([yesterday], |r| r.get::<_, String>(0))?;
-    for id in empty.collect::<rusqlite::Result<Vec<_>>>()? {
+    let mut empty: HashSet<String> = empty.collect::<rusqlite::Result<_>>()?;
+    let mut has_messages =
+        tx.prepare("SELECT EXISTS(SELECT 1 FROM chat_messages WHERE thread_id = ?1)")?;
+    for id in of_notes {
+        if !has_messages.query_row([&id], |r| r.get::<_, bool>(0))? {
+            empty.insert(id);
+        }
+    }
+    for id in empty {
         MirkStore::delete_thread_in_tx(tx, &id, false)?;
     }
     Ok(())
@@ -1259,6 +1337,9 @@ mod tests {
     fn the_migration_removes_notes_of_the_tools_and_doubled_pictures() {
         let store = MirkStore::open_in_memory().unwrap();
         let picture = "<image name=[Image #1]>\n</image>\nWhat is  this?";
+        // The person wrote something behind what a tool had put there.
+        let own = "<environment_context>x</environment_context>\n\
+                   <local-command-stdout>y</local-command-stdout> And now?";
         let said = |session: &str| {
             let messages = store.list_messages(&chat_id_of(&store, session)).unwrap();
             let texts = messages.into_iter().map(|m| m.content);
@@ -1281,9 +1362,33 @@ mod tests {
             ("u5", 11, "<skill>\n<name>x</name></skill>"),
             ("a5", 12, "[Request interrupted by user] is a note"),
             ("u6", 13, "[Request interrupted by user for tool use]"),
+            ("a6", 14, "Yes"),
+            ("u7", 15, own),
+            ("a7", 16, "Well"),
+            (
+                "u8",
+                17,
+                "<local-command-stdout>ok</local-command-stdout>\n",
+            ),
         ];
         import_of(&store, "codex_cli", "x", &messages);
         import_of(&store, "claude_code", "c", &messages);
+        // Nothing was said in these.
+        let left_at_once = "<command-name>/exit</command-name>\n\
+                            <command-args></command-args>";
+        import_of(
+            &store,
+            "claude_code",
+            "left",
+            &[
+                ("u1", 0, left_at_once),
+                ("a1", 1, "x"),
+                ("u2", 2, "<local-command-stdout>Bye!</local-command-stdout>"),
+            ],
+        );
+        let left_chat = chat_id_of(&store, "left");
+        let set = "DELETE FROM chat_messages WHERE thread_id = ?1 AND role <> 'user'";
+        store.lock().execute(set, [&left_chat]).unwrap();
         {
             let mut guard = store.lock();
             let tx = guard.transaction().unwrap();
@@ -1299,10 +1404,21 @@ mod tests {
             "A dog",
             "[Request interrupted by user] is a note",
             "[Request interrupted by user for tool use]",
+            "Yes",
+            own,
+            "Well",
+            "<local-command-stdout>ok</local-command-stdout>\n",
         ];
         assert_eq!(said("x"), left.join("|"));
         assert_eq!(said("c").matches("What is this?").count(), 2);
-        assert!(said("c").ends_with("</skill>|[Request interrupted by user] is a note"));
+        assert!(store.get_thread(&left_chat).unwrap().is_none());
+        let end = [
+            "[Request interrupted by user] is a note",
+            "Yes",
+            own,
+            "Well",
+        ];
+        assert!(said("c").ends_with(&format!("</skill>|{}", end.join("|"))));
     }
 
     #[test]
