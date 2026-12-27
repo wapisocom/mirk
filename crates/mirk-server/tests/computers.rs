@@ -421,7 +421,7 @@ async fn the_sessions_of_a_connected_computer_are_recognized_in_the_remote_list(
 async fn a_computer_that_does_not_answer_is_explained() {
     let app = App::start(claude(&[]), codex(&[]), &[ProviderId::ClaudeCode]).await;
     let ssh = FakeAgent::new(&[
-        json!({"stderr": "me@devbox: Permission denied (publickey).\n"}),
+        json!({"stderr": "me@locked: Permission denied (publickey).\n"}),
         json!({"exit": 255}),
     ]);
     std::env::set_var("MIRK_SSH_BIN", ssh.program());
@@ -432,7 +432,9 @@ async fn a_computer_that_does_not_answer_is_explained() {
         assert_eq!(status, 400, "{bad}");
     }
     assert!(ssh.starts().is_empty());
-    let (status, body) = connect(&app).await;
+    // Not the computer of the other tests: Mirk would leave it alone for a while.
+    let locked = json!({"host": "me@locked"});
+    let (status, body) = app.call(Method::POST, "/computers", locked).await;
     assert_eq!(status, 502);
     assert_eq!(body["needs_sign_in"], true, "{body}");
     let error = body["error"].as_str().unwrap();
