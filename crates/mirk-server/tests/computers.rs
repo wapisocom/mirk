@@ -349,6 +349,75 @@ async fn a_session_that_was_begun_there_goes_on_in_mirk() {
 }
 
 #[tokio::test]
+async fn the_sessions_of_a_connected_computer_are_recognized_in_the_remote_list() {
+    let Some(shell) = shell() else {
+        return;
+    };
+    let answer = |response: Value| {
+        json!({"send": {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$last/request_id", "response": response}}})
+    };
+    let listed = ["A", "B", "C"].map(|name| {
+        json!({"id": format!("session_{name}"), "title": format!("Listed {name}"),
+            "status": "idle", "worker_status": "idle", "environment_kind": "bridge",
+            "connection_status": "disconnected", "last_event_at": "2026-12-23T10:00:00Z"})
+    });
+    let list = vec![
+        json!({"args": ["--no-session-persistence"]}),
+        json!({"expect": {"request": {"subtype": "initialize"}}}),
+        answer(json!({"account": {"email": "a@example.com"}})),
+        json!({"expect": {"request": {"subtype": "list_cloud_sessions"}}}),
+        answer(json!({"status": "ok", "truncated": false, "sessions": listed})),
+    ];
+    let app = App::start(claude(&[list]), codex(&[]), &[ProviderId::ClaudeCode]).await;
+    let parts = [says(&["agents"], "[]")];
+    let far = Far::new(&app, &shell, claude_with(&[FAR_MODEL], &parts), ":");
+    let id = new_id();
+    let file = far.home.join(format!(".claude/projects/x/{id}.jsonl"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let named = |name: &str| {
+        let row = json!({"type": "bridge-session", "sessionId": id,
+            "bridgeSessionId": format!("cse_{name}")});
+        format!("{row}\n")
+    };
+    let first = json!({"type": "user", "sessionId": id, "uuid": new_id(),
+        "cwd": there(&far.project), "timestamp": "2026-12-20T10:00:00Z",
+        "message": {"role": "user", "content": "Look at the login"}});
+    let text = format!("{first}\n{}{}", named("A"), named("B"));
+    std::fs::write(&file, &text).unwrap();
+    // It was connected in an earlier run of Mirk, so nobody has asked it for anything yet.
+    app.store.add_computer(HOST).unwrap();
+
+    let rows = || async {
+        let tool = app.get("/remote/sessions").await["tools"][0].clone();
+        let rows = tool["sessions"].as_array().unwrap().iter();
+        let row = |row: &Value| (row["id"].clone(), row["computer"].clone());
+        rows.map(row).collect::<Vec<_>>()
+    };
+    let expected = vec![(json!("A"), json!(HOST)), (json!("C"), Value::Null)];
+    let began = std::time::Instant::now();
+    while rows().await != expected {
+        let is_late = began.elapsed() > tools_app::LIMIT;
+        assert!(!is_late, "{:?}\n{}", rows().await, app.what_happened());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let open = json!({"id": "A"});
+    let (status, body) = app.call(Method::POST, "/remote/claude/open", open).await;
+    assert_eq!(status, 200, "{body}");
+    let chat = body["thread_id"].as_str().unwrap();
+    // It is opened to other devices once more. The chat keeps the name.
+    std::fs::write(&file, text + &named("C")).unwrap();
+    app.get(&format!("/computers/{HOST}/sessions?refresh=1"))
+        .await;
+    let chats = app.store.threads_by_remote_name("claude").unwrap();
+    for name in ["A", "B", "C"] {
+        assert_eq!(chats[name], [chat], "{name}");
+    }
+    assert_eq!(rows().await, [(json!("A"), json!(HOST))]);
+}
+
+#[tokio::test]
 async fn a_computer_that_does_not_answer_is_explained() {
     let app = App::start(claude(&[]), codex(&[]), &[ProviderId::ClaudeCode]).await;
     let ssh = FakeAgent::new(&[

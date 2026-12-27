@@ -562,6 +562,267 @@ async fn closing_mirk_does_not_wait_for_an_answer() {
     assert!(app.store.awaited_cloud_threads().unwrap().is_empty());
 }
 
+/// A session on a computer.
+fn bridge(id: &str, minute: u32) -> Value {
+    session(
+        id,
+        &format!("Listed {id}"),
+        minute,
+        json!({"environment_kind": "bridge"}),
+    )
+}
+
+/// The copy of a session, without a message.
+fn copy_of(store: &MirkStore, session_id: &str) -> String {
+    let reference = json!({"session_id": session_id, "title": "Copy"}).to_string();
+    let new = NewRemoteChat {
+        thread_id: &format!("copy-{session_id}"),
+        session_id,
+        folder: "Claude",
+        title: "Copy",
+        reference: &reference,
+        url: "https://claude.ai/code/x",
+    };
+    store.open_remote_chat(&new).unwrap()
+}
+
+fn own_message(store: &MirkStore, chat: &str) {
+    let ours = json!({"message_id": format!("user-{chat}"), "thread_id": chat, "seq": 0,
+        "role": "user", "content": "Hello there", "needs_approval": false,
+        "created_at": "2026-12-23T10:00:00Z"});
+    let ours = serde_json::from_value(ours).unwrap();
+    store.append_message(&ours).unwrap();
+}
+
+/// Claude Code wrote this transcript here, and calls the session by this name on claude.ai. Returns
+/// the id of the session.
+fn transcript(app: &App, minute: u32, name: &str) -> String {
+    let id = new_id();
+    let folder = app.root.join("home/.claude/projects/demo");
+    std::fs::create_dir_all(&folder).unwrap();
+    let message = json!({"type": "user", "uuid": new_id(), "cwd": app.root.join("demo"),
+        "timestamp": format!("2026-12-23T10:{minute:02}:00Z"),
+        "message": {"role": "user", "content": format!("Look at {minute}")}});
+    let note = json!({"type": "bridge-session", "sessionId": id,
+        "bridgeSessionId": format!("cse_{name}")});
+    let text = format!("{message}\n{note}\n");
+    std::fs::write(folder.join(format!("{id}.jsonl")), text).unwrap();
+    id
+}
+
+async fn scan(app: &App) {
+    let scan = json!({"source": "claude_code"});
+    let (status, body) = app
+        .call(Method::POST, "/external-sessions/scan", scan)
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+fn chat_of(app: &App, session: &str) -> String {
+    app.store.thread_of_agent_session(session).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_copy_makes_way_for_the_chat_of_its_session() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let empty = copy_of(&store, "Empty");
+    let written = copy_of(&store, "Written");
+    let open = copy_of(&store, "Open");
+    own_message(&store, &written);
+    let list = [bridge("Empty", 5), bridge("Written", 4), bridge("Open", 3)];
+    let tool = claude(&[helper(&[listed(&list), listed(&list)])]);
+    let mut app = App::start_with(store, tool, codex(&[]), CLAUDE).await;
+    let tool = sessions(&mut app, false).await;
+    assert_eq!(row(&tool, "Empty")["thread_id"], empty, "{tool}");
+    assert_eq!(row(&tool, "Empty")["others"], json!([]));
+    assert_eq!(refresh(&app, &open).await.0, 200);
+
+    // Long transcripts are read later.
+    let names = ["Empty", "Written", "Open"];
+    let own = names.map(|name| transcript(&app, 1, name));
+    scan(&app).await;
+    let own = own.map(|id| chat_of(&app, &id));
+    let tool = sessions(&mut app, true).await;
+    for (name, chat) in names.iter().zip(&own) {
+        assert_eq!(row(&tool, name)["thread_id"], *chat, "{tool}");
+    }
+    // The open one goes when nobody looks at it any more.
+    let others = names.map(|name| row(&tool, name)["others"].clone());
+    assert_eq!(others, [json!([]), json!([written]), json!([open])]);
+    let chats = app.chats().await;
+    assert!(!chats.contains(&empty), "it never had a message");
+    assert!(chats.contains(&written) && chats.contains(&open));
+    assert_eq!(texts(&app, &written).await, ["Hello there"]);
+    // Whoever chooses the session leaves the copy.
+    assert_eq!(opened(&app, "Open").await, own[2]);
+    assert!(!app.chats().await.contains(&open));
+    assert_eq!(app.claude.off_script(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn chats_that_share_one_remote_session_are_one_row() {
+    let list = [bridge("One", 5)];
+    let tool = claude(&[helper(&[listed(&list), listed(&list)])]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let ids = [30, 20, 10].map(|minute| transcript(&app, minute, "One"));
+    scan(&app).await;
+    let chats = ids.clone().map(|id| chat_of(&app, &id));
+    let shown = |tool: &Value| {
+        let others = row(tool, "One")["others"].as_array().unwrap().clone();
+        (row(tool, "One")["thread_id"].clone(), others.len())
+    };
+    let tool = sessions(&mut app, false).await;
+    assert_eq!(shown(&tool), (json!(chats[0]), 2), "the newest: {tool}");
+    // The one in which Claude works now.
+    let folder = app.root.join("home/.claude/sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    let record = json!({"sessionId": ids[2], "bridgeSessionId": "cse_One", "pid": 1});
+    std::fs::write(folder.join("1.json"), record.to_string()).unwrap();
+    let tool = sessions(&mut app, true).await;
+    assert_eq!(shown(&tool), (json!(chats[2]), 2), "{tool}");
+    assert_eq!(opened(&app, "One").await, chats[2]);
+    assert_eq!(app.chats().await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_session_without_a_message_stays_one_of_this_computer() {
+    let list = [bridge("Here", 5)];
+    let tool = claude(&[helper(&[listed(&list), listed(&list)])]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let folder = app.root.join("home/.claude/sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    let record = json!({"sessionId": new_id(), "bridgeSessionId": "cse_Here", "pid": 1});
+    std::fs::write(folder.join("1.json"), record.to_string()).unwrap();
+    let tool = sessions(&mut app, false).await;
+    assert_eq!(row(&tool, "Here")["place"], "this_computer", "{tool}");
+    // It is closed.
+    std::fs::remove_file(folder.join("1.json")).unwrap();
+    let tool = sessions(&mut app, true).await;
+    assert_eq!(row(&tool, "Here")["place"], "this_computer", "{tool}");
+    let (status, body) = open(&app, "Here").await;
+    assert_eq!(status, 409, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("no messages of this session"), "{why}");
+    assert!(app.chats().await.is_empty(), "no copy that shows nothing");
+}
+
+/// Claude Code answers these messages on this computer. It stays open between them.
+fn local_turns(own: &str, texts: &[&str]) -> Vec<Value> {
+    let mut part = vec![
+        json!({"args": ["--permission-prompt-tool"]}),
+        json!({"expect": {"type": "control_request"}}),
+        answer(json!({"account": {"tokenSource": "claude.ai"}})),
+    ];
+    for text in texts {
+        part.extend([
+            json!({"expect": {"type": "user"}, "as": "message"}),
+            json!({"send": {"type": "system", "subtype": "init", "session_id": own}}),
+            json!({"send": {"type": "result", "subtype": "success", "is_error": false,
+                "result": text, "terminal_reason": "completed", "num_turns": 1,
+                "user_message_uuids": ["$message/uuid"], "usage": {}}}),
+        ]);
+    }
+    part
+}
+
+#[tokio::test]
+async fn a_session_that_is_gone_goes_on_with_a_model_of_this_computer() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let empty = copy_of(&store, "B");
+    let begin = [
+        said("user", "u1", 1, "Fix it"),
+        said("assistant", "a1", 2, "Half done."),
+    ];
+    let is_gone = vec![
+        json!({"expect": {"request": {"subtype": "get_cloud_session_transcript"}}}),
+        answer(json!({"status": "not_found"})),
+    ];
+    let session = |id: &str| session(id, "Fix", 5, json!({}));
+    let own = new_id();
+    let tool = claude(&[
+        helper(&[
+            listed(&[session("A"), session("B")]),
+            read("A", &begin),
+            is_gone.clone(),
+            listed(&[]),
+        ]),
+        says(&["agents"], "[]"),
+        local_turns(&own, &["I take over.", "The rest is done."]),
+    ]);
+    let mut app = App::start_with(store, tool, codex(&[]), CLAUDE).await;
+    let chat = opened(&app, "A").await;
+    let dir = json!({"working_dir": app.root.join("demo")});
+    let path = format!("/threads/{chat}");
+    assert_eq!(app.call(Method::PATCH, &path, dir).await.0, 204);
+    let code = |body: &Value| body["code"].clone();
+
+    // The message shows it, and says so in the chat.
+    let (status, body) = app.send(&chat, json!({"prompt": "Go on"})).await;
+    assert_eq!(
+        (status, code(&body)),
+        (404, json!("session_gone")),
+        "{body}"
+    );
+    let now = texts(&app, &chat).await;
+    assert_eq!(now.len(), 4);
+    assert!(now[3].contains("your message was not sent"), "{now:?}");
+    // From now on nothing is written into a chat that takes no message.
+    let (status, body) = app.send(&chat, json!({"prompt": "Go on"})).await;
+    assert_eq!(
+        (status, code(&body)),
+        (409, json!("cloud_chat_read_only")),
+        "{body}"
+    );
+    assert_eq!(texts(&app, &chat).await.len(), 4);
+    assert!(app.chats().await.contains(&empty));
+    sessions(&mut app, true).await;
+    assert_eq!(
+        app.chats().await,
+        std::slice::from_ref(&chat),
+        "an empty copy of nothing is no use"
+    );
+
+    let hand_over = json!({"continuation_prompt": "Say what is left"});
+    let path = format!("/threads/{chat}/handoff");
+    let (status, body) = app.call(Method::POST, &path, hand_over).await;
+    assert_eq!(status, 200, "{body}\n{}", app.what_happened());
+    assert_eq!(texts(&app, &chat).await.last().unwrap(), "I take over.");
+    assert_eq!(app.ask(&chat, "Do it").await, "The rest is done.");
+    // The chat stays with that model, also when a page looks for news.
+    let (status, body) = refresh(&app, &chat).await;
+    assert_eq!((status, code(&body)), (404, json!("session_gone")));
+    assert!(sent(&app.claude).is_empty(), "nothing went to the session");
+    assert_eq!(app.claude.off_script(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_session_that_claude_has_again_takes_messages_again() {
+    let is_gone = vec![
+        json!({"expect": {"request": {"subtype": "get_cloud_session_transcript"}}}),
+        answer(json!({"status": "not_found"})),
+    ];
+    let list = [session("A", "Copy", 5, json!({}))];
+    let store = MirkStore::open_in_memory().unwrap();
+    let chat = copy_of(&store, "A");
+    let tool = claude(&[helper(&[is_gone, listed(&list)])]);
+    let mut app = App::start_with(store, tool, codex(&[]), CLAUDE).await;
+    let (status, body) = refresh(&app, &chat).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (404, &json!("session_gone")),
+        "{body}"
+    );
+    let gone = |app: &App| {
+        let record = app.store.get_cloud_thread(&chat).unwrap().unwrap();
+        let reference: Value = serde_json::from_str(&record.reference).unwrap();
+        reference["gone"].clone()
+    };
+    assert_eq!(gone(&app), true);
+    // The person has signed in with the other account.
+    sessions(&mut app, true).await;
+    assert_eq!(gone(&app), false);
+}
+
 /// A chat with one message that was sent before Mirk was closed.
 fn waiting_chat(store: &MirkStore) {
     let reference = json!({"session_id": "A", "title": "Fix", "sent": ["user-t1"]}).to_string();

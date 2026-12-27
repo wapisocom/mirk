@@ -65,6 +65,8 @@ const state = {
   cloudTotal: 0,
   /** Chats of the Remote tab: cloud chats, and sessions that were opened as remote. */
   remoteTotal: 0,
+  /** Chats that the person put away, here or in the app they are from. */
+  archivedTotal: 0,
   /** "local" or "remote": the sidebar tab. */
   historyTab: (() => {
     try {
@@ -73,11 +75,6 @@ const state = {
       return "local";
     }
   })(),
-  threadsNextCursor: null,
-  remoteNextCursor: null,
-  /* Next page of the current search; the list itself keeps its own place */
-  searchNextCursor: null,
-  threadsLoadingMore: false,
   isBooting: true,
   lastAutoSyncAt: 0,
   /* Requests under way per chat ("" = a chat that is still being created) */
@@ -86,8 +83,8 @@ const state = {
   get isSending() {
     return (this.inFlight.get(this.activeThreadId || "") || 0) > 0;
   },
-  /* Prompts the daemon refused while another chat was open, put back when that chat is opened */
-  unsentPrompts: new Map(),
+  /** Sessions in which Mirk answers right now, as the daemon tells. */
+  workingSessions: new Set(),
   pausedPin: null,
   usage: [],
   modelStatus: {},
@@ -1826,13 +1823,17 @@ function showToast(text, isError = false) {
 }
 
 /* Destructive sidebar buttons take two clicks: the first turns the button into a red
-   "Delete" pill, the second (within a few seconds) does it. Returns true on the second click. */
+   "Delete" pill, the second (within a few seconds) does it. Returns true on the second click. The
+   second half of a double-click does not count: it comes before anybody can read the question. */
+const DOUBLE_CLICK_MS = 500;
 function armDestructive(btn, verb) {
   if (btn.classList.contains("is-confirming")) {
+    if (performance.now() - btn._armedAt < DOUBLE_CLICK_MS) return false;
     clearTimeout(btn._disarmTimer);
     return true;
   }
   document.querySelectorAll(".is-confirming").forEach((b) => disarmDestructive(b));
+  btn._armedAt = performance.now();
   btn.classList.add("is-confirming");
   btn.dataset.restoreTitle = btn.title;
   btn.dataset.restoreLabel = btn.getAttribute("aria-label") || "";
@@ -1960,10 +1961,20 @@ function projectHue(name) {
   return h % 360;
 }
 
+/** The project has chats, but none that stands under it: archived ones, or parts of others. */
+function isElsewhere(folder, cloudFolders) {
+  return !folder.chat_count && (folder.is_put_away || cloudFolders.has(folder.folder_name));
+}
+
+const foldersOfCloudChats = () =>
+  new Set(state.threads.filter((t) => threadOrigin(t) === "cloud").map((t) => t.folder));
+
 /** Projects with their chat count and last activity, most recently used first. */
 function railProjects() {
   const stats = new Map();
+  const cloudFolders = foldersOfCloudChats();
   for (const t of state.threads) {
+    if (!isMainChat(t)) continue;
     const s = stats.get(t.folder) || { count: 0, last: "" };
     s.count += 1;
     const when = t.updated_at || t.created_at || "";
@@ -1971,7 +1982,13 @@ function railProjects() {
     stats.set(t.folder, s);
   }
   return state.folders
-    .map((f, i) => ({ name: f.folder_name, computer: f.computer, index: i, ...(stats.get(f.folder_name) || { count: 0, last: "" }) }))
+    .filter((f) => stats.has(f.folder_name) || !isElsewhere(f, cloudFolders))
+    .map((f, i) => {
+      // The daemon knows all chats of a project, the page only the loaded ones.
+      const { count, last } = stats.get(f.folder_name) || { count: 0, last: "" };
+      const latest = f.updated_at > last ? f.updated_at : last;
+      return { name: f.folder_name, computer: f.computer, index: i, count: Math.max(count, Number(f.chat_count) || 0), last: latest };
+    })
     .sort((a, b) => (b.last > a.last ? 1 : b.last < a.last ? -1 : a.index - b.index));
 }
 
@@ -3456,45 +3473,155 @@ async function probeAllSdksAndHistory() {
 }
 
 /* ---------- Real Project Folders & Real Chat Histories ---------- */
-async function loadFoldersAndThreads(selectFirst = false) {
-  const [fRes, tRes, rRes] = await Promise.all([
-    fetch("/api/v1/folders"),
-    fetch("/api/v1/threads?limit=200"),
-    // Remote chats can be older than the first page of everything: load them on their own.
-    fetch("/api/v1/threads?limit=200&origin=remote").catch(() => null),
-  ]);
+const CHAT_PAGE = 200;
+/** The most chats that the daemon gives in one answer. */
+const CHAT_PAGE_MAX = 1000;
+/** What the daemon was asked for, with the chats it gave and where the next page starts. All of it is
+    asked again whenever something changes, as far as it is loaded, so nothing that somebody opened
+    goes away or stays behind. Chats that one opens on their own (an archive, the older ones of a
+    project, a search) come and go here. */
+const chatLists = new Map([
+  ["local", { query: { archived: "false" }, threads: [], next: null }],
+  // Remote chats can be older than the first page of everything: load them on their own.
+  ["remote", { query: { origin: "remote" }, threads: [], next: null }],
+]);
+const chatListTurn = { asked: 0, shown: 0 };
+const folderListKey = (folder) => `folder:${folder}`;
+const archive = { open: false };
+/** Chats of which the daemon said that they fit the search, whatever this page finds in them. */
+let searchHits = new Set();
+let searchIsRunning = false;
 
-  if (fRes.ok) {
-    const fData = await fRes.json();
-    state.folders = fData.folders || [];
+/** One page of a list, or everything again that is loaded of it. Null when that did not work. */
+async function askForChats(list, { more = false } = {}) {
+  const { grown = 0 } = list;
+  const isMain = (t) => list.query.origin === "remote" || !t.main_id;
+  const loaded = list.threads.filter(isMain).length;
+  const limit = more ? CHAT_PAGE : Math.min(CHAT_PAGE_MAX, Math.max(1, Math.ceil(loaded / CHAT_PAGE)) * CHAT_PAGE);
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (more) {
+    qs.set("before", list.next.updated_at);
+    qs.set("before_id", list.next.thread_id);
   }
-  if (tRes.ok) {
-    const tData = await tRes.json();
-    state.threads = (tData.threads || []).map(tidyThreadRecord);
-    state.threadsTotal = Number(tData.total) || state.threads.length;
-    state.cloudTotal = Number(tData.cloud_total) || 0;
-    state.remoteTotal = Number(tData.remote_total) || 0;
-    state.threadsNextCursor = tData.has_more ? tData.next_cursor : null;
-  }
-  if (rRes?.ok) {
-    const rData = await rRes.json().catch(() => ({}));
-    const known = new Set(state.threads.map((t) => t.thread_id));
-    (rData.threads || []).forEach((t) => {
-      if (!known.has(t.thread_id)) state.threads.push(tidyThreadRecord(t));
-    });
-    state.remoteNextCursor = rData.has_more ? rData.next_cursor : null;
-  }
-  matchToolSessions();
+  Object.entries(list.query).forEach(([name, value]) => qs.set(name, value));
+  const res = await fetch(`/api/v1/threads?${qs}`);
+  if (!res.ok) return null;
+  const data = await res.json();
+  const fresh = (data.threads || []).map(tidyThreadRecord);
+  const next = data.has_more ? data.next_cursor : null;
+  return { data, fresh, next, grown, isShort: !more && loaded > limit };
+}
 
-  state.threads.forEach((t) => {
-    if (!state.folders.some((f) => f.folder_name === t.folder)) {
-      state.folders.push({
-        folder_name: t.folder,
-        working_dir: t.working_dir || null,
-        computer: t.computer || null,
-      });
+/** Puts an answer into its list. */
+function keepChats(list, answer, { more = false } = {}) {
+  const { fresh, next } = answer;
+  if (more) list.grown = answer.grown + 1;
+  // Older ones came while this answer was on its way, so it does not have them.
+  const isShort = answer.isShort || (!more && answer.grown !== (list.grown || 0));
+  const known = new Set(fresh.map((t) => t.thread_id));
+  const others = list.threads.filter((t) => !known.has(t.thread_id));
+  if (more) list.threads = [...others, ...fresh];
+  // More is loaded than one answer can hold: what is behind it stays as it was.
+  else if (isShort) list.threads = [...fresh, ...others];
+  else list.threads = fresh;
+  if (!isShort) list.next = next;
+}
+
+/** All loaded chats, each once and in its newest form. */
+function gatherChats() {
+  const all = new Map();
+  for (const { threads } of chatLists.values()) {
+    for (const t of threads) {
+      const known = all.get(t.thread_id);
+      if (!known || (t.updated_at || "") > (known.updated_at || "")) all.set(t.thread_id, t);
     }
+  }
+  // The open chat has its row, also when it is older than what is loaded.
+  const open = state.activeThread;
+  if (open?.folder && !all.has(open.thread_id)) all.set(open.thread_id, open);
+  state.threads = [...all.values()];
+  matchWorkingThreads();
+}
+
+/** The chats of `state.workingSessions`. */
+let workingThreads = new Set();
+function matchWorkingThreads() {
+  const works = (t) => state.workingSessions.has(t.session_id);
+  workingThreads = new Set(state.workingSessions.size ? state.threads.filter(works).map((t) => t.thread_id) : []);
+}
+
+/** Counts what the daemon told about its work: an answer that was asked for before that is older. */
+let workingTold = 0;
+
+/** The daemon says in which sessions it works. One that is over has a reply, and a title perhaps. */
+function noteWorkingSessions(ids) {
+  const before = state.workingSessions;
+  state.workingSessions = new Set(ids);
+  const ended = [...before].filter((id) => !state.workingSessions.has(id));
+  if (!ended.length && before.size === state.workingSessions.size) return;
+  matchWorkingThreads();
+  paintAttention();
+  if (!ended.length) return;
+  refreshChatListSoon();
+  // The limits may have changed.
+  state.usageFetchedAt = 0;
+  loadUsage(false);
+  // The event that says so may have been lost.
+  if (ended.includes(state.activeSessionId) && isSessionWorking()) refreshActiveChat(state.activeSessionId);
+}
+
+function addFoldersOfChats(threads) {
+  const known = new Set(state.folders.map((f) => f.folder_name));
+  threads.forEach((t) => {
+    if (known.has(t.folder)) return;
+    known.add(t.folder);
+    state.folders.push({
+      folder_name: t.folder,
+      working_dir: t.working_dir || null,
+      computer: t.computer || null,
+    });
   });
+}
+
+async function loadFoldersAndThreads(selectFirst = false) {
+  const turn = ++chatListTurn.asked;
+  // A chat that the person opens meanwhile stays open.
+  let navigation = openThreadSeq;
+  const told = workingTold;
+  const lists = [...chatLists.entries()];
+  const [folders, ...answers] = await Promise.all([
+    fetch("/api/v1/folders").then((res) => (res.ok ? res.json() : null)),
+    ...lists.map(([key, list]) => {
+      const answer = askForChats(list);
+      return key === "local" ? answer : answer.catch(() => null);
+    }),
+  ]);
+  // An answer that was asked for later is here already: this one can be older than what happened since.
+  if (turn > chatListTurn.shown) {
+    chatListTurn.shown = turn;
+    if (folders) state.folders = folders.folders || [];
+    let anyList = false;
+    lists.forEach(([key, list], i) => {
+      const answer = answers[i];
+      // Closed meanwhile, or another search.
+      if (!answer || chatLists.get(key) !== list) return;
+      anyList = true;
+      keepChats(list, answer);
+      if (key === "search") noteSearchHits(answer.fresh);
+      if (key !== "local") return;
+      const { data, fresh } = answer;
+      state.threadsTotal = Number(data.total) || fresh.filter((t) => !t.main_id).length;
+      state.cloudTotal = Number(data.cloud_total) || 0;
+      state.remoteTotal = Number(data.remote_total) || 0;
+      state.archivedTotal = Number(data.archived_total) || 0;
+      if (data.working_sessions && told === workingTold) noteWorkingSessions(data.working_sessions);
+    });
+    if (anyList) gatherChats();
+    matchToolSessions();
+    addFoldersOfChats(state.threads);
+    followNamesOfChats();
+    moveDraftsOfCopies();
+  }
 
   if (!state.activeFolder && state.folders.length > 0) {
     state.activeFolder = state.folders[0].folder_name;
@@ -3504,62 +3631,141 @@ async function loadFoldersAndThreads(selectFirst = false) {
   renderMiniRail();
   renderConnectionsModal();
 
-  if (selectFirst && !state.activeThreadId && state.threads.length > 0) {
+  if (selectFirst && !state.activeThreadId && navigation === openThreadSeq) {
     let savedId = null;
     try {
       savedId = localStorage.getItem("mirk-last-thread-id");
     } catch (_) {}
-    const target =
-      (savedId && state.threads.find((t) => t.thread_id === savedId)) || state.threads[0];
-    await openThread(target.thread_id);
-  } else if (!state.activeThreadId) {
+    // The chat of the last time can be older than what is loaded.
+    if (savedId) {
+      navigation += 1;
+      if (await openThread(savedId, { quiet: true })) return;
+    }
+    const first = state.threads.find((t) => !t.archived && !t.main_id) || state.threads[0];
+    if (first && !state.activeThreadId && navigation === openThreadSeq) await openThread(first.thread_id, { quiet: true });
+  }
+  if (!state.activeThreadId) {
     renderEmptyOrHeader();
     renderMessages();
     renderTasksDrawer();
   }
 }
 
-/** Where the next page of the open tab starts, or null when everything is loaded. */
-function nextPageCursor() {
-  if (state.searchQuery.trim()) return state.searchNextCursor;
-  return state.historyTab === "remote" ? state.remoteNextCursor : state.threadsNextCursor;
+/** The open chat can have got another name, here or in the tool it is from. */
+function followNamesOfChats() {
+  const open = state.activeThread;
+  const listed = open && state.threads.find((t) => t.thread_id === open.thread_id);
+  if (!listed || listed.title === open.title) return;
+  open.title = listed.title;
+  syncCrumb();
 }
 
-/* Older chats beyond the first page (keyset cursor from the daemon) */
-async function loadMoreThreads() {
-  const query = state.searchQuery.trim();
-  const searching = Boolean(query);
-  const tab = state.historyTab;
-  const cur = nextPageCursor();
-  if (!cur || state.threadsLoadingMore) return;
-  state.threadsLoadingMore = true;
+/** The open chat is not there any more: it was deleted in another window. */
+async function leaveGoneChat() {
+  closeOpenChat();
+  await loadFoldersAndThreads(true);
+}
+
+/** Chats were deleted, renamed, put away or found to be the same, maybe in another window. */
+async function onChatsChanged() {
+  await loadFoldersAndThreads(false);
+  const id = state.activeThreadId;
+  // The list has just told what is at work. A chat that was deleted while it worked is not in there,
+  // and no event says that it is over.
+  if (!id || (isSessionWorking() && state.workingSessions.has(state.activeSessionId))) return;
+  if ([...chatLists.values()].some((list) => list.threads.some((t) => t.thread_id === id))) return;
+  const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}?last=1`);
+  if (id !== state.activeThreadId) return;
+  if (res.status === 404) {
+    await leaveGoneChat();
+  } else if (res.ok && !isSessionWorking()) {
+    const { thread } = await res.json();
+    if (!thread) return;
+    if (thread.part === "same" && thread.main_id) return void (await openThread(id));
+    // It is in none of the loaded lists, so its row is made of what is known here.
+    const { archived = false, main_id = null, part = null } = thread;
+    Object.assign(state.activeThread, { archived, main_id, part });
+    gatherChats();
+    renderFolderTree();
+  }
+}
+
+/** The list of the open tab that has pages. */
+function pagedList() {
+  if (state.searchQuery.trim()) return chatLists.get("search");
+  return chatLists.get(state.historyTab === "remote" ? "remote" : "local");
+}
+
+/** Where the next page of the open tab starts, or null when everything is loaded. */
+const nextPageCursor = () => pagedList()?.next || null;
+
+/** Older chats of a list: the next page after its last one, or the first page of one that is new. */
+async function loadOlderChats(list) {
+  if (!list || list.isLoading) return;
+  list.isLoading = true;
   renderFolderTree();
   try {
-    const qs = new URLSearchParams({
-      limit: "200",
-      before: cur.updated_at,
-      before_id: cur.thread_id,
-    });
-    if (searching) qs.set("q", query);
-    if (tab === "remote") qs.set("origin", "remote");
-    const res = await fetch(`/api/v1/threads?${qs.toString()}`);
-    if (!res.ok) {
+    const more = Boolean(list.next);
+    const answer = await askForChats(list, { more });
+    if (!answer) {
       showToast("Could not load older chats.", true);
       return;
     }
-    const data = await res.json();
-    mergeThreads(data.threads || []);
-    const next = data.has_more ? data.next_cursor : null;
-    if (searching) {
-      if (query === state.searchQuery.trim() && tab === state.historyTab) state.searchNextCursor = next;
-    } else if (tab === "remote") state.remoteNextCursor = next;
-    else state.threadsNextCursor = next;
+    keepChats(list, answer, { more });
+    if (list === chatLists.get("search")) noteSearchHits(answer.fresh);
+    mergeThreads(answer.fresh);
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
   } finally {
-    state.threadsLoadingMore = false;
+    list.isLoading = false;
     renderFolderTree();
   }
+}
+
+const loadMoreThreads = () => (nextPageCursor() ? loadOlderChats(pagedList()) : undefined);
+
+/** For a button that goes away with its row or when all is loaded. Returns what gives the keyboard its
+    place again: the next row, or with `isNew` the first one that came. */
+function keepPlaceInList(button, { isNew = false } = {}) {
+  const rows = () =>
+    [...document.querySelectorAll("#folder-tree-container .thread-select-btn")].filter((row) => row.offsetParent !== null);
+  const idOf = (row) => row.dataset.openThread;
+  const before = rows();
+  const known = new Set(before.map(idOf));
+  const place = before.indexOf(button.closest(".thread-row")?.querySelector(".thread-select-btn"));
+  return () => {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const left = rows();
+    const next = isNew ? left.find((row) => !known.has(idOf(row))) : left[Math.min(place, left.length - 1)];
+    (next || document.getElementById("thread-search-input"))?.focus({ preventScroll: true });
+  };
+}
+
+/** The chats of one project that are older than what is loaded of all of them. */
+async function loadOlderOfFolder(folder) {
+  const key = folderListKey(folder);
+  if (!chatLists.has(key)) {
+    chatLists.set(key, { query: { archived: "false", origin: "local", folder }, threads: [], next: null });
+  }
+  const list = chatLists.get(key);
+  const known = new Set(state.threads.map((t) => t.thread_id));
+  let count;
+  // The first pages can hold only what is in the list of all chats already.
+  do {
+    count = list.threads.length;
+    await loadOlderChats(list);
+  } while (list.next && list.threads.length > count && list.threads.every((t) => t.main_id || known.has(t.thread_id)));
+}
+
+function toggleArchive() {
+  archive.open = !archive.open;
+  if (!archive.open) {
+    chatLists.delete("archived");
+    renderFolderTree();
+    return undefined;
+  }
+  chatLists.set("archived", { query: { archived: "true", origin: "local" }, threads: [], next: null });
+  return loadOlderChats(chatLists.get("archived"));
 }
 
 /**
@@ -3593,38 +3799,66 @@ function tidyThreadRecord(t) {
 }
 
 function mergeThreads(extra) {
-  const known = new Set(state.threads.map((t) => t.thread_id));
+  const places = new Map(state.threads.map((t, i) => [t.thread_id, i]));
   extra.forEach((t) => {
     tidyThreadRecord(t);
-    if (!known.has(t.thread_id)) {
+    const at = places.get(t.thread_id);
+    if (at === undefined) {
+      places.set(t.thread_id, state.threads.length);
       state.threads.push(t);
-      if (!state.folders.some((f) => f.folder_name === t.folder)) {
-        state.folders.push({ folder_name: t.folder, working_dir: t.working_dir || null, computer: t.computer || null });
-      }
+    } else if ((t.updated_at || "") > (state.threads[at].updated_at || "")) {
+      state.threads[at] = t;
     }
   });
+  addFoldersOfChats(extra);
   matchToolSessions();
 }
 
-/* The daemon searches ALL chats; the sidebar only holds the loaded pages */
+/** A text as the daemon compares it in a search (`folded` in mirk-store): without upper case, accents
+    and the dots of the Turkish i. */
+const foldText = (text) =>
+  String(text || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ı/g, "i");
+
+function noteSearchHits(threads) {
+  threads.forEach((t) => searchHits.add(t.thread_id));
+}
+
+/* The daemon searches ALL chats, also those that are put away; the sidebar only holds the loaded ones */
 let threadSearchTimer = null;
 function searchThreadsOnServer() {
   clearTimeout(threadSearchTimer);
-  state.searchNextCursor = null;
+  chatLists.delete("search");
+  searchHits = new Set();
   const q = state.searchQuery.trim();
-  if (!q || state.threads.length >= state.threadsTotal) return;
-  const tab = state.historyTab;
-  const origin = tab === "remote" ? "&origin=remote" : "";
+  searchIsRunning = Boolean(q);
+  if (!q) return;
+  const query = state.historyTab === "remote" ? { q, origin: "remote" } : { q };
+  const list = { query, threads: [], next: null };
   threadSearchTimer = setTimeout(async () => {
-    try {
-      const res = await fetch(`/api/v1/threads?limit=200&q=${encodeURIComponent(q)}${origin}`);
-      if (!res.ok || q !== state.searchQuery.trim() || tab !== state.historyTab) return;
-      const data = await res.json();
-      mergeThreads(data.threads || []);
-      state.searchNextCursor = data.has_more ? data.next_cursor : null;
-      renderFolderTree();
-    } catch (_) {}
-  }, 300);
+    chatLists.set("search", list);
+    const answer = await askForChats(list).catch(() => null);
+    if (chatLists.get("search") !== list) return;
+    searchIsRunning = false;
+    if (answer) {
+      keepChats(list, answer);
+      noteSearchHits(answer.fresh);
+      mergeThreads(answer.fresh);
+    }
+    renderFolderTree();
+  }, 200);
+}
+
+function clearSearch() {
+  const field = document.getElementById("thread-search-input");
+  if (!state.searchQuery && !field?.value) return;
+  if (field) field.value = "";
+  document.getElementById("sidebar-search-field")?.classList.remove("has-text");
+  state.searchQuery = "";
+  searchThreadsOnServer();
 }
 
 /** The title bar names the open chat. */
@@ -3689,22 +3923,23 @@ function remoteSessionsWithoutRow(threads) {
   return toolSessions.list.filter((s) => s.remote === true && !s.deleted && !threads.has(s.thread_id));
 }
 
+/** The branches and earlier parts of a chat belong to it, and what is put away has its own number. */
+const isMainChat = (t) => !t.main_id && !t.archived;
+
 function localChatCount() {
-  const all = Math.max(Number(state.threadsTotal) || 0, state.threads.length);
-  const cloud = Math.max(
-    Number(state.cloudTotal) || 0,
-    state.threads.filter((t) => threadOrigin(t) === "cloud").length
-  );
+  const mains = state.threads.filter(isMainChat);
+  const all = Math.max(Number(state.threadsTotal) || 0, mains.length);
+  const cloud = Math.max(Number(state.cloudTotal) || 0, mains.filter((t) => threadOrigin(t) === "cloud").length);
   return Math.max(0, all - cloud);
 }
 
 function historyTabCounts(rows = remoteRows()) {
-  const older = state.remoteNextCursor
+  const older = chatLists.get("remote").next
     ? Math.max(0, state.remoteTotal - state.threads.filter(isRemoteChat).length)
     : 0;
   return {
     local: localChatCount(),
-    remote: rows.filter((row) => row.group !== "archived").length + older,
+    remote: rows.filter((row) => !remoteFolds[row.group]).length + older,
   };
 }
 
@@ -3761,6 +3996,27 @@ let approvalsMovedAt = 0;
 
 const approvalsOf = (threadId) => openApprovals.get(threadId) || [];
 
+/** Chats that wait at "Approval required" before their turn starts, as the daemon lists them. */
+let gatedChats = new Set();
+
+/** The open chat knows its own state better than a list that was asked for earlier. */
+function noteGates(gates = gatedChats) {
+  gatedChats = new Set(gates);
+  if (state.sessionState === "WAITING_APPROVAL" && state.activeThreadId) gatedChats.add(state.activeThreadId);
+  else gatedChats.delete(state.activeThreadId);
+}
+
+/** The cards of chats that are not shown: what is typed or chosen on them is nowhere else. */
+const cardsPutAway = new Map();
+
+/** An answer can be a secret, so a card goes with its question. */
+function putCardsAway(threadId, cards) {
+  const open = new Set(approvalsOf(threadId).map((e) => e.approval.id));
+  const kept = cards.filter((card) => open.has(card.dataset.approval));
+  if (kept.length) cardsPutAway.set(threadId, kept);
+  else cardsPutAway.delete(threadId);
+}
+
 function setApprovals(threadId, list) {
   approvalChanges.set(threadId, (approvalChanges.get(threadId) || 0) + 1);
   if (list.length) openApprovals.set(threadId, list);
@@ -3769,7 +4025,7 @@ function setApprovals(threadId, list) {
     renderApprovals();
     syncWorkingChrome();
     updateLivePendingDom();
-  }
+  } else putCardsAway(threadId, cardsPutAway.get(threadId) || []);
   paintAttention();
 }
 
@@ -3805,14 +4061,19 @@ async function loadApprovals(threadId) {
   }
 }
 
-/** The open questions of all chats: an event of a chat that is not open here may have been missed. */
+/** The open questions of all chats, and which of them wait for approval before they start: an event
+    of a chat that is not open here may have been missed. */
 async function loadOpenApprovals() {
   const before = new Map(approvalChanges);
   try {
     const res = await fetch("/api/v1/approvals");
     if (!res.ok) return;
+    const { approvals, gates } = await res.json();
+    const known = String([...gatedChats]);
+    noteGates(gates || []);
+    if (String([...gatedChats]) !== known) paintAttention();
     const byThread = new Map([...openApprovals.keys()].map((id) => [id, []]));
-    for (const e of (await res.json()).approvals || []) {
+    for (const e of approvals || []) {
       if (!e?.thread_id || !e.approval?.id) continue;
       byThread.set(e.thread_id, [...(byThread.get(e.thread_id) || []), e]);
     }
@@ -4010,16 +4271,20 @@ async function decideApproval(card, decision) {
 function renderApprovals() {
   const box = document.getElementById("chat-approvals");
   if (!box) return;
-  if (box.dataset.thread !== String(state.activeThreadId || "")) {
-    box.dataset.thread = String(state.activeThreadId || "");
+  const shown = String(state.activeThreadId || "");
+  let back = [];
+  if (box.dataset.thread !== shown) {
+    putCardsAway(box.dataset.thread, [...box.children]);
+    back = cardsPutAway.get(shown) || [];
+    cardsPutAway.delete(shown);
+    box.dataset.thread = shown;
     box.replaceChildren();
   }
   const list = approvalsOf(state.activeThreadId);
-  const scroller = document.getElementById("chat-scroller");
-  const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
+  box.append(...back);
   const cards = new Map([...box.children].map((c) => [c.dataset.approval, c]));
   const wanted = new Set(list.map((e) => e.approval.id));
-  let moved = false;
+  let moved = back.length > 0;
   let hadFocus = false;
   cards.forEach((card, id) => {
     if (wanted.has(id)) return;
@@ -4046,8 +4311,10 @@ function renderApprovals() {
   if (added.length) {
     const first = added[0];
     announce(`${providerBrand(first.provider_id).company} needs your answer: ${first.approval.title || ""}`);
-    // Only for the first one: the card someone is reading must not move away.
-    if (cards.size === 0 && nearBottom) scrollChatToEnd(scroller);
+  }
+  // Only for the first one: the card someone is reading must not move away.
+  if (chatEnd.isFollowed && (back.length || (added.length && cards.size === 0))) {
+    scrollChatToEnd(document.getElementById("chat-scroller"));
   }
 }
 
@@ -4153,7 +4420,8 @@ async function loadToolSessions(maxAgeMs = 0) {
 /** While something runs or waits, in case one of the events was lost. */
 function checkOpenApprovals() {
   const works = (s) => s.state === "working" || waitsForPerson(s);
-  if (state.inFlight.size || openApprovals.size || isSessionWorking() || toolSessions.list.some(works)) {
+  const waits = openApprovals.size || gatedChats.size;
+  if (state.inFlight.size || state.workingSessions.size || waits || isSessionWorking() || toolSessions.list.some(works)) {
     loadOpenApprovals();
   }
 }
@@ -4173,10 +4441,10 @@ const sessionState = (session) =>
 function chatState(threadId) {
   const reported = sessionState(toolSessions.byThread.get(threadId));
   const open = threadId === state.activeThreadId;
-  if (approvalsOf(threadId).length || reported === "needs" || (open && state.sessionState === "WAITING_APPROVAL")) {
-    return "needs";
-  }
-  return (open ? isSessionWorking() : state.inFlight.has(threadId)) ? "working" : reported;
+  const atGate = open ? state.sessionState === "WAITING_APPROVAL" : gatedChats.has(threadId);
+  if (approvalsOf(threadId).length || reported === "needs" || atGate) return "needs";
+  const works = open ? isSessionWorking() : state.inFlight.has(threadId) || workingThreads.has(threadId);
+  return works ? "working" : reported;
 }
 
 const CHAT_STATE_LABELS = { needs: "Needs you", working: "Working", elsewhere: "Open elsewhere" };
@@ -4200,17 +4468,26 @@ function paintAttention(remote) {
     waiting.push(t);
     folders.add(t.folder);
   });
-  document.querySelectorAll("#folder-tree-container .folder-group .thread-row").forEach((row) => {
-    const { threadId } = row.dataset;
-    const s = states.get(threadId) || "";
-    if ((row.dataset.state || "") === s) return;
-    row.dataset.state = s;
-    const mark = row.querySelector(".thread-state");
+  const paint = (el, s) => {
+    if ((el.dataset.state || "") === s) return;
+    el.dataset.state = s;
+    const mark = el.querySelector(".thread-state");
     mark.textContent = s ? CHAT_STATE_LABELS[s] : "";
     mark.title = s ? CHAT_STATE_TIPS[s] : "";
+  };
+  const ownRows = state.historyTab === "remote" ? [] : document.querySelectorAll("#folder-tree-container .thread-row");
+  ownRows.forEach((row) => paint(row, states.get(row.dataset.threadId) || ""));
+  // Branches that are not shown speak through the line that opens them.
+  document.querySelectorAll("#folder-tree-container .thread-parts-btn").forEach((btn) => {
+    const hidden = btn.getAttribute("aria-expanded") === "true" ? [] : state.threads.filter((t) => t.main_id === btn.dataset.partsOf);
+    const found = new Set(hidden.map((t) => states.get(t.thread_id)));
+    paint(btn, ["needs", "working", "elsewhere"].find((s) => found.has(s)) || "");
   });
   document.querySelectorAll("#folder-tree-container .folder-group").forEach((group) =>
-    group.classList.toggle("has-waiting", Boolean(group.querySelector('.thread-row[data-state="needs"]')))
+    group.classList.toggle(
+      "has-waiting",
+      Boolean(group.querySelector('.thread-row[data-state="needs"], .thread-parts-btn[data-state="needs"]'))
+    )
   );
   document.querySelectorAll("[data-rail-folder]").forEach((btn) =>
     btn.classList.toggle("has-waiting", folders.has(btn.dataset.railFolder))
@@ -4279,6 +4556,60 @@ function rowOfThread(t) {
   return { threadId: t.thread_id, title: t.title, source: t.source_agent, updatedAt: t.updated_at || t.created_at };
 }
 
+const newestFirst = (x, y) => (Date.parse(y.updatedAt) || 0) - (Date.parse(x.updatedAt) || 0);
+
+/** The chats of this computer, each with its branches and earlier parts. A chat stands where the
+    newest of them all would. */
+function chatFamilies(threads) {
+  const parts = new Map();
+  threads.forEach((t) => t.main_id && parts.set(t.main_id, [...(parts.get(t.main_id) || []), t]));
+  return threads
+    .filter((t) => !t.main_id)
+    .map((main) => {
+      const own = (parts.get(main.thread_id) || []).sort((x, y) => newestFirst(rowOfThread(x), rowOfThread(y)));
+      const [updatedAt] = [main, ...own].map(rowOfThread).sort(newestFirst).map((row) => row.updatedAt);
+      return { main, parts: own, updatedAt };
+    })
+    .sort(newestFirst);
+}
+
+/** Whether the branches of a chat are shown: what the person chose, else when one of them is open. */
+const partsOpen = new Map();
+const arePartsOpen = ({ main, parts }) =>
+  partsOpen.get(main.thread_id) ?? parts.some((t) => t.thread_id === state.activeThreadId);
+
+const counted = (n, one, many = `${one}s`) => (n ? `${n} ${n === 1 ? one : many}` : "");
+
+/** A chat in Local with what belongs to it. `more` goes to its row. */
+function chatFamilyHtml(family, { open = arePartsOpen(family), ...more } = {}) {
+  const { main, parts } = family;
+  const row = chatRowHtml({ ...rowOfThread(main), archived: Boolean(main.archived), ...more });
+  if (!parts.length) return row;
+  const earlier = parts.filter((t) => t.part === "earlier").length;
+  const label = joined(counted(parts.length - earlier, "branch", "branches"), counted(earlier, "earlier part"));
+  // The time of the chat is its own: a branch that is newer says so here.
+  const newest = rowOfThread(parts[0]).updatedAt;
+  const when = newestFirst({ updatedAt: newest }, rowOfThread(main)) > 0 ? timeHtml(newest) : "";
+  const id = escapeHtml(main.thread_id);
+  return `${row}
+    <button type="button" class="thread-parts-btn" data-parts-of="${id}" aria-expanded="${open}" aria-label="${label} of ${escapeHtml(main.title)}">
+      <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      <span>${label}</span><span class="thread-state"></span>${when}
+    </button>${
+      open
+        ? parts
+            .map((t) =>
+              chatRowHtml({
+                ...rowOfThread(t),
+                part: t.part,
+                facts: [t.part === "earlier" ? "Earlier part of the chat above" : "Branch of the chat above"],
+              })
+            )
+            .join("")
+        : ""
+    }`;
+}
+
 /** The same for a session of a tool, which opens as a chat on a click. */
 function rowOfSession(s) {
   const source = REMOTE_TOOLS.find((tool) => tool.kind === s.kind)?.source;
@@ -4291,10 +4622,32 @@ function rowOfSession(s) {
   };
 }
 
+const timeHtml = (at) => {
+  const when = relTime(at);
+  return when ? `<span class="thread-time" data-at="${escapeHtml(at)}">${escapeHtml(when)}</span>` : "";
+};
+
+/** The times in the lists go on, also when nothing else changes. */
+function paintTimes() {
+  document.querySelectorAll(".thread-time[data-at]").forEach((el) => {
+    const when = relTime(el.dataset.at);
+    if (when && el.textContent !== when) el.textContent = when;
+  });
+}
+
+const PART_ICONS = {
+  branch:
+    '<circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 3.6-5 4.3-9.4 5.4"/>',
+  earlier: '<circle cx="12" cy="12" r="8.5"/><polyline points="12 7.5 12 12 15 14"/>',
+};
+const ARCHIVE_PATHS = '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/>';
+
 /** One chat in the sidebar. The state is painted later, so that it alone never draws the list again.
-    Rows of the Remote tab have a second line, `sub`, and an id of the session, `remoteId`. */
+    Rows of the Remote tab have a second line, `sub`, and an id of the session, `remoteId`. A row with
+    `archived` can be put away or taken back. */
 function chatRowHtml(row) {
   const { threadId, session, remoteId, title, source, updatedAt, where = "", sub = "", mark = "", busy = false } = row;
+  const { part, archived } = row;
   const src = sourceAgentMeta(source);
   const when = relTime(updatedAt);
   const tip = [title, src.label, ...(row.facts || [row.cwd]), when && new Date(updatedAt).toLocaleString()];
@@ -4308,19 +4661,34 @@ function chatRowHtml(row) {
   }</span>`;
   // A session of the list stays there; only the copy of its messages can go.
   const removes = remoteId ? "Remove from Mirk" : "Delete chat";
+  const puts = archived ? "Take back from the archive" : "Archive chat";
   return `
-    <div class="thread-row${sub ? " has-sub" : ""}${threadId && threadId === state.activeThreadId ? " is-active" : ""}"${
+    <div class="thread-row${sub ? " has-sub" : ""}${part ? " is-part" : ""}${archived === undefined ? "" : " can-archive"}${threadId && threadId === state.activeThreadId ? " is-active" : ""}"${
       threadId ? ` data-thread-id="${escapeHtml(threadId)}"` : ""
     }${mark ? ` data-state="${mark}"` : ""}>
       <button type="button" class="thread-select-btn" ${target} title="${escapeHtml(tip.filter(Boolean).join(" · "))}"${
         busy ? ' aria-busy="true"' : ""
       }>
-        <span class="thread-icon" aria-label="${escapeHtml(src.label)}">${src.brand.svg}</span>
+        <span class="thread-icon" aria-label="${escapeHtml(src.label)}">${
+          part
+            ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PART_ICONS[part] || PART_ICONS.branch}</svg>`
+            : src.brand.svg
+        }</span>
         ${name}${sub ? `<span class="thread-sub">${escapeHtml(sub)}</span>` : ""}
         <span class="thread-state"${mark ? ` title="${CHAT_STATE_TIPS[mark]}"` : ""}>${mark ? CHAT_STATE_LABELS[mark] : ""}</span>
-        ${when ? `<span class="thread-time">${escapeHtml(when)}</span>` : ""}
+        ${timeHtml(updatedAt)}
       </button>
       ${
+        archived === undefined
+          ? ""
+          : `<button type="button" class="thread-del-btn thread-archive-btn" data-archive-thread="${escapeHtml(threadId)}" data-archived="${
+              archived ? 1 : 0
+            }" aria-label="${puts}: ${escapeHtml(title)}" title="${puts}">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ARCHIVE_PATHS}${
+              archived ? '<path d="M12 17v-5M9.5 14.2 12 11.7l2.5 2.5"/>' : '<path d="M10 13h4"/>'
+            }</svg>
+      </button>`
+      }${
         threadId && !row.keep
           ? `<button type="button" class="thread-del-btn" data-del-thread="${escapeHtml(threadId)}" data-verb="${
               remoteId ? "Remove" : "Delete"
@@ -4373,6 +4741,7 @@ async function openToolSession(btn) {
   if (btn.getAttribute("aria-busy") === "true") return;
   const { runKind: kind, runId: id } = btn.dataset;
   const known = toolSessions.list.find((s) => s.kind === kind && s.id === id)?.thread_id;
+  const navigation = openThreadSeq;
   btn.setAttribute("aria-busy", "true");
   try {
     let threadId = known;
@@ -4391,6 +4760,8 @@ async function openToolSession(btn) {
       if (session) session.thread_id = threadId;
       await loadFoldersAndThreads(false);
     }
+    // Whoever opened another chat meanwhile stays there.
+    if (navigation !== openThreadSeq) return;
     setNavOpen(false);
     await openThread(threadId);
   } catch (_) {
@@ -4441,11 +4812,14 @@ const CLOUD_CHATS = {
 
 /** Read-only chats the person chose to continue on this computer. */
 const handedOver = new Set();
+/** Chats whose session Claude no longer has, as the daemon said last. */
+const goneSessions = new Set();
 
 /** The cloud agent of a chat, or null once a model of this computer has taken it over. */
 function cloudAgentOf(thread) {
   const agent = CLOUD_CHATS[thread?.source_agent] || null;
-  if (agent?.readOnly && (thread.handoff_from || handedOver.has(thread.thread_id))) return null;
+  const takesNothing = agent?.readOnly || goneSessions.has(thread?.thread_id);
+  if (takesNothing && (thread.handoff_from || handedOver.has(thread.thread_id))) return null;
   return agent;
 }
 
@@ -4473,12 +4847,23 @@ const openedRemote = new Map();
 const openingRemote = new Set();
 
 const ARCHIVE_PAGE = 50;
-const remoteArchive = { open: false, shown: ARCHIVE_PAGE };
+/** The groups that are closed at first, by their ids. Their rows count nowhere. */
+const remoteFolds = {
+  earlier: { open: false, shown: ARCHIVE_PAGE },
+  archived: { open: false, shown: ARCHIVE_PAGE },
+};
 
 const REMOTE_GROUPS = [
   { id: "needs_you", name: "Needs you", mark: "needs" },
   { id: "working", name: "Working", mark: "working" },
   { id: "idle", name: "Recent", mark: "" },
+  // One session is one row above. What else there is of it stands here, so nothing is lost.
+  {
+    id: "earlier",
+    name: "Earlier entries",
+    mark: "",
+    hint: "Offline sessions with the same title as one above, and other chats of the sessions above.",
+  },
   { id: "archived", name: "Archived", mark: "" },
 ];
 
@@ -4492,7 +4877,9 @@ const allRemoteSessions = () => (remoteList.tools || []).flatMap((tool) => tool.
 /** The session behind the open chat; undefined for other chats and while the list is not there. */
 function openRemoteSessionOfChat() {
   if (!isRemoteCopy(state.activeThread)) return undefined;
-  return allRemoteSessions().find((s) => s.thread_id === state.activeThreadId);
+  const id = state.activeThreadId;
+  const sessions = allRemoteSessions();
+  return sessions.find((s) => s.thread_id === id) || sessions.find((s) => s.others?.includes(id));
 }
 
 /** The page of a session, only if it leads where it should. */
@@ -4552,6 +4939,7 @@ async function loadRemoteSessions(maxAgeMs = 0, { refresh = false } = {}) {
   const unfinished = remoteList.trying || remoteList.tools?.some((tool) => tool.state === "loading");
   if (remoteList.problem) remoteList.trying = false;
   showRemoteSessions();
+  leaveEmptyCopy();
   const news = problems().find((text) => text && !known.includes(text));
   if (news && state.historyTab === "remote") announce(news);
   if (remoteList.again) {
@@ -4576,6 +4964,21 @@ function showRemoteSessions() {
   else renderHistoryTabs(rows);
   showOpenRemoteSession();
   renderConnectionsModal(rows);
+}
+
+/** The session of the open chat has a chat of its own by now, so nobody has to stay in an empty copy. */
+function leaveEmptyCopy() {
+  const chat = openRemoteSessionOfChat()?.thread_id;
+  if (!chat || chat === state.activeThreadId || sessionPage.shown) return;
+  if (state.messages.length || state.pendingQueue.length || isSessionWorking()) return;
+  if (document.getElementById("composer-input")?.value.trim()) return;
+  openThread(chat);
+}
+
+/** Claude no longer has the session of this chat. */
+function noteSessionGone(threadId) {
+  goneSessions.add(threadId);
+  if (threadId === state.activeThreadId) showOpenRemoteSession();
 }
 
 function showOpenRemoteSession() {
@@ -4607,6 +5010,7 @@ function rowOfListedSession(session, tool, threads) {
     busy,
     // The list is Claude's: only a copy of the messages is Mirk's to remove.
     keep: !isRemoteCopy(threads.get(threadId)),
+    earlier: session.earlier === true,
   };
 }
 
@@ -4631,6 +5035,8 @@ function remoteRows() {
   const threads = new Map(state.threads.map((t) => [t.thread_id, t]));
   const listed = tools.flatMap((tool) => tool.sessions.map((s) => rowOfListedSession(s, tool, threads)));
   const named = new Set(listed.map((row) => row.threadId).filter(Boolean));
+  // Chats whose session has a row with another chat.
+  const others = new Set(allRemoteSessions().flatMap((s) => s.others || []));
   // Claude's list is complete, but it cannot tell which of its sessions has no chat here yet.
   const complete = new Set(tools.filter((t) => t.kind === "claude" && t.state === "ok").map((t) => t.kind));
   const rows = [
@@ -4646,8 +5052,9 @@ function remoteRows() {
   return rows.map((row) => {
     // What happens on this computer is known here first.
     const here = row.threadId ? chatState(row.threadId) : sessionState(row.session);
+    const known = row.earlier || (!row.remoteId && others.has(row.threadId)) ? "earlier" : row.state;
     const group =
-      REMOTE_GROUPS.find((g) => g.mark && g.mark === here) || REMOTE_GROUPS.find((g) => g.id === row.state) || REMOTE_GROUPS[2];
+      REMOTE_GROUPS.find((g) => g.mark && g.mark === here) || REMOTE_GROUPS.find((g) => g.id === known) || REMOTE_GROUPS[2];
     return { ...row, group: group.id, mark: group.mark };
   });
 }
@@ -4670,21 +5077,22 @@ const remoteSkeletonHtml = (rows) => `
     ${'<div class="remote-skeleton-row" aria-hidden="true"><i></i><span><b></b><b></b></span></div>'.repeat(rows)}
   </div>`;
 
-function remoteGroupHtml({ id, name }, rows, searching) {
-  const archive = id === "archived";
+function remoteGroupHtml({ id, name, hint }, rows, searching) {
+  const fold = remoteFolds[id];
   if (!rows.length) return "";
-  const open = !archive || searching || remoteArchive.open;
-  const shown = !open ? [] : archive ? rows.slice(0, remoteArchive.shown) : rows;
+  const open = !fold || searching || fold.open;
+  const shown = !open ? [] : fold ? rows.slice(0, fold.shown) : rows;
   const label = `${name} <span class="folder-count">${rows.length}</span>`;
   const left = rows.length - shown.length;
   return `
     <div class="remote-group" role="group" aria-labelledby="remote-group-${id}" data-remote-group="${id}">
       <h2 id="remote-group-${id}" class="remote-group-title">${
-        archive && !searching
+        fold && !searching
           ? `<button type="button" class="remote-fold" data-remote-fold="${id}" aria-expanded="${open}">${label}
         <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>`
           : label
       }</h2>
+      ${open && hint ? `<p class="remote-note">${escapeHtml(hint)}</p>` : ""}
       ${shown.map(chatRowHtml).join("")}
       ${
         open && left
@@ -4695,12 +5103,13 @@ function remoteGroupHtml({ id, name }, rows, searching) {
 }
 
 function remoteListHtml(all) {
-  const q = state.searchQuery.trim().toLowerCase();
+  const q = foldText(state.searchQuery.trim());
   const rows = all
     .filter(
       (row) =>
         !q ||
-        [row.title, sourceAgentMeta(row.source).label, ...row.facts].some((text) => String(text || "").toLowerCase().includes(q))
+        searchHits.has(row.threadId) ||
+        [row.title, sourceAgentMeta(row.source).label, ...row.facts].some((text) => foldText(text).includes(q))
     )
     .sort((x, y) => (Date.parse(y.updatedAt) || 0) - (Date.parse(x.updatedAt) || 0));
   const tools = remoteList.tools || [];
@@ -4719,7 +5128,7 @@ function remoteListHtml(all) {
   const groups = REMOTE_GROUPS.map((group) => remoteGroupHtml(group, rows.filter((row) => row.group === group.id), Boolean(q)));
   const skeleton = loading ? remoteSkeletonHtml(rows.length ? 2 : 4) : "";
   const nothing =
-    q && !rows.length && !loading ? `<p class="remote-note">No session matches “${escapeHtml(state.searchQuery.trim())}”.</p>` : "";
+    q && !rows.length && !loading && !searchIsRunning ? `<p class="remote-note">No session matches “${escapeHtml(state.searchQuery.trim())}”.</p>` : "";
   const older = moreChatsHtml(state.threads.filter(isRemoteChat).length, "remote");
   return notes.filter(Boolean).join("") + groups.join("") + nothing + skeleton + older;
 }
@@ -4744,7 +5153,7 @@ function drawRemoteList(rows = remoteRows()) {
     const row = now.remoteId
       ? `[data-remote-id="${CSS.escape(now.remoteId)}"]`
       : `[data-open-thread="${CSS.escape(now.threadId)}"]`;
-    return container.querySelector(row) ? row : "[data-remote-fold]";
+    return container.querySelector(row) ? row : `[data-remote-fold="${now.group}"]`;
   });
   const restorePlace = keepPlace(container);
   container.innerHTML = html;
@@ -4762,10 +5171,11 @@ function keepPlace(container) {
   if (!scroller?.scrollTop) return () => {};
   const top = scroller.getBoundingClientRect().top;
   const places = () =>
-    [...container.querySelectorAll(".remote-group .thread-row")].map((row) => {
+    [...container.querySelectorAll(".thread-row")].map((row) => {
       const { remoteId, openThread, runId } = row.querySelector(".thread-select-btn").dataset;
+      const group = row.closest(".remote-group, .folder-group")?.dataset || {};
       return {
-        key: [row.closest(".remote-group").dataset.remoteGroup, remoteId || openThread || runId].join(),
+        key: [group.remoteGroup || group.folderGroup, remoteId || openThread || runId].join(),
         y: row.getBoundingClientRect().top,
       };
     });
@@ -4777,13 +5187,13 @@ function keepPlace(container) {
   };
 }
 
-function showMoreArchived() {
-  const archived = () =>
-    document.getElementById("folder-tree-container").querySelectorAll('[data-remote-group="archived"] .thread-select-btn');
-  const before = archived().length;
-  remoteArchive.shown += ARCHIVE_PAGE;
+function showMoreOfFold(id) {
+  const rows = () =>
+    document.getElementById("folder-tree-container").querySelectorAll(`[data-remote-group="${id}"] .thread-select-btn`);
+  const before = rows().length;
+  remoteFolds[id].shown += ARCHIVE_PAGE;
   drawRemoteList();
-  archived()[before]?.focus({ preventScroll: true });
+  rows()[before]?.focus({ preventScroll: true });
 }
 
 /** Opens a session of the list. The first time Mirk makes a chat for it and fetches the messages.
@@ -4792,8 +5202,10 @@ function showMoreArchived() {
 async function openRemoteSession(id, { again = false } = {}) {
   const session = allRemoteSessions().find((s) => s.id === id);
   if (!session || openingRemote.has(id)) return null;
+  // Where Mirk can reach the session itself, a copy may have a real chat in its place.
+  const isNear = Boolean(session.computer) || session.place === "this_computer";
   const known = state.threads.find((t) => t.thread_id === session.thread_id);
-  if (session.thread_id && !again && !(session.computer && isRemoteCopy(known))) {
+  if (session.thread_id && !again && !(isNear && isRemoteCopy(known))) {
     await showThread(session.thread_id);
     return session.thread_id;
   }
@@ -4861,15 +5273,19 @@ async function refreshRemoteChat() {
   if (remoteChat.threadId === threadId) {
     const now = openRemoteSessionOfChat()?.state;
     if (now === "archived") return;
-    const pause = paced(now === "working" && !remoteChat.failed ? WORKING_REFRESH_MS : IDLE_REFRESH_MS, AWAY_REFRESH_MS);
+    const soon = now === "working" && !remoteChat.failed ? WORKING_REFRESH_MS : IDLE_REFRESH_MS;
+    // The person may sign in with the account that has the session.
+    const pause = goneSessions.has(threadId) ? AWAY_REFRESH_MS : paced(soon, AWAY_REFRESH_MS);
     // A timer can come a little early.
     if (Date.now() - remoteChat.at < pause - 500) return;
   }
   Object.assign(remoteChat, { threadId, asking: true, failed: true });
   try {
     const res = await fetch(`/api/v1/remote/claude/threads/${encodeURIComponent(threadId)}/refresh`, { method: "POST" });
-    if (!res.ok) return;
-    const news = await res.json();
+    const news = await res.json().catch(() => null);
+    if (news?.code === "session_gone") noteSessionGone(threadId);
+    if (!res.ok || !news) return;
+    if (goneSessions.delete(threadId)) showOpenRemoteSession();
     remoteChat.failed = false;
     if (threadId !== state.activeThreadId) return;
     const session = openRemoteSessionOfChat();
@@ -5325,21 +5741,24 @@ function showNewCloudChat(open) {
   document.getElementById("remote-input").focus();
 }
 
-/** Starts or adds a Codex cloud chat and opens it. Returns what went wrong, or "". */
+/** Starts or adds a Codex cloud chat and opens it. `problem` is what went wrong, or "". Whoever opened
+    another chat meanwhile stays there; then `opened` is false. */
 async function openCodexCloudChat(body) {
+  const navigation = openThreadSeq;
   try {
     const res = await fetch("/api/v1/remote/codex/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) return await responseErrorText(res, "That did not work");
+    if (!res.ok) return { problem: await responseErrorText(res, "That did not work") };
     const { thread_id: threadId } = await res.json();
     await loadFoldersAndThreads(false);
-    await openThread(threadId);
-    return "";
+    const opened = navigation === openThreadSeq;
+    if (opened) await openThread(threadId);
+    return { problem: "", opened };
   } catch (_) {
-    return "Could not reach the Mirk service.";
+    return { problem: "Could not reach the Mirk service." };
   }
 }
 
@@ -5350,7 +5769,7 @@ async function submitNewCloudChat(form) {
   const project = document.getElementById("remote-input").value;
   btn.setAttribute("aria-disabled", "true");
   btn.textContent = "Starting…";
-  const problem = await openCodexCloudChat(project ? { folder_id: project } : {});
+  const { problem, opened } = await openCodexCloudChat(project ? { folder_id: project } : {});
   btn.removeAttribute("aria-disabled");
   btn.textContent = "Start";
   if (problem) {
@@ -5358,7 +5777,7 @@ async function submitNewCloudChat(form) {
     return;
   }
   showNewCloudChat(false);
-  document.getElementById("composer-input")?.focus();
+  if (opened) document.getElementById("composer-input")?.focus();
 }
 
 /** The form "Add cloud chat by link or ID" on the Codex card in Providers. */
@@ -5368,11 +5787,11 @@ const cloudAdd = { open: false, busy: false, problem: "" };
 function remoteInfoHtml(p, rows = remoteRows()) {
   const tool = REMOTE_TOOLS.find((t) => t.provider === providerKey(p.provider_id));
   if (!tool) return "";
-  const listed = rows.filter((row) => row.kind === tool.kind && row.group !== "archived").length;
+  const listed = rows.filter((row) => row.kind === tool.kind && !remoteFolds[row.group]).length;
   return `
     <div class="sdk-remote">
       <p class="sdk-remote-line"><strong>Remote sessions</strong> <span class="history-tab-count">${listed}${
-        state.remoteNextCursor ? "+" : ""
+        chatLists.get("remote").next ? "+" : ""
       }</span></p>
       <p class="remote-hint">${tool.about}</p>
       ${tool.kind === "codex" && p.ready ? cloudAddHtml() : ""}
@@ -5424,9 +5843,9 @@ function bindCloudAdd(list) {
 async function submitCloudAdd(link) {
   if (cloudAdd.busy || !link) return;
   setCloudAdd({ busy: true, problem: "" });
-  const problem = await openCodexCloudChat({ session_id: link });
+  const { problem, opened } = await openCodexCloudChat({ session_id: link });
   setCloudAdd({ busy: false, open: Boolean(problem), problem });
-  if (problem) return;
+  if (!opened) return;
   // The new chat is in this tab.
   setHistoryTab("remote");
   closeModal(document.getElementById("brain-modal-backdrop"));
@@ -5442,11 +5861,21 @@ function cloudLabel(agent) {
 
 /** A chat that takes no message from here: why, and what to do instead. */
 function readOnlyReason(agent) {
+  const handOver = '<button type="button" class="quiet-btn is-solid" data-hand-over>Continue on this computer</button>';
   if (agent?.readOnly) {
     return {
       title: `This ${agent.name} cloud chat is read-only`,
       text: "Mirk no longer uses API keys for cloud chats. A model on this computer can take over from here.",
-      action: '<button type="button" class="quiet-btn is-solid" data-hand-over>Continue on this computer</button>',
+      action: handOver,
+    };
+  }
+  if (agent && goneSessions.has(state.activeThreadId)) {
+    const why = "Claude no longer has it. It was deleted, or it belongs to another account.";
+    const has = state.messages.length > 0;
+    return {
+      title: "This session no longer exists",
+      text: has ? `${why} Its messages stay here, and a model on this computer can take over.` : why,
+      action: has ? handOver : "",
     };
   }
   const session = agent && openRemoteSessionOfChat();
@@ -5533,10 +5962,107 @@ function folderOfSession(s) {
 
 let lastFolderTreeHtml = null;
 
+/** What the list of Local shows of a search: a chat fits by itself, by its project, or by a part of it. */
+function searchFamily(family, q) {
+  if (!q) return { shown: true };
+  const fits = (t) => foldText(t.title).includes(q) || foldText(t.source_agent.replaceAll("_", " ")).includes(q);
+  const { main, parts } = family;
+  const isPartFound = parts.some(fits);
+  const isFound =
+    isPartFound ||
+    fits(main) ||
+    searchHits.has(main.thread_id) ||
+    [main.folder, sourceAgentMeta(main.source_agent).label].some((text) => foldText(text).includes(q));
+  return { shown: isFound, open: isPartFound || undefined };
+}
+
+function folderGroupHtml(fObj, families, q) {
+  const folder = fObj.folder_name;
+  const found = families.map((family) => ({ family, ...searchFamily(family, q) })).filter((one) => one.shown);
+  if (q && found.length === 0 && !foldText(folder).includes(q)) return "";
+  const isCollapsed = state.collapsedFolders.has(folder) && !q;
+  const label = projectLabel(folder, fObj.computer);
+  const spoken = fObj.computer ? `${label} on ${fObj.computer}` : label;
+  const all = Math.max(Number(fObj.chat_count) || 0, families.length);
+  const older = q ? 0 : all - families.length;
+  const isLoading = chatLists.get(folderListKey(folder))?.isLoading;
+  const olderHtml = older
+    ? `<button type="button" class="folder-more-btn" data-folder-more="${escapeHtml(folder)}"${isLoading ? ' aria-disabled="true"' : ""}>${
+        isLoading ? "Loading…" : families.length ? `${counted(older, "older chat")}` : `Show ${counted(older, "chat")}`
+      }</button>`
+    : "";
+  const threadsMarkup = found.map(({ family, open }) => chatFamilyHtml(family, open ? { open } : {})).join("");
+  const hasActive = families.some(({ main, parts }) => [main, ...parts].some((t) => t.thread_id === state.activeThreadId));
+
+  return `
+        <div class="folder-group ${isCollapsed ? "is-collapsed" : ""} ${hasActive ? "has-active" : ""}" data-folder-group="${escapeHtml(
+        folder
+      )}">
+          <div class="folder-header" data-toggle-folder="${escapeHtml(folder)}" title="${escapeHtml(
+        joined(fObj.working_dir || folder, fObj.computer)
+      )}">
+            <div class="folder-left" role="button" tabindex="0" data-fold="${escapeHtml(folder)}" data-kbd-click aria-expanded="${isCollapsed ? "false" : "true"}">
+              <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span class="folder-name">${escapeHtml(label)}</span>
+              ${fObj.computer ? computerBadge(fObj.computer) : ""}
+              ${all ? `<span class="folder-count">${all}</span>` : ""}
+            </div>
+            <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
+              folder
+            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(spoken)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            ${
+              all === 0
+                ? `<button type="button" class="folder-add-btn folder-remove-btn" data-remove-folder="${escapeHtml(
+                    folder
+                  )}" title="Remove project from the list (files stay on disk)" aria-label="Remove project ${escapeHtml(spoken)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+            </button>`
+                : ""
+            }
+          </div>
+          <div class="folder-threads">
+            ${threadsMarkup + olderHtml || '<div class="folder-empty">No chats yet</div>'}
+          </div>
+        </div>`;
+}
+
+/** The chats that are put away, in a group of their own under the projects. */
+function archiveHtml(families, q) {
+  const all = Math.max(state.archivedTotal, families.length);
+  const found = families.map((family) => ({ family, ...searchFamily(family, q) })).filter((one) => one.shown);
+  if (!(q ? found.length : all)) return "";
+  const list = chatLists.get("archived");
+  const isOpen = Boolean(q) || archive.open;
+  const label = `Archived <span class="folder-count">${q ? found.length : all}</span>`;
+  const rows = isOpen
+    ? found.map(({ family, open }) =>
+        chatFamilyHtml(family, { where: projectLabel(family.main.folder, family.main.computer), ...(open ? { open } : {}) })
+      )
+    : [];
+  const moreHtml =
+    !q && isOpen && (list?.isLoading || list?.next)
+      ? `<button type="button" class="folder-more-btn" data-archive-more="1"${list.isLoading ? ' aria-disabled="true"' : ""}>${
+          list.isLoading ? "Loading…" : counted(all - families.length, "older chat") || "Older chats"
+        }</button>`
+      : "";
+  return `
+    <div class="remote-group archive-group" role="group" aria-labelledby="archive-title" data-remote-group="put-away">
+      <h2 id="archive-title" class="remote-group-title">${
+        q
+          ? label
+          : `<button type="button" class="remote-fold" data-archive-fold="1" aria-expanded="${isOpen}">${label}
+        <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>`
+      }</h2>
+      ${rows.join("")}${moreHtml}
+    </div>`;
+}
+
 function renderFolderTree(remote = remoteRows()) {
   const container = document.getElementById("folder-tree-container");
   if (!container) return;
-  const q = state.searchQuery.toLowerCase();
   renderHistoryTabs(remote);
   renderRemotePanel(remote);
   renderRunningNow();
@@ -5552,7 +6078,7 @@ function renderFolderTree(remote = remoteRows()) {
     return;
   }
 
-  if (state.folders.length === 0 && state.threads.length === 0) {
+  if (state.folders.length === 0 && state.threads.length === 0 && !state.archivedTotal) {
     lastFolderTreeHtml = null;
     if (!firstScanOver) {
       container.innerHTML = `
@@ -5574,80 +6100,45 @@ function renderFolderTree(remote = remoteRows()) {
     return;
   }
 
-  const tabThreads = state.threads.filter((t) => threadOrigin(t) === "local");
-  const html = state.folders
+  const q = foldText(state.searchQuery.trim());
+  const families = chatFamilies(state.threads.filter((t) => threadOrigin(t) === "local"));
+  const shown = families.filter(({ main }) => !main.archived);
+  const byFolder = new Map();
+  shown.forEach((family) => {
+    const { folder } = family.main;
+    if (!byFolder.has(folder)) byFolder.set(folder, []);
+    byFolder.get(folder).push(family);
+  });
+  const cloudFolders = foldersOfCloudChats();
+  let listHtml = state.folders
     .map((fObj) => {
-      const folder = fObj.folder_name;
-      const allInFolder = tabThreads.filter((t) => t.folder === folder).map(rowOfThread);
-      // The folder of cloud chats is no project; one without any chat is.
-      if (allInFolder.length === 0 && state.threads.some((t) => t.folder === folder)) return "";
-      // Remote chats that are older than the first page are loaded before the pages between.
-      allInFolder.sort((x, y) => (Date.parse(y.updatedAt) || 0) - (Date.parse(x.updatedAt) || 0));
-      const shown = allInFolder.filter(
-        (row) =>
-          !q ||
-          [row.title, folder, sourceAgentMeta(row.source).label].some((text) => text.toLowerCase().includes(q))
-      );
-      if (q && shown.length === 0 && !folder.toLowerCase().includes(q)) {
-        return "";
-      }
-      const isCollapsed = state.collapsedFolders.has(folder) && !q;
-      const threadsMarkup = shown.map(chatRowHtml).join("");
-      const label = projectLabel(folder, fObj.computer);
-      const spoken = fObj.computer ? `${label} on ${fObj.computer}` : label;
-
-      return `
-        <div class="folder-group ${isCollapsed ? "is-collapsed" : ""} ${
-        allInFolder.some((row) => row.threadId && row.threadId === state.activeThreadId) ? "has-active" : ""
-      }" data-folder-group="${escapeHtml(
-        folder
-      )}">
-          <div class="folder-header" data-toggle-folder="${escapeHtml(folder)}" title="${escapeHtml(
-        joined(fObj.working_dir || folder, fObj.computer)
-      )}">
-            <div class="folder-left" role="button" tabindex="0" data-fold="${escapeHtml(folder)}" data-kbd-click aria-expanded="${isCollapsed ? "false" : "true"}">
-              <svg class="folder-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-              <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              <span class="folder-name">${escapeHtml(label)}</span>
-              ${fObj.computer ? computerBadge(fObj.computer) : ""}
-              ${allInFolder.length ? `<span class="folder-count">${allInFolder.length}</span>` : ""}
-            </div>
-            <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
-              folder
-            )}" title="New chat in this project" aria-label="New chat in ${escapeHtml(spoken)}">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </button>
-            ${
-              allInFolder.length === 0
-                ? `<button type="button" class="folder-add-btn folder-remove-btn" data-remove-folder="${escapeHtml(
-                    folder
-                  )}" title="Remove project from the list (files stay on disk)" aria-label="Remove project ${escapeHtml(spoken)}">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
-            </button>`
-                : ""
-            }
-          </div>
-          <div class="folder-threads">
-            ${threadsMarkup || '<div class="folder-empty">No chats yet</div>'}
-          </div>
-        </div>`;
+      const own = byFolder.get(fObj.folder_name) || [];
+      // The folder of cloud chats is no project, and one whose chats are all elsewhere would only
+      // look empty. One without any chat is a project.
+      if (!own.length && isElsewhere(fObj, cloudFolders)) return "";
+      return folderGroupHtml(fObj, own, q);
     })
     .join("");
+  const awayHtml = archiveHtml(families.filter(({ main }) => main.archived), q);
 
-  let listHtml = html;
-  if (!listHtml && q) {
-    listHtml = `<div class="folder-empty" style="padding:10px 8px;">No chat matches “${escapeHtml(state.searchQuery)}”.</div>`;
+  if (!listHtml && !awayHtml && q) {
+    listHtml = `<div class="folder-empty" style="padding:10px 8px;">${
+      searchIsRunning ? "Searching…" : `No chat matches “${escapeHtml(state.searchQuery.trim())}”.`
+    }</div>`;
   }
-  const moreHtml = moreChatsHtml(tabThreads.length, "local");
-  const nextHtml = listHtml + moreHtml;
+  const nextHtml = listHtml + moreChatsHtml(shown.length, "local") + awayHtml;
   // Most refreshes change nothing in the list: keep its rows (and the pointer's place) then.
   if (lastFolderTreeHtml === nextHtml && container.childElementCount) {
     paintAttention();
     return;
   }
+  // The field with the new name must stay until it is done.
+  if (renaming) return;
   lastFolderTreeHtml = nextHtml;
   const restoreFocus = keepFocus(container);
+  const restorePlace = keepPlace(container);
   container.innerHTML = nextHtml;
+  restorePlace();
   restoreFocus();
   paintAttention();
 }
@@ -5656,14 +6147,90 @@ function renderFolderTree(remote = remoteRows()) {
 function moreChatsHtml(loaded, tab) {
   if (!nextPageCursor()) return "";
   const total = tab === "remote" ? state.remoteTotal : localChatCount();
-  const label = state.threadsLoadingMore
+  const { isLoading } = pagedList();
+  const label = isLoading
     ? "Loading…"
     : state.searchQuery.trim()
       ? "Show more results"
       : `Show older chats · ${loaded} of ${total}`;
   return `<button type="button" class="history-more-btn" data-load-more-threads ${
-    state.threadsLoadingMore ? "disabled" : ""
+    isLoading ? "disabled" : ""
   }>${label}</button>`;
+}
+
+/* ---------- Names and archive ---------- */
+/** The chat whose name is being changed. */
+let renaming = null;
+
+async function changeChat(threadId, change, problem) {
+  const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(change),
+  }).catch(() => null);
+  if (res?.ok) return true;
+  showToast(res ? await responseErrorText(res, problem) : "Could not reach the Mirk service.", true);
+  return false;
+}
+
+/** Puts a field in place of the row's title. Enter or leaving it keeps the name, Escape does not. */
+function startRename(row) {
+  const threadId = row?.dataset.threadId;
+  const chat = state.threads.find((t) => t.thread_id === threadId);
+  if (!chat || renaming || state.historyTab === "remote") return;
+  const field = document.createElement("input");
+  field.type = "text";
+  field.className = "thread-rename-input";
+  field.maxLength = 200;
+  field.value = chat.title;
+  field.setAttribute("aria-label", "Name of the chat");
+  renaming = threadId;
+  let isOver = false;
+  const finish = async (keep) => {
+    if (isOver) return;
+    isOver = true;
+    const title = field.value.replace(/\s+/g, " ").trim();
+    const hadFocus = document.activeElement === field;
+    row.classList.remove("is-renaming");
+    field.remove();
+    renaming = null;
+    if (hadFocus) row.querySelector(".thread-select-btn")?.focus({ preventScroll: true });
+    if (keep && title && title !== chat.title) {
+      if (await changeChat(threadId, { title }, "Could not rename the chat")) {
+        state.threads.filter((t) => t.thread_id === threadId).forEach((t) => (t.title = title));
+        followNamesOfChats();
+        // An answer that is on its way still has the old name.
+        await loadFoldersAndThreads(false).catch(() => {});
+      }
+    }
+    renderFolderTree();
+  };
+  field.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.isComposing) return;
+    if (ev.key === "Enter") {
+      // The row takes the focus, and the same key would open the chat.
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === "Escape") finish(false);
+  });
+  field.addEventListener("click", (ev) => ev.stopPropagation());
+  field.addEventListener("blur", () => finish(true));
+  row.classList.add("is-renaming");
+  row.appendChild(field);
+  field.focus();
+  field.select();
+}
+
+/** Chats that are on their way into the archive or out of it. */
+const movingChats = new Set();
+
+async function putAway(threadId, archived) {
+  if (!(await changeChat(threadId, { archived }, archived ? "Could not archive the chat" : "Could not take the chat back"))) return;
+  const chat = state.threads.find((t) => t.thread_id === threadId);
+  if (state.activeThread?.thread_id === threadId) state.activeThread.archived = archived;
+  await loadFoldersAndThreads(false).catch(() => {});
+  if (chat) showToast(`${archived ? "Archived" : "Took back"} “${stageClip(chat.title, 60)}”`);
 }
 
 /* ---------- History sync status + sources panel ---------- */
@@ -5799,6 +6366,36 @@ function toggleSourcesPanel(force) {
   if (open) renderSourcesPanel();
 }
 
+/** The list shows the open chat as it was just loaded: its name and its time can be newer. */
+function noteOpenedThread(thread) {
+  const known = state.threads.find((t) => t.thread_id === thread.thread_id);
+  if (!known || (known.updated_at || "") > (thread.updated_at || "")) return;
+  ["title", "updated_at", "resume_cmd", "working_dir"].forEach((name) => {
+    if (thread[name] !== undefined) known[name] = thread[name];
+  });
+}
+
+/** Counts up when a message is sent and when its answer is there. What was asked for before does not
+    know the message yet, so it says nothing about how far the chat is. */
+let promptsSent = 0;
+
+function withoutOldState(data, sent) {
+  if (sent === promptsSent || !data?.session) return data;
+  return { ...data, session: { ...data.session, state: state.sessionState } };
+}
+
+/** The message that the person has just sent, until the daemon has it too. */
+function messageOnItsWay(messages, queue) {
+  const own = state.messages[state.messages.length - 1];
+  if (!own || own.role !== "user" || own.message_id || !isSessionWorking()) return null;
+  const known = new Set(state.messages.map((m) => m.message_id));
+  const text = (own.content || "").trim();
+  const isThere =
+    messages.some((m) => m.role === "user" && !known.has(m.message_id) && m.content?.trim() === text) ||
+    queue.some((q) => String(q.prompt || "").trim() === text);
+  return isThere ? null : own;
+}
+
 function applyThreadPayload(data) {
   if (!data || !data.thread) return;
   const prevThreadId = state.activeThreadId;
@@ -5809,10 +6406,13 @@ function applyThreadPayload(data) {
   const nextFp = `${data.thread.thread_id}:${nextMsgs.length}:${lastM?.message_id || ""}:${lastM?.needs_approval ? 1 : 0}:${nextQueue.length}:${nextQueue[0]?.queue_id || ""}`;
   applyThreadPayload._fp = nextFp;
 
-  state.activeThread = data.thread;
+  state.activeThread = tidyThreadRecord(data.thread);
   state.activeThreadId = data.thread.thread_id;
+  noteOpenedThread(data.thread);
   syncComputer();
   if (prevThreadId !== data.thread.thread_id) {
+    noteArrival(data.thread.thread_id, nextMsgs, nextQueue);
+    changeDraft(prevThreadId || "", data.thread.thread_id, !nextMsgs.length && !nextQueue.length);
     // What was streaming belongs to the other chat.
     state.liveStreamDraft = null;
     state.liveStagePhase = null;
@@ -5821,26 +6421,35 @@ function applyThreadPayload(data) {
     state.liveStageSource = null;
     state.turnBeganAt = 0;
     stageSwitchChat(prevThreadId, data.thread.thread_id, data.session?.state || "IDLE");
-    const unsent = state.unsentPrompts.get(data.thread.thread_id);
-    if (unsent && (messageArrived(unsent.prompt, nextMsgs, nextQueue) || restoreComposer(unsent))) {
-      state.unsentPrompts.delete(data.thread.thread_id);
+  }
+  const task = data.session?.active_task?.task_id || null;
+  if (prevThreadId === data.thread.thread_id) {
+    const isOver = ["COMPLETED", "NEEDS_CHANGES", "FAILED", "ROLLED_BACK", "IDLE"].includes(data.session?.state);
+    // The event that says so can be lost.
+    if (isOver) {
+      state.liveStreamDraft = null;
+      state.liveStagePhase = null;
+      state.liveStageDetail = null;
+      state.liveStageModel = null;
+      state.liveStageSource = null;
+      stageOnSessionState(data.session.state);
+    } else if (task && applyThreadPayload._task && task !== applyThreadPayload._task) {
+      state.liveStreamDraft = null;
     }
+  }
+  applyThreadPayload._task = task;
+  // What was written while nobody looked, or before the page was loaded.
+  if (data.draft && !state.liveStreamDraft) {
+    state.liveStreamDraft = data.draft.text || null;
+    state.liveStageModel ||= data.draft.model_name || null;
   }
   state.activeFolder = data.thread.folder;
   state.activeSessionId = data.thread.session_id;
   try {
     localStorage.setItem("mirk-last-thread-id", data.thread.thread_id);
   } catch (_) {}
-  if (
-    isSessionWorking() &&
-    state.messages.length > nextMsgs.length &&
-    state.messages[state.messages.length - 1]?.role === "user" &&
-    prevThreadId === data.thread.thread_id
-  ) {
-    // Keep optimistic user bubble visible until the server commits user_msg
-  } else {
-    state.messages = nextMsgs;
-  }
+  const onItsWay = prevThreadId === data.thread.thread_id ? messageOnItsWay(nextMsgs, nextQueue) : null;
+  state.messages = onItsWay ? [...nextMsgs, onItsWay] : nextMsgs;
   syncCloudComposer();
   updateSessionPage();
   if (isLookingForSession()) loadRemoteSessions(5000);
@@ -5911,13 +6520,23 @@ function applyThreadPayload(data) {
   renderTasksDrawer();
   renderOutsideWork();
   showPlanInWork();
+  // Another chat, or something new was said or made in this one.
+  if (prevThreadId !== data.thread.thread_id || prevMsgFp !== nextFp) previewsSoon();
   ensureSessionWatchdog();
   refreshRemoteChat();
   if (prevMsgFp !== nextFp) loadChatTokens();
 }
 
-/** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. */
-async function createNewThread(folder) {
+let chatBeingMade = null;
+
+/** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. Asked
+    again before it is there, it is the same chat. */
+function createNewThread(folder) {
+  chatBeingMade ||= whileLeaving(makeNewThread(folder)).finally(() => (chatBeingMade = null));
+  return chatBeingMade;
+}
+
+async function makeNewThread(folder) {
   setNavOpen(false);
   let targetFolder = folder || state.activeFolder || "workspace";
   // A cloud agent's folder has no directory on this computer.
@@ -5933,17 +6552,21 @@ async function createNewThread(folder) {
     targetFolder = state.folders.find((f) => !cloudOnly(f.folder_name))?.folder_name || "workspace";
   }
   const folderRec = state.folders.find((f) => f.folder_name === targetFolder);
-  let res;
-  try {
-    res = await fetch("/api/v1/threads", {
+  const ask = (workingDir) =>
+    fetch("/api/v1/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        folder: targetFolder,
-        working_dir: folderRec?.working_dir || null,
-        title: "New chat",
-      }),
+      // A new chat that nobody used yet is as good as another one.
+      body: JSON.stringify({ folder: targetFolder, working_dir: workingDir, title: "New chat", reuse_empty: true }),
     });
+  const own = folderRec?.working_dir || null;
+  // One project can hold chats of several folders: the new chat works where the open one does.
+  const open = state.activeThread;
+  const beside = open?.folder === targetFolder && threadOrigin(open) === "local" ? open.working_dir : null;
+  let res;
+  try {
+    res = await ask(beside || own);
+    if (res.status === 400 && beside && beside !== own) res = await ask(own);
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
     return null;
@@ -5954,6 +6577,7 @@ async function createNewThread(folder) {
   }
   const created = await res.json();
   state.collapsedFolders.delete(targetFolder);
+  clearSearch();
   setHistoryTab("local");
   await loadFoldersAndThreads(false);
   await openThread(created.thread_id);
@@ -5962,33 +6586,73 @@ async function createNewThread(folder) {
 }
 
 let openThreadSeq = 0;
-async function openThread(threadId) {
-  if (!threadId) return;
+/** Opens a chat. Returns the id of the one that is open now, which is another one for a copy, or false.
+    `quiet`: without a word when it is not there any more. */
+async function openThread(threadId, { quiet = false } = {}) {
+  if (!threadId) return false;
   const mySeq = ++openThreadSeq;
+  const load = async (id) => {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}`);
+    return res.ok ? res.json() : null;
+  };
   try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
-    if (!res.ok) {
-      if (mySeq === openThreadSeq) showToast("Could not open this chat.", true);
-      return;
-    }
-    const data = await res.json();
+    let data = await load(threadId);
+    // A copy that has nothing of its own: the chat is the one in the list.
+    const main = data?.thread?.part === "same" && data.thread.main_id ? await load(data.thread.main_id) : null;
+    if (main?.thread) data = main;
     // A later click won while this response was in flight: drop the stale one.
-    if (mySeq !== openThreadSeq) return;
+    if (mySeq !== openThreadSeq) return false;
+    if (!data?.thread) {
+      if (!quiet) showToast("Could not open this chat.", true);
+      return false;
+    }
+    if (main?.thread) moveDraft(threadId, data.thread.thread_id);
     applyThreadPayload(data);
-    loadApprovals(threadId);
+    loadApprovals(data.thread.thread_id);
+    return data.thread.thread_id;
   } catch (_) {
-    if (mySeq === openThreadSeq) showToast("Could not reach the Mirk service.", true);
+    if (mySeq === openThreadSeq && !quiet) showToast("Could not reach the Mirk service.", true);
+    return false;
   }
 }
 
+/** Leaves the open chat, because it is not there any more. */
+function closeOpenChat() {
+  // What was written for a chat that is gone is not lost.
+  moveDraft(state.activeThreadId || "", "");
+  state.activeThreadId = null;
+  state.activeThread = null;
+  syncComputer();
+  syncCloudComposer();
+  updateSessionPage();
+  state.activeSessionId = null;
+  state.messages = [];
+  state.tasks = [];
+  state.plan = null;
+  state.outsideWork = null;
+  state.pendingQueue = [];
+  state.liveStreamDraft = null;
+  loadPreviews();
+  fillComposer(drafts.get(""));
+  stageLive.turn = null;
+  stageLive.lastTurn = null;
+  if (state.stageTakeover) clearStageSeq();
+  updateStageReplayButton();
+  stageScheduleRender();
+  updateSessionPill("IDLE");
+  const resumePill = document.getElementById("cli-resume-pill");
+  if (resumePill) resumePill.style.display = "none";
+  const openClaude = document.getElementById("open-in-claude-btn");
+  if (openClaude) openClaude.style.display = "none";
+}
+
 /** A chat the person picked: it takes the place of the narrow sidebar. */
-/** The person chose this chat. */
 function showThread(threadId) {
   setNavOpen(false);
   sessionPage.picked = true;
   // Also when it is open: inside the page one can go on to other places.
   if (sessionPage.shown && threadId === state.activeThreadId) openSessionPageAgain();
-  return openThread(threadId);
+  return whileLeaving(openThread(threadId));
 }
 
 /* ---------- Chat rendering ---------- */
@@ -6307,8 +6971,6 @@ function renderMessages() {
   const before = renderMessages._prev || { key: null, count: 0 };
   const freshFrom = before.key === renderKey ? before.count : state.messages.length;
   const scroller = document.getElementById("chat-scroller");
-  const wasNearBottom =
-    !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
 
   const messageHtml = state.messages.map((m, idx) => {
       if (m.role === "user") {
@@ -6523,20 +7185,53 @@ function renderMessages() {
   // A refresh in the background must not pull someone away from what they are reading.
   // One that was written here has no id yet; one from a terminal has.
   const ownNewMessage = state.messages.length > freshFrom && lastMsg?.role === "user" && !lastMsg.message_id;
-  if (scroller && (rebuilt || wasNearBottom || ownNewMessage)) scrollChatToEnd(scroller);
+  if (scroller && (rebuilt || chatEnd.isFollowed || ownNewMessage)) scrollChatToEnd(scroller);
+  markPreviewNames();
+}
+
+/* The chat stays at its end while it grows, until the reader moves away from there. The distance to
+   the end does not tell which of the two it was; a scroll event does, since growing causes none. */
+const chatEnd = { isFollowed: true, isHeld: false, top: 0 };
+
+function watchChatEnd() {
+  const scroller = document.getElementById("chat-scroller");
+  scroller.addEventListener(
+    "scroll",
+    () => {
+      const left = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      // A chat that became shorter moves the view up as well, but to its very end.
+      if (scroller.scrollTop < chatEnd.top && left > 2) chatEnd.isFollowed = false;
+      else if (left < 24) chatEnd.isFollowed = true;
+      chatEnd.top = scroller.scrollTop;
+    },
+    { passive: true }
+  );
+  // Whoever opens the thoughts of an answer wants to read them.
+  scroller.addEventListener("click", (ev) => {
+    if (ev.target.closest("summary")) chatEnd.isFollowed = false;
+  });
+  // The text stands still under a pressed mouse: a click finds its button, a selection its words.
+  scroller.addEventListener("pointerdown", (ev) => {
+    chatEnd.isHeld = ev.button === 0 && !ev.ctrlKey && ev.target !== scroller;
+  });
+  for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => (chatEnd.isHeld = false));
+}
+
+function goToChatEnd(scroller) {
+  scroller.scrollTop = scroller.scrollHeight;
+  chatEnd.top = scroller.scrollTop;
 }
 
 /* Messages outside the view are laid out only when they come near it, so their height is a
    guess at first: go to the end again once the last ones have their real size. */
 function scrollChatToEnd(scroller) {
-  scroller.scrollTop = scroller.scrollHeight;
-  let at = scroller.scrollTop;
+  chatEnd.isFollowed = true;
+  goToChatEnd(scroller);
   let left = 8;
   const again = () => {
     // Someone who scrolls up meanwhile stays there.
-    if (scroller.scrollTop < at - 2) return;
-    scroller.scrollTop = scroller.scrollHeight;
-    at = scroller.scrollTop;
+    if (!chatEnd.isFollowed) return;
+    goToChatEnd(scroller);
     if (--left > 0) requestAnimationFrame(again);
   };
   requestAnimationFrame(again);
@@ -6549,7 +7244,9 @@ function cachedMessageMarkdown(content) {
   let html = markdownCache.get(key);
   if (html === undefined) {
     html = formatMarkdownLite(key);
-    if (markdownCache.size >= 600) markdownCache.delete(markdownCache.keys().next().value);
+    // Room for all of the open chat: with less, each one is thrown out just before it is needed again.
+    const room = Math.max(600, state.messages.length + 100);
+    while (markdownCache.size >= room) markdownCache.delete(markdownCache.keys().next().value);
     markdownCache.set(key, html);
   }
   return html;
@@ -6559,6 +7256,48 @@ function elementsFromHtml(html) {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
   return [...tpl.content.children];
+}
+
+/** Makes `old` equal to `next` and touches only what differs: a selection, the button under the mouse
+    and the place in a wide table stay. */
+function patchNode(old, next) {
+  const kind = (node) => `${node.nodeName}.${node.classList?.[0] || ""}`;
+  if (kind(old) !== kind(next)) {
+    old.replaceWith(next);
+    return;
+  }
+  if (old.nodeType === 3) {
+    // Text that is added to keeps a selection in it, text that is replaced does not.
+    if (next.data.startsWith(old.data)) old.appendData(next.data.slice(old.data.length));
+    else old.data = next.data;
+    return;
+  }
+  // The buttons of a code card belong to the person: "Copied" and Wrap stay.
+  if (old.classList.contains("code-actions")) return;
+  if (!old.classList.contains("code-card")) {
+    for (const { name } of [...old.attributes]) if (!next.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of [...next.attributes]) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+  }
+  patchChildren(old, [...next.childNodes]);
+}
+
+function patchChildren(box, nodes, from = 0) {
+  nodes.forEach((node, i) => {
+    const old = box.childNodes[from + i];
+    if (old) patchNode(old, node);
+    else box.append(node);
+  });
+  while (box.childNodes.length > from + nodes.length) box.lastChild.remove();
+}
+
+/** Draws an answer that is still written. All but its last blocks are the same as the last time. */
+function patchProse(box, blocks) {
+  const had = box._blocks || [];
+  let same = 0;
+  while (same < blocks.length && blocks[same] === had[same]) same++;
+  if (same === blocks.length && same === had.length) return;
+  box._blocks = blocks;
+  patchChildren(box, elementsFromHtml(blocks.slice(same).join("")), same);
 }
 
 /* Changes only the messages that differ from the last render of the same chat. Rebuilding all
@@ -6920,6 +7659,7 @@ function renderBackgroundSkillSuggestions() {
         const hit = skills.find((s) => s.name === name);
         if (hit) state.attachedSkillMeta.set(name, hit);
       }
+      keepDraftSoon();
       renderBackgroundSkillSuggestions();
     });
   });
@@ -7206,6 +7946,7 @@ async function runSkillInstall() {
     if (done.length && !state.attachedSkills.has(d.repo)) {
       state.attachedSkills.add(d.repo);
       state.attachedSkillMeta.set(d.repo, skillInstall.hit || { name: d.repo });
+      keepDraftSoon();
     }
     closeModal(el.backdrop);
     await refreshInstalledSkills(true);
@@ -7333,6 +8074,14 @@ function syncWorkingChrome() {
     sendBtn.classList.toggle("is-empty", !hasDraft);
     sendBtn.title = busyOrGate ? "Queue follow-up message (Enter)" : "Send (Enter)";
   }
+  // A summary made now would stand before the answer, and the tool would go on without it.
+  const compactBtn = document.getElementById("compact-context-btn");
+  if (compactBtn) {
+    compactBtn.disabled = busy;
+    compactBtn.title = busy
+      ? "Wait for the answer first"
+      : "The next replies continue from a summary (/compact)";
+  }
   // This runs with every key: the sidebar only needs to know when the state changes.
   const mark = `${state.activeThreadId}:${busy}:${state.sessionState === "WAITING_APPROVAL"}`;
   if (syncWorkingChrome._mark !== mark) {
@@ -7366,7 +8115,8 @@ function endStopping(threadId) {
 function paintStopping(threadId) {
   if (threadId !== (state.activeThreadId || "")) return;
   syncWorkingChrome();
-  updateLivePendingDom();
+  // What was written stays until the finished message is loaded.
+  if (isSessionWorking()) updateLivePendingDom();
 }
 
 const TOOL_NAMES = {
@@ -7480,17 +8230,38 @@ function formatLiveStepStatus(detailText, fallbackVerb = "Working") {
   return { verb: raw, target: "", dir: "" };
 }
 
+/** Splits an answer into its thoughts and the rest. A <think> in the middle of a line or in code is
+    something the answer talks about. */
 function splitStreamDraftParts(draftStr) {
-  let src = String(draftStr || "").replace(/\r\n?/g, "\n");
+  const src = String(draftStr || "").replace(/\r\n?/g, "\n");
+  if (!/<think>/i.test(src)) return { joinedThoughts: "", proseBody: src.replace(/^\n+/, "") };
+  const lines = src.split("\n");
   const thoughts = [];
-  src = src.replace(/<think>([\s\S]*?)(?:<\/think>|$)/gi, (_, body) => {
-    const t = String(body || "").trim();
-    if (t) thoughts.push(t);
-    return "";
-  });
+  const prose = [];
+  for (let i = 0; i < lines.length; i++) {
+    const fence = codeFence(lines[i]);
+    const open = lines[i].match(/^\s*<think>/i);
+    if (fence) {
+      const end = codeEnd(lines, i, fence);
+      while (i < end) prose.push(lines[i++]);
+      if (i < lines.length) prose.push(lines[i]);
+    } else if (open) {
+      const thought = [];
+      let rest = lines[i].slice(open[0].length);
+      let end;
+      while ((end = rest.search(/<\/think>/i)) < 0 && i + 1 < lines.length) {
+        thought.push(rest);
+        rest = lines[++i];
+      }
+      thought.push(end < 0 ? rest : rest.slice(0, end));
+      if (thought.join("").trim()) thoughts.push(thought.join("\n").trim());
+      // What follows the end in the same line can be the answer, or the next thought.
+      if (end >= 0) lines[i--] = rest.slice(end + "</think>".length);
+    } else prose.push(lines[i]);
+  }
   return {
     joinedThoughts: thoughts.join("\n\n"),
-    proseBody: src.replace(/^\n+/, ""),
+    proseBody: prose.join("\n").replace(/^\n+/, ""),
   };
 }
 
@@ -7565,7 +8336,7 @@ function pendingReplyHtml() {
       </details>`
     : `<div id="live-thought-slot"></div>`;
   const proseHtml = parts.proseBody
-    ? renderMarkdownBodyWithoutThoughts(parts.proseBody)
+    ? markdownBlocks(parts.proseBody).join("")
     : "";
 
   return `
@@ -7584,7 +8355,8 @@ function scheduleLivePendingDom() {
   if (livePaint.timer) return;
   livePaint.timer = setTimeout(() => {
     livePaint.timer = null;
-    if (document.hidden) return;
+    // A turn that is over by now stays as it is until the finished message is loaded.
+    if (document.hidden || !isSessionWorking()) return;
     const started = performance.now();
     updateLivePendingDom();
     livePaint.cost = performance.now() - started;
@@ -7605,8 +8377,6 @@ function updateLivePendingDom() {
     return;
   }
   const scroller = document.getElementById("chat-scroller");
-  const nearBottom =
-    !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
 
   if (!wrap) {
     const html = pendingReplyHtml();
@@ -7620,7 +8390,7 @@ function updateLivePendingDom() {
     const node = tmp.firstElementChild;
     if (!node) return;
     col.appendChild(node);
-    if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
+    if (chatEnd.isFollowed && scroller) goToChatEnd(scroller);
     return;
   }
 
@@ -7632,8 +8402,9 @@ function updateLivePendingDom() {
     chipEl._lastHtml = nextChipHtml;
   }
 
-  const parts = splitStreamDraftParts(state.liveStreamDraft || "");
-  if (parts.joinedThoughts) {
+  // No draft: the next turn has begun, and the finished answer of this one is not loaded yet.
+  const parts = state.liveStreamDraft === null ? null : splitStreamDraftParts(state.liveStreamDraft);
+  if (parts?.joinedThoughts) {
     const thoughtData = renderThoughtDetailsInner(parts.joinedThoughts);
     let detailsEl = document.getElementById("live-thought-box");
     if (!detailsEl) {
@@ -7656,21 +8427,14 @@ function updateLivePendingDom() {
         metaEl.textContent = thoughtData.meta;
       }
       const bodyEl = document.getElementById("live-thought-body");
-      if (bodyEl && bodyEl._lastHtml !== thoughtData.bodyHtml) {
-        bodyEl.innerHTML = thoughtData.bodyHtml;
-        bodyEl._lastHtml = thoughtData.bodyHtml;
-      }
+      if (bodyEl) patchProse(bodyEl, [thoughtData.bodyHtml]);
     }
   }
 
   const proseEl = document.getElementById("live-pending-prose");
-  if (proseEl) {
+  if (proseEl && parts) {
     if (parts.proseBody) {
-      const nextProse = renderMarkdownBodyWithoutThoughts(parts.proseBody);
-      if (proseEl._lastHtml !== nextProse) {
-        proseEl.innerHTML = nextProse;
-        proseEl._lastHtml = nextProse;
-      }
+      patchProse(proseEl, markdownBlocks(parts.proseBody));
       proseEl.style.display = "";
     } else {
       proseEl.style.display = "none";
@@ -7701,7 +8465,7 @@ function updateLivePendingDom() {
     }
   }
 
-  if (nearBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
+  if (chatEnd.isFollowed && !chatEnd.isHeld && scroller) goToChatEnd(scroller);
 }
 
 /** The waiting messages, below the running answer and its questions. */
@@ -7731,6 +8495,9 @@ function pendingQueueHtml() {
                 ? '<button type="button" class="msg-queued-btn" data-queue-run-now="1" title="Stop current blocker and run this queued message immediately">Run now</button>'
                 : ""
             }
+            <button type="button" class="msg-queued-btn" data-queue-edit="${escapeHtml(
+              q.queue_id || ""
+            )}" title="Take it out of the queue and back into the message box">Edit</button>
             <button type="button" class="msg-queued-btn" data-queue-remove="${escapeHtml(
               q.queue_id || ""
             )}" title="Remove from queue">Remove</button>
@@ -7742,6 +8509,19 @@ function pendingQueueHtml() {
     .join("");
 }
 
+/** Puts a waiting message back into the message box, below what is written there. */
+async function editQueued(queueId) {
+  const threadId = state.activeThreadId;
+  const waiting = state.pendingQueue.find((q) => q.queue_id === queueId);
+  if (!waiting || !(await cancelActiveTurn({ queueId }))) return;
+  const { prompt } = waiting;
+  const skills = waiting.chat?.request?.attached_skills || [];
+  giveBack(threadId, { prompt, skills }, { isBelow: true });
+  if (state.activeThreadId === threadId) document.getElementById("composer-input")?.focus();
+}
+
+/** Stops the turn, or changes only the queue. With `queueId` it returns whether that message was still
+    waiting. */
 async function cancelActiveTurn(opts = {}) {
   const threadId = state.activeThreadId;
   const queueEdit = opts.queueId || opts.queueOnly;
@@ -7769,11 +8549,12 @@ async function cancelActiveTurn(opts = {}) {
       const working = ["PLANNING", "EXECUTING", "VERIFYING"].includes(data.session?.state);
       const nextRuns = working && queued > (data.session?.pending_queue || []).length;
       if (!queueEdit && nextRuns) endStopping(threadId);
-      if (state.activeThreadId !== threadId) return;
+      if (state.activeThreadId !== threadId) return data.removed;
       if (!queueEdit && (!working || nextRuns)) state.liveStreamDraft = null;
       applyThreadPayload(data);
       ensureSessionWatchdog();
       if (opts.queueOnly) showToast("Queue cleared.");
+      if (opts.queueId && !data.removed) showToast("This message is no longer waiting.");
       if (!queueEdit && nextRuns) showToast("Running next queued message…");
       else if (!queueEdit && !working) {
         showToast(
@@ -7786,6 +8567,7 @@ async function cancelActiveTurn(opts = {}) {
                 : "Turn stopped."
         );
       }
+      return data.removed;
     } else {
       if (!queueEdit) endStopping(threadId);
       showToast(await responseErrorText(res, "Could not stop the turn"), true);
@@ -7794,6 +8576,16 @@ async function cancelActiveTurn(opts = {}) {
     if (!queueEdit) endStopping(threadId);
     showToast("Could not reach the Mirk service.", true);
   }
+}
+
+/** Says what `/compact`, or its button, did. */
+function tellCompacted({ status, saved_pct: percent }) {
+  if (status === "already_compact") {
+    showToast("Conversation context is already compact.");
+    return;
+  }
+  const saved = Math.round(Number(percent) || 0);
+  showToast(saved > 0 ? `Context compacted · about ${saved}% shorter` : "Context compacted.");
 }
 
 async function compactActiveThread() {
@@ -7810,35 +8602,316 @@ async function compactActiveThread() {
     });
     if (res.ok) {
       const data = await res.json();
-      applyThreadPayload(data);
-      if (data.status === "already_compact") {
-        showToast("Conversation context is already compact.");
-      } else {
-        const saved = Math.round(Number(data.saved_pct) || 0);
-        showToast(saved > 0 ? `Context compacted · about ${saved}% shorter` : "Context compacted.");
-      }
+      // Another chat may be open by now.
+      if (state.activeThreadId === threadId) applyThreadPayload(data);
+      tellCompacted(data);
     } else {
       showToast(await responseErrorText(res, "Could not compact the conversation"), true);
     }
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
   } finally {
-    if (btn) btn.disabled = false;
+    // A message may have been sent in the meantime.
+    syncWorkingChrome();
   }
 }
 
-/* ---------- Send Message ---------- */
-/** Puts a message that was not sent back into the box, unless something new is typed there. */
-function restoreComposer(unsent) {
-  const input = document.getElementById("composer-input");
-  if (!input || input.value.trim()) return false;
-  input.value = unsent.prompt;
-  (unsent.skills || []).forEach((s) => state.attachedSkills.add(s));
-  (unsent.skillMeta || []).forEach(([k, v]) => state.attachedSkillMeta.set(k, v));
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  return true;
+/* ---------- The text of each chat that is not sent yet ---------- */
+const DRAFTS_KEY = "mirk-drafts";
+/** What is kept over a restart. The browser has little room for it, so the oldest ones go first. */
+const DRAFTS_KEPT = { count: 50, chars: 500000 };
+
+function readDrafts(text) {
+  try {
+    return new Map(JSON.parse(text) || []);
+  } catch (_) {
+    return new Map();
+  }
 }
 
+function storedDrafts() {
+  try {
+    return readDrafts(localStorage.getItem(DRAFTS_KEY));
+  } catch (_) {
+    return new Map();
+  }
+}
+
+/** Chat id, "" while there is no chat -> { prompt, skills, skillMeta }, and with `unsent` the message at
+    its start that Mirk may have got although no answer came. */
+const drafts = storedDrafts();
+
+/** What the message box held when it was last filled or kept. */
+let boxAsKept = "";
+const boxNow = () =>
+  JSON.stringify([document.getElementById("composer-input")?.value || "", [...state.attachedSkills]]);
+
+/** Another window changed the drafts. The box follows, unless something is being written in it here. */
+function followDrafts(before, after) {
+  const was = readDrafts(before);
+  const is = readDrafts(after);
+  const open = state.activeThreadId || "";
+  const room = [...is.values()].reduce((left, { prompt }) => left - prompt.length, DRAFTS_KEPT.chars);
+  new Set([...was.keys(), ...is.keys()]).forEach((id) => {
+    if (JSON.stringify(was.get(id)) === JSON.stringify(is.get(id))) return;
+    if (is.has(id)) drafts.set(id, is.get(id));
+    // Old ones go when there is no room for them: that says nothing about the text.
+    else if (is.size >= DRAFTS_KEPT.count || was.get(id).prompt.length > room) return;
+    else drafts.delete(id);
+    if (id !== open || boxNow() !== boxAsKept) return;
+    fillComposer(drafts.get(id));
+    syncWorkingChrome();
+    renderBackgroundSkillSuggestions();
+  });
+}
+
+/** Writes one of them down. Another window may have written others since. */
+function storeDraft(threadId) {
+  const all = storedDrafts();
+  all.delete(threadId);
+  if (drafts.has(threadId)) all.set(threadId, drafts.get(threadId));
+  let room = DRAFTS_KEPT.chars;
+  const kept = [...all].slice(-DRAFTS_KEPT.count).reverse().filter(([, { prompt }]) => {
+    const fits = prompt.length <= room;
+    if (fits) room -= prompt.length;
+    return fits;
+  });
+  try {
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(kept.reverse()));
+  } catch (_) {}
+}
+
+/** Remembers what the message box holds as the draft of this chat. A box that nobody changed says
+    nothing: another window may have sent the text or written more. */
+function keepDraft(threadId = state.activeThreadId || "") {
+  if (boxNow() === boxAsKept) return;
+  boxAsKept = boxNow();
+  const prompt = document.getElementById("composer-input")?.value || "";
+  drafts.delete(threadId);
+  if (prompt.trim() || state.attachedSkills.size) {
+    drafts.set(threadId, { prompt, skills: [...state.attachedSkills], skillMeta: [...state.attachedSkillMeta] });
+  }
+  storeDraft(threadId);
+}
+
+let draftTimer = null;
+function keepDraftSoon() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(keepDraft, 400);
+}
+
+/** Puts a draft into the message box; without one the box is empty. */
+function fillComposer(draft) {
+  const input = document.getElementById("composer-input");
+  if (input) input.value = draft?.prompt || "";
+  state.attachedSkills = new Set(draft?.skills);
+  state.attachedSkillMeta = new Map(draft?.skillMeta);
+  boxAsKept = boxNow();
+  // This is no text that somebody writes for the chat that is about to open.
+  if (leaving) leaving.prompt = input?.value || "";
+  growComposer();
+}
+
+/** One draft of two, in this order. */
+function joinedDraft(first, second) {
+  const [one = "", two = ""] = [first, second].map((draft) => draft?.prompt?.trim());
+  return {
+    // The same message can come back twice.
+    prompt: `${two}\n\n`.startsWith(`${one}\n\n`) ? two : [one, two].filter(Boolean).join("\n\n"),
+    skills: [...new Set([...(first?.skills || []), ...(second?.skills || [])])],
+    skillMeta: [...new Map([...(first?.skillMeta || []), ...(second?.skillMeta || [])])],
+  };
+}
+
+/** Puts a message that was not sent before what is written in its chat by now, or below it. One from a
+    button comes only into an empty box. `mayHaveArrived`: the next look at the chat tells whether it is
+    there. */
+function giveBack(threadId, unsent, { mayHaveArrived = false, isBelow = false } = {}) {
+  const isOpen = threadId === (state.activeThreadId || "");
+  if (isOpen) keepDraft(threadId);
+  const written = drafts.get(threadId);
+  if (unsent.isFromButton && written?.prompt.trim()) return;
+  drafts.set(threadId, {
+    ...(isBelow ? joinedDraft(written, unsent) : joinedDraft(unsent, written)),
+    ...(mayHaveArrived && { unsent: unsent.prompt }),
+  });
+  storeDraft(threadId);
+  if (!isOpen) return;
+  fillComposer(drafts.get(threadId));
+  document.getElementById("composer-input")?.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/** The chat was loaded: a message that is in it need not be sent again. */
+function noteArrival(threadId, messages, queue) {
+  const draft = drafts.get(threadId);
+  if (!draft?.unsent) return;
+  const { unsent, ...rest } = draft;
+  const isThere = messageArrived(unsent, messages, queue);
+  const prompt = isThere && rest.prompt.startsWith(unsent) ? rest.prompt.slice(unsent.length).trim() : rest.prompt;
+  if (prompt) drafts.set(threadId, { ...rest, prompt });
+  else drafts.delete(threadId);
+  storeDraft(threadId);
+}
+
+/** The chat `from` turned out to be `to`: what was written for it goes along. */
+function moveDraft(from, to) {
+  const open = state.activeThreadId || "";
+  if (open === from || open === to) keepDraft(open);
+  if (from === to) return;
+  const moved = drafts.get(from);
+  if (!moved) return;
+  drafts.set(to, drafts.has(to) ? joinedDraft(moved, drafts.get(to)) : moved);
+  storeDraft(to);
+  dropDraft(from);
+  if (open === to) fillComposer(drafts.get(to));
+}
+
+/** Chats with a draft that are in no list, and were asked about. */
+const unlistedDrafts = new Set();
+
+/** A chat that is not open can turn out to be a copy too. It has no row any more, so its text would be
+    out of reach. */
+async function moveDraftsOfCopies() {
+  const listed = new Set(state.threads.map((t) => t.thread_id));
+  for (const id of [...drafts.keys()]) {
+    if (listed.has(id)) unlistedDrafts.delete(id);
+    if (!id || listed.has(id) || unlistedDrafts.has(id) || id === state.activeThreadId) continue;
+    unlistedDrafts.add(id);
+    try {
+      const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}?last=1`);
+      const { thread } = await res.json();
+      if (thread?.part === "same" && thread.main_id) moveDraft(id, thread.main_id);
+    } catch (_) {
+      unlistedDrafts.delete(id);
+    }
+  }
+}
+
+/** While another chat opens: the one that the person leaves, its text in the box, and the `opening`. */
+let leaving = null;
+
+/** What is written while another chat opens belongs to that one. */
+function whileLeaving(opening) {
+  const from = state.activeThreadId || "";
+  // With a second click the person still leaves the same chat.
+  const prompt = leaving?.from === from ? leaving.prompt : document.getElementById("composer-input")?.value || "";
+  const left = { from, prompt };
+  leaving = left;
+  left.opening = opening.finally(() => {
+    if (leaving === left) leaving = null;
+  });
+  return left.opening;
+}
+
+/** Takes out of the box what was written since the person left the chat. */
+function takeWrittenSince(from) {
+  const input = document.getElementById("composer-input");
+  const { prompt } = leaving?.from === from ? leaving : {};
+  leaving = null;
+  if (!input || prompt === undefined || !input.value.startsWith(prompt)) return "";
+  const written = input.value.slice(prompt.length);
+  if (written) input.value = prompt;
+  return written;
+}
+
+/** All chats share one message box, so another chat brings its own text. A new chat takes along what
+    was written before there was any chat. */
+function changeDraft(from, to, isNew) {
+  const written = takeWrittenSince(from);
+  keepDraft(from);
+  // What was written without a chat goes to the next one that is new.
+  if (isNew && drafts.has("") && !drafts.has(to)) {
+    drafts.set(to, drafts.get(""));
+    storeDraft(to);
+    dropDraft("");
+  }
+  fillComposer(drafts.get(to));
+  if (!written) return;
+  const input = document.getElementById("composer-input");
+  input.value += input.value && !/^\s|^$/.test(written) && !/\s$/.test(input.value) ? ` ${written}` : written;
+  keepDraft(to);
+  growComposer();
+}
+
+/** The text was sent, or its chat is gone. What another chat has in the box stays. */
+function dropDraft(threadId) {
+  drafts.delete(threadId);
+  storeDraft(threadId);
+  if (threadId === (state.activeThreadId || "")) fillComposer();
+}
+
+/** For browsers that do not fit the box to its text by themselves. */
+function growComposer() {
+  const input = document.getElementById("composer-input");
+  if (!input || CSS.supports?.("field-sizing", "content")) return;
+  const scroller = document.getElementById("chat-scroller");
+  const place = scroller.scrollTop;
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
+  // While the box was measured the chat had more room and could have moved.
+  scroller.scrollTop = place;
+}
+
+/** The message box takes its room from the chat: whoever was at the end of it stays there. */
+function keepChatAtEnd() {
+  const scroller = document.getElementById("chat-scroller");
+  let height = scroller.clientHeight;
+  new ResizeObserver(() => {
+    const wasAtEnd = scroller.scrollHeight - scroller.scrollTop - height < 24;
+    height = scroller.clientHeight;
+    if (wasAtEnd) scroller.scrollTop = scroller.scrollHeight;
+  }).observe(scroller);
+}
+
+/** Writes into the message box where the cursor is. */
+function writeAtCursor(text) {
+  const input = document.getElementById("composer-input");
+  const { selectionStart: start, selectionEnd: end } = input;
+  const gap = /\S$/.test(input.value.slice(0, start)) ? " " : "";
+  input.setRangeText(`${gap}${text} `, start, end, "end");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.focus();
+}
+
+const hasFiles = (data) => [...(data?.types || [])].includes("Files");
+
+/** The paths of dropped or pasted files. Most browsers do not tell them. */
+function pathsOf(data) {
+  return data.getData("text/uri-list").split(/\r?\n/).flatMap((line) => {
+    if (!/^file:/i.test(line)) return [];
+    try {
+      const { host, pathname } = new URL(line);
+      const path = decodeURIComponent(pathname);
+      if (host) return [`//${host}${path}`.replaceAll("/", "\\")];
+      return [/^\/[a-z]:/i.test(path) ? path.slice(1).replaceAll("/", "\\") : path];
+    } catch (_) {
+      return [];
+    }
+  });
+}
+
+/** A message is text only, but the tools can open a file by its path. */
+function takeFiles(data, isPasted = false) {
+  if (openComputer() || cloudAgentOf(state.activeThread)) {
+    const where = openComputer() || "another computer";
+    showToast(`This chat works on ${where}, so it cannot open files of this computer.`, true);
+    return;
+  }
+  const paths = pathsOf(data);
+  if (paths.length) {
+    writeAtCursor(paths.map((path) => (/\s/.test(path) ? `"${path}"` : path)).join(" "));
+    return;
+  }
+  const isPicture = [...data.files].some((file) => file.type.startsWith("image/"));
+  showToast(
+    `${isPicture ? "Pictures" : "Files"} cannot be sent yet. ${
+      isPicture && isPasted ? "Save it as a file and write" : "Write"
+    } the path in the message, then the tool can open it.`,
+    true
+  );
+}
+
+/* ---------- Send Message ---------- */
 /** Whether the daemon has this message, as the last thing the user said or in the queue. */
 function messageArrived(prompt, messages = state.messages, queue = state.pendingQueue) {
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
@@ -7870,6 +8943,12 @@ async function sendPrompt(opts = {}) {
   let key = state.activeThreadId || "";
   // A second Enter while the first message is still creating the chat would create another one.
   if (!key && state.inFlight.get("")) return;
+  // It was written for the chat that is about to open. If that fails, it stays in the box.
+  if (fromBox && leaving?.from === key && input.value !== leaving.prompt) {
+    const opened = await leaving.opening;
+    if (opened && opened === state.activeThreadId) await sendPrompt(opts);
+    return;
+  }
   const track = (id, by) => {
     const n = (state.inFlight.get(id) || 0) + by;
     if (n > 0) state.inFlight.set(id, n);
@@ -7898,6 +8977,7 @@ async function sendPrompt(opts = {}) {
     prompt,
     skills: fromBox ? Array.from(state.attachedSkills) : [],
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
+    isFromButton: !fromBox,
   };
   let requestOk = false;
   /** The daemon said that nothing runs or waits in this chat any more. */
@@ -7907,15 +8987,19 @@ async function sendPrompt(opts = {}) {
     if (!targetThreadId) {
       targetThreadId = await createNewThread(state.activeFolder || "workspace");
       if (!targetThreadId || stoppingChats.has("")) return; // The text is still in the box.
+      if (fromBox) dropDraft("");
       track(targetThreadId, 1);
       track(key, -1);
       key = targetThreadId;
     }
 
     if (fromBox) {
-      input.value = "";
-      state.attachedSkills.clear();
-      state.attachedSkillMeta.clear();
+      // Somebody went on writing while the chat was made.
+      if (state.activeThreadId === targetThreadId) keepDraft();
+      const text = drafts.get(targetThreadId)?.prompt.trim() || "";
+      const more = text.startsWith(prompt) ? text.slice(prompt.length).trim() : text;
+      dropDraft(targetThreadId);
+      if (more) giveBack(targetThreadId, { prompt: more });
       state.recommendedSkills = [];
       state.plannedLookups = [];
       renderBackgroundSkillSuggestions();
@@ -7928,12 +9012,15 @@ async function sendPrompt(opts = {}) {
     ) {
       updateSessionPill("EXECUTING");
       state.messages = [...state.messages, { role: "user", content: prompt }];
+      promptsSent += 1;
       renderMessages();
     }
 
     const thread = state.activeThreadId === targetThreadId ? state.activeThread : null;
     const post = (path, body) =>
-      fetch(`/api/v1/threads/${encodeURIComponent(targetThreadId)}/${path}`, {
+      // The events tell how it goes on. A request that waits for the reply would keep one of the few
+      // connections that a browser has, and a few chats at work would block the whole page.
+      fetch(`/api/v1/threads/${encodeURIComponent(targetThreadId)}/${path}?wait=false`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -7956,21 +9043,36 @@ async function sendPrompt(opts = {}) {
       if (refused?.code === "cloud_chat_read_only") res = await handOver();
     }
 
+    promptsSent += 1;
     if (res.ok) {
       requestOk = true;
       const data = await res.json();
+      const isStarted = data.status === "started";
       turnOver =
+        !isStarted &&
         data.status !== "queued" &&
-        !["PLANNING", "EXECUTING", "VERIFYING"].includes(data.session?.state) &&
+        !["PLANNING", "EXECUTING", "VERIFYING", "WAITING_APPROVAL"].includes(data.session?.state) &&
         !data.session?.pending_queue?.length;
-      if (state.activeThreadId === targetThreadId) {
+      if (isStarted) {
+        // The page took the chat for busy, so it has not shown the message yet.
+        if (alreadyBusy && state.activeThreadId === targetThreadId) {
+          if (!messageArrived(prompt)) state.messages = [...state.messages, { role: "user", content: prompt }];
+          refreshActiveChat(state.activeSessionId);
+        }
+      } else if (state.activeThreadId === targetThreadId) {
         if (data.status !== "queued") {
           state.liveStreamDraft = null;
         }
+        const isCompacted = ["compacted", "already_compact"].includes(data.status);
+        // The command is no message: its bubble goes.
+        if (isCompacted) state.messages = data.messages || [];
         applyThreadPayload(data);
+        if (isCompacted) tellCompacted(data);
         if (data.status === "queued") {
           ensureSessionWatchdog();
         }
+      } else if (data.session?.state === "WAITING_APPROVAL") {
+        gatedChats.add(targetThreadId);
       }
     } else {
       const reason = await responseErrorText(res, "The message was not sent");
@@ -7978,6 +9080,8 @@ async function sendPrompt(opts = {}) {
       // goes back into the box.
       const answer = await res.json().catch(() => null);
       turnOver = answer?.status === "failed";
+      const isGone = answer?.code === "session_gone" || answer?.code === "cloud_chat_read_only";
+      if (isGone && isRemoteCopy(thread)) noteSessionGone(targetThreadId);
       await messageRefused(targetThreadId, unsent, reason, turnOver);
     }
     await loadFoldersAndThreads(false);
@@ -8023,7 +9127,7 @@ async function sendPrompt(opts = {}) {
 async function messageRefused(threadId, unsent, reason, recorded = false) {
   showToast(reason.replace(/[*`]+/g, ""), true);
   if (state.activeThreadId !== threadId) {
-    if (!recorded) state.unsentPrompts.set(threadId, unsent);
+    if (!recorded) giveBack(threadId, unsent, { mayHaveArrived: true });
     return;
   }
   state.liveStreamDraft = null;
@@ -8031,10 +9135,11 @@ async function messageRefused(threadId, unsent, reason, recorded = false) {
   const last = state.messages[state.messages.length - 1];
   if (last?.role === "user" && !last.message_id) state.messages = state.messages.slice(0, -1);
   updateSessionPill("IDLE");
-  await openThread(threadId);
-  if (state.activeThreadId === threadId && !recorded && !messageArrived(unsent.prompt)) {
-    restoreComposer(unsent);
-  }
+  const itsChat = (await openThread(threadId)) || threadId;
+  if (recorded) return;
+  // Another chat can have been opened meanwhile.
+  if (state.activeThreadId !== itsChat) giveBack(itsChat, unsent, { mayHaveArrived: true });
+  else if (!messageArrived(unsent.prompt)) giveBack(itsChat, unsent);
 }
 
 /* ---------- Right drawer: tasks ---------- */
@@ -8112,9 +9217,316 @@ function showDrawerTab(target) {
     tab.setAttribute("aria-selected", String(isOn));
     tab.tabIndex = isOn ? 0 : -1;
   });
-  for (const name of ["tasks", "workflow"]) {
+  for (const name of ["tasks", "workflow", "preview"]) {
     document.getElementById(`drawer-pane-${name}`).style.display = name === target ? "flex" : "none";
   }
+  if (preview.isOn === (target === "preview")) return;
+  preview.isOn = target === "preview";
+  paintPreview();
+  if (preview.isOn) loadPreviews();
+}
+
+/* ---------- Preview: what a chat made, and the dev servers of this computer ---------- */
+const preview = {
+  isOn: false,
+  threadId: null,
+  /** The place of the chat's folder in the addresses of its files. */
+  ticket: "",
+  items: [],
+  servers: [],
+  /** Why there is nothing, if there is a reason. */
+  why: "",
+  isLoading: false,
+  /** What is on screen: { kind, name, path or url }. */
+  open: null,
+  isPhone: false,
+  /** When the shown files were changed last, and a newer time that has to be seen twice. */
+  changedAt: null,
+  newerAt: null,
+  turn: 0,
+  timer: 0,
+};
+const PREVIEW_ICONS = {
+  server: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/>',
+  page: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01"/>',
+  picture: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5L6 20"/>',
+  document: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+};
+PREVIEW_ICONS.text = PREVIEW_ICONS.document;
+
+const previewAddress = (path) =>
+  `/preview/${preview.ticket}/${path.split("/").map(encodeURIComponent).join("/")}`;
+
+function previewsSoon(wait = 700) {
+  clearTimeout(preview.timer);
+  preview.timer = setTimeout(loadPreviews, wait);
+}
+
+/** Asks what the open chat has to show. The answer of a chat that is no longer open is dropped. */
+async function loadPreviews() {
+  clearTimeout(preview.timer);
+  const threadId = state.activeThreadId;
+  const turn = ++preview.turn;
+  if (preview.threadId !== threadId) {
+    Object.assign(preview, { threadId, ticket: "", folder: "", items: [], servers: [], why: "", open: null });
+  }
+  preview.why = !threadId
+    ? "Open a chat to see what it made."
+    : openComputer()
+      ? `This chat works on ${openComputer()}. Mirk can show files of this computer.`
+      : threadOrigin(state.activeThread) === "cloud"
+        ? "This chat works in the cloud. Mirk can show files of this computer."
+        : "";
+  preview.isLoading = !preview.why;
+  paintPreview();
+  if (preview.why) return;
+  let news = {};
+  try {
+    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/preview`);
+    if (res.ok) news = await res.json();
+    else news.why = await responseErrorText(res, "Could not look for previews");
+  } catch (_) {
+    news.why = "Could not reach the Mirk service.";
+  }
+  if (turn !== preview.turn) return;
+  const { ticket = "", folder = "", items = [], servers = [], why = "" } = news;
+  // A new ticket means new addresses, so what is open has to load again.
+  const isMoved = Boolean(preview.ticket) && ticket !== preview.ticket;
+  Object.assign(preview, { ticket, folder, items, servers, why, isLoading: false });
+  if (isMoved) paintPreview.shown = "";
+  paintPreview();
+  markPreviewNames();
+}
+
+function previewRowHtml(kind, name, meta, attribute) {
+  return `<button type="button" class="preview-row" ${attribute}>
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PREVIEW_ICONS[kind]}</svg>
+    <span class="preview-row-name">${escapeHtml(name)}</span>
+    <span class="preview-row-meta">${meta}</span>
+  </button>`;
+}
+
+function previewListHtml() {
+  if (preview.why) return `<p class="preview-empty">${escapeHtml(preview.why)}</p>`;
+  const group = (title, rows) =>
+    rows.length ? `<h3 class="preview-group">${title}</h3>${rows.join("")}` : "";
+  const itemRow = (item) => {
+    const at = item.path.lastIndexOf("/");
+    const when = item.modified_at_ms ? timeHtml(new Date(item.modified_at_ms).toISOString()) : "";
+    const folder = at > 0 ? `<span class="preview-row-folder">${escapeHtml(item.path.slice(0, at))}</span>` : "";
+    const attribute = `data-preview-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}"`;
+    return previewRowHtml(item.kind, item.path.slice(at + 1), folder + when, attribute);
+  };
+  const servers = preview.servers.map((url) =>
+    previewRowHtml("server", url.replace(/^https?:\/\//, "").replace(/\/$/, ""), "running", `data-preview-url="${escapeHtml(url)}"`)
+  );
+  const html =
+    group("Running now", servers) +
+    group("From this chat", preview.items.filter((item) => item.in_chat).map(itemRow)) +
+    group("Other pages in the folder", preview.items.filter((item) => !item.in_chat).map(itemRow));
+  if (html) return html;
+  return preview.isLoading
+    ? '<p class="preview-empty">Looking…</p>'
+    : `<p class="preview-empty">Nothing to show yet. Pages, pictures and documents that this chat makes appear here, and so do dev servers that it starts.</p>`;
+}
+
+/** Whether somebody can see the tab. What nobody sees is not kept running. */
+const isPreviewSeen = () =>
+  preview.isOn && !document.getElementById("ide-root").classList.contains("right-collapsed");
+
+function paintPreview() {
+  const seen = isPreviewSeen();
+  const open = seen ? preview.open : null;
+  document.getElementById("ide-root").classList.toggle("is-previewing", Boolean(open));
+  const count = preview.servers.length + preview.items.filter((item) => item.in_chat).length;
+  document.getElementById("drawer-tab-preview").textContent = count ? `Preview ${count}` : "Preview";
+  document.getElementById("preview-all").hidden = Boolean(preview.open);
+  document.getElementById("preview-stage").hidden = !preview.open;
+  const list = document.getElementById("preview-list");
+  if (seen && !open) {
+    const html = previewListHtml();
+    if (paintPreview.list !== html) list.innerHTML = paintPreview.list = html;
+  }
+  const view = document.getElementById("preview-view");
+  view.classList.toggle("is-phone", preview.isPhone && ["page", "server"].includes(open?.kind));
+  const shown = open ? `${open.kind}\n${open.url || previewAddress(open.path)}` : "";
+  if (paintPreview.shown === shown) return;
+  paintPreview.shown = shown;
+  if (!open) {
+    view.replaceChildren();
+    return;
+  }
+  const isFramed = open.kind === "page" || open.kind === "server";
+  document.getElementById("preview-name").textContent = open.name;
+  document.getElementById("preview-name").title = open.url || open.path;
+  document.getElementById("preview-phone-btn").hidden = !isFramed;
+  document.getElementById("preview-browser-link").href = open.url || previewAddress(open.path);
+  const note = document.getElementById("preview-note");
+  note.hidden = open.kind !== "server";
+  note.textContent = "Stays empty? The server is not running, or it does not let other windows show it. Open it in the browser then.";
+  loadPreviewView();
+}
+
+/** Loads what is open from the start. */
+function loadPreviewView() {
+  const open = preview.open;
+  const view = document.getElementById("preview-view");
+  const address = open.url || previewAddress(open.path);
+  preview.changedAt = preview.newerAt = null;
+  if (open.kind === "text") {
+    showPreviewText(address, view);
+    return;
+  }
+  const what = document.createElement(open.kind === "picture" ? "img" : "iframe");
+  what.setAttribute(open.kind === "picture" ? "alt" : "title", open.name);
+  if (open.kind === "page" || open.kind === "server") {
+    // A dev server has an address, and so an origin, of its own. A file has not and must not get ours.
+    const own = open.kind === "server" ? " allow-same-origin" : "";
+    what.setAttribute("sandbox", `allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox${own}`);
+  }
+  what.setAttribute("src", address);
+  view.replaceChildren(what);
+}
+
+async function showPreviewText(address, view) {
+  const shown = paintPreview.shown;
+  let html = "";
+  try {
+    const res = await fetch(address);
+    if (!res.ok) throw new Error("gone");
+    html = `<div class="ai-prose preview-text">${formatMarkdownLite(await res.text())}</div>`;
+  } catch (_) {
+    html = '<p class="preview-empty">This file is not there any more.</p>';
+  }
+  if (shown === paintPreview.shown) view.innerHTML = html;
+}
+
+/** Shows a file or a server in the drawer, wherever the click was. */
+function openPreview(what) {
+  const root = document.getElementById("ide-root");
+  if (state.stageTakeover) toggleImmersiveStage(false);
+  root.classList.remove("right-collapsed");
+  preview.open = what;
+  showDrawerTab.chosen = true;
+  if (preview.isOn) paintPreview();
+  else showDrawerTab("preview");
+}
+
+function openPreviewFile(path) {
+  const item = preview.items.find((one) => one.path === path);
+  if (item) openPreview({ kind: item.kind, name: path.slice(path.lastIndexOf("/") + 1), path });
+}
+
+function closePreview() {
+  preview.open = null;
+  paintPreview();
+  loadPreviews();
+}
+
+/** `localhost:3000`, `:3000`, `3000` or a full address of this computer as an address, or "". */
+function localAddress(typed) {
+  const text = typed.trim().replace(/^:?(\d{2,5})(?=\/|$)/, "localhost:$1");
+  let url;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+  } catch (_) {
+    return "";
+  }
+  if (!["localhost", "127.0.0.1", "[::1]", "0.0.0.0"].includes(url.hostname)) return "";
+  // Mirk does not show itself.
+  if ((url.port || "80") === (location.port || "80")) return "";
+  url.hostname = "localhost";
+  return url.href;
+}
+
+/** Loads the open file again when it, or something that its page has loaded, was changed. A time has to be
+    seen twice: until then the file may be half written. */
+async function followPreview() {
+  if (!preview.open?.path || !isPreviewSeen() || document.hidden || followPreview.isBusy) return;
+  const shown = paintPreview.shown;
+  followPreview.isBusy = true;
+  try {
+    const res = await fetch(`/api/v1/previews/${encodeURIComponent(preview.ticket)}`);
+    if (res.status === 404) return void loadPreviews();
+    if (!res.ok) return;
+    const at = (await res.json()).changed_at_ms;
+    if (shown !== paintPreview.shown) return;
+    if (preview.changedAt === null) preview.changedAt = at;
+    else if (at !== preview.changedAt && at === preview.newerAt) loadPreviewView();
+    else preview.newerAt = at;
+  } catch (_) {
+    // The next look says more.
+  } finally {
+    followPreview.isBusy = false;
+  }
+}
+
+/** The file of this chat that a text in a message names, or undefined. */
+function previewNamed(text) {
+  const plain = (path) => path.trim().replace(/\\/g, "/").replace(/^\/\/\?\//, "").toLowerCase();
+  let name = plain(text).replace(/^\.\//, "").replace(/:\d+(:\d+)?$/, "");
+  if (!/\.[a-z]+$/.test(name)) return undefined;
+  // The full address of a file: only what is in the folder of the chat, and exactly that one.
+  const isFull = /^([a-z]:)?\//.test(name);
+  if (isFull) {
+    const folder = `${plain(preview.folder || "").replace(/\/+$/, "")}/`;
+    if (folder === "/" || !name.startsWith(folder)) return undefined;
+    name = name.slice(folder.length);
+  }
+  const known = preview.items.filter((item) => item.in_chat || item.kind === "page");
+  const only = isFull ? [] : known.filter((item) => item.path.toLowerCase().endsWith(`/${name}`));
+  return known.find((item) => item.path.toLowerCase() === name) || (only.length === 1 ? only[0] : undefined);
+}
+
+/** Names of files that can be shown are buttons in the messages. */
+function markPreviewNames() {
+  if (preview.threadId !== state.activeThreadId || !preview.items.length) return;
+  document.querySelectorAll(".ai-prose .inline-code, .diff-path").forEach((el) => {
+    if (el.dataset.previewPath) return;
+    const item = previewNamed(el.textContent);
+    if (!item) return;
+    el.dataset.previewPath = item.path;
+    el.classList.add("is-previewable");
+    el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("title", "Show in Preview");
+  });
+}
+
+function initPreview() {
+  const el = (id) => document.getElementById(id);
+  const openFrom = (target) => {
+    const row = target.closest?.("[data-preview-path], [data-preview-url]");
+    if (!row) return false;
+    const { previewPath, previewUrl } = row.dataset;
+    if (previewPath) openPreviewFile(previewPath);
+    else openPreview({ kind: "server", name: previewUrl.replace(/^https?:\/\//, ""), url: previewUrl });
+    return true;
+  };
+  document.addEventListener("click", (ev) => openFrom(ev.target));
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.key === "Enter" || ev.key === " ") && ev.target.classList?.contains("is-previewable")) {
+      ev.preventDefault();
+      openFrom(ev.target);
+    }
+  });
+  el("preview-back-btn").addEventListener("click", closePreview);
+  el("preview-reload-btn").addEventListener("click", loadPreviewView);
+  el("preview-phone-btn").addEventListener("click", () => {
+    preview.isPhone = !preview.isPhone;
+    el("preview-phone-btn").setAttribute("aria-pressed", String(preview.isPhone));
+    paintPreview();
+  });
+  el("preview-address-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const url = localAddress(el("preview-address").value);
+    if (!url) {
+      showToast("Enter an address of this computer, such as localhost:3000.", true);
+      return;
+    }
+    openPreview({ kind: "server", name: url.replace(/^https?:\/\//, ""), url });
+  });
+  setInterval(followPreview, 1200);
 }
 
 function renderTasksDrawer() {
@@ -8265,13 +9677,13 @@ function renderTasksDrawer() {
       qBox.querySelector("[data-drawer-queue-run]")?.addEventListener("click", () => {
         cancelActiveTurn({ clearQueue: false });
       });
-      qBox.querySelector("[data-drawer-queue-clear]")?.addEventListener("click", () => {
-        cancelActiveTurn({ queueOnly: true });
+      qBox.querySelector("[data-drawer-queue-clear]")?.addEventListener("click", (ev) => {
+        if (armDestructive(ev.currentTarget, "Clear all")) cancelActiveTurn({ queueOnly: true });
       });
       qBox.querySelectorAll("[data-drawer-queue-rm]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const qid = btn.getAttribute("data-drawer-queue-rm");
-          if (qid) cancelActiveTurn({ queueId: qid });
+          if (qid && armDestructive(btn, "Remove")) cancelActiveTurn({ queueId: qid });
         });
       });
     }
@@ -9215,11 +10627,12 @@ async function loadChatNews(sessionId) {
   const navigation = openThreadSeq;
   const refresh = ++sessionRefreshSeq;
   const told = toldOfWork;
+  const sent = promptsSent;
   if (!threadId || sessionId !== state.activeSessionId) return;
   try {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}?last=${NEWS_COUNT}`);
     if (!res.ok) return;
-    const data = withoutOldNews(await res.json(), told);
+    const data = withoutOldState(withoutOldNews(await res.json(), told), sent);
     if (refresh !== sessionRefreshSeq || navigation !== openThreadSeq || threadId !== state.activeThreadId) return;
     const messages = withLastMessages(state.messages, data.messages || [], data.message_count);
     if (messages) applyThreadPayload({ ...data, messages });
@@ -9234,8 +10647,7 @@ function renderOutsideWork() {
   const box = document.getElementById("chat-outside");
   if (!box) return;
   const work = state.outsideWork;
-  const scroller = document.getElementById("chat-scroller");
-  const wasAtEnd = box.hidden && scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
+  const wasHidden = box.hidden;
   box.hidden = !work?.is_working || isSessionWorking();
   if (box.hidden) return;
   const steps = state.plan?.steps || [];
@@ -9248,7 +10660,7 @@ function renderOutsideWork() {
       <span class="outside-who">Working outside Mirk</span>
       <span class="outside-doing">${escapeHtml(text)}</span>`;
   }
-  if (wasAtEnd) scrollChatToEnd(scroller);
+  if (wasHidden && chatEnd.isFollowed) scrollChatToEnd(document.getElementById("chat-scroller"));
 }
 
 /** The daemon follows the open chat only while somebody can see it. */
@@ -9263,11 +10675,13 @@ async function refreshActiveChat(sessionId) {
   const navigation = openThreadSeq;
   const refresh = ++sessionRefreshSeq;
   const told = toldOfWork;
+  const sent = promptsSent;
   if (!threadId || sessionId !== state.activeSessionId) return;
   try {
     const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
+    if (res.status === 404 && threadId === state.activeThreadId) return void (await leaveGoneChat());
     if (!res.ok) return;
-    const data = withoutOldNews(await res.json(), told);
+    const data = withoutOldState(withoutOldNews(await res.json(), told), sent);
     if (refresh === sessionRefreshSeq && navigation === openThreadSeq &&
         threadId === state.activeThreadId && sessionId === state.activeSessionId) {
       applyThreadPayload(data);
@@ -9284,6 +10698,15 @@ function refreshChatListSoon(wait = 500) {
     chatListTimer = 0;
     loadFoldersAndThreads(false).catch(() => {});
   }, wait);
+}
+
+let chatsChangedTimer = 0;
+function chatsChangedSoon() {
+  if (chatsChangedTimer) return;
+  chatsChangedTimer = setTimeout(() => {
+    chatsChangedTimer = 0;
+    onChatsChanged().catch(() => {});
+  }, 300);
 }
 
 let sessionWatchdogTimer = null;
@@ -9327,6 +10750,7 @@ function resyncAfterLostEvents() {
   if (resyncTimer) return;
   resyncTimer = setTimeout(() => {
     resyncTimer = null;
+    chatsChangedSoon();
     if (state.activeSessionId) refreshActiveChat(state.activeSessionId);
     loadOpenApprovals();
     loadToolSessions();
@@ -9421,6 +10845,11 @@ function connectWebSocket() {
         dropApproval(msg.thread_id, msg.approval_id);
         return;
       }
+      if (msg.event === "state_transitioned" && msg.state === "WAITING_APPROVAL" &&
+          msg.session_id !== state.activeSessionId) {
+        loadOpenApprovals();
+        return;
+      }
       if (msg.event === "chat_changed") {
         // Written in a terminal, or the part of an answer that was kept after Stop.
         const isOpen = msg.thread_id === state.activeThreadId;
@@ -9428,6 +10857,15 @@ function connectWebSocket() {
         // While somebody works in the open chat there is news every second.
         refreshChatListSoon(isOpen ? 5000 : 500);
         if (stillReading.count) showStillReading(stillReading.count);
+        return;
+      }
+      if (msg.event === "chats_working") {
+        workingTold += 1;
+        noteWorkingSessions(msg.session_ids);
+        return;
+      }
+      if (msg.event === "chats_changed") {
+        chatsChangedSoon();
         return;
       }
       if (msg.event === "agent_sessions_updated") {
@@ -9518,6 +10956,11 @@ function connectWebSocket() {
         // The next message of the queue begins: that one is not being stopped.
         if (msg.event === "state_transitioned" && msg.state === "PLANNING") {
           state.turnBeganAt = Date.now();
+          // The last news of the turn before is none of this one.
+          state.liveStagePhase = null;
+          state.liveStageDetail = null;
+          state.liveStageModel = null;
+          state.liveStageSource = null;
           endStopping(state.activeThreadId);
         }
         updateSessionPill(msg.state);
@@ -9528,12 +10971,18 @@ function connectWebSocket() {
             renderMessages();
           }
           renderTasksDrawer();
-          // A late cloud answer is announced only by a snapshot: fetch what the daemon saved.
-          if (!isSessionWorking() && cloudAgentOf(state.activeThread)) refreshActiveChat(msg.session_id);
+          // A late cloud answer is announced only by a snapshot. And a turn can have ended after the
+          // chat was loaded, but before the daemon knew that somebody looks at it.
+          if (!isSessionWorking() && (cloudAgentOf(state.activeThread) || sessionStamp(msg) !== appliedSessionStamp)) {
+            refreshActiveChat(msg.session_id);
+          }
         }
         if (msg.event === "state_transitioned" &&
             ["PLANNING", "EXECUTING", "WAITING_APPROVAL", "COMPLETED", "NEEDS_CHANGES", "FAILED", "ROLLED_BACK"].includes(msg.state)) {
-          if (["PLANNING", "EXECUTING"].includes(msg.state) && isSessionWorking()) {
+          if (msg.state === "PLANNING") {
+            // Its message left the queue, and an answer before it may just be finished.
+            loadChatNews(msg.session_id);
+          } else if (msg.state === "EXECUTING" && isSessionWorking()) {
             updateLivePendingDom();
           } else {
             refreshActiveChat(msg.session_id);
@@ -9565,6 +11014,7 @@ function subscribeWebSocketSession(sessionId) {
 
 function updateSessionPill(st) {
   state.sessionState = st;
+  noteGates();
   renderOutsideWork();
   syncWorkingChrome();
   const dot = document.getElementById("session-live-dot");
@@ -9605,7 +11055,7 @@ const LANG_ALIASES = {
 function renderCodeCard(code, lang) {
   const key = String(lang || "").trim().toLowerCase();
   const label = LANG_ALIASES[key] || (key ? key : "Code");
-  const lines = code.replace(/\n$/, "").split("\n");
+  const lines = code.split("\n");
   const isDiff = key === "diff" || key === "patch";
   const body = lines
     .map((ln) => {
@@ -9615,7 +11065,8 @@ function renderCodeCard(code, lang) {
         else if (ln.startsWith("-") && !ln.startsWith("---")) cls += " is-del";
         else if (ln.startsWith("@@")) cls += " is-hunk";
       }
-      return `<span class="${cls}">${escapeHtml(ln)}</span>`;
+      // A selection leaves out lines that are really empty, and with them the blank lines of the code.
+      return `<span class="${cls}">${escapeHtml(ln) || "<br>"}</span>`;
     })
     .join("");
   return `<div class="code-card">
@@ -9631,63 +11082,290 @@ function renderCodeCard(code, lang) {
   </div>`;
 }
 
-// Inline markdown on already-escaped text: code spans, bold, italic, safe links.
-function formatInlineMd(escaped) {
-  const codeSpans = [];
-  let out = escaped.replace(/`([^`\n]+)`/g, (_, c) => {
-    codeSpans.push(c);
-    return `\u0000${codeSpans.length - 1}\u0000`;
-  });
-  out = out
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[\s(])\*(?!\s)([^*\n]+?)\*(?=[\s).,:;!?]|$)/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"]+)\)/g, (_, text, url) => {
-      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-    });
-  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline-code">${codeSpans[Number(i)]}</code>`);
+/* ---------- Markdown ----------
+   Only what models really write. Text is escaped before any rule sees it, and what stands in code is
+   never looked at again. */
+
+/** A link of an answer. Files cannot be opened from here, so the text says which one is meant. */
+function mdLink(text, to) {
+  if (/^(?:https?:\/\/|mailto:)/i.test(to)) return `<a href="${to}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+  if (to.startsWith("#")) return text;
+  const name = text.replace(/<[^>]*>/g, "");
+  if (!to.includes(name)) return `${text} <code class="inline-code">${to}</code>`;
+  // A full path is long and mostly the same in each link of an answer.
+  const isFullPath = /^(?:\/|[a-z]:|file:)/i.test(to);
+  return `<code class="inline-code" title="${to}">${isFullPath ? name : to}</code>`;
 }
 
-function formatProseBlock(text) {
-  const lines = text.split("\n");
-  const html = [];
-  let list = null; // "ul" | "ol"
-  const closeList = () => {
-    if (list) html.push(`</${list}>`);
-    list = null;
+/** Where a bare address ends: the punctuation behind it belongs to the sentence. */
+function addressEnd(url) {
+  let open = url.split("(").length - url.split(")").length;
+  let end = url.length;
+  for (; ; end--) {
+    const last = url[end - 1];
+    if (last === ")" && open < 0) open += 1;
+    else if (!/[.,:;!?*_~|\]]/.test(last) || url.slice(end - 5, end) === "&amp;") return end;
+  }
+}
+
+const MD_LINK = /(\\?)!?\[((?:[^[\]]|\[[^[\]]*\])*)\]\((?:&lt;((?:(?!&gt;)[^\n\u0000]){1,1000})&gt;|((?:[^\s()\u0000]|\([^\s()\u0000]*\))+))(?:[ \t]+(?:&quot;|&#39;)[^\n]{0,300}?(?:&quot;|&#39;))?[ \t]*\)/g;
+const MD_ADDRESS = /(^|[^\w@/])(https?:\/\/(?=[\w\u00a1-\uffff])(?:(?!&(?:lt|gt|quot|#39);)[^\s\\\u0000\u3000-\u303f\uff00-\uffef])+)/gi;
+// These stand around words, never inside of one: a * b, *.js and snake_case are no emphasis.
+const MD_BEFORE = "(^|[\\s([;\\u0000—–])";
+const MD_AFTER = "(?=$|[\\s\\]).,:;!?&\\u0000—–…-])";
+const MD_ITALIC_STAR = new RegExp(`${MD_BEFORE}\\*(?=[^\\s*.,/)])([^*]{0,1000}?[^\\s*])\\*${MD_AFTER}`, "g");
+const MD_ITALIC_UNDERSCORE = new RegExp(`${MD_BEFORE}_(?=[^\\s_])((?:[^_]|_(?=\\w)){0,1000}?[^\\s_])_${MD_AFTER}`, "g");
+const MD_BOLD_UNDERSCORE = new RegExp(`${MD_BEFORE}__(?!\\w+__)(?=[^\\s_])([^]{0,1000}?[^\\s_])__${MD_AFTER}`, "g");
+
+/** Inline Markdown in text that is escaped already. Each finished piece (code, a link, bold text) is
+    put aside and leaves a mark, so that no later rule reaches into it. `isCell`: see `mdTable`. */
+function formatInlineMd(escaped, isCell = false) {
+  const aside = [];
+  const keep = (html) => `\u0000${aside.push(html) - 1}\u0000`;
+  const putBack = (text) => text.replace(/\u0000(\d+)\u0000/g, (_, i) => aside[Number(i)]);
+
+  const src = escaped.replace(/\u0000/g, "");
+  if (!/[`*_~[\\]|:\/\/|&lt;/.test(src)) return src;
+  // Code ends at the next run of as many backticks as it began with.
+  const runs = [...src.matchAll(/`+/g)];
+  const neverClosed = new Set();
+  let text = "";
+  let at = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const ticks = runs[i][0].length;
+    const start = runs[i].index;
+    if (neverClosed.has(ticks) || src[start - 1] === "\\") continue;
+    let end = i + 1;
+    while (end < runs.length && runs[end][0].length !== ticks) end++;
+    if (end === runs.length) {
+      neverClosed.add(ticks);
+      continue;
+    }
+    const code = src.slice(start + ticks, runs[end].index).replace(/\n/g, " ").replace(/^ (.*[^ ].*) $/, "$1");
+    text += src.slice(at, start) + keep(`<code class="inline-code">${code}</code>`);
+    at = runs[end].index + ticks;
+    i = end;
+  }
+  text += src.slice(at);
+
+  const emphasis = (part) => {
+    const piece = (tag) => (_, before, inner) => `${before}${keep(`<${tag}>${putBack(emphasis(inner))}</${tag}>`)}`;
+    return part
+      .replace(/\\([`*_~|[\]#]|&lt;)/g, (_, c) => keep(c))
+      .replace(/()\*\*(?=\S)([^]{0,1000}?\S)\*\*(?!\*)/g, piece("strong"))
+      .replace(MD_BOLD_UNDERSCORE, piece("strong"))
+      .replace(/()~~(?=\S)([^]{0,1000}?\S)~~/g, piece("del"))
+      .replace(MD_ITALIC_STAR, piece("em"))
+      .replace(MD_ITALIC_UNDERSCORE, piece("em"));
   };
-  for (const raw of lines) {
-    const esc = escapeHtml(raw);
-    const h = raw.match(/^(#{1,4})\s+(.*)$/);
-    const ul = raw.match(/^\s*[-*•]\s+(.*)$/);
-    const ol = raw.match(/^\s*(\d+)[.)]\s+(.*)$/);
-    if (h) {
-      closeList();
-      const lvl = Math.min(4, h[1].length + 2);
-      html.push(`<h${lvl} class="md-h">${formatInlineMd(escapeHtml(h[2]))}</h${lvl}>`);
-    } else if (ul) {
-      if (list !== "ul") {
-        closeList();
-        list = "ul";
-        html.push('<ul class="md-list">');
+  if (isCell) text = text.replace(/&lt;br ?\/?&gt;/gi, () => keep("<br>"));
+  text = text
+    .replace(MD_LINK, (all, escape, label, inBrackets, plain) =>
+      escape ? all : keep(mdLink(putBack(emphasis(label)), inBrackets || plain))
+    )
+    .replace(/&lt;((?:https?:\/\/|mailto:)[^\s\u0000]*?)&gt;/gi, (_, url) => keep(mdLink(url, url)))
+    .replace(MD_ADDRESS, (_, before, url) => {
+      const end = addressEnd(url);
+      return before + keep(mdLink(url.slice(0, end), url.slice(0, end))) + url.slice(end);
+    });
+  return putBack(emphasis(text));
+}
+
+const MD_ITEM = /^[ \t]*([-*•]|\d{1,3}[.)])(?:[ \t]+(.*))?$/;
+const MD_RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const MD_HEADING = /^ {0,3}(#{1,6})[ \t]+(.*)$/;
+const MD_QUOTE = /^ {0,3}>[ \t]?(.*)$/;
+const MD_COLUMNS = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+/** Lists and quotes deeper than this stay as they were typed. */
+const MD_DEPTH = 10;
+
+/** How far a line stands in. A tab goes on to the next multiple of four. */
+function indentOf(line) {
+  let width = 0;
+  for (const c of line) {
+    if (c === " ") width += 1;
+    else if (c === "\t") width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+/** The line moved out by up to `width`. */
+function unindent(line, width) {
+  let at = 0;
+  let gone = 0;
+  while (gone < width && (line[at] === " " || line[at] === "\t")) {
+    gone += line[at] === " " ? 1 : 4 - (gone % 4);
+    at += 1;
+  }
+  return " ".repeat(Math.max(0, gone - width)) + line.slice(at);
+}
+
+/** What opens a block of code, when the line does. */
+function codeFence(line) {
+  const m = line.match(/^[ \t]*(`{3,}(?=[^`]*$)|~{3,})[ \t]*([\w+#.-]*)/);
+  return m && { marks: m[1], lang: m[2], indent: indentOf(line) };
+}
+
+/** The line that closes the code of line `at`; the end of the text while it is still written. */
+function codeEnd(lines, at, { marks, lang, indent }) {
+  const mark = new RegExp(`^[ \\t]*${marks[0]}{${marks.length},}[ \\t]*([\\w+#.-]*)[ \\t]*$`);
+  // An example in Markdown has code of its own, often with fences just as long as the one around it.
+  const nests = /^(?:md|mdx|markdown)$/i.test(lang);
+  let inside = 0;
+  for (let i = at + 1; i < lines.length; i++) {
+    const m = lines[i].match(mark);
+    if (!m || indentOf(lines[i]) > indent + 3) continue;
+    if (m[1]) inside += nests ? 1 : 0;
+    else if (inside) inside -= 1;
+    else return i;
+  }
+  return lines.length;
+}
+
+/** The cells of a table row. A | in code or after a backslash is part of the text. */
+function tableCells(line) {
+  const cells = line.trim().replace(/^\|/, "").matchAll(/((?:\\\||`+[^`]*`+|[^|])*)(?:\||$)/g);
+  // The last match is the empty one at the end of the line.
+  return [...cells].slice(0, -1).map(([, text]) => text.trim().replace(/\\\|/g, "|"));
+}
+
+const isTable = (lines, i) =>
+  lines[i].includes("|") && Boolean(lines[i + 1]?.includes("|")) && MD_COLUMNS.test(lines[i + 1]);
+
+/** The table of line `i`, and the line after it. */
+function mdTable(lines, i) {
+  const head = tableCells(lines[i]);
+  const looks = tableCells(lines[i + 1]).map((c) => (/^:.*:$/.test(c) ? "is-center" : /:$/.test(c) ? "is-right" : ""));
+  while (looks.length < head.length) looks.push("");
+  const row = (cells, tag) =>
+    `<tr>${looks
+      .map((look, n) => {
+        // Whatever a row has too much stays in its last cell.
+        const text = n === looks.length - 1 ? cells.slice(n).join(" | ") : cells[n] || "";
+        // In a cell, <br> is the only way to begin a new line.
+        return `<${tag}${look && ` class="${look}"`}>${formatInlineMd(escapeHtml(text), true)}</${tag}>`;
+      })
+      .join("")}</tr>`;
+  const rows = [];
+  for (i += 2; i < lines.length && lines[i].includes("|"); i++) {
+    if (!lines[i].trim().startsWith("|") && startsBlock(lines, i)) break;
+    rows.push(row(tableCells(lines[i]), "td"));
+  }
+  const html = `<div class="md-table" tabindex="0" role="group" aria-label="Table"><table><thead>${row(head, "th")}</thead><tbody>${rows.join("")}</tbody></table></div>`;
+  return [html, i];
+}
+
+/** The list that begins in line `i`, and the line after it. */
+function mdList(lines, i, depth) {
+  const isOrdered = (item) => /\d/.test(item[1]);
+  const first = lines[i].match(MD_ITEM);
+  const base = indentOf(lines[i]);
+  const items = [];
+  let isLoose = false;
+  for (;;) {
+    const item = lines[i].match(MD_ITEM);
+    const own = [item[2] || ""];
+    const textAt = indentOf(lines[i].replace(item[1], " ".repeat(item[1].length)));
+    let fence = codeFence(own[0]);
+    let width = fence ? textAt : 0;
+    if (fence) fence.indent = textAt;
+    let next;
+    for (;;) {
+      // Code belongs to the item up to its end, wherever its lines stand.
+      if (fence) {
+        const end = Math.min(codeEnd(lines, i, fence), lines.length - 1);
+        while (i < end) own.push(unindent(lines[++i], width));
       }
-      html.push(`<li>${formatInlineMd(escapeHtml(ul[1]))}</li>`);
-    } else if (ol) {
-      if (list !== "ol") {
-        closeList();
-        list = "ol";
-        html.push(`<ol class="md-list" start="${Number(ol[1]) || 1}">`);
-      }
-      html.push(`<li>${formatInlineMd(escapeHtml(ol[2]))}</li>`);
-    } else if (raw.trim() === "") {
-      closeList();
-      html.push('<div class="md-gap"></div>');
+      i += 1;
+      next = i;
+      while (next < lines.length && !lines[next].trim()) next++;
+      if (next === lines.length || indentOf(lines[next]) < base + 2) break;
+      width = width || Math.min(textAt, indentOf(lines[next]));
+      isLoose = isLoose || next > i;
+      while (i < next) own.push(lines[i++].trim());
+      own.push(unindent(lines[i], width));
+      fence = codeFence(lines[i]);
+    }
+    const task = own[0].match(/^\[([ xX])\](?:[ \t]+(.*))?$/);
+    if (task) own[0] = task[2] || "";
+    const isDone = task && task[1] !== " ";
+    const box = task ? `<span class="md-check" role="img" aria-label="${isDone ? "Done" : "Open"}">${isDone ? "✓" : ""}</span>` : "";
+    items.push(`<li${task ? ' class="md-task"' : ""}>${box}${mdBlocks(own, depth + 1).join("")}</li>`);
+    const again = next < lines.length && lines[next].match(MD_ITEM);
+    if (!again || isOrdered(again) !== isOrdered(first) || MD_RULE.test(lines[next])) break;
+    isLoose = isLoose || next > i;
+    i = next;
+  }
+  const look = `class="md-list${isLoose ? " is-loose" : ""}"`;
+  const body = items.join("");
+  return [isOrdered(first) ? `<ol ${look} start="${parseInt(first[1], 10)}">${body}</ol>` : `<ul ${look}>${body}</ul>`, i];
+}
+
+/** Whether line `i` ends the paragraph before it. */
+const startsBlock = (lines, i) =>
+  Boolean(lines[i].match(MD_ITEM)?.[2]) || MD_HEADING.test(lines[i]) || MD_RULE.test(lines[i]) ||
+  MD_QUOTE.test(lines[i]) || Boolean(codeFence(lines[i])) || isTable(lines, i);
+
+function mdBlocks(lines, depth = 0) {
+  const blocks = [];
+  let isGap = false;
+  // Code, tables and rules bring their own space.
+  let isSpaced = true;
+  const add = (html, hasSpace = false) => {
+    if (isGap && !isSpaced && !hasSpace) blocks.push('<div class="md-gap"></div>');
+    blocks.push(html);
+    isGap = false;
+    isSpaced = hasSpace;
+  };
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    const fence = codeFence(line);
+    const heading = line.match(MD_HEADING);
+    if (!line.trim()) {
+      isGap = true;
+      i += 1;
+    } else if (fence) {
+      const end = codeEnd(lines, i, fence);
+      const code = lines.slice(i + 1, end).map((ln) => unindent(ln, fence.indent));
+      // The next line of code that is still written.
+      if (end === lines.length && code[code.length - 1] === "") code.pop();
+      add(renderCodeCard(code.join("\n"), fence.lang), true);
+      i = end + 1;
+    } else if (heading) {
+      const tag = `h${Math.min(4, heading[1].length + 2)}`;
+      const title = heading[2].trim().replace(/(?:^|[ \t])#+$/, "");
+      add(`<${tag} class="md-h">${formatInlineMd(escapeHtml(title))}</${tag}>`);
+      i += 1;
+    } else if (MD_RULE.test(line)) {
+      add('<hr class="md-rule">', true);
+      i += 1;
+    } else if (MD_QUOTE.test(line) && depth < MD_DEPTH) {
+      const quoted = [];
+      for (let m; i < lines.length && (m = lines[i].match(MD_QUOTE)); i++) quoted.push(m[1]);
+      add(`<blockquote class="md-quote">${mdBlocks(quoted, depth + 1).join("")}</blockquote>`);
+    } else if (isTable(lines, i)) {
+      const [html, next] = mdTable(lines, i);
+      add(html, true);
+      i = next;
+    } else if (MD_ITEM.test(line) && depth < MD_DEPTH) {
+      const [html, next] = mdList(lines, i, depth);
+      add(html);
+      i = next;
     } else {
-      closeList();
-      html.push(`<p class="md-p">${formatInlineMd(esc)}</p>`);
+      const from = i;
+      do i += 1;
+      while (i < lines.length && lines[i].trim() && !startsBlock(lines, i));
+      const text = escapeHtml(lines.slice(from, i).join("\n"));
+      add(`<p class="md-p">${formatInlineMd(text).replace(/\n/g, "<br>")}</p>`);
     }
   }
-  closeList();
-  return html.join("");
+  return blocks;
+}
+
+/** The blocks of a Markdown text, each one element of HTML. */
+function markdownBlocks(text) {
+  return mdBlocks(String(text || "").replace(/\r\n?/g, "\n").split("\n"));
 }
 
 function renderThoughtDetailsInner(joined) {
@@ -9763,25 +11441,6 @@ function renderThoughtDetailsInner(joined) {
   };
 }
 
-function renderMarkdownBodyWithoutThoughts(src) {
-  const out = [];
-  const clean = String(src || "").replace(/^\n+/, "");
-  const fence = /```[ \t]*([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
-  let last = 0;
-  let m;
-  while ((m = fence.exec(clean)) !== null) {
-    if (m.index > last) {
-      out.push(formatProseBlock(clean.slice(last, m.index).replace(/^\n+|\n+$/g, "")));
-    }
-    out.push(renderCodeCard(m[2], m[1]));
-    last = fence.lastIndex;
-  }
-  if (last < clean.length) {
-    out.push(formatProseBlock(clean.slice(last).replace(/^\n+|\n+$/g, "")));
-  }
-  return out.join("");
-}
-
 function formatMarkdownLite(str) {
   const parts = splitStreamDraftParts(str);
   const out = [];
@@ -9798,7 +11457,7 @@ function formatMarkdownLite(str) {
       </details>`);
   }
   if (parts.proseBody) {
-    out.push(renderMarkdownBodyWithoutThoughts(parts.proseBody));
+    out.push(markdownBlocks(parts.proseBody).join(""));
   }
   return out.join("");
 }
@@ -9893,7 +11552,8 @@ function bindChatCopyControls() {
     const msgBtn = ev.target.closest("[data-msg-copy]");
     if (msgBtn) {
       const msg = state.messages[Number(msgBtn.getAttribute("data-msg-copy"))];
-      const cleanCopy = String(msg?.content || "").replace(/<think>[\s\S]*?(?:<\/think>|$)\s*/gi, "");
+      const text = String(msg?.content || "");
+      const cleanCopy = msg?.role === "user" ? text : splitStreamDraftParts(text).proseBody;
       flashCopied(msgBtn, msg ? await copyTextToClipboard(cleanCopy) : false);
     }
   });
@@ -9920,7 +11580,8 @@ const QUIET_SYNC_AWAY_MS = 15 * 60000;
 
 /** Looks for such chats, if the last look is long enough ago. */
 function quietHistorySync() {
-  if (state.isBooting || document.hidden || state.inFlight.size > 0 || historySyncInFlight) return;
+  if (state.isBooting || document.hidden || historySyncInFlight) return;
+  if (state.inFlight.size || state.workingSessions.size) return;
   if (Date.now() - state.lastAutoSyncAt < paced(QUIET_SYNC_MS, QUIET_SYNC_AWAY_MS)) return;
   performExternalHistorySync({ quiet: true });
 }
@@ -9929,7 +11590,8 @@ function quietHistorySync() {
     then the scan of the page finds nothing new. */
 function listIsBehind(threads) {
   const known = new Map(state.threads.map((t) => [t.thread_id, t.updated_at]));
-  return threads.some((t) => known.get(t.thread_id) !== t.updated_at);
+  // What is put away is not in the list at all.
+  return threads.some((t) => !t.archived && known.get(t.thread_id) !== t.updated_at);
 }
 
 function setSyncButtonBusy(busy) {
@@ -10116,12 +11778,13 @@ function bindEvents() {
     if (!btn) return;
     const folder = btn.getAttribute("data-rail-folder");
     state.activeFolder = folder;
-    const firstInFolder = state.threads.find((t) => t.folder === folder);
-    if (firstInFolder) {
-      await showThread(firstInFolder.thread_id);
-    } else {
-      await createNewThread(folder);
-    }
+    const newestIn = (threads) => chatFamilies(threads.filter((t) => t.folder === folder && isMainChat(t)))[0]?.main;
+    const known = state.folders.find((f) => f.folder_name === folder);
+    if (!newestIn(state.threads) && known?.chat_count) await loadOlderOfFolder(folder);
+    const newest = newestIn(state.threads);
+    // It has chats that could not be loaded: that was said, and an empty one is no answer to it.
+    if (newest) await showThread(newest.thread_id);
+    else if (!known?.chat_count) await createNewThread(folder);
   });
 
   document.getElementById("rail-providers-stack")?.addEventListener("click", (ev) => {
@@ -10141,10 +11804,17 @@ function bindEvents() {
     if (state.stageTakeover) toggleImmersiveStage(false);
     ideRoot.classList.toggle("right-collapsed");
     saveDrawerState();
+    paintPreview();
   });
+  initPreview();
 
   window.addEventListener("keydown", (ev) => {
     if (trapModalTab(ev)) return;
+    // Enter that is still held down from the first click must not confirm it.
+    if (ev.repeat && ev.key === "Enter" && ev.target.closest?.(".is-confirming")) {
+      ev.preventDefault();
+      return;
+    }
     if (ev.key === "Escape") {
       if (modal?.classList.contains("is-open")) {
         closeModal(modal);
@@ -10198,12 +11868,13 @@ function bindEvents() {
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
       if (state.stageTakeover) toggleImmersiveStage(false);
-        ideRoot.classList.toggle("right-collapsed");
-        saveDrawerState();
+      ideRoot.classList.toggle("right-collapsed");
+      saveDrawerState();
+      paintPreview();
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "n") {
       ev.preventDefault();
-      createNewThread(state.activeFolder);
+      if (!ev.repeat) createNewThread(state.activeFolder);
     }
     if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
@@ -10330,6 +12001,8 @@ function bindEvents() {
       ev.stopPropagation();
       if (!armDestructive(delBtn, delBtn.dataset.verb)) return;
       const id = delBtn.getAttribute("data-del-thread");
+      const title = state.threads.find((t) => t.thread_id === id)?.title || "chat";
+      const givePlace = keepPlaceInList(delBtn);
       const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
         () => null
       );
@@ -10338,38 +12011,65 @@ function bindEvents() {
         disarmDestructive(delBtn);
         return;
       }
-      if (state.activeThreadId === id) {
-        state.activeThreadId = null;
-        state.activeThread = null;
-        syncComputer();
-        syncCloudComposer();
-        updateSessionPage();
-        state.activeSessionId = null;
-        state.messages = [];
-        state.tasks = [];
-        state.plan = null;
-        state.outsideWork = null;
-        state.pendingQueue = [];
-        state.liveStreamDraft = null;
-        stageLive.turn = null;
-        stageLive.lastTurn = null;
-        if (state.stageTakeover) clearStageSeq();
-        updateStageReplayButton();
-        stageScheduleRender();
-        updateSessionPill("IDLE");
-        const resumePill = document.getElementById("cli-resume-pill");
-        if (resumePill) resumePill.style.display = "none";
-        const openClaude = document.getElementById("open-in-claude-btn");
-        if (openClaude) openClaude.style.display = "none";
-      }
-      stageLive.byChat.delete(id);
-      state.unsentPrompts.delete(id);
-      openApprovals.delete(id);
-      // Known here before the next look at the tools: its session must not come back as a row.
-      const session = toolSessions.byThread.get(id);
-      if (session) session.deleted = true;
-      forgetRemoteCopy(id);
+      // Its copies and earlier parts went with it; its branches are chats of their own from now on.
+      const { deleted } = await res.json().catch(() => ({}));
+      (Array.isArray(deleted) ? deleted : [id]).forEach((gone) => {
+        // First the text: a chat that only closes hands it on.
+        dropDraft(gone);
+        if (state.activeThreadId === gone) closeOpenChat();
+        stageLive.byChat.delete(gone);
+        openApprovals.delete(gone);
+        cardsPutAway.delete(gone);
+        gatedChats.delete(gone);
+        // Known here before the next look at the tools: its session must not come back as a row.
+        const session = toolSessions.byThread.get(gone);
+        if (session) session.deleted = true;
+        forgetRemoteCopy(gone);
+      });
+      showToast(`${delBtn.dataset.verb}d “${title}”`);
       await loadFoldersAndThreads(true);
+      givePlace();
+      return;
+    }
+
+    const archiveBtn = ev.target.closest("[data-archive-thread]");
+    if (archiveBtn) {
+      ev.stopPropagation();
+      const id = archiveBtn.dataset.archiveThread;
+      if (movingChats.has(id)) return;
+      movingChats.add(id);
+      const givePlace = keepPlaceInList(archiveBtn);
+      await putAway(id, archiveBtn.dataset.archived !== "1");
+      movingChats.delete(id);
+      givePlace();
+      return;
+    }
+
+    const partsBtn = ev.target.closest("[data-parts-of]");
+    if (partsBtn) {
+      partsOpen.set(partsBtn.dataset.partsOf, partsBtn.getAttribute("aria-expanded") !== "true");
+      renderFolderTree();
+      return;
+    }
+
+    const folderMore = ev.target.closest("[data-folder-more]");
+    if (folderMore) {
+      const givePlace = keepPlaceInList(folderMore, { isNew: true });
+      await loadOlderOfFolder(folderMore.dataset.folderMore);
+      givePlace();
+      return;
+    }
+
+    if (ev.target.closest("[data-archive-fold]")) {
+      await toggleArchive();
+      return;
+    }
+
+    const archiveMore = ev.target.closest("[data-archive-more]");
+    if (archiveMore) {
+      const givePlace = keepPlaceInList(archiveMore, { isNew: true });
+      await loadOlderChats(chatLists.get("archived"));
+      givePlace();
       return;
     }
 
@@ -10390,15 +12090,17 @@ function bindEvents() {
       return;
     }
 
-    if (ev.target.closest("[data-remote-fold]")) {
-      remoteArchive.open = !remoteArchive.open;
-      remoteArchive.shown = ARCHIVE_PAGE;
+    const foldBtn = ev.target.closest("[data-remote-fold]");
+    if (foldBtn) {
+      const fold = remoteFolds[foldBtn.dataset.remoteFold];
+      Object.assign(fold, { open: !fold.open, shown: ARCHIVE_PAGE });
       drawRemoteList();
       return;
     }
 
-    if (ev.target.closest("[data-remote-more]")) {
-      showMoreArchived();
+    const moreBtn = ev.target.closest("[data-remote-more]");
+    if (moreBtn) {
+      showMoreOfFold(moreBtn.dataset.remoteMore);
       return;
     }
 
@@ -10433,6 +12135,21 @@ function bindEvents() {
     }
   });
 
+  const tree = document.getElementById("folder-tree-container");
+  tree?.addEventListener("dblclick", (ev) => {
+    if (ev.target.closest(".thread-select-btn")) startRename(ev.target.closest(".thread-row"));
+  });
+  tree?.addEventListener("keydown", (ev) => {
+    if (ev.key !== "F2") return;
+    const row = ev.target.closest(".thread-row");
+    if (!row) return;
+    ev.preventDefault();
+    startRename(row);
+  });
+  setInterval(() => {
+    if (!document.hidden) paintTimes();
+  }, 30000);
+
   const threadSearch = document.getElementById("thread-search-input");
   const syncSearchClear = () => {
     document.getElementById("sidebar-search-field")?.classList.toggle("has-text", Boolean(threadSearch?.value));
@@ -10466,10 +12183,34 @@ function bindEvents() {
 
   const composer = document.getElementById("composer-input");
   composer?.addEventListener("input", () => {
+    growComposer();
+    keepDraftSoon();
     syncWorkingChrome();
     scheduleLivePreview();
   });
+  window.addEventListener("pagehide", () => keepDraft());
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === DRAFTS_KEY) followDrafts(ev.oldValue, ev.newValue);
+  });
+  keepChatAtEnd();
+  composer?.addEventListener("paste", (ev) => {
+    // Copied text can come with a picture of itself: then the text is meant.
+    if (!hasFiles(ev.clipboardData) || ev.clipboardData.getData("text/plain")) return;
+    ev.preventDefault();
+    takeFiles(ev.clipboardData, true);
+  });
+  // Without these two a browser opens the dropped file in place of Mirk.
+  window.addEventListener("dragover", (ev) => {
+    if (hasFiles(ev.dataTransfer)) ev.preventDefault();
+  });
+  window.addEventListener("drop", (ev) => {
+    if (!hasFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    takeFiles(ev.dataTransfer);
+  });
   composer?.addEventListener("keydown", (ev) => {
+    // This Enter accepts the word that a Japanese, Chinese or Korean keyboard suggests.
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
       sendPrompt();
@@ -10481,11 +12222,15 @@ function bindEvents() {
     cancelActiveTurn({ clearQueue: false });
   });
   document.getElementById("chat-queue")?.addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("[data-queue-run-now], [data-queue-remove]");
+    const btn = ev.target.closest("[data-queue-run-now], [data-queue-edit], [data-queue-remove]");
     if (!btn || btn.disabled) return;
-    btn.disabled = true;
+    const edited = btn.getAttribute("data-queue-edit");
     const queueId = btn.getAttribute("data-queue-remove");
-    await cancelActiveTurn(queueId ? { queueId } : { clearQueue: false });
+    if (queueId && !armDestructive(btn, "Remove")) return;
+    btn.disabled = true;
+    if (edited) await editQueued(edited);
+    else await cancelActiveTurn(queueId ? { queueId } : { clearQueue: false });
+    disarmDestructive(btn);
     btn.disabled = false;
   });
   document.getElementById("readonly-banner")?.addEventListener("click", (ev) => {
@@ -11426,10 +13171,12 @@ async function bootstrapStudioBeforeReveal() {
     bindEvents();
     bindTerminalDockEvents();
     bindChatCopyControls();
+    watchChatEnd();
     initRemotePanel();
     initSessionPage();
     initConnect();
     initAttention();
+    fillComposer(drafts.get(""));
     syncWorkingChrome();
     connectWebSocket();
 

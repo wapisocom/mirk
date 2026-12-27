@@ -64,15 +64,19 @@ fn former_agent(source_agent: &str) -> Option<&'static str> {
 
 /// Why this chat takes no message, or `None` when it does. After a hand-off it goes on here.
 pub(crate) fn read_only(state: &AppState, thread: &ChatThreadSummary) -> Option<String> {
-    let name = former_agent(&thread.source_agent)?;
+    let why = match former_agent(&thread.source_agent) {
+        Some(name) => format!(
+            "Mirk no longer connects to {name} in the cloud, so this chat can only be read. Hand it \
+             to a model on this computer to go on."
+        ),
+        None if remote_sessions::is_gone(state, thread) => remote_sessions::GONE.into(),
+        None => return None,
+    };
     let messages = state.store.list_messages(&thread.thread_id);
     if messages.is_ok_and(|all| all.iter().any(|m| m.handoff.is_some())) {
         return None;
     }
-    Some(format!(
-        "Mirk no longer connects to {name} in the cloud, so this chat can only be read. Hand it \
-         to a model on this computer to go on."
-    ))
+    Some(why)
 }
 
 pub(crate) fn refuse_read_only(why: &str) -> axum::response::Response {

@@ -113,6 +113,10 @@ pub struct ActiveTask {
     pub started_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatTurn>,
+    /// What the answer had shown so far, as a chat message. Only read when Mirk ended before the
+    /// answer was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_answer: Option<serde_json::Value>,
 }
 
 /// Durable input for a Studio turn. Other session commands have their own executors.
@@ -414,6 +418,7 @@ impl SessionMachine {
                     requires_approval_on_commit,
                     started_at: Utc::now(),
                     chat: None,
+                    unsaved_answer: None,
                 });
                 (
                     SessionState::Planning,

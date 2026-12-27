@@ -6,6 +6,47 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- *Preview*, a third tab at the right of the chat: pages, pictures, PDFs and documents that the chat made, dev
+  servers that run on this computer, and other pages of the folder. A page is shown again when its file changes.
+  File names in a message open there. A shown page has no access to Mirk or to the other files of the folder.
+- Chats can be renamed and archived. *Archived* is at the end of the list.
+- The list shows which chats work, also those that are not open.
+- What is typed but not sent stays with its chat, also after a restart, when the chat turns out to be a copy, or
+  when it is typed while another chat opens. Files can be pasted or dropped into the message box, and a waiting
+  message can be taken back to be changed.
+
+### Changed
+- A conversation is one row in the list. Claude and Codex keep several files for one conversation (older copies,
+  parts from before a new session, runs of Mirk itself); Mirk listed each of them. Copies are hidden and nothing
+  of them is deleted. Forks and earlier parts are below the chat to which they belong. A project is not listed
+  when all its chats are archived or stand under a chat of another project.
+- Chats have the names that they have in the Claude app and in Claude Code, and chats that are archived there are
+  archived in Mirk too, until you decide otherwise in Mirk.
+- *New chat* opens the empty chat of the project if there is one.
+- The database has a new version (12). Mirk 0.8.2 and older cannot open it any more.
+
+### Fixed
+- A message that was taken back or corrected in the tool no longer stays beside its new version.
+- Chats that the first versions of Mirk imported no longer hold the conversation twice, once with a row for each
+  run of a tool.
+- A half-written answer is there again after a look at another chat or a reload, and a second pass no longer
+  replaces the text of the first one.
+- A long answer no longer depends on one request that stays open for all of its time.
+- Tables, nested lists, numbered lists, quotes and links in answers look as they should, also while the answer is
+  being written. Code can be copied and wrapped. The chat stays where you read when something new comes.
+- When Mirk is closed or fails during an answer, the chat keeps what was written and says what happened. Messages
+  that were waiting then do not start by themselves at the next start.
+- A message that is sent right after an answer no longer disappears from the chat for a while, and one that could
+  not be sent is no longer lost when you have already typed the next one.
+- A chat that is deleted in another window while it works no longer stays open as "Working".
+- Notices are shown below the title bar and no longer cover the buttons of the message box.
+- Imported chats: pictures, long pasted texts, messages typed while Claude worked, and commands are there; runs of
+  helpers and the texts that tools send to themselves are not. Messages that an earlier version left out get
+  their place. Messages that Claude Code writes twice after a compaction are there once, and answers that ended
+  at the same moment as a tool are no longer taken for old ones.
+- *Remote* shows each session once, says what is new in it, and follows sessions that end or move.
+
 ## [0.8.2] - 2026-12-27
 
 ### Added

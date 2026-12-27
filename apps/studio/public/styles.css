@@ -1305,6 +1305,7 @@ body.is-desktop-app .app-titlebar {
   font-size: 14.5px;
   line-height: 1.65;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .diff-card {
@@ -1392,14 +1393,108 @@ body.is-desktop-app .app-titlebar {
   margin: 2px 0;
 }
 
-.ai-prose a {
+.ai-prose .md-list.is-loose > li + li {
+  margin-top: 10px;
+}
+
+.ai-prose .md-task {
+  position: relative;
+  list-style: none;
+}
+
+.ai-prose .md-check {
+  position: absolute;
+  top: 0.32em;
+  left: -21px;
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 11px;
+  text-align: center;
+}
+
+.ai-prose .md-check[aria-label="Done"] {
+  border-color: var(--text-secondary);
+  background-color: var(--text-secondary);
+  color: var(--bg-canvas);
+}
+
+.ai-prose .md-quote {
+  margin: 6px 0;
+  padding-left: 13px;
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.ai-prose .md-rule {
+  margin: 14px 0;
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+}
+
+/* A table that is too wide scrolls on its own, so its words stay whole. */
+.ai-prose .md-table {
+  margin: 8px 0;
+  overflow-x: auto;
+  overflow-wrap: break-word;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+}
+
+.ai-prose .md-table:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.md-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.md-table th,
+.md-table td {
+  min-width: 80px;
+  padding: 7px 13px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-table th {
+  background-color: var(--bg-hover);
+  font-weight: 600;
+}
+
+.md-table td {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.md-table .is-center {
+  text-align: center;
+}
+
+.md-table .is-right {
+  text-align: right;
+}
+
+.md-table .inline-code {
+  overflow-wrap: break-word;
+}
+
+.ai-prose a,
+.arbiter-verdict-card a {
   color: inherit;
   text-decoration: underline;
   text-decoration-color: var(--border-strong);
   text-underline-offset: 3px;
 }
 
-.ai-prose a:hover {
+.ai-prose a:hover,
+.arbiter-verdict-card a:hover {
   text-decoration-color: currentColor;
 }
 
@@ -1513,10 +1608,6 @@ body.is-desktop-app .app-titlebar {
   white-space: pre;
 }
 
-.code-ln:empty::before {
-  content: " ";
-}
-
 .code-ln.is-add {
   background-color: var(--diff-add-bg);
   color: var(--diff-add-fg);
@@ -1612,8 +1703,10 @@ body.is-desktop-app .app-titlebar {
 
 .composer-textarea {
   width: 100%;
-  min-height: 44px;
+  min-height: 48px;
   max-height: 180px;
+  /* As high as its text. Browsers without this are helped by growComposer(). */
+  field-sizing: content;
   resize: none;
   border: none;
   background: transparent;
@@ -2296,11 +2389,12 @@ body.is-desktop-app .app-titlebar {
   cursor: progress;
 }
 
+/* Below the title bar: at the bottom it would cover the buttons of the message box. */
 .mirk-toast {
   position: fixed;
   left: 50%;
-  bottom: 22px;
-  transform: translate(-50%, 8px);
+  top: 48px;
+  transform: translate(-50%, -8px);
   max-width: min(560px, calc(100vw - 32px));
   padding: 9px 14px;
   border-radius: 10px;
@@ -2550,6 +2644,12 @@ body.is-desktop-app .app-titlebar {
 }
 
 .popover-item[aria-disabled="true"]:not(.is-exhausted) {
+  cursor: not-allowed;
+}
+
+.popover-item:disabled {
+  background: transparent;
+  opacity: 0.55;
   cursor: not-allowed;
 }
 
@@ -3838,7 +3938,10 @@ html.theme-switching *::after {
   contain-intrinsic-size: auto 160px;
 }
 
-.chat-column > .msg-pending {
+/* With a guessed size, a finished answer would be short for a moment when it takes the place of the
+   live one, and whoever reads further up would be moved. */
+.chat-column > .msg-pending,
+.chat-column > .is-new {
   content-visibility: visible;
 }
 
@@ -4534,6 +4637,7 @@ html.theme-switching *::after {
 
 .msg-queued-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -6178,9 +6282,10 @@ html.theme-switching *::after {
   visibility: hidden;
 }
 
-/* Text buttons that remove a saved key turn red and ask once more. */
+/* Text buttons that remove something turn red and ask once more. */
 .selector-pill.is-confirming,
-.mini-sync-pill.is-confirming {
+.mini-sync-pill.is-confirming,
+.msg-queued-btn.is-confirming {
   border-color: var(--status-err);
   background-color: var(--status-err);
   color: #fff;
@@ -6786,6 +6891,156 @@ html.theme-switching *::after {
 
 .remote-fold[aria-expanded="false"] .folder-chevron {
   transform: rotate(-90deg);
+}
+
+/* ---------- Branches, archive and names in Local ---------- */
+/* The line that shows what else belongs to a chat. */
+.thread-parts-btn {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  margin: 0;
+  padding: 2px 8px 3px 30px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-parts-btn > .thread-time {
+  margin-left: auto;
+}
+
+.thread-parts-btn .folder-chevron {
+  width: 9px;
+  height: 9px;
+  transition: transform 160ms var(--ease-apple);
+}
+
+.thread-parts-btn[aria-expanded="false"] .folder-chevron {
+  transform: rotate(-90deg);
+}
+
+.thread-parts-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.thread-parts-btn:focus-visible,
+.folder-more-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.thread-row.is-part {
+  margin-left: 22px;
+}
+
+.thread-row.is-part .thread-icon {
+  color: var(--text-muted);
+}
+
+.thread-row.is-part .thread-title-text {
+  font-size: 12px;
+}
+
+.folder-more-btn {
+  appearance: none;
+  align-self: flex-start;
+  min-height: 26px;
+  padding: 3px 8px 3px 30px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.folder-more-btn:hover:not([aria-disabled="true"]) {
+  color: var(--text-primary);
+}
+
+.archive-group {
+  margin-top: 8px;
+}
+
+/* Two buttons at the end of a row: the title makes room for them. */
+.thread-archive-btn {
+  right: 28px;
+}
+
+.thread-archive-btn:hover {
+  color: var(--text-primary);
+}
+
+.can-archive:hover .thread-select-btn,
+.can-archive:focus-within .thread-select-btn {
+  padding-right: 54px;
+}
+
+.can-archive:hover .thread-time,
+.can-archive:focus-within .thread-time {
+  display: none;
+}
+
+.can-archive:has(.is-confirming) .thread-archive-btn {
+  display: none;
+}
+
+.can-archive:has(.is-confirming) .thread-select-btn {
+  padding-right: 64px;
+}
+
+.thread-parts-btn[data-state="working"] .thread-state,
+.thread-parts-btn[data-state="needs"] .thread-state,
+.thread-parts-btn[data-state="elsewhere"] .thread-state {
+  display: inline-flex;
+}
+
+.thread-parts-btn[data-state="working"] .thread-state::before {
+  background-color: var(--focus-ring);
+}
+
+.thread-parts-btn[data-state="elsewhere"] .thread-state::before {
+  border: 1.5px solid var(--text-muted);
+}
+
+.thread-parts-btn[data-state="needs"] .thread-state {
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.thread-parts-btn[data-state="needs"] .thread-state::before {
+  background-color: var(--status-warn);
+}
+
+.thread-row.is-renaming > button {
+  display: none;
+}
+
+.thread-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font: inherit;
 }
 
 /* A second line under the title: where the session runs and what it is about. */
@@ -8289,4 +8544,239 @@ label.approval-option:hover {
 .token-share {
   text-align: right;
   color: var(--text-secondary);
+}
+
+/* ---------- Preview in the right drawer ---------- */
+/* A page needs room, so the drawer grows as long as one is open. */
+.ide-shell.is-previewing .ide-layout {
+  grid-template-columns: 268px minmax(0, 1fr) clamp(420px, 44vw, 920px);
+}
+
+.ide-shell.left-collapsed.is-previewing .ide-layout {
+  grid-template-columns: 56px minmax(0, 1fr) clamp(420px, 48vw, 1040px);
+}
+
+.preview-pane {
+  min-height: 0;
+}
+
+.ide-shell.is-previewing .preview-pane {
+  padding: 0;
+  overflow: hidden;
+}
+
+.preview-all {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.preview-all[hidden],
+.preview-stage[hidden],
+.preview-note[hidden],
+.preview-bar [hidden] {
+  display: none;
+}
+
+.preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preview-group {
+  margin: 8px 2px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.preview-group:first-child {
+  margin-top: 0;
+}
+
+.preview-empty {
+  margin: 0;
+  padding: 4px 2px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.preview-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.preview-row:hover {
+  border-color: var(--border-strong);
+}
+
+.preview-row svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.preview-row-name {
+  flex: 1 1 auto;
+  min-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-row-meta {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.preview-row-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  height: 38px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.preview-bar a.tb-icon-btn {
+  text-decoration: none;
+}
+
+.preview-bar .tb-icon-btn[aria-pressed="true"] {
+  background-color: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.preview-name {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  overflow: auto;
+  background-color: var(--bg-canvas);
+}
+
+/* Pages are written for the white sheet of a browser. */
+.preview-view iframe {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background-color: #FFFFFF;
+  color-scheme: light;
+}
+
+.preview-view.is-phone {
+  padding: 16px;
+  background-color: var(--bg-elevated);
+}
+
+.preview-view.is-phone iframe {
+  flex: 0 0 390px;
+  height: min(844px, 100%);
+  margin: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+}
+
+.preview-view img {
+  max-width: 100%;
+  max-height: 100%;
+  margin: auto;
+  object-fit: contain;
+}
+
+.preview-text {
+  flex: 1;
+  min-width: 0;
+  height: max-content;
+  padding: 18px 20px 28px;
+}
+
+.preview-note {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.is-previewable {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+.is-previewable:hover {
+  text-decoration-color: currentColor;
+}
+
+@media (max-width: 1080px) {
+  /* The drawer has no column here, so an open preview lies over the chat. */
+  .ide-shell.is-previewing .ide-layout {
+    grid-template-columns: 240px minmax(0, 1fr) 0px;
+  }
+  .ide-shell.left-collapsed.is-previewing .ide-layout {
+    grid-template-columns: 56px minmax(0, 1fr) 0px;
+  }
+  .ide-shell.is-previewing .drawer-right {
+    visibility: visible;
+    position: fixed;
+    top: 38px;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    width: min(620px, 100vw);
+    box-shadow: var(--shadow-modal);
+  }
+}
+
+@media (max-width: 760px) {
+  .ide-shell.is-previewing .ide-layout,
+  .ide-shell.left-collapsed.is-previewing .ide-layout {
+    grid-template-columns: minmax(0, 1fr) 0px;
+  }
 }

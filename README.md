@@ -87,6 +87,11 @@ imported from a small sample Claude Code transcript.
 - **Agent history import.** *Sync* scans this computer for Claude Code, Codex, Gemini CLI, Antigravity and
   Cursor histories; *Import* accepts a `.jsonl` / `.json` transcript or a Claude export file. Imported chats
   keep their original working directory and a ready-to-run resume command.
+- **One row per conversation.** The tools keep several files for one conversation: older copies, forks, parts from
+  before a new session. Mirk shows the conversation once, with its forks and earlier parts below it. Names and
+  the archive come from the Claude app; chats can be renamed (double-click) and archived in Mirk too.
+- **Preview.** Pages, pictures, PDFs and documents that a chat made, and dev servers that run on this computer,
+  open beside the chat and follow every change.
 - **Open in Claude / resume.** Jump back into the original tool with the right session id.
 
 ### Sessions and tasks
@@ -305,6 +310,10 @@ mirk/
 - Clients cannot forge verification results: security-critical events (`VerificationPassed`,
   `PlanReady`, ...) are rejected from REST and WebSocket clients, and approvals need a single-use nonce.
 - Working directories are validated, canonicalised and restricted (credential folders are refused).
+- *Preview* serves files of a chat's folder without the access token, below an address that cannot be guessed:
+  only pages, pictures, documents, styles, scripts, fonts and media, never hidden files or files outside of the
+  folder. A page runs in a sandbox with an origin of its own and cannot call Mirk or read the folder. What it
+  puts into `localStorage` or cookies there is gone when it is loaded again.
 - Child processes have time and output limits; secrets are redacted from streamed output.
 
 This is not a substitute for a security review of your own setup. There is **no TLS** in the daemon: use a

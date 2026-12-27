@@ -111,6 +111,12 @@ pub enum ServerWsEvent {
     AgentSessionsUpdated,
     /// The list of remote sessions changed (`GET /api/v1/remote/sessions`).
     RemoteSessionsChanged,
+    /// Chats belong together in another way than before, or some were put away, taken back or renamed.
+    ChatsChanged,
+    /// The sessions of all chats in which Mirk answers right now. Comes when one begins or ends.
+    ChatsWorking {
+        session_ids: Vec<String>,
+    },
     /// A chat got messages outside of a turn: written in a terminal, or kept after a Stop.
     ChatChanged {
         session_id: String,

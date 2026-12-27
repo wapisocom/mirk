@@ -4,7 +4,7 @@
 //! is what tools printed: the conversation itself is a megabyte or two. The file is read line by
 //! line and the rest is skipped while parsing, so that only the conversation is ever in memory.
 
-use crate::session_importer::MAX_TRANSCRIPT_BYTES;
+use crate::session_importer::{is_claude_plumbing, MAX_TRANSCRIPT_BYTES};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -72,6 +72,11 @@ fn parse(line: &[u8]) -> Option<Value> {
             row.remove(body);
         }
     }
+    if queued_prompt(&row).is_none() {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("attachment");
+        }
+    }
     Some(row)
 }
 
@@ -86,6 +91,44 @@ fn slim(line: &[u8]) -> serde_json::Result<Value> {
 pub(crate) fn slim_row(row: Value) -> Option<Value> {
     let row = Place::Row.deserialize(row).ok()?;
     row.is_object().then_some(row)
+}
+
+/// What the person wrote while Claude worked. Claude Code notes it as an attachment of that work, just
+/// like its own news for Claude.
+pub(crate) fn queued_prompt(row: &Value) -> Option<&Value> {
+    let queued = row
+        .get("attachment")
+        .filter(|_| row["type"] == "attachment")?;
+    let is_prompt = queued["type"] == "queued_command"
+        && queued["isMeta"] != true
+        && queued["commandMode"].as_str().unwrap_or("prompt") == "prompt";
+    queued.get("prompt").filter(|_| is_prompt)
+}
+
+/// Whether the person says something new with this row, a message or a command. `None`: a note beside
+/// one, which tells nothing about it.
+pub(crate) fn begins_turn(row: &Value) -> Option<bool> {
+    let is_hidden = |row: &Value| HIDDEN.iter().any(|flag| row[*flag] == true);
+    match row["type"].as_str() {
+        Some("attachment") if queued_prompt(row).is_none() => return None,
+        Some("user") if is_hidden(row) => return None,
+        Some("user") => {}
+        _ => return Some(false),
+    }
+    let content = row["message"].get("content").unwrap_or(&row["content"]);
+    let text = match content {
+        Value::Array(parts) if parts.iter().any(|part| part["type"] == "tool_result") => {
+            return Some(false);
+        }
+        Value::Array(parts) => parts.iter().find_map(|part| part["text"].as_str()),
+        content => content.as_str(),
+    };
+    // Claude Code notes its own events as such rows too.
+    let text = text.unwrap_or_default().trim_start();
+    let is_command = ["<command-", "<bash-input>"]
+        .iter()
+        .any(|tag| text.starts_with(tag));
+    Some(is_command || !is_claude_plumbing(text))
 }
 
 /// Rows that are not shown still hold the tree of the conversation together.
@@ -127,6 +170,7 @@ enum Place {
     Content,
     Part,
     ToolInput,
+    Attachment,
 }
 
 enum Keep {
@@ -142,10 +186,14 @@ impl Place {
             (Self::Row | Self::Message, "content") => Keep::Inside(Self::Content),
             (Self::Row | Self::Message, "model" | "id") => Keep::Whole,
             (Self::Row, "message") => Keep::Inside(Self::Message),
+            (Self::Row, "attachment") => Keep::Inside(Self::Attachment),
+            (Self::Attachment, "prompt") => Keep::Inside(Self::Content),
+            (Self::Attachment, "type" | "commandMode" | "isMeta") => Keep::Whole,
             (
                 Self::Row,
-                "type" | "uuid" | "parentUuid" | "sessionId" | "cwd" | "timestamp" | "summary"
-                | "aiTitle" | "ai_title" | "title" | "bridgeSessionId",
+                "type" | "uuid" | "parentUuid" | "logicalParentUuid" | "sessionId" | "cwd"
+                | "timestamp" | "summary" | "aiTitle" | "ai_title" | "customTitle" | "title"
+                | "bridgeSessionId",
             ) => Keep::Whole,
             (Self::Row, flag) if HIDDEN.contains(&flag) => Keep::Whole,
             (Self::Part, "type" | "text" | "name") => Keep::Whole,
@@ -191,8 +239,9 @@ impl<'de> Visitor<'de> for Place {
         let mut kept = Vec::new();
         if let Self::Content = self {
             while let Some(part) = items.next_element_seed(Self::Part)? {
-                // Tool results, thinking and images are not shown.
-                if matches!(part["type"].as_str(), Some("text" | "tool_use")) {
+                // Of what a tool said and of an image it is only kept that they were there.
+                let kinds = ["text", "tool_use", "tool_result", "image"];
+                if kinds.iter().any(|kind| part["type"] == *kind) {
                     kept.push(part);
                 }
             }
@@ -255,7 +304,9 @@ mod tests {
             json!({"type": "assistant", "uuid": "b", "parentUuid": "a", "sessionId": "s",
                 "message": {"id": "m", "model": "opus", "content": [
                     {"type": "text", "text": "Hi"},
-                    {"type": "tool_use", "name": "Write", "input": {"file_path": "a.rs"}}]}}),
+                    {"type": "tool_use", "name": "Write", "input": {"file_path": "a.rs"}},
+                    {"type": "tool_result"},
+                    {"type": "image"}]}}),
             json!({"type": "attachment", "uuid": "c", "parentUuid": "b"}),
             json!({"type": "user", "uuid": "d", "isMeta": true}),
             Value::Null,
@@ -265,12 +316,36 @@ mod tests {
     }
 
     #[test]
+    fn of_the_attachments_only_what_the_person_wrote_is_kept() {
+        let row = |attachment: Value| json!({"type": "attachment", "attachment": attachment});
+        let parts = json!([{"type": "text", "text": "Hi"}, {"type": "image", "source": "x"}]);
+        let prompts = [
+            json!({"type": "queued_command", "prompt": "Hi", "commandMode": "prompt", "x": "x"}),
+            json!({"type": "queued_command", "prompt": parts}),
+        ];
+        let kept = prompts.map(|prompt| {
+            let read = rows(&row(prompt).to_string());
+            queued_prompt(&read.rows[0]).cloned()
+        });
+        let parts = json!([{"type": "text", "text": "Hi"}, {"type": "image"}]);
+        assert_eq!(kept, [Some(json!("Hi")), Some(parts)]);
+        for other in [
+            json!({"type": "queued_command", "prompt": "x", "commandMode": "task-notification"}),
+            json!({"type": "queued_command", "prompt": "x", "isMeta": true}),
+            json!({"type": "file", "prompt": "x"}),
+        ] {
+            let read = rows(&row(other).to_string());
+            assert_eq!(read.rows, [json!({"type": "attachment"})]);
+        }
+    }
+
+    #[test]
     fn a_row_from_elsewhere_is_kept_the_same_way() {
         let row = json!({"type": "user", "uuid": "a", "sentAtMs": 5, "toolUseResult": "x",
             "message": {"role": "user", "content": [
                 {"type": "text", "text": "Hi"}, {"type": "tool_result", "content": "x"}, 7]}});
         let kept = json!({"type": "user", "uuid": "a",
-            "message": {"content": [{"type": "text", "text": "Hi"}]}});
+            "message": {"content": [{"type": "text", "text": "Hi"}, {"type": "tool_result"}]}});
         assert_eq!(slim_row(row), Some(kept));
         for none in [json!("text"), json!(7), json!([]), Value::Null] {
             assert_eq!(slim_row(none), None);

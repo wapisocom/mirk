@@ -129,13 +129,16 @@ impl MirkStore {
     }
 
     /// Adds messages from the session's transcript to the end of its chat and brings those up to
-    /// date that were added before and have grown. Nothing else of the chat changes. `None`: a turn
-    /// began or ended since the caller read `seen`, so its messages are not to be trusted.
+    /// date that were added before and have grown. Those that the person took back in the tool leave
+    /// the chat: `read` is all that was read of the transcript, `messages` what of it is new.
+    /// Nothing else of the chat changes. `None`: a turn began or ended since the caller read
+    /// `seen`, so its messages are not to be trusted.
     pub fn add_session_messages(
         &self,
         session: &LinkedSession,
         seen: &Covered,
         reason: &str,
+        read: &[ImportedMessageInput],
         messages: &[ImportedMessageInput],
     ) -> Result<Option<usize>> {
         let mut guard = self.lock();
@@ -148,6 +151,7 @@ impl MirkStore {
         }
         let thread_id = &session.thread_id;
         let mut changed = 0;
+        let mut is_longer = false;
         for m in messages {
             let known: Option<(String, String)> = tx
                 .query_row(
@@ -185,9 +189,17 @@ impl MirkStore {
                             m.key,
                         ],
                     )?;
+                    is_longer = true;
                 }
             }
             changed += 1;
+        }
+        // What is from before may be of another session of the chat.
+        if let Some(until) = seen.until {
+            changed += Self::drop_vanished(&tx, thread_id, read, Some((until, reason)))?;
+        }
+        if is_longer {
+            Self::follow_source_order(&tx, thread_id, read)?;
         }
         let newest = messages.iter().filter_map(|m| m.created_at.as_ref()).max();
         if let Some(newest) = newest.filter(|_| changed > 0) {
@@ -238,7 +250,7 @@ mod tests {
         let c1 = session("c1");
         let add = |to: &LinkedSession, seen: &Covered, m: &[ImportedMessageInput]| {
             store
-                .add_session_messages(to, seen, "Imported from Claude Code local history", m)
+                .add_session_messages(to, seen, "Imported from Claude Code local history", m, m)
                 .unwrap()
         };
         let seen = Covered::default();
@@ -275,5 +287,93 @@ mod tests {
             assert_eq!(store.covered(&session(id)).unwrap(), None);
         }
         assert!(store.linked_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_message_that_comes_late_gets_its_place() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t1", "proj", "Chat").unwrap();
+        store
+            .link_agent_session("t1", "claude", "c1", Some("claude --resume c1"), true)
+            .unwrap();
+        let c1 = session("c1");
+        store.change_covered(&c1, |_| ()).unwrap();
+        let sync = |new: &[&str], read: &[&str]| {
+            let all = |keys: &[&str]| keys.iter().map(|k| message(k, k)).collect::<Vec<_>>();
+            let reason = "Imported from Claude Code local history";
+            store
+                .add_session_messages(&c1, &Covered::default(), reason, &all(read), &all(new))
+                .unwrap();
+            let messages = store.list_messages("t1").unwrap();
+            assert!(messages.windows(2).all(|two| two[0].seq < two[1].seq));
+            let texts = messages.into_iter().map(|m| m.content);
+            texts.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(sync(&["k1", "k3"], &["k1", "k3"]), "k1 k3");
+        // The person sent it while the agent worked: it stands before what the agent said next.
+        let read = ["k1", "k2", "k3", "k4"];
+        assert_eq!(sync(&["k2", "k4"], &read), "k1 k2 k3 k4");
+        // Only the end was read.
+        assert_eq!(sync(&["k5"], &["k4", "k5"]), "k1 k2 k3 k4 k5");
+    }
+
+    #[test]
+    fn what_was_taken_back_in_the_tool_leaves_the_chat() {
+        let store = MirkStore::open_in_memory().unwrap();
+        store.create_thread("t1", "proj", "Chat").unwrap();
+        store
+            .link_agent_session("t1", "claude", "c1", Some("claude --resume c1"), true)
+            .unwrap();
+        let c1 = session("c1");
+        let at = |key: &str, minute: u32| ImportedMessageInput {
+            created_at: Some(format!("2027-01-01T10:{minute:02}:00+00:00")),
+            ..message(key, key)
+        };
+        let until = |minute: u32| {
+            let time = at("", minute).created_at.unwrap();
+            let time = DateTime::parse_from_rfc3339(&time).unwrap().to_utc();
+            store
+                .change_covered(&c1, |covered| covered.until = Some(time))
+                .unwrap();
+            store.covered(&c1).unwrap().unwrap()
+        };
+        let sync = |seen: &Covered, read: &[ImportedMessageInput]| {
+            let reason = "Imported from Claude Code local history";
+            let done = store.add_session_messages(&c1, seen, reason, read, read);
+            let messages = store.list_messages("t1").unwrap();
+            let left: Vec<_> = messages.into_iter().map(|m| m.content).collect();
+            (done.unwrap(), left.join(" "))
+        };
+        let seen = until(0);
+        let first = [at("cc:a", 1), at("cc:b", 2), at("cc:c", 3)];
+        assert_eq!(sync(&seen, &first), (Some(3), "cc:a cc:b cc:c".into()));
+        // The prompt was corrected and sent again.
+        let again = [at("cc:a", 1), at("cc:d", 4), at("cc:e", 5)];
+        assert_eq!(sync(&seen, &again), (Some(4), "cc:a cc:d cc:e".into()));
+        assert_eq!(sync(&seen, &again).0, Some(0));
+        // Older than the last turn of Mirk: nobody knows whose it is.
+        let seen = until(4);
+        let later = [at("cc:a", 1), at("cc:f", 6)];
+        assert_eq!(sync(&seen, &later), (Some(2), "cc:a cc:d cc:f".into()));
+
+        // The same chat goes on in another tool too. Its session knows nothing of these messages.
+        store
+            .link_agent_session("t1", "codex", "x1", Some("codex resume x1"), true)
+            .unwrap();
+        let x1 = LinkedSession {
+            tool: "codex".to_string(),
+            ..session("x1")
+        };
+        store
+            .change_covered(&x1, |covered| covered.until = seen.until)
+            .unwrap();
+        let seen = store.covered(&x1).unwrap().unwrap();
+        let read = [at("h:1", 1), at("h:2", 9)];
+        let reason = "Imported from Codex local history";
+        let done = store.add_session_messages(&x1, &seen, reason, &read, &read[1..]);
+        assert_eq!(done.unwrap(), Some(1));
+        let messages = store.list_messages("t1").unwrap();
+        let left: Vec<_> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(left, ["cc:a", "cc:d", "cc:f", "h:2"]);
     }
 }

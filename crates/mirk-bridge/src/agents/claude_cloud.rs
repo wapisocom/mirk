@@ -32,6 +32,8 @@ const MAX_TITLE: usize = 200;
 const MAX_DETAIL: usize = 200;
 const MAX_NAME: usize = 200;
 const MAX_ERROR: usize = 400;
+/// The title of a session that has none.
+pub const UNTITLED: &str = "Untitled session";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -292,7 +294,7 @@ fn session(row: &Value) -> Option<CloudSession> {
         id,
         title: text("title")
             .and_then(|title| line(title, MAX_TITLE))
-            .unwrap_or_else(|| "Untitled session".to_string()),
+            .unwrap_or_else(|| UNTITLED.to_string()),
         place,
         state,
         online: place == Place::Cloud || text("connection_status") == Some("connected"),

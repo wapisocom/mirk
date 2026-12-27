@@ -57,6 +57,8 @@ struct Slot {
     /// When fetching failed last, and how often in a row.
     not_fetched: Mutex<Option<(Instant, u32)>>,
     sessions: tokio::sync::Mutex<Option<(Instant, Arc<FarSessions>)>>,
+    /// Which of them has which name on claude.ai. They can be read while the computer is asked.
+    names: Mutex<HashMap<String, String>>,
 }
 
 /// The sessions there, and the tools that could not be asked.
@@ -83,6 +85,8 @@ const UNUSED_KEY: Duration = Duration::from_secs(10 * 60);
 const SESSIONS_GOOD_FOR: Duration = Duration::from_secs(5 * 60);
 /// The same when a tool did not answer.
 const PART_GOOD_FOR: Duration = Duration::from_secs(30);
+/// The same when claude.ai lists a session that nobody knows: its name may be new.
+const NAMES_GOOD_FOR: Duration = Duration::from_secs(60);
 
 /// The copy of a transcript: computer, tool and session.
 pub(crate) type Copy = (String, AgentKind, String);
@@ -506,9 +510,7 @@ pub(crate) async fn connect_handler(
     // The Remote tab then knows which of its sessions are there.
     let (reader, name) = (state.clone(), host.to_string());
     tokio::spawn(async move {
-        if reader.sessions_of(&name, SESSIONS_GOOD_FOR).await.is_ok() {
-            reader.tell_remote_sessions_changed();
-        }
+        let _ = reader.sessions_of(&name, SESSIONS_GOOD_FOR).await;
     });
     (StatusCode::CREATED, Json(state.computer_view(host))).into_response()
 }
@@ -865,7 +867,48 @@ impl AppState {
             .sort_by_key(|session| std::cmp::Reverse(session.info.updated_at_ms));
         let all = Arc::new(all);
         *known = Some((Instant::now(), all.clone()));
+        self.note_names(host, &slot, &all.sessions);
         Ok(all)
+    }
+
+    /// The Remote tab recognizes the sessions there by these names. A chat keeps those of its
+    /// session, so that they are known also when the computer does not answer.
+    fn note_names(&self, host: &str, slot: &Slot, sessions: &[FarSession]) {
+        let of_session = |session: &FarSession| {
+            let id = session.info.id.clone();
+            let names = session.names.clone().into_iter();
+            names.map(move |name| (name, id.clone()))
+        };
+        let names: HashMap<_, _> = sessions.iter().flat_map(of_session).collect();
+        let has_chat = |session: &&FarSession| {
+            let thread = self.store.thread_of_agent_session(&session.info.id);
+            let thread = thread.ok().flatten();
+            let thread = thread.and_then(|id| self.store.get_thread(&id).ok().flatten());
+            thread.is_some_and(|thread| thread.computer.as_deref() == Some(host))
+        };
+        let named = sessions.iter().filter(|session| !session.names.is_empty());
+        let marks: Vec<_> = named.filter(has_chat).map(mark_of).collect();
+        let is_marked = crate::agent_sessions::mark_remote(&self.store, &marks);
+        let before = std::mem::replace(&mut *lock(&slot.names), names.clone());
+        if is_marked || before != names {
+            self.tell_remote_sessions_changed();
+        }
+    }
+
+    /// Asks the connected computers in the background which sessions they have. Those that want a
+    /// sign-in first are left alone.
+    pub(crate) fn ask_for_sessions_there(&self) {
+        for host in self.store.list_computers().unwrap_or_default() {
+            if ssh::refusal(&host).is_some() {
+                continue;
+            }
+            let state = self.clone();
+            tokio::spawn(async move {
+                if let Err(why) = state.sessions_of(&host, NAMES_GOOD_FOR).await {
+                    tracing::info!("the sessions of {host} are not known: {why}");
+                }
+            });
+        }
     }
 
     /// The session behind a claude.ai name on one of the connected computers.
@@ -887,20 +930,15 @@ impl AppState {
         found.into_iter().flatten().next()
     }
 
-    /// The names under which claude.ai lists the known sessions of connected computers.
-    pub(crate) fn known_names_there(&self) -> HashMap<String, String> {
+    /// The names under which claude.ai lists the known sessions of connected computers, each with
+    /// the computer and the session's own id.
+    pub(crate) fn known_names_there(&self) -> HashMap<String, (String, String)> {
         let hosts = self.store.list_computers().unwrap_or_default();
         let mut names = HashMap::new();
         for host in hosts {
             let slot = self.computers.slot(&host);
-            // Whoever holds it is asking right now.
-            let Ok(known) = slot.sessions.try_lock() else {
-                continue;
-            };
-            for session in known.iter().flat_map(|(_, all)| &all.sessions) {
-                let of_session = session.names.iter().cloned();
-                names.extend(of_session.map(|name| (name, host.clone())));
-            }
+            let known = lock(&slot.names).clone().into_iter();
+            names.extend(known.map(|(name, id)| (name, (host.clone(), id))));
         }
         names
     }
@@ -917,14 +955,11 @@ impl AppState {
         let info = &session.info;
         let tool = crate::agent_turns::tool_name(info.kind);
         let mark = || {
-            if info.remote {
-                let mark = mirk_store::RemoteMark {
-                    tool: tool.into(),
-                    id: info.id.clone(),
-                    names: session.names.clone(),
-                };
-                crate::agent_sessions::mark_remote(&self.store, &[mark]);
+            if info.remote && crate::agent_sessions::mark_remote(&self.store, &[mark_of(session)]) {
+                self.tell_remote_sessions_changed();
             }
+            let mut names = session.names.iter();
+            names.try_for_each(|name| self.remove_empty_copy(name))
         };
         let of_other = || {
             let why = "Mirk already has this session from another computer. Go on with it there.";
@@ -935,7 +970,7 @@ impl AppState {
             if thread.is_none_or(|thread| thread.computer.as_deref() != Some(host)) {
                 return Ok(Err(of_other()));
             }
-            mark();
+            mark()?;
             return Ok(Ok(thread_id));
         }
         let (state, far, kind, id) = (self.clone(), host.to_string(), info.kind, info.id.clone());
@@ -951,7 +986,7 @@ impl AppState {
         });
         match import.await? {
             Ok(Ok(Some(thread_id))) => {
-                mark();
+                mark()?;
                 return Ok(Ok(thread_id));
             }
             Ok(Ok(None)) => {}
@@ -984,8 +1019,16 @@ impl AppState {
         store.link_agent_session(&thread_id, tool, &info.id, Some(&command), false)?;
         let note = crate::agent_sessions::earlier_messages_note(&thread_id, info.kind);
         store.append_message(&note)?;
-        mark();
+        mark()?;
         Ok(Ok(thread_id))
+    }
+}
+
+fn mark_of(session: &FarSession) -> mirk_store::RemoteMark {
+    mirk_store::RemoteMark {
+        tool: crate::agent_turns::tool_name(session.info.kind).into(),
+        id: session.info.id.clone(),
+        names: session.names.clone(),
     }
 }
 

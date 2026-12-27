@@ -470,6 +470,79 @@ async fn clients_cannot_forge_verification_or_approval() {
     handle.abort();
 }
 
+/// The page marks every chat that needs the person, not only the open one.
+#[tokio::test]
+async fn a_page_hears_of_every_chat_that_waits_for_approval() {
+    let (state, addr, handle) = start(DaemonMode::Local).await;
+    let mut request = format!("ws://{addr}/ws/client")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("authorization", bearer(state.auth_token()).parse().unwrap());
+    headers.insert("origin", format!("http://{addr}").parse().unwrap());
+    let mut page = connect_async(request).await.unwrap().0;
+    let waiting = state
+        .store
+        .create_thread("waiting", "demo", "Push")
+        .unwrap();
+    let open = state.store.create_thread("open", "demo", "Docs").unwrap();
+    send(
+        &mut page,
+        json!({"op": "subscribe", "session_id": open.session_id, "origin": "desktop_studio"}),
+    )
+    .await;
+    assert_eq!(next_json(&mut page).await["event"], "session_snapshot");
+
+    let session = waiting.session_id.as_str();
+    let origin = ClientOrigin::DesktopStudio;
+    state
+        .handle_submit_task(
+            session,
+            "t1",
+            "push it",
+            origin,
+            RoutingMode::Balanced,
+            true,
+        )
+        .unwrap();
+    for step in [
+        SessionEvent::PlanReady {
+            selected_engine: EngineId::ClaudeCode,
+            recommended_skills: vec![],
+            skills_need_confirm: false,
+        },
+        SessionEvent::ExecutionFinished {
+            exit_code: 0,
+            output_digest: "d".into(),
+            touched_files: vec![],
+        },
+        SessionEvent::VerificationPassed {
+            arbiter_score: 99.0,
+            needs_human_approval: true,
+            summary: "ok".into(),
+        },
+    ] {
+        state.handle_apply_event(session, step).unwrap();
+    }
+    // The first news of that chat: its other steps are not for this page.
+    let news = next_json(&mut page).await;
+    assert_eq!(news["event"], "state_transitioned", "{news}");
+    assert_eq!(news["session_id"], session);
+    assert_eq!(news["state"], "WAITING_APPROVAL");
+
+    let listed: Value = reqwest::Client::new()
+        .get(format!("http://{addr}/api/v1/approvals"))
+        .header("authorization", bearer(state.auth_token()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed, json!({"approvals": [], "gates": ["waiting"]}));
+    handle.abort();
+}
+
 #[tokio::test]
 async fn agent_cannot_hijack_ids_or_complete_foreign_jobs() {
     let (state, addr, handle) = start(DaemonMode::Hub).await;

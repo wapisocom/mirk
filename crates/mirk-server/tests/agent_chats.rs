@@ -7,6 +7,7 @@ mod tools_app;
 
 use fake_agent::FakeAgent;
 use mirk_bridge::ProviderId;
+use mirk_core::protocol::ServerWsEvent;
 use reqwest::Method;
 use serde_json::{json, Value};
 use tools_app::{claude, claude_with, codex, new_id, says, until, App};
@@ -628,6 +629,33 @@ async fn a_stopped_answer_stays_and_the_queue_goes_on() {
     assert_eq!(prompts(&app.claude)[1], "And then");
 }
 
+/// A message from the queue leaves it when its turn begins, and is written down a moment later.
+#[tokio::test]
+async fn the_page_hears_when_the_message_of_a_turn_is_in_the_chat() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        answer("Hello."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    while app.events.try_recv().is_ok() {}
+    app.ask(&chat, "Hi").await;
+    let mut told = Vec::new();
+    while let Ok(event) = app.events.try_recv() {
+        match event {
+            ServerWsEvent::StateTransitioned { state, .. } => told.push(state.as_str().to_string()),
+            ServerWsEvent::ChatChanged { thread_id, .. } => told.push(thread_id),
+            _ => {}
+        }
+    }
+    let begins = ["PLANNING", chat.as_str(), "EXECUTING"];
+    assert_eq!(told[..3], begins, "{told:?}");
+}
+
 #[tokio::test]
 async fn stop_during_the_judge_keeps_the_answer() {
     let mut first = chat_part(&[]);
@@ -657,6 +685,114 @@ async fn stop_during_the_judge_keeps_the_answer() {
     sending.await.unwrap().unwrap();
     let kept = format!("The whole answer.\n\n{STOPPED}");
     assert_eq!(texts(&app, &chat), ["Check it", &kept]);
+}
+
+const CLOSED: &str =
+    "> Mirk was closed before this answer was done. Files may already have been changed.";
+
+/// The answer stands in the chat, and the Judge has begun to read it.
+async fn in_review() -> (App, String, tokio::task::JoinHandle<()>) {
+    let tool = claude_with(
+        &TWO_MODELS,
+        &[
+            no_other_windows(),
+            only_once(chat_part(&[])),
+            greeting(),
+            begin(&new_id()),
+            answer("The whole answer."),
+            vec![json!({"args": ["--output-format", "json"]})],
+            vec![json!({"note": "judge"}), json!({"wait_ms": 60_000})],
+        ],
+    );
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let sending = app.http.post(path).json(&check_it("on")).send();
+    let sending = tokio::spawn(async move { drop(sending.await) });
+    until("the Judge", || app.claude.notes().contains(&"judge".into())).await;
+    (app, chat, sending)
+}
+
+#[tokio::test]
+async fn closing_during_the_judge_saves_the_whole_answer() {
+    let (mut app, chat, sending) = in_review().await;
+    app.close().await;
+    // The Judge itself would need twice as long.
+    let limit = std::time::Duration::from_secs(30);
+    let ended = tokio::time::timeout(limit, sending).await;
+    ended.expect("nobody waits for the Judge").unwrap();
+    assert_eq!(texts(&app, &chat), ["Check it", "The whole answer."]);
+    app.store.recover_interrupted_sessions_on_boot().unwrap();
+    assert_eq!(texts(&app, &chat).len(), 2, "nothing was lost, so no note");
+}
+
+#[tokio::test]
+async fn a_crash_during_the_judge_keeps_the_answer() {
+    let (app, chat, _sending) = in_review().await;
+    // What the next start finds, when this Mirk had no time for anything.
+    app.store.recover_interrupted_sessions_on_boot().unwrap();
+    let kept = format!("The whole answer.\n\n{CLOSED}");
+    assert_eq!(texts(&app, &chat), ["Check it", &kept]);
+}
+
+/// The window waits 3 seconds for the running work and then drops it.
+#[test]
+fn closing_keeps_what_a_tool_that_does_not_stop_had_written() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (app, chat) = runtime.block_on(async {
+        let tool = claude(&[
+            no_other_windows(),
+            chat_part(&[]),
+            greeting(),
+            begin(&new_id()),
+            vec![said("The first half."), json!({"wait_ms": 60_000})],
+        ]);
+        let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+        let chat = app.chat().await;
+        for prompt in ["Write it", "And then"] {
+            let path = format!("{}/threads/{chat}/messages", app.base);
+            let body = json!({"prompt": prompt, "arbiter_mode": "off"});
+            tokio::spawn(app.http.post(path).json(&body).send());
+            let mut shown = Vec::new();
+            while prompt == "Write it" && !shown.contains(&"The first half.".to_string()) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                shown.extend(app.drafts());
+            }
+        }
+        until("the queue", || {
+            let thread = app.store.get_thread(&chat).unwrap().unwrap();
+            let session = app.store.get_or_create_session(&thread.session_id);
+            !session.unwrap().pending_queue.is_empty()
+        })
+        .await;
+        app.state.request_shutdown();
+        (app, chat)
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_secs(4));
+    app.store.recover_interrupted_sessions_on_boot().unwrap();
+    let found = texts(&app, &chat);
+    let kept = format!("The first half.\n\n{CLOSED}");
+    assert_eq!(found[..3], ["Write it", &kept, "And then"]);
+    assert!(found[3].contains("so it did not run"), "{found:?}");
+    assert_eq!(found.len(), 4);
+}
+
+#[tokio::test]
+async fn a_chat_is_not_summarized_in_the_middle_of_an_answer() {
+    let (app, chat, sending) = in_review().await;
+    let compact = format!("/threads/{chat}/compact");
+    let (status, body) = app.call(Method::POST, &compact, json!({})).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("Wait for the answer"));
+    let (status, body) = app.send(&chat, json!({"prompt": "/compact"})).await;
+    assert_eq!(status, 409, "{body}");
+    app.stop(&chat).await;
+    sending.await.unwrap();
+    let (status, body) = app.call(Method::POST, &compact, json!({})).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// What the Judge says, as `claude -p --output-format json` prints it.

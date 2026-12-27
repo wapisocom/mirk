@@ -662,6 +662,40 @@ impl WorkspaceTerminalHub {
         }
     }
 
+    /// The commands of a turn end with it. After a Stop nobody else tells that they are over.
+    pub(crate) fn end_ai_commands(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        events_tx: &broadcast::Sender<ServerWsEvent>,
+    ) {
+        const NOTE: &str = "\n[Ended together with the answer]\n";
+        let mut ended = Vec::new();
+        if let Some(st) = self.lock_map().get_mut(thread_id) {
+            let running = st.entries.iter().filter(|e| e.running && e.source == "ai");
+            for entry in running.cloned().collect::<Vec<_>>() {
+                let began = crate::utc_time(&entry.started_at);
+                let took = began.map_or(0, |at| (Utc::now() - at).num_milliseconds().max(0));
+                let tail = join_tail(st.end_stream(&entry.cmd_id), Some(NOTE.to_string()));
+                st.append_output_chunk(&entry.cmd_id, NOTE);
+                st.finish_entry(&entry.cmd_id, 130, took as u64);
+                let meta = StreamMeta {
+                    session_id: session_id.to_string(),
+                    thread_id: thread_id.to_string(),
+                    cmd_id: entry.cmd_id,
+                    source: "ai",
+                    shell: entry.shell,
+                    cwd: entry.cwd,
+                    command: entry.command,
+                };
+                ended.push(meta.event("exited", tail, Some(130), Some(took as u64)));
+            }
+        }
+        for event in ended {
+            let _ = events_tx.send(event);
+        }
+    }
+
     /// Synthesizes a compact, secret-redacted context capsule of recent terminal activity
     /// (current CWD, last commands, stdout/stderr, and exit codes — prioritizing any failed
     /// command) so AI turns automatically grasp terminal state without manual copy-paste.

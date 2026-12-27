@@ -139,6 +139,8 @@ impl App {
         let app = Self {
             http: reqwest::Client::builder()
                 .no_proxy()
+                // The other tests wait for this one.
+                .timeout(LIMIT)
                 .default_headers(headers)
                 .build()
                 .unwrap(),

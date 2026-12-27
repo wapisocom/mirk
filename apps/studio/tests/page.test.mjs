@@ -63,8 +63,8 @@ function fakeElement() {
       listeners.set(type, [...(listeners.get(type) || []), listener]);
     },
     /** Runs the listeners as the browser does for an event on `target`, and waits for them. */
-    async fire(type, target = this) {
-      const event = { type, target, currentTarget: this, preventDefault() {}, stopPropagation() {} };
+    async fire(type, target = this, more) {
+      const event = { type, target, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...more };
       for (const listener of listeners.get(type) || []) await listener(event);
     },
     dispatchEvent() {},
@@ -158,9 +158,10 @@ function withContents(box, document) {
 /**
  * The page with two chats, "a" is open. `answer(method, path, body)` plays the daemon: it returns the
  * body of the answer, or [status, body]. With `desktop` it runs in the window of Mirk, which can show
- * the page of a session; `sent` is what that window was told about it.
+ * the page of a session; `sent` is what that window was told about it. `stored` is what the browser
+ * keeps from one start to the next.
  */
-function openPage(answer, { desktop = false } = {}) {
+function openPage(answer, { desktop = false, stored = new Map() } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, fakeElement());
@@ -179,22 +180,24 @@ function openPage(answer, { desktop = false } = {}) {
     createElement: fakeElement,
   });
   const requests = [];
-  const fetch = async (path, options = {}) => {
+  const fetch = async (address, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : undefined;
-    requests.push({ path, body });
+    const path = address.replace("?wait=false", "");
+    requests.push({ path, body, ...(path !== address && { isFollowed: true }) });
     const list = path.startsWith("/api/v1/threads?") || path === "/api/v1/threads";
     const reply = (await answer?.(options.method || "GET", path, body)) || (list ? { threads: THREADS } : {});
     const [status, data] = Array.isArray(reply) ? reply : [200, reply];
     return new Response(JSON.stringify(data), { status });
   };
-  const stored = new Map();
   const sent = [];
   const listeners = new Map();
   const window = {
     document,
     fetch,
     console,
-    performance,
+    /** Milliseconds that went by although the test did not wait for them. */
+    passed: 0,
+    performance: { now: () => performance.now() + window.passed },
     Response,
     AbortController,
     URL,
@@ -217,7 +220,7 @@ function openPage(answer, { desktop = false } = {}) {
       addEventListener() {},
     }),
     addEventListener: (type, listener) => listeners.set(type, [...(listeners.get(type) || []), listener]),
-    fire: (type) => (listeners.get(type) || []).forEach((listener) => listener({ type })),
+    fire: (type, more) => (listeners.get(type) || []).forEach((listener) => listener({ type, ...more })),
     ...(desktop && {
       __MIRK_REMOTE_PAGES__: true,
       ipc: { postMessage: (message) => sent.push(JSON.parse(message.replace("remote:", ""))) },
@@ -565,7 +568,7 @@ test("an empty list says what is still going on", async () => {
     if (path.startsWith("/api/v1/threads?")) return { threads: [], total: 0, cloud_total: 0, remote_total: 0 };
     if (path === LIST) return listed([]);
   });
-  page.run("state.threads = []; state.folders = []; toolSessions.list = []");
+  page.run("state.threads = []; state.folders = []; toolSessions.list = []; state.activeThread = null; state.activeThreadId = null");
   assert.equal(page.tree("remote").match(/remote-skeleton-row/g).length, 4);
   assert.equal(page.tree("remote").match(/Loading remote sessions/g).length, 1);
   assert.match(page.tree("local"), /Looking for your chats/);
@@ -720,6 +723,7 @@ test("a deleted chat does not come back as a session", async () => {
   page.tree("remote");
   await page.click('[data-del-thread="r"]');
   assert.ok(page.list.querySelector('[data-thread-id="r"]'), "the first click only asks");
+  page.window.passed += 1000;
   await page.click('[data-del-thread="r"]');
   assert.ok(page.list.querySelector('[data-thread-id="c"]'));
   assert.doesNotMatch(page.list.innerHTML, /"r"|data-run-id/);
@@ -784,6 +788,348 @@ test("both tabs show the newest chat first, whatever was loaded first", () => {
     const order = [...page.list.querySelectorAll("[data-open-thread]")].map((row) => row.dataset.openThread);
     assert.deepEqual(order, ["dec", "nov", "jan"], tab);
   }
+});
+
+/** Chats of this computer: a main chat with a branch and an earlier part, and one on its own. */
+const local = (id, day, more) => ({
+  thread_id: id, session_id: `s-${id}`, title: `Chat ${id}`, folder: "demo", working_dir: "C:\\work\\demo", source_agent: "claude_code",
+  origin: "local", remote: false, archived: false, main_id: null, part: null, updated_at: `2026-12-${day}T10:00:00Z`, ...more,
+});
+const FAMILY = [
+  local("main", "10"),
+  local("fork", "20", { main_id: "main", part: "branch" }),
+  local("before", "05", { main_id: "main", part: "earlier" }),
+  local("alone", "15"),
+];
+const openedRows = (page) => page.list.querySelectorAll("[data-open-thread]").map((row) => row.dataset.openThread);
+
+test("branches and earlier parts stand under their chat and open on a click", async () => {
+  const page = openLivePage();
+  page.run(`state.activeThread = null; state.activeThreadId = null; state.threads = ${JSON.stringify(FAMILY)}`);
+  const html = page.tree("local");
+  assert.deepEqual(openedRows(page), ["main", "alone"], "a chat stands where its newest part would");
+  assert.match(html, /data-parts-of="main" aria-expanded="false"[^]*?1 branch · 1 earlier part</);
+  await page.click('[data-parts-of="main"]');
+  assert.deepEqual(openedRows(page), ["main", "fork", "before", "alone"]);
+  await page.click('[data-parts-of="main"]');
+  assert.deepEqual(openedRows(page), ["main", "alone"]);
+  page.run('state.activeThreadId = "fork"; partsOpen.clear()');
+  page.tree("local");
+  assert.ok(openedRows(page).includes("fork"), "the open chat is never hidden");
+  assert.equal(page.run("localChatCount()"), 2);
+});
+
+test("a hidden branch that waits for an answer says so", () => {
+  const page = openLivePage();
+  page.run(`state.activeThread = null; state.activeThreadId = null; state.threads = ${JSON.stringify(FAMILY)}`);
+  page.tree("local");
+  page.run(`addApproval("fork", ${JSON.stringify(question("q1", "fork"))})`);
+  assert.equal(page.list.querySelector('[data-parts-of="main"]').dataset.state, "needs");
+  assert.ok(page.list.querySelector('[data-folder-group="demo"]').classList.contains("has-waiting"));
+});
+
+test("a copy opens as the chat that it is a copy of", async () => {
+  const detail = (id, more) => ({ ...chat(id, "IDLE"), thread: local(id, "10", more) });
+  const page = openRemotePage((_, path) => {
+    if (path === "/api/v1/threads/copy") return detail("copy", { main_id: "main", part: "same" });
+    if (path === "/api/v1/threads/fork") return detail("fork", { main_id: "main", part: "branch" });
+    if (path === "/api/v1/threads/main") return detail("main");
+  });
+  assert.equal(await page.run('openThread("copy")'), "main");
+  assert.equal(page.run("state.activeThreadId"), "main");
+  await page.run('openThread("fork")');
+  assert.equal(page.run("state.activeThreadId"), "fork", "a branch is a chat of its own");
+});
+
+test("chats that are put away stand in a group that is loaded when it is opened", async () => {
+  const away = local("away", "01", { archived: true });
+  let list = [...FAMILY];
+  const page = openLivePage((method, path, body) => {
+    if (method === "PATCH") {
+      assert.deepEqual(body, { archived: true });
+      list = list.filter((t) => t.thread_id !== "alone");
+      return {};
+    }
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo", chat_count: 2 }] };
+    if (path.includes("archived=true")) return { threads: [away] };
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: list, total: 2, archived_total: 1 };
+  });
+  page.run('state.activeThread = null; state.activeThreadId = "main"; state.historyTab = "local"');
+  await page.run("loadFoldersAndThreads(false)");
+  assert.match(page.list.innerHTML, /data-archive-fold="1" aria-expanded="false">Archived <span class="folder-count">1</);
+  assert.ok(!openedRows(page).includes("away"));
+  assert.ok(!page.requests.some(({ path }) => path.includes("archived=true")), "only when somebody wants them");
+  await page.click("[data-archive-fold]");
+  assert.ok(openedRows(page).includes("away"));
+  assert.equal(page.list.querySelector('[data-archive-thread="away"]').dataset.archived, "1");
+  assert.equal(page.run("localChatCount()"), 2);
+  await page.click('[data-archive-thread="alone"]');
+  assert.ok(!openedRows(page).includes("alone"));
+  assert.ok(openedRows(page).includes("away"), "the open archive stays");
+});
+
+test("a project shows how many older chats it has and loads them", async () => {
+  const older = local("older", "01");
+  const page = openLivePage((_, path) => {
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo", chat_count: 3 }, { folder_name: "old", chat_count: 1 }, { folder_name: "none", chat_count: 0 }, { folder_name: "away", chat_count: 0, is_put_away: true }] };
+    if (path.includes("folder=demo")) return { threads: [...FAMILY, older] };
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: FAMILY, total: 4 };
+  });
+  page.run('state.activeThread = null; state.activeThreadId = "main"; state.historyTab = "local"');
+  await page.run("loadFoldersAndThreads(false)");
+  assert.match(page.list.innerHTML, /data-folder-more="demo">1 older chat</);
+  assert.match(page.list.innerHTML, /data-folder-more="old">Show 1 chat</);
+  assert.equal(page.list.querySelector('[data-remove-folder="old"]'), null, "it is not empty");
+  assert.ok(page.list.querySelector('[data-remove-folder="none"]'));
+  assert.doesNotMatch(page.list.innerHTML, /data-fold="away"/, "its chats are in the archive");
+  assert.ok(!page.run("railProjects()").some(({ name }) => name === "away"));
+  await page.click('[data-folder-more="demo"]');
+  assert.ok(openedRows(page).includes("older"));
+  assert.equal(page.list.querySelector('[data-folder-more="demo"]'), null);
+  await page.run("loadFoldersAndThreads(false)");
+  assert.ok(openedRows(page).includes("older"), "news leave what was loaded");
+});
+
+test("news ask for as many chats as are loaded", async () => {
+  const many = Array.from({ length: 200 }, (_, i) => local(`t${i}`, "10"));
+  const next = { updated_at: "2026-12-10T10:00:00Z", thread_id: "t199" };
+  const page = openRemotePage((_, path) => {
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.includes("before=")) return { threads: [local("last", "01")] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: many, total: 201, has_more: true, next_cursor: next };
+  });
+  await page.run("loadFoldersAndThreads(false)");
+  await page.run("loadMoreThreads()");
+  page.requests.length = 0;
+  await page.run("loadFoldersAndThreads(false)");
+  assert.ok(page.requests.some(({ path }) => path === "/api/v1/threads?limit=400&archived=false"));
+});
+
+test("an older answer does not bring a deleted chat back", async () => {
+  let release;
+  const waits = new Promise((done) => (release = done));
+  let calls = 0;
+  const page = openRemotePage(async (_, path) => {
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (!path.startsWith("/api/v1/threads?")) return;
+    if (++calls > 1) return { threads: [local("alone", "15")] };
+    await waits;
+    return { threads: FAMILY };
+  });
+  const first = page.run("loadFoldersAndThreads(false)");
+  await page.run("loadFoldersAndThreads(false)");
+  release();
+  await first;
+  assert.ok(!page.run('state.threads.some((t) => t.thread_id === "main")'));
+});
+
+test("a search finds names without their accents, and what only the daemon knows", async () => {
+  const chats = [local("t", "10", { title: "İSTANBUL Işıkları" }), local("u", "11", { title: "Something else" }), local("v", "12")];
+  const page = openLivePage((_, path) => path.includes("q=") && { threads: [chats[1]] });
+  let search;
+  page.window.setTimeout = (callback) => ((search = callback), 1);
+  page.run(`state.activeThread = null; state.activeThreadId = null; state.threads = ${JSON.stringify(chats)}; state.historyTab = "local"`);
+  const type = (text) => page.run(`state.searchQuery = ${JSON.stringify(text)}; searchThreadsOnServer(); renderFolderTree()`);
+  type(" istanbul isik ");
+  assert.deepEqual(openedRows(page), ["t"]);
+  await search();
+  assert.deepEqual(openedRows(page), ["u", "t"]);
+  assert.ok(page.requests.some(({ path }) => path === "/api/v1/threads?limit=200&q=istanbul+isik"));
+  type("nothing");
+  assert.match(page.list.innerHTML, /Searching…/);
+  page.run("clearSearch(); renderFolderTree()");
+  assert.deepEqual(openedRows(page), ["v", "u", "t"]);
+});
+
+test("a new chat is made once, beside the open one, and an unused one is taken again", async () => {
+  const sent = [];
+  let refused = false;
+  const page = openRemotePage((method, path, body) => {
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo", working_dir: "C:\\work\\demo" }] };
+    if (path === "/api/v1/threads" && method === "POST") {
+      sent.push(body);
+      return refused && body.working_dir === "C:\\work\\tree" ? [400, { error: "gone" }] : [201, { thread_id: "new" }];
+    }
+    if (path === "/api/v1/threads/new") return { ...chat("new", "IDLE"), thread: local("new", "27") };
+  });
+  page.run(`state.folders = [{ folder_name: "demo", working_dir: "C:\\\\work\\\\demo" }]; state.activeThread = ${JSON.stringify(local("main", "10", { working_dir: "C:\\work\\tree" }))}`);
+  const both = await Promise.all([page.run('createNewThread("demo")'), page.run('createNewThread("demo")')]);
+  assert.deepEqual(both, ["new", "new"]);
+  assert.deepEqual(sent, [{ folder: "demo", working_dir: "C:\\work\\tree", title: "New chat", reuse_empty: true }]);
+  refused = true;
+  page.run('state.activeThread.working_dir = "C:\\\\work\\\\tree"');
+  await page.run('createNewThread("demo")');
+  assert.equal(sent.at(-1).working_dir, "C:\\work\\demo", "the folder of the open chat is gone: the project's own");
+});
+
+test("when chats change elsewhere the open one follows", async () => {
+  let state = { ...chat("copy", "IDLE"), thread: local("copy", "10", { main_id: "main", part: "same" }) };
+  const page = openRemotePage((_, path) => {
+    if (path.startsWith("/api/v1/threads/copy")) return state;
+    if (path === "/api/v1/threads/main") return { ...chat("main", "IDLE"), thread: local("main", "10") };
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: [local("main", "10", { title: "New name" })] };
+  });
+  const open = () => page.run(`state.activeThread = ${JSON.stringify(local("copy", "10"))}; state.activeThreadId = "copy"`);
+  open();
+  await page.run("onChatsChanged()");
+  assert.equal(page.run("state.activeThreadId"), "main");
+  await page.run("onChatsChanged()");
+  assert.equal(page.run("state.activeThread.title"), "New name");
+  state = [404, { error: "Thread not found" }];
+  open();
+  await page.run("onChatsChanged()");
+  assert.equal(page.run("state.activeThreadId"), "main", "the deleted chat is left");
+});
+
+test("a chat that is deleted elsewhere while it works is left", async () => {
+  let isGone = false;
+  let working = ["s-main"];
+  const page = openRemotePage((_, path) => {
+    if (path.startsWith("/api/v1/threads/main")) return isGone ? [404, { error: "Thread not found" }] : chat("main", "EXECUTING");
+    if (path === "/api/v1/threads/b") return chat("b", "IDLE");
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: [local("b", "10")], working_sessions: working };
+  });
+  page.run(`applyThreadPayload(${JSON.stringify(chat("main", "EXECUTING"))})`);
+  await page.run("onChatsChanged()");
+  assert.equal(page.run("state.activeThreadId"), "main");
+  isGone = true;
+  working = [];
+  await page.run("onChatsChanged()");
+  await settled();
+  assert.equal(page.run("state.activeThreadId"), "b");
+  assert.equal(page.run("isSessionWorking()"), false);
+  page.run(`applyThreadPayload(${JSON.stringify(chat("main", "EXECUTING"))})`);
+  await page.run('refreshActiveChat("s-main")');
+  assert.equal(page.run("state.activeThreadId"), "b", "a look at the chat itself says it too");
+});
+
+test("older chats of a project come with one click, also behind pages that are known", async () => {
+  const cursor = (id) => ({ updated_at: "2026-12-10T10:00:00Z", thread_id: id });
+  const pages = [
+    { threads: FAMILY.slice(0, 2), has_more: true, next_cursor: cursor("p1") },
+    { threads: [local("hidden", "04", { main_id: "main", part: "same" }), FAMILY[3]], has_more: true, next_cursor: cursor("p2") },
+    { threads: [local("older", "01")], has_more: true, next_cursor: cursor("p3") },
+    { threads: [local("oldest", "01")] },
+  ];
+  const asked = [];
+  const page = openRemotePage((_, path) => {
+    if (path.includes("folder=demo")) {
+      const at = Number(/before_id=p(\d)/.exec(path)?.[1] || 0);
+      asked.push(at);
+      return pages[at];
+    }
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: FAMILY };
+  });
+  await page.run("loadFoldersAndThreads(false)");
+  const has = (id) => page.run(`state.threads.some((t) => t.thread_id === "${id}")`);
+  await page.run('loadOlderOfFolder("demo")');
+  assert.deepEqual(asked, [0, 1, 2]);
+  assert.ok(has("older") && !has("oldest"));
+  await page.run('loadOlderOfFolder("demo")');
+  assert.ok(has("oldest"));
+});
+
+test("a chat gets a new name in the list", async () => {
+  let title = "Chat alone";
+  const page = openLivePage((method, path, body) => {
+    if (method === "PATCH") return (title = body.title) && {};
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: [local("alone", "15", { title })] };
+  });
+  page.run(`state.activeThread = null; state.activeThreadId = null; state.threads = ${JSON.stringify(FAMILY)}`);
+  page.tree("local");
+  let field;
+  let press;
+  let kept = false;
+  page.document.createElement = () => {
+    const addEventListener = (type, listener) => type === "keydown" && (press = (key) => listener({ key, stopPropagation() {}, preventDefault: () => (kept = true) }));
+    return (field = Object.assign(fakeElement(), { addEventListener, select() {} }));
+  };
+  const start = () => page.run("startRename").call(null, page.list.querySelector('[data-thread-id="alone"]'));
+  start();
+  assert.equal(field.value, "Chat alone");
+  const before = page.list.innerHTML;
+  page.run('state.threads.push({ thread_id: "z", title: "Z", folder: "demo", source_agent: "mirk" }); renderFolderTree()');
+  assert.equal(page.list.innerHTML, before, "the field stays while somebody writes");
+  field.value = "  A   better name ";
+  press("Enter");
+  assert.ok(kept, "the row that takes the focus must not get the key too");
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(title, "A better name");
+  assert.match(page.list.innerHTML, /A better name/);
+  start();
+  field.value = "Not this";
+  press("Escape");
+  assert.equal(title, "A better name");
+});
+
+test("the open chat leaves its project when it is put away", async () => {
+  let archived = false;
+  const own = () => local("alone", "15", { archived });
+  const page = openLivePage((method, path, body) => {
+    if (method === "PATCH") return ({ archived } = body) && {};
+    if (path === "/api/v1/threads/alone?last=1") return { ...chat("alone", "IDLE"), thread: own() };
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: archived ? [local("b", "14")] : [own(), local("b", "14")], archived_total: Number(archived) };
+  });
+  page.run(`state.historyTab = "local"; state.activeThread = ${JSON.stringify(own())}; state.activeThreadId = "alone"`);
+  await page.run("loadFoldersAndThreads(false)");
+  assert.deepEqual(openedRows(page), ["alone", "b"]);
+  await page.click('[data-archive-thread="alone"]');
+  assert.deepEqual(openedRows(page), ["b"]);
+  assert.equal(page.run("state.activeThreadId"), "alone", "it stays open");
+  // Taken back in another window.
+  archived = false;
+  page.run('chatLists.get("local").query = { archived: "false", folder: "none" }');
+  const { fetch } = page.window;
+  page.window.fetch = (path, options) => (path.includes("folder=none") ? new Response('{"threads":[]}') : fetch(path, options));
+  await page.run("onChatsChanged()");
+  assert.equal(page.run("state.activeThread.archived"), false);
+});
+
+test("a page of older chats stays when an older look at the list ends after it", async () => {
+  let release;
+  const waits = new Promise((done) => (release = done));
+  let isHeld = false;
+  const next = { updated_at: "2026-12-10T10:00:00Z", thread_id: "main" };
+  const page = openRemotePage(async (_, path) => {
+    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.includes("before=")) return { threads: [local("older", "01")] };
+    if (!path.startsWith("/api/v1/threads?")) return;
+    if (isHeld) await waits;
+    return { threads: FAMILY, total: 5, has_more: true, next_cursor: next };
+  });
+  await page.run("loadFoldersAndThreads(false)");
+  isHeld = true;
+  const look = page.run("loadFoldersAndThreads(false)");
+  await page.run("loadMoreThreads()");
+  release();
+  await look;
+  assert.ok(page.run('state.threads.some((t) => t.thread_id === "older")'));
+  assert.equal(page.run("nextPageCursor()"), null, "there are no more");
+});
+
+test("the chat that the person opens during the start stays open", async () => {
+  let release;
+  const waits = new Promise((done) => (release = done));
+  const page = openRemotePage(async (_, path) => {
+    if (path.startsWith("/api/v1/threads?")) return { threads: [local("first", "20"), local("b", "10")] };
+    const id = path.split("/").pop();
+    if (id === "last") await waits;
+    if (["first", "last", "b"].includes(id)) return { ...chat(id, "IDLE"), thread: local(id, "10") };
+  }, { stored: new Map([["mirk-last-thread-id", "last"]]) });
+  page.run("state.activeThread = null; state.activeThreadId = null");
+  const start = page.run("loadFoldersAndThreads(true)");
+  await settled();
+  const click = page.run('showThread("b")');
+  release();
+  await Promise.all([start, click]);
+  assert.equal(page.run("state.activeThreadId"), "b");
 });
 
 test("a remote chat that began in Mirk belongs to the tool it runs in", () => {
@@ -952,6 +1298,7 @@ test("only the copy of a session can be removed, and the session stays", async (
   assert.equal(page.list.querySelector('[data-del-thread="r"]'), null);
   assert.equal(page.list.querySelector('[data-del-thread="copy"]').dataset.verb, "Remove");
   await page.click('[data-del-thread="copy"]');
+  page.window.passed += 1000;
   await page.click('[data-del-thread="copy"]');
   assert.ok(page.list.querySelector('[data-remote-id="x"]'));
   assert.equal(page.run('allRemoteSessions().find((s) => s.id === "x").thread_id'), null);
@@ -2336,6 +2683,7 @@ test("Providers lists the computers; Disconnect asks once more and says why it c
     const btn = box.querySelector('[data-computer-act="disconnect"]');
     await box.fire("click", btn);
     const asked = page.requests.length;
+    page.window.passed += 1000;
     await box.fire("click", btn);
     await settled();
     return page.requests.length - asked;
@@ -2374,4 +2722,1375 @@ test("the token report says what the tokens were for and hides what it cannot tr
   assert.match(html, /From cache<\/dt><dd>9K <small>90%/);
   assert.match(html, /Judge/);
   assert.match(html, /&lt;b&gt;Opus/);
+});
+
+/* ---------- The message box and the cards above it ---------- */
+
+/** The page with a message box that can be written in. `answer` and `stored` are those of `openPage`. */
+function openComposer(answer, options) {
+  const page = openPage(answer, options);
+  const box = page.element("composer-input");
+  box.dispatchEvent = () => box.fire("input");
+  box.setRangeText = (text, start, end) => (box.value = box.value.slice(0, start) + text + box.value.slice(end));
+  // The draft is written down a moment after the last key.
+  page.window.setTimeout = (callback, ms) => (ms === 400 ? void callback() : 0);
+  page.queue = withContents(page.element("chat-queue"), page.document);
+  page.run("bindEvents()");
+  page.box = box;
+  page.write = (text) => ((box.value = text), box.fire("input"));
+  page.skills = () => page.run("[...state.attachedSkills].join()");
+  page.toast = () => page.element("mirk-toast").textContent;
+  return page;
+}
+const withMessages = (id, ...contents) => ({
+  ...chat(id, "IDLE"),
+  messages: contents.map((content, i) => ({ message_id: `${id}${i}`, role: i % 2 ? "assistant" : "user", content })),
+});
+
+test("every chat keeps the text that is not sent, also over a restart", async () => {
+  const stored = new Map();
+  const page = openComposer(null, { stored });
+  await page.write("drop the old tables");
+  page.run('state.attachedSkills.add("owner/sql")');
+  page.show("b");
+  assert.equal(page.box.value, "");
+  assert.equal(page.skills(), "");
+  await page.write("only a question");
+  page.show("a");
+  assert.equal(page.box.value, "drop the old tables");
+  assert.equal(page.skills(), "owner/sql");
+
+  const next = openComposer(null, { stored });
+  assert.equal(next.box.value, "drop the old tables");
+  assert.equal(next.skills(), "owner/sql");
+  next.show("b");
+  assert.equal(next.box.value, "only a question");
+});
+
+test("a sent text is no draft any more, and what is written in another chat stays", async () => {
+  const stored = new Map();
+  const page = openComposer(
+    async (_, path) => {
+      if (!isAbout(path, "messages")) return;
+      page.show("b");
+      await page.write("for b");
+      return chat("a", "COMPLETED", "completed");
+    },
+    { stored }
+  );
+  await page.write("fix it");
+  assert.match(stored.get("mirk-drafts"), /fix it/);
+  await page.run("sendPrompt()");
+  assert.doesNotMatch(stored.get("mirk-drafts"), /fix it/);
+  assert.equal(page.box.value, "for b");
+  page.show("a");
+  assert.equal(page.box.value, "");
+});
+
+test("a text from before there is any chat goes along to the new one only", async () => {
+  const stored = new Map();
+  const page = openComposer(
+    (method, path) => {
+      if (method === "POST" && path === "/api/v1/threads") return { thread_id: "new" };
+      if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+      if (path === "/api/v1/threads/new/messages") return withMessages("new", "hello", "Hi");
+    },
+    { stored }
+  );
+  page.run("state.activeThread = state.activeThreadId = null");
+  await page.write("hello");
+  page.run(`applyThreadPayload(${JSON.stringify(withMessages("b", "Before", "Done"))})`);
+  assert.equal(page.box.value, "", "that chat is about something else");
+  page.run('state.activeThread = state.activeThreadId = null; fillComposer(drafts.get(""))');
+  await page.run("sendPrompt()");
+  assert.equal(page.requests.find(({ path }) => path === "/api/v1/threads/new/messages").body.prompt, "hello");
+  assert.equal(page.box.value, "");
+  assert.equal(stored.get("mirk-drafts"), "[]");
+  page.run("state.activeThread = state.activeThreadId = null");
+  await page.write("one more");
+  page.show("a");
+  assert.equal(page.box.value, "one more", "a chat without messages is a new one");
+  // The box was empty in the chat that opened first, but the text is not lost.
+  page.run("state.activeThread = state.activeThreadId = null; dropDraft('a')");
+  await page.write("for later");
+  page.run(`applyThreadPayload(${JSON.stringify(withMessages("b", "Before", "Done"))})`);
+  assert.equal(page.box.value, "");
+  page.show("a");
+  assert.equal(page.box.value, "for later");
+});
+
+/** An answer that comes when the test lets it. */
+function held() {
+  let release;
+  const waits = new Promise((done) => (release = done));
+  return { waits, release };
+}
+
+test("what is written while another chat opens belongs to that one", async () => {
+  const { waits, release } = held();
+  const page = openComposer(async (method, path) => {
+    if (method === "POST" && path === "/api/v1/threads") return { thread_id: "new" };
+    if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+    if (path === "/api/v1/threads/b") return waits.then(() => withMessages("b", "Before", "Done"));
+  });
+  await page.write("for a");
+  let opens = page.run('showThread("b")');
+  await page.write("for a, for b");
+  release();
+  await opens;
+  assert.equal(page.box.value, ", for b");
+  page.show("a");
+  assert.equal(page.box.value, "for a");
+  opens = page.run('createNewThread("demo")');
+  await page.write("for anew plan");
+  await opens;
+  assert.equal(page.box.value, "new plan");
+  page.show("a");
+  assert.equal(page.box.value, "for a");
+  // A second click because it takes so long, and a message that comes back into the first chat.
+  page.run("dropDraft('b')");
+  const slow = held();
+  const { fetch } = page.window;
+  page.window.fetch = (path, options) => (path === "/api/v1/threads/b" ? slow.waits.then(() => fetch(path, options)) : fetch(path, options));
+  const clicks = [page.run('showThread("b")')];
+  await page.write("for a one");
+  clicks.push(page.run('showThread("b")'));
+  await page.write("for a one two");
+  slow.release();
+  await Promise.all(clicks);
+  assert.equal(page.box.value, " one two");
+  page.run("dropDraft('b')");
+  page.show("a");
+  assert.equal(page.box.value, "for a");
+  opens = page.run('showThread("b")');
+  page.run('giveBack("a", { prompt: "came back" }, { isBelow: true })');
+  assert.equal(page.box.value, "for a\n\ncame back");
+  await opens;
+  assert.equal(page.box.value, "");
+  page.show("a");
+  assert.equal(page.box.value, "for a\n\ncame back");
+  await page.write("for a");
+  await page.run('showThread("b")');
+  await page.write(", for b");
+  page.show("a");
+  // The chat did not open, and what is written after that belongs to the one that stayed.
+  page.window.fetch = async () => new Response("{}", { status: 500 });
+  await page.run('showThread("b")');
+  await page.write("for a and more");
+  page.show("b");
+  assert.equal(page.box.value, ", for b");
+  page.show("a");
+  assert.equal(page.box.value, "for a and more");
+});
+
+test("a message that is sent while another chat opens goes to that one", async () => {
+  let isBroken = false;
+  const page = openComposer(async (method, path) => {
+    if (isBroken) return [500, {}];
+    if (method === "POST" && path === "/api/v1/threads") return { thread_id: "new" };
+    if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+    if (path === "/api/v1/threads/new/messages") return withMessages("new", "new plan", "Fine");
+  });
+  await page.write("for a");
+  const opens = page.run('createNewThread("demo")');
+  await page.write("for anew plan");
+  await Promise.all([page.run("sendPrompt()"), page.run("sendPrompt()"), opens]);
+  const sent = page.requests.filter(({ path }) => path.endsWith("/messages"));
+  assert.deepEqual(sent.map(({ path, body }) => [path, body.prompt]), [["/api/v1/threads/new/messages", "new plan"]]);
+  page.show("a");
+  assert.equal(page.box.value, "for a");
+  isBroken = true;
+  const fails = page.run('showThread("b")');
+  await page.write("for a and b");
+  await page.run("sendPrompt()");
+  await fails;
+  assert.equal(page.box.value, "for a and b", "nobody knows where it should go");
+  assert.equal(page.requests.filter(({ path }) => path.endsWith("/messages")).length, 1);
+});
+
+test("what is written while the first message makes its chat stays", async () => {
+  const { waits, release } = held();
+  const page = openComposer(async (method, path) => {
+    if (method === "POST" && path === "/api/v1/threads") return waits.then(() => ({ thread_id: "new" }));
+    if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+    if (path === "/api/v1/threads/new/messages") return withMessages("new", "hello", "Hi");
+  });
+  page.run("state.activeThread = state.activeThreadId = null");
+  await page.write("hello");
+  const sends = page.run("sendPrompt()");
+  await page.write("hello and then");
+  release();
+  await sends;
+  assert.equal(page.requests.find(({ path }) => path === "/api/v1/threads/new/messages").body.prompt, "hello");
+  assert.equal(page.box.value, "and then");
+  page.run("dropDraft('new'); state.activeThread = state.activeThreadId = null");
+  await page.write("helo");
+  const again = page.run("sendPrompt()");
+  await page.write("hello there");
+  await again;
+  assert.equal(page.box.value, "hello there", "it was corrected too late");
+});
+
+test("the text of a chat that is gone is there after a restart", async () => {
+  const stored = new Map();
+  const page = openComposer(null, { stored });
+  await page.write("half a plan");
+  page.run("closeOpenChat()");
+  assert.equal(page.box.value, "half a plan");
+  page.show("b");
+  page.window.fire("pagehide");
+  assert.deepEqual(JSON.parse(stored.get("mirk-drafts")).map(([id, { prompt }]) => [id, prompt]), [["b", "half a plan"]]);
+});
+
+test("the text of a chat that became a copy while another one was open is not lost", async () => {
+  const page = openComposer((_, path) => {
+    if (path === "/api/v1/threads/a?last=1") return { thread: local("a", "10", { main_id: "b", part: "same" }) };
+    if (path === "/api/v1/threads/old?last=1") return { thread: local("old", "01") };
+    if (path.startsWith("/api/v1/threads?")) return { threads: [local("b", "10")] };
+  });
+  await page.write("half a plan");
+  page.run('drafts.set("old", { prompt: "older", skills: [], skillMeta: [] })');
+  page.show("b");
+  await page.write("more");
+  await page.run("loadFoldersAndThreads(false)");
+  await settled();
+  assert.equal(page.box.value, "half a plan\n\nmore");
+  assert.equal(page.run('drafts.get("old").prompt'), "older");
+  page.requests.length = 0;
+  await page.run("loadFoldersAndThreads(false)");
+  await settled();
+  assert.ok(!page.requests.some(({ path }) => path.includes("last=1")), "asked once");
+});
+
+test("a chat that turns out to be a copy hands its text to the chat of the list", async () => {
+  const copy = { ...chat("copy", "IDLE"), thread: local("copy", "10", { main_id: "main", part: "same" }) };
+  const stored = new Map();
+  const page = openComposer(
+    (_, path) => {
+      if (path === "/api/v1/threads/copy") return copy;
+      if (path === "/api/v1/threads/main") return withMessages("main", "One", "Two");
+    },
+    { stored }
+  );
+  const openCopy = (text) => {
+    page.run(`applyThreadPayload(${JSON.stringify({ ...copy, thread: { ...copy.thread, part: null } })})`);
+    return page.write(text);
+  };
+  await openCopy("half a text");
+  await page.run('openThread("copy")');
+  assert.equal(page.run("state.activeThreadId"), "main");
+  assert.equal(page.box.value, "half a text");
+  await openCopy("more of it");
+  await page.run('openThread("copy")');
+  assert.equal(page.box.value, "more of it\n\nhalf a text");
+  // The chat of the list is open, and the copy still holds something.
+  page.run('drafts.set("copy", { prompt: "old", skills: ["owner/sql"], skillMeta: [] })');
+  await page.run('openThread("copy")');
+  assert.equal(page.box.value, "old\n\nmore of it\n\nhalf a text");
+  assert.equal(page.skills(), "owner/sql");
+  assert.deepEqual(JSON.parse(stored.get("mirk-drafts")).map(([id]) => id), ["main"]);
+});
+
+test("two windows do not bring back what the other one sent or changed", async () => {
+  const stored = new Map();
+  const pages = [openComposer(null, { stored }), openComposer(null, { stored })];
+  const [one, two] = pages;
+  /** The browser tells the other window what was written. */
+  const tell = (page, before) => page.window.fire("storage", { key: "mirk-drafts", oldValue: before, newValue: stored.get("mirk-drafts") });
+  const write = async (page, other, text) => {
+    const before = stored.get("mirk-drafts") ?? null;
+    await page.write(text);
+    tell(other, before);
+  };
+  await write(one, two, "from one");
+  assert.equal(two.box.value, "from one", "nobody writes there");
+  await write(one, two, "");
+  assert.equal(two.box.value, "");
+  two.show("b");
+  two.show("a");
+  two.window.fire("pagehide");
+  assert.equal(stored.get("mirk-drafts"), "[]", "the sent text stays away");
+  // Both write: the box of each window is left alone.
+  two.box.value = "typed just now";
+  await write(one, two, "from one");
+  assert.equal(two.box.value, "typed just now");
+  two.show("b");
+  await write(one, two, "one more");
+  two.show("a");
+  assert.equal(two.box.value, "one more");
+  // The other window had no room for it any more.
+  const before = JSON.stringify([["a", { prompt: "x".repeat(200000), skills: [], skillMeta: [] }]]);
+  two.run(`drafts.set("a", ${before}[0][1]); fillComposer(drafts.get("a"))`);
+  const after = JSON.stringify([["z", { prompt: "y".repeat(400000), skills: [], skillMeta: [] }]]);
+  two.window.fire("storage", { key: "mirk-drafts", oldValue: before, newValue: after });
+  assert.equal(two.box.value.length, 200000);
+});
+
+test("a message that was refused goes before what was written since", async () => {
+  let refuse;
+  const refused = () => new Promise((done) => (refuse = () => done([409, { error: "No room" }])));
+  const stored = new Map();
+  let messages = [];
+  const page = openComposer(
+    (_, path) => {
+      if (isAbout(path, "messages")) return refused();
+      if (path === "/api/v1/threads/a") return { ...chat("a", "IDLE"), messages };
+    },
+    { stored }
+  );
+  const send = async (text, meanwhile) => {
+    await page.write(text);
+    const sends = page.run("sendPrompt()");
+    await settled();
+    await meanwhile();
+    refuse();
+    await sends;
+  };
+  await send("first", () => page.write("second"));
+  assert.equal(page.box.value, "first\n\nsecond");
+  // One from a button leaves the box alone.
+  for (let i = 0; i < 2; i++) {
+    const sends = page.run('sendPrompt({ prompt: "Fix it" })');
+    await settled();
+    refuse();
+    await sends;
+  }
+  assert.equal(page.box.value, "first\n\nsecond");
+  // Another chat is open when it is refused, and Mirk is closed after that.
+  await page.write("");
+  await send("third", async () => {
+    await page.write("fourth");
+    page.show("b");
+  });
+  assert.equal(page.box.value, "");
+  const next = openComposer(null, { stored });
+  assert.equal(next.box.value, "third\n\nfourth");
+  // It had arrived all the same.
+  messages = [{ message_id: "m", role: "user", content: "third" }];
+  page.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", "IDLE"), messages })})`);
+  assert.equal(page.box.value, "fourth");
+});
+
+test("a summary that ends after another chat was opened does not bring its chat back", async () => {
+  const { waits, release } = held();
+  const page = openComposer((_, path) => isAbout(path, "compact") && waits.then(() => ({ ...chat("a", "IDLE"), status: "compacted", saved_pct: 40 })));
+  const summary = page.run("compactActiveThread()");
+  page.show("b");
+  release();
+  await summary;
+  assert.equal(page.run("state.activeThreadId"), "b");
+  assert.match(page.toast(), /40% shorter/);
+});
+
+test("an answer that ends while its chat opens is shown", async () => {
+  const working = { ...chat("a", "EXECUTING"), session: { state: "EXECUTING", transition_seq: 4, pending_queue: [] } };
+  const over = { ...withMessages("a", "One", "Two"), session: { state: "COMPLETED", transition_seq: 6, pending_queue: [] } };
+  const page = openPage((_, path) => path === "/api/v1/threads/a" && over);
+  let socket;
+  page.window.WebSocket = class {
+    constructor() {
+      socket = this;
+      this.on = {};
+    }
+    addEventListener(type, listener) {
+      this.on[type] = listener;
+    }
+    send() {}
+  };
+  page.run(`connectWebSocket(); applyThreadPayload(${JSON.stringify(working)})`);
+  const snapshot = { event: "session_snapshot", session_id: "s-a", ...over.session };
+  socket.on.message({ data: JSON.stringify(snapshot) });
+  await settled();
+  assert.equal(page.run("state.messages.length"), 2);
+  page.requests.length = 0;
+  socket.on.message({ data: JSON.stringify(snapshot) });
+  await settled();
+  assert.equal(page.requests.filter(({ path }) => path === "/api/v1/threads/a").length, 0, "nothing new");
+});
+
+test("a look at the chat from before the message changes nothing about it", async () => {
+  const before = { ...withMessages("a", "One", "Reply one"), session: { state: "COMPLETED", pending_queue: [] } };
+  let release;
+  const waits = new Promise((done) => (release = done));
+  let isHeld = false;
+  let now = before;
+  const page = openComposer(async (_, path) => {
+    if (path === "/api/v1/threads/a") {
+      const answer = now;
+      if (isHeld) await waits;
+      return answer;
+    }
+    if (isAbout(path, "messages")) return [202, { status: "started" }];
+  });
+  page.run(`applyThreadPayload(${JSON.stringify({ ...before, messages: before.messages.slice(0, 1) })})`);
+  isHeld = true;
+  const look = page.run('refreshActiveChat("s-a")');
+  await page.write("One");
+  await page.run("sendPrompt()");
+  release();
+  await look;
+  const shown = () => page.run("state.messages").map((m) => m.content).join("|");
+  assert.equal(shown(), "One|Reply one|One", "the reply came, and the new message stays");
+  assert.equal(page.run("isSessionWorking()"), true);
+  isHeld = false;
+  now = { ...withMessages("a", "One", "Reply one", "One"), session: { state: "EXECUTING", pending_queue: [], active_task: { task_id: "t2" } } };
+  await page.run('refreshActiveChat("s-a")');
+  assert.equal(shown(), "One|Reply one|One", "only once");
+
+  // The end of this turn and the beginning of the next one were not heard.
+  page.run('state.liveStreamDraft = "Reply two"');
+  now = { ...now, session: { ...now.session, active_task: { task_id: "t3" } } };
+  await page.run('refreshActiveChat("s-a")');
+  assert.equal(page.run("state.liveStreamDraft"), null);
+  page.run('state.liveStreamDraft = "Reply three"');
+  now = { ...now, session: { state: "COMPLETED", pending_queue: [] } };
+  await page.run('refreshActiveChat("s-a")');
+  assert.equal(page.run("state.liveStreamDraft"), null);
+  assert.ok(page.run("!stageLive.turn || stageLive.turn.endedAt"));
+});
+
+test("the start shows what was written before there was any chat", async () => {
+  const page = openPage((_, path) => (path.startsWith("/api/v1/threads?") ? { threads: [] } : undefined));
+  page.window.setTimeout = (callback, ms = 0) => (ms < 500 && setTimeout(callback, 0), 0);
+  page.window.WebSocket = class {
+    addEventListener() {}
+  };
+  page.run(`Object.assign(state, { isBooting: true, threads: [], activeThread: null, activeThreadId: null });
+    drafts.set("", { prompt: "hello", skills: [], skillMeta: [] })`);
+  await page.run("bootstrapStudioBeforeReveal()");
+  assert.equal(page.element("composer-input").value, "hello");
+});
+
+test("the browser keeps the newest texts only, and none that is too long for it", () => {
+  const stored = new Map();
+  const page = openComposer(null, { stored });
+  const write = (id, code) => page.run(`state.activeThreadId = "${id}"; document.getElementById("composer-input").value = ${code}; keepDraft()`);
+  for (let i = 0; i < 60; i++) write(`t${i}`, `"text ${i}"`);
+  write("long", '"x".repeat(600000)');
+  const kept = JSON.parse(stored.get("mirk-drafts")).map(([id]) => id);
+  assert.deepEqual([kept.length, kept[0], kept.at(-1)], [49, "t11", "t59"]);
+  page.show("a");
+  page.show("long");
+  assert.equal(page.box.value.length, 600000, "until Mirk is closed");
+});
+
+test("a double-click on the X only asks", async () => {
+  const deleted = [];
+  const stored = new Map([["mirk-drafts", JSON.stringify([["r", { prompt: "half", skills: [], skillMeta: [] }]])]]);
+  const page = openLivePage(
+    (method, path) => {
+      if (method === "DELETE") return deleted.push(path) && {};
+      if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+      if (path.startsWith("/api/v1/threads?")) return { threads: REMOTE_THREADS.slice(deleted.length) };
+    },
+    { stored }
+  );
+  page.show("r");
+  assert.equal(page.element("composer-input").value, "half");
+  page.tree("local");
+  const cross = page.list.querySelector('[data-del-thread="r"]');
+  await page.click('[data-del-thread="r"]');
+  await page.click('[data-del-thread="r"]');
+  assert.deepEqual(deleted, [], "nobody could read the question yet");
+  let held = false;
+  page.window.fire("keydown", { key: "Enter", repeat: true, target: cross, preventDefault: () => (held = true) });
+  assert.ok(held, "Enter that is still down is no second click");
+  page.window.passed += 1000;
+  cross.focus();
+  await page.click('[data-del-thread="r"]');
+  assert.deepEqual(deleted, ["/api/v1/threads/r"]);
+  assert.equal(page.element("mirk-toast").textContent, "Deleted “From the phone”");
+  assert.equal(page.document.activeElement.dataset.openThread, "l", "the next row has the keyboard");
+  assert.equal(page.element("composer-input").value, "");
+  assert.equal(stored.get("mirk-drafts"), "[]");
+});
+
+test("whoever opens another chat while a session or a cloud chat is made stays there", async () => {
+  const goAway = () => page.run('openThread("b")').then(() => ({ thread_id: "new" }));
+  const page = openLivePage((method, path) => {
+    if (path === "/api/v1/threads/b") return chat("b", "IDLE");
+    if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+    if (path === "/api/v1/agent-sessions/open" || path === "/api/v1/remote/codex/threads") return goAway();
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.startsWith("/api/v1/threads?")) return { threads: REMOTE_THREADS };
+  });
+  page.sessions([remoteSession("s1")]);
+  page.tree("remote");
+  await page.click('[data-run-id="s1"]');
+  assert.equal(page.run("state.activeThreadId"), "b");
+  page.tree("local");
+  await page.run('submitCloudAdd("chatgpt.com/codex/x")');
+  assert.equal(page.run("state.activeThreadId"), "b");
+  assert.equal(page.run("state.historyTab"), "local");
+});
+
+test("a chat that waits for approval before it starts says so while another one is open", async () => {
+  let gates = [];
+  const page = openPage((_, path) => {
+    if (path === "/api/v1/approvals") return { approvals: [], gates };
+    if (!isAbout(path, "messages")) return;
+    page.show("b");
+    return chat("a", "WAITING_APPROVAL", "waiting_approval");
+  });
+  await page.run('sendPrompt({ prompt: "git push" })');
+  assert.equal(page.document.title, "Needs you: Chat a – Mirk");
+  page.show("a");
+  assert.equal(page.document.title, "Mirk", "the open chat knows better");
+  page.run(`applyThreadPayload(${JSON.stringify(chat("a", "WAITING_APPROVAL"))})`);
+  page.show("b");
+  assert.equal(page.document.title, "Needs you: Chat a – Mirk");
+  await page.run("loadOpenApprovals()");
+  assert.equal(page.document.title, "Mirk", "answered in another window");
+
+  // A message of the queue comes to the gate while nobody looks.
+  let socket;
+  page.window.WebSocket = class {
+    constructor() {
+      this.on = {};
+      socket = this;
+    }
+    addEventListener(type, listener) {
+      this.on[type] = listener;
+    }
+  };
+  page.run("connectWebSocket()");
+  gates = ["a"];
+  socket.on.message({ data: JSON.stringify({ event: "state_transitioned", session_id: "s-a", state: "WAITING_APPROVAL" }) });
+  await settled();
+  assert.equal(page.document.title, "Needs you: Chat a – Mirk");
+  page.requests.length = 0;
+  page.run("checkOpenApprovals()");
+  assert.equal(page.requests.length, 1, "it is asked for as long as a chat waits");
+});
+
+test("a half-written answer waits on its card while another chat is open", () => {
+  const page = openPage();
+  const box = page.element("chat-approvals");
+  page.run(`addApproval("a", ${JSON.stringify(question("q1"))}); addApproval("a", ${JSON.stringify(question("q2"))})`);
+  const [first, second] = box.children;
+  page.show("b");
+  assert.equal(box.children.length, 0);
+  page.show("a");
+  assert.ok(box.children[0] === first && box.children[1] === second, "the same cards");
+  page.show("b");
+  page.run('dropApproval("a", "q1")');
+  page.show("a");
+  assert.ok(box.children.length === 1 && box.children[0] === second);
+  page.show("b");
+  page.run('dropApproval("a", "q2")');
+  assert.equal(page.run("cardsPutAway.size"), 0, "an answer can be a secret");
+});
+
+test("Enter that accepts a word of a Chinese, Japanese or Korean keyboard sends nothing", async () => {
+  const page = openComposer();
+  const sent = () => page.requests.filter(({ path }) => isAbout(path, "messages")).length;
+  await page.write("にほん");
+  await page.box.fire("keydown", page.box, { key: "Enter", isComposing: true });
+  await page.box.fire("keydown", page.box, { key: "Enter", keyCode: 229 });
+  assert.equal(sent(), 0);
+  await page.box.fire("keydown", page.box, { key: "Enter", keyCode: 13 });
+  assert.equal(sent(), 1);
+});
+
+test("a pasted picture or a dropped file is never lost without a word", async () => {
+  const page = openComposer();
+  const picture = { name: "image.png", type: "image/png" };
+  const given = (files, data = {}) => ({ types: files.length ? ["Files"] : ["text/plain"], files, getData: (type) => data[type] || "" });
+  let taken = false;
+  const more = (data) => ((taken = false), { clipboardData: data, dataTransfer: data, preventDefault: () => (taken = true) });
+  const paste = (data) => page.box.fire("paste", page.box, more(data)).then(() => taken);
+  const drop = (data) => (page.window.fire("dragover", more(data)), taken && page.window.fire("drop", more(data)), taken);
+
+  assert.ok(await paste(given([picture])));
+  assert.match(page.toast(), /^Pictures cannot be sent yet\. Save it as a file and write the path/);
+  assert.equal(await paste(given([picture], { "text/plain": "1\t2" })), false, "cells of a table come with a picture");
+  assert.equal(await paste(given([])), false);
+
+  assert.ok(drop(given([{ name: "error.log", type: "" }])));
+  assert.match(page.toast(), /^Files cannot be sent yet\. Write the path/);
+  assert.equal(drop(given([], { "text/plain": "a word" })), false);
+
+  page.box.value = "See";
+  page.box.selectionStart = page.box.selectionEnd = 3;
+  const list = "file:///C:/my%20logs/error.log\r\nfile:///home/me/a.txt\r\nfile://server/share/b.txt";
+  assert.ok(drop(given([picture], { "text/uri-list": list })));
+  assert.equal(page.box.value, 'See "C:\\my logs\\error.log" /home/me/a.txt \\\\server\\share\\b.txt ');
+
+  page.run(`applyThreadPayload(${JSON.stringify(farChat("far"))})`);
+  assert.ok(drop(given([picture], { "text/uri-list": list })));
+  assert.equal(page.box.value, "");
+  assert.match(page.toast(), /^This chat works on me@dev:box%1, so it cannot open files of this computer\./);
+});
+
+test("the message box grows with its text, and the end of the chat stays in view", async () => {
+  const css = fs.readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  assert.match(css.match(/\.composer-textarea \{([^}]*)\}/)[1], /field-sizing: content;/);
+
+  const page = openPage();
+  let resized;
+  page.window.ResizeObserver = class {
+    constructor(callback) {
+      this.callback = callback;
+    }
+    observe(el) {
+      if (el === scroller) resized = this.callback;
+    }
+  };
+  const scroller = Object.assign(page.element("chat-scroller"), { clientHeight: 500, scrollHeight: 2000, scrollTop: 1500 });
+  page.run("bindEvents()");
+  const box = page.element("composer-input");
+  box.scrollHeight = 132;
+  await box.fire("input");
+  assert.equal(box.style.height, "132px", "a browser that cannot do it alone");
+  scroller.clientHeight = 420;
+  resized();
+  assert.equal(scroller.scrollTop, 2000, "the browser makes that the end");
+  Object.assign(scroller, { scrollTop: 300, clientHeight: 340 });
+  resized();
+  assert.equal(scroller.scrollTop, 300, "someone reads further up");
+
+  page.window.CSS.supports = (name) => name === "field-sizing";
+  box.scrollHeight = 88;
+  await box.fire("input");
+  assert.equal(box.style.height, "132px");
+});
+
+test("/compact in a short chat says why nothing happened", async () => {
+  const short = withMessages("a", "Hi", "Hello");
+  const page = openPage((_, path) => isAbout(path, "messages") && { ...short, status: "already_compact" });
+  page.run(`applyThreadPayload(${JSON.stringify(short)})`);
+  await page.run('sendPrompt({ prompt: "/compact" })');
+  assert.equal(page.run("state.messages.map((m) => m.content).join()"), "Hi,Hello");
+  assert.equal(page.element("mirk-toast").textContent, "Conversation context is already compact.");
+});
+
+test("a waiting message can be taken back into the message box, and Remove asks first", async () => {
+  const waiting = (queue_id, prompt) => ({ queue_id, prompt, chat: { request: { attached_skills: ["owner/sql"] } } });
+  const running = (...queue) => ({ ...chat("a", "EXECUTING"), session: { state: "EXECUTING", pending_queue: queue } });
+  let queue = [waiting("q1", "Fix <b>"), waiting("q2", "Docs")];
+  const page = openComposer((_, path, body) => {
+    if (!isAbout(path, "cancel")) return;
+    const removed = body.queue_id !== "gone";
+    queue = queue.filter((q) => q.queue_id !== body.queue_id);
+    return { ...running(...queue), removed };
+  });
+  const asked = () => page.requests.filter(({ path }) => isAbout(path, "cancel")).map(({ body }) => body.queue_id);
+  const press = (name) => page.queue.fire("click", page.queue.querySelector(`[data-queue-${name}]`));
+  page.run(`applyThreadPayload(${JSON.stringify(running(...queue))})`);
+  await page.write("Also this");
+  await press("edit");
+  assert.equal(page.box.value, "Also this\n\nFix <b>");
+  assert.equal(page.skills(), "owner/sql");
+  assert.deepEqual(asked(), ["q1"]);
+
+  await press("remove");
+  assert.deepEqual(asked(), ["q1"], "the first click only asks");
+  page.window.passed += 1000;
+  await press("remove");
+  assert.deepEqual(asked(), ["q1", "q2"]);
+
+  // It began while the person moved to the button.
+  page.run(`applyThreadPayload(${JSON.stringify(running(waiting("gone", "Late")))})`);
+  await press("edit");
+  assert.equal(page.box.value, "Also this\n\nFix <b>");
+  assert.equal(page.toast(), "This message is no longer waiting.");
+});
+
+test("the queue in the drawer asks before it throws a text away", async () => {
+  const page = openPage();
+  const items = withContents(page.element("queue-items-box"), page.document);
+  const asked = () => page.requests.filter(({ path }) => isAbout(path, "cancel")).map(({ body }) => body.queue_only || body.queue_id);
+  page.run('state.pendingQueue = [{ queue_id: "q1", prompt: "Docs" }]; renderTasksDrawer()');
+  const [one, all] = ["rm", "clear"].map((name) => items.querySelector(`[data-drawer-queue-${name}]`));
+  await one.fire("click");
+  await all.fire("click");
+  assert.deepEqual(asked(), []);
+  page.window.passed += 1000;
+  await one.fire("click");
+  await all.fire("click");
+  assert.deepEqual(asked(), ["q1", true]);
+});
+
+/* ---------- Turns that are followed by their events ---------- */
+
+/** The page with its connection for events: `page.hear(event)` plays the daemon. */
+function openListening(answer, options) {
+  const page = openPage(answer, options);
+  const listeners = new Map();
+  page.window.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    addEventListener = (type, listener) => listeners.set(type, listener);
+    send() {}
+  };
+  page.run("connectWebSocket()");
+  page.hear = (event) => listeners.get("message")({ data: JSON.stringify(event) });
+  return page;
+}
+
+test("a message does not wait for its reply: the events bring it", async () => {
+  let saved = chat("a", "IDLE");
+  const page = openListening((_, path) => {
+    if (isAbout(path, "messages")) return [202, { status: "started", thread_id: "a", session_id: "s-a" }];
+    if (path === "/api/v1/threads/a") return saved;
+  });
+  await page.run('sendPrompt({ prompt: "Paint it" })');
+  assert.equal(page.requests.find(({ path }) => isAbout(path, "messages")).isFollowed, true);
+  assert.equal(page.run("isSessionWorking()"), true, "the reply is not here yet");
+  assert.equal(page.run("state.inFlight.size"), 0);
+  assert.equal(page.run("state.messages.map((m) => m.content).join()"), "Paint it");
+
+  saved = { ...withMessages("a", "Paint it", "Painted"), session: { state: "COMPLETED", pending_queue: [] } };
+  page.hear({ event: "state_transitioned", session_id: "s-a", state: "COMPLETED" });
+  await settled();
+  assert.equal(page.run("isSessionWorking()"), false);
+  assert.equal(page.run("state.messages.map((m) => m.content).join()"), "Paint it,Painted");
+});
+
+test("a reply that is faster than the answer to its message stays", async () => {
+  const over = { ...withMessages("a", "Hi", "Hello"), session: { state: "COMPLETED", pending_queue: [] } };
+  const page = openListening(async (_, path) => {
+    if (path === "/api/v1/threads/a") return over;
+    if (!isAbout(path, "messages")) return;
+    page.hear({ event: "state_transitioned", session_id: "s-a", state: "COMPLETED" });
+    await settled();
+    return [202, { status: "started", thread_id: "a", session_id: "s-a" }];
+  });
+  await page.run('sendPrompt({ prompt: "Hi" })');
+  assert.equal(page.run("isSessionWorking()"), false);
+  assert.equal(page.run("state.messages.map((m) => m.content).join()"), "Hi,Hello");
+});
+
+test("the list shows which chats work, also those that are not open", async () => {
+  const threads = THREADS.map((t) => ({ ...t, session_id: `s-${t.thread_id}` }));
+  let works = ["s-b"];
+  const page = openListening((_, path) => {
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    if (path.startsWith("/api/v1/threads?")) return { threads, working_sessions: works };
+    if (path === "/api/v1/threads/a") return { ...withMessages("a", "Hi", "Hello"), session: { state: "COMPLETED" } };
+  });
+  await page.run("loadFoldersAndThreads(false)");
+  assert.equal(page.run('chatState("b")'), "working");
+  page.hear({ event: "chats_working", session_ids: ["s-a"] });
+  assert.notEqual(page.run('chatState("b")'), "working");
+
+  // The event that ends the turn of the open chat got lost; the one of the list did not.
+  page.run('updateSessionPill("EXECUTING")');
+  works = [];
+  page.hear({ event: "chats_working", session_ids: [] });
+  await settled();
+  assert.equal(page.run("isSessionWorking()"), false);
+  assert.equal(page.run("state.messages.length"), 2);
+});
+
+test("a half-written answer is there again after a look at another chat", async () => {
+  const draft = { text: "The first half.", model_name: "Claude Opus 5.6" };
+  const works = { ...withMessages("a", "Paint it"), session: { state: "EXECUTING", pending_queue: [] }, draft };
+  const page = openListening((_, path) => {
+    if (path === "/api/v1/threads/a") return works;
+    if (path === "/api/v1/threads/b") return chat("b", "IDLE");
+  });
+  await page.run('openThread("a")');
+  assert.match(page.run("pendingReplyHtml()"), /The first half\./);
+  assert.match(page.run("pendingReplyHtml()"), /Claude Opus 5\.6/);
+  await page.run('openThread("b")');
+  assert.equal(page.run("state.liveStreamDraft"), null);
+  await page.run('openThread("a")');
+  assert.equal(page.run("state.liveStreamDraft"), draft.text);
+
+  // What the events bring is newer than what a slow answer says.
+  const line = "The first half. And more.";
+  page.hear({ event: "agent_stream_chunk", session_id: "s-a", stream: "assistant_draft", line });
+  await page.run('openThread("a")');
+  assert.equal(page.run("state.liveStreamDraft"), line);
+});
+
+/* ---------- Preview ---------- */
+
+const PREVIEWS = {
+  ticket: "p-1",
+  folder: "C:/work/demo",
+  servers: ["http://localhost:5173/"],
+  items: [
+    { path: "site/index.html", kind: "page", modified_at_ms: 1000, in_chat: true },
+    { path: "logo <b>.svg", kind: "picture", modified_at_ms: 1000, in_chat: true },
+    { path: "old.html", kind: "page", modified_at_ms: 1000, in_chat: false },
+  ],
+};
+
+/** The page with the tab open. `page.shown()` is the element that shows a file or a server. */
+async function openPreviews(answer) {
+  const page = openPage((method, path) => answer?.(method, path) || (isAbout(path, "preview") && PREVIEWS));
+  page.document.createElement = (tag) => {
+    const el = Object.assign(fakeElement(), { tag });
+    el.setAttribute = (name, value) => el.attributes.push([name, value]);
+    el.get = (name) => el.attributes.find(([known]) => known === name)?.[1];
+    return el;
+  };
+  page.run("initPreview()");
+  page.run('showDrawerTab("preview")');
+  await settled();
+  page.list = page.element("preview-list");
+  page.shown = () => page.element("preview-view").children[0];
+  return page;
+}
+
+test("the preview lists what the chat made, its servers and other pages", async () => {
+  const page = await openPreviews();
+  const html = page.list.innerHTML;
+  assert.match(html, /Running now[^]*localhost:5173[^]*From this chat[^]*index\.html[^]*Other pages in the folder[^]*old\.html/);
+  assert.match(html, /logo &lt;b&gt;\.svg/);
+  assert.equal(page.element("drawer-tab-preview").textContent, "Preview 3");
+});
+
+test("a file is shown without the rights of Mirk's page, a dev server with its own address", async () => {
+  const page = await openPreviews();
+  page.run('openPreviewFile("site/index.html")');
+  assert.equal(page.shown().get("src"), "/preview/p-1/site/index.html");
+  assert.doesNotMatch(page.shown().get("sandbox"), /same-origin|top-navigation/);
+  assert.ok(page.element("ide-root").classList.contains("is-previewing"), "a page needs room");
+  page.run('openPreviewFile("logo <b>.svg")');
+  assert.equal(page.shown().tag, "img");
+  assert.equal(page.shown().get("src"), "/preview/p-1/logo%20%3Cb%3E.svg");
+  page.run('openPreview({ kind: "server", name: "x", url: "http://localhost:5173/" })');
+  assert.match(page.shown().get("sandbox"), /allow-same-origin/);
+  assert.doesNotMatch(page.shown().get("sandbox"), /top-navigation/);
+  page.run('showDrawerTab("tasks")');
+  assert.equal(page.shown(), undefined, "what nobody sees does not go on running");
+  assert.equal(page.element("ide-root").classList.contains("is-previewing"), false);
+  page.run('showDrawerTab("preview")');
+  assert.equal(page.shown().get("src"), "http://localhost:5173/");
+});
+
+test("a changed file is loaded again when it is written to its end", async () => {
+  let at = 5;
+  const page = await openPreviews((_, path) => path === "/api/v1/previews/p-1" && { changed_at_ms: at });
+  page.run('openPreviewFile("old.html")');
+  const first = page.shown();
+  await page.run("followPreview()");
+  await page.run("followPreview()");
+  assert.equal(page.shown(), first);
+  at = 6;
+  await page.run("followPreview()");
+  assert.equal(page.shown(), first, "it may be half written");
+  await page.run("followPreview()");
+  assert.notEqual(page.shown(), first);
+});
+
+test("a name in an answer opens that file and not one with the same name", async () => {
+  const items = ["index.html", "admin/index.html", "docs/guide.html"].map((path) => ({ path, kind: "page", modified_at_ms: 1, in_chat: true }));
+  const page = await openPreviews((_, path) => isAbout(path, "preview") && { ...PREVIEWS, folder: "\\\\?\\C:\\work\\demo", items });
+  const named = (text) => page.run(`previewNamed(${JSON.stringify(text)})`)?.path;
+  assert.equal(named("index.html"), "index.html");
+  assert.equal(named("./admin/index.html:12"), "admin/index.html");
+  assert.equal(named("node_modules/x/index.html"), undefined);
+  assert.equal(named("C:\\Work\\demo\\admin\\index.html"), "admin/index.html");
+  assert.equal(named("C:\\other\\index.html"), undefined);
+  assert.equal(named("guide.html"), "docs/guide.html");
+});
+
+test("another chat has its own previews, and a late answer of the old one is dropped", async () => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const page = await openPreviews((_, path) => {
+    if (path === "/api/v1/threads/b/preview") return { ticket: "p-2", servers: [], items: [] };
+  });
+  page.run('openPreviewFile("old.html")');
+  page.window.fetch = async (path) => {
+    if (isAbout(path, "preview")) await held;
+    return new Response(JSON.stringify(path.includes("/a/") ? PREVIEWS : { ticket: "p-2", servers: [], items: [] }));
+  };
+  const late = page.run("loadPreviews()");
+  page.show("b");
+  await page.run("loadPreviews()");
+  assert.equal(page.shown(), undefined);
+  assert.match(page.list.innerHTML, /Nothing to show yet/);
+  release();
+  await late;
+  assert.equal(page.run("preview.ticket"), "p-2");
+  assert.match(page.list.innerHTML, /Nothing to show yet/);
+});
+
+test("a chat on another computer says why there is no preview", async () => {
+  const page = await openPreviews();
+  page.run('state.activeThread = { ...state.activeThread, computer: "root@server" }');
+  await page.run("loadPreviews()");
+  assert.match(page.list.innerHTML, /works on root@server/);
+});
+
+test("only addresses of this computer can be typed, and not Mirk itself", async () => {
+  const page = openPage();
+  page.window.location.port = "7420";
+  const address = (typed) => page.run(`localAddress(${JSON.stringify(typed)})`);
+  assert.equal(address("3000"), "http://localhost:3000/");
+  assert.equal(address(":5173/app"), "http://localhost:5173/app");
+  assert.equal(address("http://127.0.0.1:8080/a?b=1"), "http://localhost:8080/a?b=1");
+  for (const bad of ["", "example.com:3000", "localhost:7420", "javascript:alert(1)", "file:///C:/x.html"]) {
+    assert.equal(address(bad), "", bad);
+  }
+});
+
+test("a file that a message names is found, however it is written", async () => {
+  const page = await openPreviews();
+  const named = (text) => page.run(`previewNamed(${JSON.stringify(text)})?.path`);
+  assert.equal(named("site/index.html"), "site/index.html");
+  assert.equal(named(".\\site\\index.html:12"), "site/index.html");
+  assert.equal(named("C:\\work\\demo\\site\\index.html"), "site/index.html");
+  assert.equal(named("index.html"), "site/index.html");
+  assert.equal(named("npm run dev"), undefined);
+  assert.equal(named("other.html"), undefined);
+});
+
+/* ---------- Answers in the chat ---------- */
+
+const FENCE = "```";
+/** An answer as the chat shows it, without the drawings in it. */
+const drawn = (page, text) => page.run(`formatMarkdownLite(${JSON.stringify(text)})`).replace(/<svg.*?<\/svg>/gs, "");
+/** The lines of each code card, as its Copy button takes them. */
+const codeOf = (html) =>
+  [...html.matchAll(/<pre class="code-pre"><code>(.*?)<\/code>/gs)].map(([, code]) =>
+    [...code.matchAll(/<span class="code-ln[^"]*">(.*?)<\/span>/g)].map(([, line]) => line.replace("<br>", ""))
+  );
+
+test("an answer shows tables, nested lists, quotes, rules and links as such", () => {
+  const page = openPage();
+  const show = (text) => drawn(page, text);
+  const table = show("Files:\n| File | State |\n|:--|--:|\n| `a|b` | x \\| **y** |\n| one | two<br>three | four |\nAfter");
+  assert.match(table, /<p class="md-p">Files:<\/p><div class="md-table" tabindex="0"[^>]*><table><thead><tr><th>File<\/th><th class="is-right">State/);
+  assert.match(table, /<td><code class="inline-code">a\|b<\/code><\/td><td class="is-right">x \| <strong>y<\/strong><\/td>/);
+  assert.match(table, /<td class="is-right">two<br>three \| four<\/td><\/tr><\/tbody><\/table><\/div><p class="md-p">After</);
+
+  const list = (tag, ...items) => `<${tag} class="md-list"${tag === "ol" ? ' start="1"' : ""}>${items.map((i) => `<li>${i}</li>`).join("")}</${tag}>`;
+  const p = (text) => `<p class="md-p">${text}</p>`;
+  const nested = list("ul", p("A") + list("ol", p("x") + list("ul", p("deep")), p("y")), p("B"));
+  assert.equal(show("- A\n  1. x\n     - deep\n  2. y\n- B"), nested);
+  assert.equal(show("- A\n    1. x\n        - deep\n    2. y\n- B"), nested, "four spaces");
+  assert.equal(show("1. A\n  - x\n2. B"), list("ol", p("A") + list("ul", p("x")), p("B")), "two are enough under a number");
+  assert.match(show("1. A\n\ntext\n\n2. B"), /<ol class="md-list" start="2"><li><p class="md-p">B/);
+  assert.match(show("- [x] done\n- [ ] open"), /aria-label="Done">✓<\/span><p class="md-p">done.*aria-label="Open"><\/span><p class="md-p">open/);
+
+  assert.equal(show("> Stopped.\n> - x\n\n---\n##### Small ##\none\ntwo"),
+    `<blockquote class="md-quote">${p("Stopped.")}${list("ul", p("x"))}</blockquote><hr class="md-rule"><h4 class="md-h">Small</h4>${p("one<br>two")}`);
+  assert.equal(show("***a*** ~~b~~ _c_ **d *e***; 2 * 3 * 4, *.js, snake_case_x, __init__"),
+    p("<strong><em>a</em></strong> <del>b</del> <em>c</em> <strong>d <em>e</em></strong>; 2 * 3 * 4, *.js, snake_case_x, __init__"));
+
+  const link = (url, text = url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+  assert.equal(show("See https://a.b/c_(d)_e?x=1&y=2. **https://c.d** (https://e.f), [**g** `h`](https://i.j)"),
+    p(`See ${link("https://a.b/c_(d)_e?x=1&amp;y=2")}. <strong>${link("https://c.d")}</strong> (${link("https://e.f")}), ${link("https://i.j", '<strong>g</strong> <code class="inline-code">h</code>')}`));
+  const files = show("[app.js:42](src/app.js:42), [the start](src/lib.rs), [x.rs](/home/me/x.rs#L4)");
+  assert.equal(files.replace(/<[^>]*>/g, ""), "src/app.js:42, the start src/lib.rs, x.rs");
+  assert.doesNotMatch(show("[a](javascript:alert(1)) [b](data:text/html,x) <img src=x onerror=y>"), /<a |<img/);
+});
+
+test("what stands in code is never read as anything else", () => {
+  const page = openPage();
+  const show = (text) => drawn(page, text);
+  const readme = ["# T", `${FENCE}bash`, "npm i", FENCE, "more"];
+  for (const outer of [["`````markdown", "`````"], [`${FENCE}markdown`, FENCE], ["~~~", "~~~"]]) {
+    const html = show([outer[0], ...readme, outer[1], "**After**"].join("\n"));
+    assert.deepEqual(codeOf(html), [readme], outer[0]);
+    assert.match(html, /<p class="md-p"><strong>After<\/strong><\/p>$/);
+  }
+  assert.equal(show(`Wrap it in ${FENCE} so that it shows.\n\n*Next*`).replace(/<[^>]*>/g, ""), `Wrap it in ${FENCE} so that it shows.Next`);
+  assert.match(show("`` a`b `` and `**x** <think> https://a.b`"), /<code class="inline-code">a`b<\/code> and <code class="inline-code">\*\*x\*\* &lt;think&gt; https:\/\/a\.b<\/code>/);
+
+  const about = `The tag \`<think>\` is <think> here:\n${FENCE}js\nconst open = '<think>';\n<think>\n${FENCE}\nThe rest.`;
+  assert.doesNotMatch(show(about), /ai-thought-box/);
+  assert.deepEqual(codeOf(show(about)), [["const open = &#39;&lt;think&gt;&#39;;", "&lt;think&gt;"]]);
+  const parts = (text) => ({ ...page.run(`splitStreamDraftParts(${JSON.stringify(text)})`) });
+  assert.deepEqual(parts(about), { joinedThoughts: "", proseBody: about });
+  assert.deepEqual(parts("<think>\none\n</think>\n\n<think>two</think>Yes"), { joinedThoughts: "one\n\ntwo", proseBody: "Yes" });
+  assert.deepEqual(parts("Yes\n<think>still"), { joinedThoughts: "still", proseBody: "Yes" });
+});
+
+test("Copy message takes all but the thoughts", async () => {
+  const page = openPage();
+  const copied = [];
+  page.window.navigator = { clipboard: { writeText: async (text) => copied.push(text) } };
+  const [asked, answer] = ["Why <think> here?\n<think>?", "Use `<think>` to think.\n\nBye"];
+  page.run(`state.messages = ${JSON.stringify([{ role: "user", content: asked }, { role: "assistant", content: `<think>\nhm\n</think>\n\n${answer}` }])}; bindChatCopyControls()`);
+  for (const i of [0, 1]) {
+    const btn = Object.assign(fakeElement(), { getAttribute: () => String(i) });
+    btn.closest = (selector) => (selector === "[data-msg-copy]" ? btn : null);
+    await page.element("chat-messages-column").fire("click", btn);
+  }
+  assert.deepEqual(copied, [asked, answer]);
+});
+
+test("code in a list is copied without the indent of the list, and with its blank lines", () => {
+  const page = openPage();
+  const code = ["def f():", "    return 1", "", "", "f()"];
+  const inList = (indent) => ["1. Do this:", ...[`${FENCE}python`, ...code, FENCE].map((ln) => ln && indent + ln), "2. Then that"].join("\n");
+  for (const indent of ["   ", "    "]) {
+    const html = drawn(page, inList(indent));
+    assert.deepEqual(codeOf(html), [code]);
+    assert.match(html, /^<ol [^>]*><li>.*<\/li><li><p class="md-p">Then that<\/p><\/li><\/ol>$/s, "one list");
+  }
+  assert.deepEqual(codeOf(drawn(page, `1. Go:\n\t${FENCE}go\n\tif x {\n\t\ty()\n\t}\n\t${FENCE}`)), [["if x {", "\ty()", "}"]]);
+  // An empty line of its own is left out of a selection.
+  assert.match(drawn(page, inList("")), /<span class="code-ln"><br><\/span><span class="code-ln"><br><\/span>/);
+});
+
+test("whatever an answer holds, only the tags of the page come out, and each is closed", () => {
+  const page = openPage();
+  const bits = ["*", "**", "_", "__", "~~", "`", FENCE, "[", "](", "](https://a.b", ")", "https://x.y", "<b>", "<think>", "</think>", "|", "|--|", "\n", "\n\n", "  ", "- ", "1. ", "> ", "# ", "\\", '"', "'", "&", "a", " b ", "\u00000\u0000", "\t"];
+  const known = /^(?:p|h[34]|ul|ol|li|div|span|table|thead|tbody|tr|t[dh]|blockquote|strong|em|del|a|code|pre|button|details|summary)$/;
+  let seed = 7;
+  const next = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  for (let round = 0; round < 3000; round++) {
+    const text = Array.from({ length: 4 + next(28) }, () => bits[next(bits.length)]).join("");
+    const html = drawn(page, text);
+    const open = [];
+    for (const [tag, end, name] of html.replace(/<(?:br|hr class="md-rule")>/g, "").matchAll(/<(\/?)([a-z\d]*)(?:"[^"]*"|[^">])*>?/g)) {
+      assert.match(name, known, `${JSON.stringify(text)} -> ${html}`);
+      if (end) assert.equal(open.pop(), name, `${JSON.stringify(text)} -> ${html}`);
+      else open.push(name);
+      assert.ok(tag.endsWith(">") && !/ on\w+=/.test(tag), tag);
+    }
+    assert.deepEqual(open, [], JSON.stringify(text));
+    assert.doesNotMatch(html.replace(/<(details|pre).*?<\/\1>/gs, ""), /\u0000|undefined/, JSON.stringify(text));
+  }
+});
+
+/** A small tree of nodes, for what changes a part of the page node by node. */
+class TreeNode {
+  constructor(name, data = "") {
+    Object.assign(this, { nodeName: name, nodeType: name === "#text" ? 3 : 1, data, parent: null, childNodes: [], attributes: [], style: {} });
+  }
+  static of(html) {
+    const root = new TreeNode("root");
+    const open = [root];
+    for (const [, end, tag, attributes, closed, text] of html.matchAll(/<(\/?)([a-z]\w*)((?:[^>"]|"[^"]*")*?)(\/?)>|([^<]+)/g)) {
+      if (end) {
+        open.pop();
+        continue;
+      }
+      const node = text ? new TreeNode("#text", text) : new TreeNode(tag);
+      for (const [, name, value = ""] of (attributes || "").matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.attributes.push({ name, value });
+      open.at(-1).append(node);
+      if (tag && !closed && !["br", "hr"].includes(tag)) open.push(node);
+    }
+    return root;
+  }
+  get children() {
+    return this.childNodes.filter((node) => node.nodeType === 1);
+  }
+  get lastChild() {
+    return this.childNodes.at(-1);
+  }
+  get textContent() {
+    return this.data + this.childNodes.map((node) => node.textContent).join("");
+  }
+  get classList() {
+    const names = (this.getAttribute("class") || "").split(" ");
+    return this.nodeType === 1 ? Object.assign(names, { contains: (name) => names.includes(name) }) : undefined;
+  }
+  getAttribute(name) {
+    return this.attributes.find((a) => a.name === name)?.value ?? null;
+  }
+  hasAttribute(name) {
+    return this.getAttribute(name) !== null;
+  }
+  setAttribute(name, value) {
+    this.removeAttribute(name);
+    this.attributes.push({ name, value });
+  }
+  removeAttribute(name) {
+    this.attributes = this.attributes.filter((a) => a.name !== name);
+  }
+  appendData(text) {
+    this.data += text;
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      node.remove();
+      node.parent = this;
+      this.childNodes.push(node);
+    }
+  }
+  remove() {
+    this.parent?.childNodes.splice(this.parent.childNodes.indexOf(this), 1);
+    this.parent = null;
+  }
+  replaceWith(node) {
+    node.remove();
+    node.parent = this.parent;
+    this.parent.childNodes[this.parent.childNodes.indexOf(this)] = node;
+    this.parent = null;
+  }
+  /** The first element inside with this class. */
+  find(name) {
+    for (const node of this.children) {
+      const found = node.classList.contains(name) ? node : node.find(name);
+      if (found) return found;
+    }
+    return null;
+  }
+}
+
+/** Chat "a" while an answer is written: `write(text)` brings the answer up to there. */
+function openLiveAnswer() {
+  const page = openPage();
+  const prose = new TreeNode("div");
+  const { getElementById, createElement } = page.document;
+  page.document.getElementById = (id) => (id === "live-pending-prose" ? prose : getElementById(id));
+  page.document.createElement = (tag) =>
+    tag !== "template" ? createElement(tag) : { set innerHTML(html) { this.content = TreeNode.of(html); } };
+  page.run('state.sessionState = "EXECUTING"');
+  const write = (text) => page.run(`state.liveStreamDraft = ${JSON.stringify(text)}; updateLivePendingDom()`);
+  return { ...page, prose, write };
+}
+
+test("an answer that goes on leaves what is written where it is", () => {
+  const { run, prose, write } = openLiveAnswer();
+  const start = `Run:\n\n${FENCE}bash\nnpm i\n`;
+  write(start);
+  const card = prose.find("code-card");
+  const [copy, line] = [card.find("code-act"), card.find("code-ln")];
+  // The person turned on Wrap and pressed Copy.
+  card.setAttribute("class", "code-card is-wrapped");
+  copy.setAttribute("class", "code-act is-copied");
+  write(`${start}npm test\n${FENCE}\n\nThen`);
+  const text = prose.lastChild.lastChild;
+  write(`${start}npm test\n${FENCE}\n\nThen **wait**\n\n| a | b |`);
+  assert.equal(prose.find("code-card"), card);
+  assert.equal(card.getAttribute("class"), "code-card is-wrapped");
+  assert.equal(copy.getAttribute("class"), "code-act is-copied");
+  assert.equal(card.find("code-ln"), line);
+  assert.equal(card.find("code-meta").textContent, "2 lines");
+  assert.equal(text.parent, prose.children[2], "the text in which something is selected");
+  assert.equal(text.data, "Then ");
+  // The next lines show that the last one is a table.
+  write(`${start}npm test\n${FENCE}\n\nThen **wait**\n\n| a | b |\n|---|---|\n| 1 | 2 |`);
+  assert.equal(prose.find("code-card"), card);
+  assert.equal(prose.find("md-table").textContent, "ab12");
+  const whole = run("markdownBlocks(state.liveStreamDraft)");
+  assert.equal(prose.textContent, TreeNode.of(whole.join("")).textContent);
+  // A model that starts again takes back what it wrote.
+  write("New");
+  assert.equal(prose.children.length, 1);
+  assert.equal(prose.textContent, "New");
+});
+
+test("the chat follows an answer until the reader moves up, however little", async () => {
+  const page = openPage();
+  const box = page.element("chat-scroller");
+  let top = 0;
+  Object.assign(box, { scrollHeight: 2000, clientHeight: 500 });
+  Object.defineProperty(box, "scrollTop", {
+    get: () => top,
+    set: (to) => (top = Math.max(0, Math.min(to, box.scrollHeight - box.clientHeight))),
+  });
+  page.run(`watchChatEnd(); patchMessageColumn = () => false; state.sessionState = "EXECUTING";
+    state.messages = [{ role: "user", content: "Hi", message_id: "u" }]`);
+  /** The chat gets longer by this much, and the page draws it. Returns how far away the end is. */
+  const grow = (by, draw = "updateLivePendingDom()") => {
+    box.scrollHeight += by;
+    page.run(draw);
+    return box.scrollHeight - box.clientHeight - top;
+  };
+  const scroll = async (by) => {
+    box.scrollTop += by;
+    await box.fire("scroll");
+  };
+  assert.equal(grow(300), 0);
+  assert.equal(grow(900, "renderMessages()"), 0, "a long message that waits is no move of the reader");
+  await scroll(-10);
+  assert.equal(grow(100), 110);
+  assert.equal(grow(10, "renderMessages()"), 120);
+  assert.equal(grow(10, `addApproval("a", ${JSON.stringify(question("q1"))})`), 130);
+  await scroll(70);
+  assert.equal(grow(0), 60, "not yet back at the end");
+  await scroll(60);
+  assert.equal(grow(400), 0);
+  // The chat became shorter: that moves the end, not the reader.
+  box.scrollHeight -= 700;
+  await scroll(0);
+  assert.equal(grow(100), 0);
+  // Nothing moves away under a pressed mouse.
+  await box.fire("pointerdown", fakeElement(), { button: 0 });
+  assert.equal(grow(100), 100);
+  page.window.fire("pointerup");
+  assert.equal(grow(0), 0);
+  // Whoever opens the thoughts reads them.
+  await box.fire("click", { closest: (selector) => selector === "summary" });
+  assert.equal(grow(300), 300);
+});
+
+test("a message from the queue is asked for when its turn begins, and the answer before it stays", async () => {
+  const [first, reply, second] = [
+    { message_id: "u1", role: "user", content: "First" },
+    { message_id: "m1", role: "assistant", content: "Done" },
+    { message_id: "u2", role: "user", content: "Second" },
+  ];
+  let messages = [first];
+  let queue = [{ queue_id: "q", prompt: "Second" }];
+  let state = "EXECUTING";
+  const now = () => ({ ...chat("a", state), messages, message_count: messages.length, session: { state, pending_queue: queue } });
+  const page = openPage((_, path) => path.startsWith("/api/v1/threads/a") && now());
+  const sockets = [];
+  page.window.WebSocket = class {
+    constructor() {
+      this.on = {};
+      sockets.push(this);
+    }
+    addEventListener(type, listener) {
+      this.on[type] = listener;
+    }
+    send() {}
+  };
+  page.run(`connectWebSocket(); applyThreadPayload(${JSON.stringify(now())}); state.liveStreamDraft = "Done"; state.liveStageDetail = "Reply saved"`);
+  const tell = (event, more) => sockets[0].on.message({ data: JSON.stringify({ event, session_id: "s-a", thread_id: "a", ...more }) });
+  const users = () => page.run('state.messages.map((m) => m.content).join()');
+  [messages, queue, state] = [[first, reply], [], "PLANNING"];
+  tell("state_transitioned", { state: "COMPLETED" });
+  tell("state_transitioned", { state: "PLANNING" });
+  assert.equal(page.run("state.liveStageDetail"), null);
+  const prose = page.element("live-pending-prose");
+  prose.style.display = "";
+  page.run("updateLivePendingDom()");
+  assert.equal(prose.style.display, "", "what is written stays until the message is there");
+  await settled();
+  assert.equal(users(), "First,Done");
+  messages = [first, reply, second];
+  tell("chat_changed");
+  await settled();
+  assert.equal(users(), "First,Done,Second");
+  assert.equal(page.run("state.pendingQueue.length"), 0);
+});
+
+test("text without a space breaks, and only code and tables scroll", () => {
+  const css = fs.readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const rule = (selector) => css.split(`\n${selector} {`)[1].split("}")[0];
+  assert.match(rule(".ai-prose"), /overflow-wrap: anywhere/);
+  // Else the columns of a table would become as narrow as a letter.
+  assert.match(rule(".ai-prose .md-table"), /overflow-x: auto;\s+overflow-wrap: break-word/);
+});
+
+test("each answer of a very long chat is formatted once", () => {
+  const page = openPage();
+  const formatted = (count) => {
+    page.run(`state.messages = Array.from({ length: ${count} }, (_, i) => ({ role: "assistant", content: "Answer " + i }))`);
+    return page.run(`(() => {
+      const real = formatMarkdownLite;
+      let calls = 0;
+      formatMarkdownLite = (text) => { calls += 1; return real(text); };
+      state.messages.forEach((m) => cachedMessageMarkdown(m.content));
+      formatMarkdownLite = real;
+      return calls;
+    })()`);
+  };
+  assert.equal(formatted(900), 900);
+  assert.equal(formatted(900), 0);
+  assert.equal(formatted(901), 1);
+  // The room for them is given back with the chat.
+  page.run('state.messages = []; cachedMessageMarkdown("another chat")');
+  assert.equal(page.run("markdownCache.size"), 600);
+});
+
+/* ---------- One row per session of Remote ---------- */
+
+test("one session is one row; what else there is of it stands in a closed group", async () => {
+  const other = (id) => ({ ...REMOTE_THREADS[0], thread_id: id, source_agent: "claude_remote", origin: "cloud" });
+  const page = await openListedPage([
+    cloudSession("now", { place: "computer", title: "Shop" }),
+    cloudSession("before", { place: "computer", online: false, title: "Shop", earlier: true }),
+    cloudSession("x", { place: "this_computer", thread_id: "r", others: ["copy", "busy"] }),
+  ]);
+  page.run(`state.threads.push(...${JSON.stringify([other("copy"), other("busy")])}); state.inFlight.set("busy", 1)`);
+  page.run("renderFolderTree()");
+  assert.deepEqual(page.groups(), { working: ["busy"], idle: ["now", "x", "c"], earlier: [] });
+  assert.match(page.list.innerHTML, /aria-expanded="false">Earlier entries <span class="folder-count">2</);
+  assert.doesNotMatch(page.list.innerHTML, /same title as one above/);
+  assert.equal(page.run("historyTabCounts().remote"), 4, "without the earlier ones");
+  await page.click('[data-remote-fold="earlier"]');
+  assert.deepEqual(page.groups().earlier.sort(), ["before", "copy"]);
+  assert.match(page.list.innerHTML, /same title as one above, and other chats/);
+  await page.click('[data-remote-fold="earlier"]');
+  assert.deepEqual(page.groups().earlier, []);
+  page.run('state.searchQuery = "shop"; renderFolderTree()');
+  assert.deepEqual(page.groups(), { idle: ["now"], earlier: ["before"] }, "a search finds all of them");
+});
+
+test("an empty copy gives way to the chat of its session, but never while somebody writes", async () => {
+  const page = await openListedPage([elsewhere("A")], (_, path) => {
+    if (path === "/api/v1/threads/real") return chat("real", "IDLE");
+  });
+  const own = [elsewhere("A", { thread_id: "real", others: ["copy-A"] })];
+  const open = () => page.run("state.activeThreadId");
+  const input = page.element("composer-input");
+  showCopy(page, [{ message_id: "m1", role: "user", content: "Hello" }], "copy-A");
+  await page.load(own);
+  assert.equal(open(), "copy-A", "it has messages");
+  assert.equal(page.run("openRemoteSessionOfChat()?.id"), "A", "the page still knows its session");
+  showCopy(page, [], "copy-A");
+  input.value = "Half a sent";
+  await page.load(own);
+  assert.equal(open(), "copy-A");
+  input.value = "";
+  await page.load(own);
+  await settled();
+  assert.equal(open(), "real");
+});
+
+test("a chat whose session is gone says so and offers to go on here", async () => {
+  let there = false;
+  const page = await openListedPage([], (_, path) => {
+    if (path.endsWith("/copy/refresh"))
+      return there ? { added: 0, state: "idle" } : [404, { status: "gone", error: "Gone.", code: "session_gone" }];
+    if (path === "/api/v1/threads/copy") return chat("copy", "IDLE");
+  });
+  const box = page.document.querySelector(".composer-box");
+  const banner = page.element("readonly-banner");
+  showCopy(page, [{ message_id: "m1", role: "user", content: "Hello" }]);
+  await settled();
+  await page.run("remoteChat.at = 0; refreshRemoteChat()");
+  assert.equal(box.hidden, true);
+  assert.match(banner.innerHTML, /This session no longer exists[^]*Its messages stay here[^]*data-hand-over>Continue on this computer</);
+  page.run("handOverChat()");
+  assert.equal(box.hidden, false);
+  assert.match(page.element("composer-input").placeholder, /The model gets a summary of this chat/);
+
+  // The person has signed in with the account that has it.
+  there = true;
+  page.run("handedOver.clear()");
+  await page.run("remoteChat.at = 0; refreshRemoteChat()");
+  assert.equal(box.hidden, false);
+  assert.equal(banner.hidden, true);
+  // There is nothing to go on with.
+  page.run('state.messages = []; noteSessionGone("copy")');
+  assert.match(banner.innerHTML, /It was deleted, or it belongs to another account/);
+  assert.doesNotMatch(banner.innerHTML, /data-hand-over/);
+});
+
+test("a message to a session that is gone leads to the same offer", async () => {
+  const page = await openListedPage([], (method, path) => {
+    if (path.endsWith("/copy/messages")) return [404, { status: "failed", error: "Not sent.", code: "session_gone" }];
+    if (path === "/api/v1/threads/copy")
+      return { ...chat("copy", "IDLE"), thread: { ...chat("copy").thread, source_agent: "claude_remote" } };
+  });
+  showCopy(page, [{ message_id: "m1", role: "user", content: "Hello" }]);
+  assert.notEqual(page.document.querySelector(".composer-box").hidden, true);
+  await page.run('sendPrompt({ prompt: "Go on" })');
+  assert.equal(page.document.querySelector(".composer-box").hidden, true);
+  assert.match(page.element("readonly-banner").innerHTML, /This session no longer exists/);
+});
+
+test("a chat can only be summarized between two answers", async () => {
+  let done;
+  const page = openPage((_, path) => isAbout(path, "compact") && new Promise((resolve) => (done = resolve)));
+  const button = page.element("compact-context-btn");
+  page.run("syncWorkingChrome()");
+  assert.equal(button.disabled, false);
+  // A message is sent while the summary is still on its way.
+  const summary = page.run("compactActiveThread()");
+  page.run('updateSessionPill("EXECUTING"); syncWorkingChrome()');
+  assert.equal(button.disabled, true);
+  assert.match(button.title, /Wait for the answer/);
+  done([409, { error: "Mirk is still working in this chat." }]);
+  await summary;
+  assert.equal(button.disabled, true, "the answer is still being written");
+  page.show("a");
+  page.run("syncWorkingChrome()");
+  assert.equal(button.disabled, false);
 });

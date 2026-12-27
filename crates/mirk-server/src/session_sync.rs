@@ -540,16 +540,18 @@ fn rows_of(session: ImportedAgentSession, id: &str) -> Vec<Row> {
 
 /// Only tool calls, without an answer.
 /// What the chat does not have yet.
-fn new_messages(mut rows: Vec<Row>, seen: &Covered) -> Vec<ImportedMessageInput> {
+fn new_messages(rows: &[Row], seen: &Covered) -> Vec<ImportedMessageInput> {
     // Only tool calls so far: the answer that follows takes their place.
-    if rows
-        .last()
-        .is_some_and(|row| row.message.key.ends_with(":tools"))
-    {
-        rows.pop();
-    }
-    let new = rows.into_iter().filter(|row| row.is_new(seen));
-    new.map(|row| row.message).collect()
+    let rows = match rows.split_last() {
+        Some((last, before)) if last.message.key.ends_with(":tools") => before,
+        _ => rows,
+    };
+    let new = rows.iter().filter(|row| row.is_new(seen));
+    new.map(|row| row.message.clone()).collect()
+}
+
+fn messages_of(rows: Vec<Row>) -> Vec<ImportedMessageInput> {
+    rows.into_iter().map(|row| row.message).collect()
 }
 
 fn keys_without_time(rows: &[Row]) -> impl Iterator<Item = String> + '_ {
@@ -889,7 +891,9 @@ impl AppState {
         if kind != AgentKind::Claude || is_short || !is_trusted {
             return None;
         }
-        let mut end = read_claude_code_news(path, is_known).ok().flatten()?;
+        let title = self.store.source_title(id).ok().flatten();
+        let end = read_claude_code_news(path, title.as_deref(), is_known);
+        let mut end = end.ok().flatten()?;
         end.external_session_id = id.to_string();
         Some(end)
     }
@@ -942,8 +946,11 @@ impl AppState {
             };
             if let Some(news) = self.news_of(kind, &session.id, &path, file, is_known) {
                 let (remote, reason) = (remote_mark_of(&news), imported_from(news.source));
-                let new = new_messages(rows_of(news, &session.id), seen);
-                if let Some(added) = store.add_session_messages(session, seen, &reason, &new)? {
+                let rows = rows_of(news, &session.id);
+                let new = new_messages(&rows, seen);
+                let read = messages_of(rows);
+                let added = store.add_session_messages(session, seen, &reason, &read, &new)?;
+                if let Some(added) = added {
                     agent_sessions::mark_remote(store, remote.as_slice());
                     sync.nothing_left(&session.id, path, file);
                     self.look_until_quiet(&session.id, &session.thread_id, file);
@@ -1001,8 +1008,9 @@ impl AppState {
             seen = store.covered(session)?;
         }
         let Some(seen) = seen else { return Ok(0) };
-        let new = new_messages(rows, &seen);
-        let added = store.add_session_messages(session, &seen, &reason, &new)?;
+        let new = new_messages(&rows, &seen);
+        let read = messages_of(rows);
+        let added = store.add_session_messages(session, &seen, &reason, &read, &new)?;
         if added.is_some() {
             sync.nothing_left(&session.id, path, stamp);
         }
@@ -1096,6 +1104,11 @@ impl AppState {
             return 0;
         }
         read.external_session_id = id.to_string();
+        // Codex keeps the names of its chats in another file, which the next scan reads.
+        let title = self.store.source_title(id).ok().flatten();
+        if let Some(title) = title.filter(|_| kind == AgentKind::Codex) {
+            read.title = title;
+        }
         let about = without_messages(&read);
         let _storing = self.history.storing();
         // The chat may have been deleted while its session was read.
@@ -1123,7 +1136,17 @@ impl AppState {
     fn sync_and_tell(&self, thread: &mirk_store::ChatThreadSummary, reading: Reading) -> bool {
         match self.sync_thread_now(thread, reading) {
             Ok(0) => {}
-            Ok(_) => self.tell_chat_changed(thread),
+            Ok(_) => {
+                // It has something of its own now, so the list has to show it.
+                if thread.part == Some(mirk_store::ChatPart::Same) {
+                    match self.store.refresh_chat_parts() {
+                        Ok(true) => self.tell_chats_changed(),
+                        Ok(false) => {}
+                        Err(err) => warn!("sorting the chats failed: {err}"),
+                    }
+                }
+                self.tell_chat_changed(thread);
+            }
             Err(err) => {
                 warn!("reading the session of a chat failed: {err}");
                 return false;

@@ -440,11 +440,12 @@
       </main>
 
       <!-- Right drawer: tasks -->
-      <aside id="drawer-right" class="drawer-right" aria-label="Tasks and workflow">
+      <aside id="drawer-right" class="drawer-right" aria-label="Tasks, workflow and preview">
         <div class="drawer-top">
           <div class="segmented-switch" role="tablist" aria-label="Task panel sections">
             <button id="drawer-tab-tasks" type="button" role="tab" aria-selected="true" aria-controls="drawer-pane-tasks" class="seg-btn is-active" data-dtab="tasks">Tasks</button>
             <button id="drawer-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-workflow" tabindex="-1" class="seg-btn" data-dtab="workflow">Workflow</button>
+            <button id="drawer-tab-preview" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-preview" tabindex="-1" class="seg-btn" data-dtab="preview">Preview</button>
           </div>
         </div>
 
@@ -499,6 +500,26 @@
           <div id="workflow-steps-container" style="display:flex;flex-direction:column;gap:4px;"></div>
           </div>
           <button id="run-folder-workflow-btn" type="button" class="solid-action-btn">Run workflow in this folder</button>
+        </div>
+
+        <div id="drawer-pane-preview" class="drawer-body preview-pane" role="tabpanel" aria-labelledby="drawer-tab-preview" style="display:none;">
+          <div id="preview-all" class="preview-all">
+            <div id="preview-list" class="preview-list"></div>
+            <form id="preview-address-form" class="add-task-form">
+              <input id="preview-address" type="text" class="add-task-input" aria-label="Open an address of this computer" placeholder="Open localhost:3000…" autocomplete="off" spellcheck="false" />
+            </form>
+          </div>
+          <section id="preview-stage" class="preview-stage" aria-label="Preview" hidden>
+            <div class="preview-bar">
+              <button id="preview-back-btn" type="button" class="tb-icon-btn" title="All previews" aria-label="All previews"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
+              <span id="preview-name" class="preview-name"></span>
+              <button id="preview-phone-btn" type="button" class="tb-icon-btn" title="As on a phone" aria-label="As on a phone" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg></button>
+              <button id="preview-reload-btn" type="button" class="tb-icon-btn" title="Load again" aria-label="Load again"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg></button>
+              <a id="preview-browser-link" class="tb-icon-btn" target="_blank" rel="noopener noreferrer" title="Open in the browser" aria-label="Open in the browser"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg></a>
+            </div>
+            <div id="preview-view" class="preview-view"></div>
+            <p id="preview-note" class="preview-note" role="status" hidden></p>
+          </section>
         </div>
       </aside>
     </div>

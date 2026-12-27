@@ -106,7 +106,10 @@ fn thread_of_session_in(conn: &Connection, session_id: &str) -> Result<Option<St
                  WHERE external_session_id = ?1
                 UNION ALL
                 SELECT thread_id, 1 FROM chat_threads WHERE external_session_id = ?1
-             ) ORDER BY place LIMIT 1",
+             ) AS chat
+             ORDER BY place, EXISTS(SELECT 1 FROM chat_parts p
+                                     WHERE p.thread_id = chat.thread_id AND p.part = 'same')
+             LIMIT 1",
             params![session_id],
             |r| r.get(0),
         )
@@ -147,9 +150,37 @@ fn remote_mark_in(
         .optional()?)
 }
 
-/// Before the chat is deleted, and its marks with it: the vendor's list still names its sessions,
-/// which must not look like those of another computer. Each name becomes a row of the deleted
-/// sessions, `remote:<tool>:<session id>:<name>`, which means nothing to older versions.
+/// The vendor's list also names sessions that have no chat, and they must not look like those of
+/// another computer. Each name becomes a row of the deleted sessions,
+/// `remote:<tool>:<session id>:<name>`, which means nothing to older versions. `mark`: the part
+/// before the name. Returns how many names are new.
+fn keep_names<'a>(
+    conn: &Connection,
+    mark: &str,
+    names: impl Iterator<Item = &'a str>,
+    now: &str,
+) -> Result<usize> {
+    let mut new = 0;
+    for name in names {
+        let row = format!("{mark}:{name}");
+        let known: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_external_sessions WHERE external_session_id = ?1)",
+            params![row],
+            |r| r.get(0),
+        )?;
+        // Mostly it is known, and reading alone keeps nobody waiting.
+        if !known {
+            new += conn.execute(
+                "INSERT OR IGNORE INTO deleted_external_sessions (external_session_id, deleted_at)
+                 VALUES (?1, ?2)",
+                params![row, now],
+            )?;
+        }
+    }
+    Ok(new)
+}
+
+/// Before the chat is deleted, and its marks with it.
 pub(crate) fn keep_remote_names(conn: &Connection, thread_id: &str, now: &str) -> Result<()> {
     let marks: Vec<(String, String)> = conn
         .prepare(
@@ -159,13 +190,8 @@ pub(crate) fn keep_remote_names(conn: &Connection, thread_id: &str, now: &str) -
         .query_map(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (mark, names) in marks {
-        for name in names.split(',').filter(|name| !name.is_empty()) {
-            conn.execute(
-                "INSERT OR IGNORE INTO deleted_external_sessions (external_session_id, deleted_at)
-                 VALUES (?1, ?2)",
-                params![format!("{mark}:{name}"), now],
-            )?;
-        }
+        let names = names.split(',').filter(|name| !name.is_empty());
+        keep_names(conn, &mark, names, now)?;
     }
     Ok(())
 }
@@ -260,6 +286,18 @@ impl MirkStore {
         agent_session_in(&self.lock(), thread_id, tool)
     }
 
+    /// What the tool itself called an imported session, whatever its chat is called now.
+    pub fn source_title(&self, external_session_id: &str) -> Result<Option<String>> {
+        let guard = self.lock();
+        let mut stmt = guard.prepare_cached(
+            "SELECT imported_title FROM imported_sources WHERE external_session_id = ?1",
+        )?;
+        let title: Option<Option<String>> = stmt
+            .query_row([external_session_id], |r| r.get(0))
+            .optional()?;
+        Ok(title.flatten().filter(|title| !title.is_empty()))
+    }
+
     /// True when Mirk itself has run a turn in this session, or its chat has moved on from it.
     pub fn is_external_session_linked(&self, external_session_id: &str) -> Result<bool> {
         Ok(self.lock().query_row(
@@ -277,9 +315,9 @@ impl MirkStore {
     /// Notes that these sessions were opened for another device. The mark belongs to
     /// the chat, stays when the chat goes on in another session, and goes away with it. It is a row
     /// in `imported_sources`, so older versions can still open the database. Its `imported_title`
-    /// holds the names that the vendor's list gives the session, separated by commas. Sessions
-    /// without a chat are left out. Nothing else of the chat changes. Returns how many marks are
-    /// new or got another name.
+    /// holds the names that the vendor's list gives the session, separated by commas. Of a session
+    /// without a chat only the names are kept, see [`Self::remote_names_without_chat`]. Nothing
+    /// else of the chat changes. Returns how many marks and names are new.
     pub fn mark_remote_sessions(&self, sessions: &[RemoteMark]) -> Result<usize> {
         let mut new = 0;
         // A scan names the same sessions each time, so this mostly only reads. One lock per
@@ -287,6 +325,10 @@ impl MirkStore {
         for RemoteMark { tool, id, names } in sessions {
             let conn = self.lock();
             let Some(thread_id) = thread_of_session_in(&conn, id)? else {
+                let names = names.iter().map(String::as_str);
+                let names = names.filter(|name| is_plain(name));
+                let now = Utc::now().to_rfc3339();
+                new += keep_names(&conn, &remote_key(tool, id), names, &now)?;
                 continue;
             };
             let known = remote_mark_in(&conn, tool, id)?;
@@ -327,9 +369,10 @@ impl MirkStore {
         Ok(remote_mark_in(&self.lock(), tool, session_id)?.is_some())
     }
 
-    /// The sessions of this computer whose chats were deleted, by the names that the vendor's list
-    /// gives them.
-    pub fn deleted_remote_names(&self, tool: &str) -> Result<HashMap<String, String>> {
+    /// The sessions of this computer that were seen without a chat, by the names that the vendor's
+    /// list gives them: the chat was deleted, or nothing was written in the session. It may have
+    /// one again by now, see [`Self::threads_by_remote_name`].
+    pub fn remote_names_without_chat(&self, tool: &str) -> Result<HashMap<String, String>> {
         let guard = self.lock();
         let mut stmt = guard.prepare_cached(
             "SELECT substr(external_session_id, length(?1) + 1) FROM deleted_external_sessions
@@ -345,22 +388,29 @@ impl MirkStore {
         Ok(sessions)
     }
 
-    /// The chats of this computer's sessions by the names that the vendor's list gives them.
-    pub fn threads_by_remote_name(&self, tool: &str) -> Result<HashMap<String, String>> {
+    /// The chats of this computer's sessions by the names that the vendor's list gives them, the
+    /// newest chat first: a remote session keeps its name when its conversation is begun anew, and
+    /// then several chats belong to it.
+    pub fn threads_by_remote_name(&self, tool: &str) -> Result<HashMap<String, Vec<String>>> {
         let guard = self.lock();
         let mut stmt = guard.prepare_cached(
-            "SELECT thread_id, imported_title FROM imported_sources
-              WHERE substr(external_session_id, 1, length(?1)) = ?1 AND imported_title <> ''
-              ORDER BY rowid",
+            "SELECT s.thread_id, s.imported_title
+               FROM imported_sources s JOIN chat_threads t ON t.thread_id = s.thread_id
+              WHERE substr(s.external_session_id, 1, length(?1)) = ?1 AND s.imported_title <> ''
+              ORDER BY t.updated_at DESC, s.rowid DESC",
         )?;
         let rows = stmt.query_map(params![remote_key(tool, "")], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
-        let mut threads = HashMap::new();
+        let mut threads: HashMap<String, Vec<String>> = HashMap::new();
         for row in rows {
             let (thread_id, names) = row?;
             for name in names.split(',').filter(|name| !name.is_empty()) {
-                threads.insert(name.to_string(), thread_id.clone());
+                let chats = threads.entry(name.to_string()).or_default();
+                // Two of its sessions can have the same name.
+                if !chats.contains(&thread_id) {
+                    chats.push(thread_id.clone());
+                }
             }
         }
         Ok(threads)
@@ -498,20 +548,45 @@ pub(crate) mod tests {
         assert_eq!(mark("a", &["01B", "x,y", ""]), 1);
         assert_eq!(mark("b", &["01C"]), 1);
         let expected = [("01A", "imp-a"), ("01B", "imp-a"), ("01C", "imp-b")];
-        let expected = expected.map(|(name, chat)| (name.to_string(), chat.to_string()));
+        let expected = expected.map(|(name, chat)| (name.to_string(), vec![chat.to_string()]));
         assert_eq!(threads(), HashMap::from(expected));
         assert!(store.threads_by_remote_name("codex").unwrap().is_empty());
         let mut after = serde_json::json!(store.get_thread("imp-a").unwrap());
         after["remote"] = false.into();
         assert_eq!(after, before);
 
-        let deleted = || store.deleted_remote_names("claude").unwrap();
+        let deleted = || store.remote_names_without_chat("claude").unwrap();
         assert!(deleted().is_empty());
         store.delete_thread("imp-a").unwrap();
         assert_eq!(threads().len(), 1);
         let expected = ["01A", "01B"].map(|name| (name.to_string(), "a".to_string()));
         assert_eq!(deleted(), HashMap::from(expected), "they are still ours");
-        assert!(store.deleted_remote_names("codex").unwrap().is_empty());
+        assert!(store.remote_names_without_chat("codex").unwrap().is_empty());
+
+        // Of a session without a chat at least its names stay.
+        assert_eq!(mark("empty", &["01D", "x,y"]), 1);
+        assert_eq!(mark("empty", &["01D"]), 0);
+        assert_eq!(deleted().get("01D").map(String::as_str), Some("empty"));
+        assert!(!store.is_external_session_tombstoned("empty").unwrap());
+    }
+
+    #[test]
+    fn a_name_that_several_chats_share_names_the_newest_one_first() {
+        let store = MirkStore::open_in_memory().unwrap();
+        // The scan begins with the newest transcript.
+        for (id, day) in [("new", 3), ("old", 1), ("middle", 2)] {
+            let mut input = imported(id, &format!("claude --resume {id}"));
+            input.messages[0].created_at = Some(format!("2026-12-0{day}T10:00:00+00:00"));
+            store.upsert_imported_session(&input).unwrap();
+            let mark = RemoteMark {
+                tool: "claude".into(),
+                id: id.into(),
+                names: vec!["01A".into()],
+            };
+            store.mark_remote_sessions(&[mark]).unwrap();
+        }
+        let chats = store.threads_by_remote_name("claude").unwrap();
+        assert_eq!(chats["01A"], ["imp-new", "imp-middle", "imp-old"]);
     }
 
     #[test]

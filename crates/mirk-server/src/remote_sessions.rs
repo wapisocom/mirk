@@ -24,6 +24,12 @@ const BUSY_PAUSE: Duration = Duration::from_secs(15);
 const OPEN_PAUSE: Duration = Duration::from_secs(25);
 /// The messages are read again after this time also when the list shows no change.
 const READ_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// A page asks for news of an open chat at least once a minute, so a chat is open for so long after
+/// the last time.
+const OPEN_FOR: Duration = Duration::from_secs(2 * 60);
+/// The connected computers are asked for sessions that nobody knows at most this often, unless
+/// there is a new one.
+const UNKNOWN_PAUSE: Duration = Duration::from_secs(15 * 60);
 /// Many pages at the slowest pace. The requests have their own, shorter limits.
 const LIST_LIMIT: Duration = Duration::from_secs(5 * 60);
 
@@ -57,6 +63,14 @@ const CLOSED: &str =
 const STOPPED: &str =
     "You stopped waiting. Claude goes on in its own session, and its answer appears here once it \
      is written. To stop Claude itself, open the session on claude.ai.";
+pub(crate) const GONE: &str =
+    "This session no longer exists. Its messages stay here, and a model on this computer can take \
+     over.";
+const GONE_NOT_SENT: &str =
+    "This session no longer exists, so your message was not sent. The messages stay here, and a \
+     model on this computer can take over.";
+const NOTHING_HERE: &str =
+    "Mirk found no messages of this session on this computer. You can open it on claude.ai.";
 const STOPPED_SENDING: &str =
     "You stopped while the message was being sent. It may have arrived, so look at the session on \
      claude.ai before you send it again.";
@@ -70,6 +84,8 @@ pub(crate) struct RemoteSessions {
     busy: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// By chat: how the list showed its session just before the messages were read, and when.
     read: Mutex<HashMap<String, (CloudSession, Instant)>>,
+    /// By chat: when a page has opened it or asked for its news the last time.
+    looked_at: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Default)]
@@ -85,6 +101,9 @@ struct Known {
     asked: Option<Instant>,
     /// Somebody waits for the end of this check, also when nothing is new.
     tell: bool,
+    /// The sessions that nobody knew when the connected computers were asked last, and when that
+    /// was.
+    unknown: Option<(Instant, HashSet<String>)>,
 }
 
 impl RemoteSessions {
@@ -125,6 +144,18 @@ impl RemoteSessions {
         };
     }
 
+    fn note_open(&self, thread_id: &str) {
+        let mut looked_at = self.looked_at.lock().unwrap_or_else(|e| e.into_inner());
+        looked_at.retain(|_, at| at.elapsed() < OPEN_FOR);
+        looked_at.insert(thread_id.to_string(), Instant::now());
+    }
+
+    fn is_open(&self, thread_id: &str) -> bool {
+        let looked_at = self.looked_at.lock().unwrap_or_else(|e| e.into_inner());
+        let at = looked_at.get(thread_id);
+        at.is_some_and(|at| at.elapsed() < OPEN_FOR)
+    }
+
     fn lock_of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         busy.retain(|_, lock| lock.strong_count() > 0);
@@ -149,6 +180,8 @@ struct Reference {
     sent: Vec<String>,
     /// The last one is on its way, so nobody knows whether it has arrived.
     sending: bool,
+    /// Claude said that it has no such session any more. With another account it can have it again.
+    gone: bool,
 }
 
 impl Reference {
@@ -164,6 +197,19 @@ impl Reference {
 
 pub(crate) fn is_claude(thread: &ChatThreadSummary) -> bool {
     thread.source_agent == CLAUDE_REMOTE
+}
+
+/// Whether Claude no longer has the session of this chat, as far as Mirk knows. Then the chat can
+/// go on with a model of this computer.
+pub(crate) fn is_gone(state: &AppState, thread: &ChatThreadSummary) -> bool {
+    let of_chat = || state.remote_reference(&thread.thread_id).ok().flatten();
+    is_claude(thread) && of_chat().is_some_and(|(_, reference)| reference.gone)
+}
+
+/// The answer when the session of a chat is gone. A page knows it by the `code`.
+fn gone(status: &str, why: &str) -> axum::response::Response {
+    let body = serde_json::json!({ "status": status, "error": why, "code": "session_gone" });
+    (StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
 fn place_word(place: Place) -> &'static str {
@@ -276,6 +322,9 @@ impl AppState {
         if let Ok(sessions) = &answer {
             self.follow_titles(sessions);
         }
+        if let Err(err) = self.remove_empty_copies(answer.as_deref().ok()) {
+            warn!("removing empty copies of remote chats failed: {err}");
+        }
         let changed = {
             let mut known = self.remote_sessions.known();
             let first = known.checked_at.is_none();
@@ -303,6 +352,35 @@ impl AppState {
         if changed {
             self.tell_remote_sessions_changed();
         }
+        if let Err(err) = self.look_for_unknown_sessions() {
+            warn!("looking for sessions on other computers failed: {err}");
+        }
+    }
+
+    /// Until it is asked for its sessions, those of a connected computer look like the ones of any
+    /// other computer.
+    fn look_for_unknown_sessions(&self) -> Result<()> {
+        let chats = self.store.threads_by_remote_name("claude")?;
+        let here = self.sessions_without_chat()?;
+        let there = self.known_names_there();
+        let mut known = self.remote_sessions.known();
+        let unknown = known.sessions.iter().filter(|session| {
+            let id = &session.id;
+            session.place == Place::Computer
+                && session.state != CloudState::Archived
+                && !(chats.contains_key(id) || here.contains_key(id) || there.contains_key(id))
+        });
+        let unknown: HashSet<String> = unknown.map(|session| session.id.clone()).collect();
+        let is_due = known
+            .unknown
+            .as_ref()
+            .is_none_or(|(at, before)| at.elapsed() >= UNKNOWN_PAUSE || !unknown.is_subset(before));
+        if !unknown.is_empty() && is_due {
+            known.unknown = Some((Instant::now(), unknown));
+            drop(known);
+            self.ask_for_sessions_there();
+        }
+        Ok(())
     }
 
     pub(crate) fn tell_remote_sessions_changed(&self) {
@@ -343,7 +421,7 @@ impl AppState {
         done
     }
 
-    /// Gives the chats the titles that their sessions have now.
+    /// Gives the chats the titles that their sessions have now. A session that is listed is there.
     fn follow_titles(&self, sessions: &[CloudSession]) {
         let renamed = {
             let _one = self.cloud_records();
@@ -358,12 +436,19 @@ impl AppState {
                     continue;
                 };
                 let session = sessions.iter().find(|s| s.id == reference.session_id);
-                let Some(session) = session.filter(|s| s.title != reference.title) else {
+                let is_news = |s: &&CloudSession| s.title != reference.title || reference.gone;
+                let Some(session) = session.filter(is_news) else {
                     continue;
                 };
                 let (id, title) = (&record.thread_id, &session.title);
+                let chat = self.store.get_thread(id).ok().flatten();
+                if reference.gone && chat.is_some_and(|chat| chat.handoff_from.is_some()) {
+                    // It belongs to a model of this computer now.
+                    continue;
+                }
                 let followed = self.store.follow_title(id, &reference.title, title);
                 reference.title.clone_from(title);
+                reference.gone = false;
                 let saved = self.store.set_cloud_reference(id, &reference.json());
                 match followed.and_then(|followed| saved.map(|_| followed)) {
                     Ok(true) => renamed.push(record.thread_id),
@@ -380,20 +465,47 @@ impl AppState {
         }
     }
 
-    /// The sessions of this computer that have no chat, by their names in the list: those that run
-    /// now, and those whose chat was deleted.
+    /// The sessions of this computer that may have no chat, by their names in the list: those that
+    /// run now, those whose chat was deleted, and those in which nothing was written.
     fn sessions_without_chat(&self) -> Result<HashMap<String, String>> {
-        let mut own = self.store.deleted_remote_names("claude")?;
+        let mut own = self.store.remote_names_without_chat("claude")?;
         own.extend(self.remote_sessions.known().here.clone());
         Ok(own)
+    }
+
+    /// The chats that have the listed sessions themselves, by their names in the list. The one in
+    /// which Claude works now comes first, else the newest.
+    fn chats_by_remote_name(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut chats = self.store.threads_by_remote_name("claude")?;
+        let running = self.remote_sessions.known().here.clone();
+        for (name, id) in running {
+            if let Some(chats) = chats.get_mut(&name).filter(|chats| chats.len() > 1) {
+                let now = self.store.thread_of_agent_session(&id)?;
+                chats.sort_by_key(|chat| Some(chat) != now.as_ref());
+            }
+        }
+        Ok(chats)
     }
 
     /// The list as pages show it, each session with its chat.
     fn remote_rows(&self) -> Result<Vec<serde_json::Value>> {
         let sessions = self.remote_sessions.known().sessions.clone();
-        let local = self.store.threads_by_remote_name("claude")?;
-        let mut here = self.sessions_without_chat()?;
-        here.extend(local.clone());
+        let local = self.chats_by_remote_name()?;
+        let here = self.sessions_without_chat()?;
+        let there = self.known_names_there();
+        // What has a name: a chat, else a session without one.
+        let mut owners: HashMap<String, String> = HashMap::new();
+        owners.extend(
+            there
+                .iter()
+                .map(|(name, (_, id))| (name.clone(), id.clone())),
+        );
+        owners.extend(here.clone());
+        owners.extend(
+            local
+                .iter()
+                .map(|(name, chats)| (name.clone(), chats[0].clone())),
+        );
         let mut copies = HashMap::new();
         for record in self.store.cloud_threads_of(CLAUDE_REMOTE)? {
             let Some(reference) = Reference::of(&record) else {
@@ -403,20 +515,36 @@ impl AppState {
                 copies.insert(reference.session_id, thread);
             }
         }
-        let rows = one_row_per_session(sessions, &here);
-        let there = self.known_names_there();
+        // All chats of a session, also those that know it by another of its names.
+        let mut chats: HashMap<&String, Vec<&String>> = HashMap::new();
+        for (name, of_name) in &local {
+            let owner = owners.get(name).unwrap_or(name);
+            chats.entry(owner).or_default().extend(of_name);
+        }
+        for (name, copy) in &copies {
+            let owner = owners.get(name).unwrap_or(name);
+            chats.entry(owner).or_default().push(&copy.thread_id);
+        }
+        let rows = one_row_per_session(sessions, &owners);
+        let earlier = earlier_names(&rows, &owners);
         Ok(rows
             .into_iter()
             .map(|session| {
-                let own = local.get(&session.id);
+                let own = local.get(&session.id).map(|chats| &chats[0]);
                 let copy = copies.get(&session.id);
+                let owner = owners.get(&session.id).unwrap_or(&session.id);
+                let mut others = chats.remove(owner).unwrap_or_default();
+                others.sort();
+                others.dedup();
                 let thread_id = own.or(copy.map(|thread| &thread.thread_id));
+                let thread_id = thread_id.or(others.first().copied()).cloned();
+                others.retain(|chat| Some(*chat) != thread_id.as_ref());
                 let of_thread = own.and_then(|id| self.store.get_thread(id).ok().flatten());
                 let computer = of_thread.and_then(|thread| thread.computer);
-                let computer = computer.or_else(|| there.get(&session.id).cloned());
+                let computer = computer.or_else(|| Some(there.get(&session.id)?.0.clone()));
                 let place = if computer.is_some() {
                     "computer"
-                } else if here.contains_key(&session.id) {
+                } else if own.is_some() || here.contains_key(&session.id) {
                     "this_computer"
                 } else {
                     place_word(session.place)
@@ -437,6 +565,10 @@ impl AppState {
                     "last_event_at": session.last_event_at,
                     "url": claude_cloud::address(&session.id),
                     "thread_id": thread_id,
+                    // More chats with the same session: copies of its messages, or conversations
+                    // that were begun in it before.
+                    "others": others,
+                    "earlier": earlier.contains(&session.id),
                     "readable": session.place == Place::Cloud || thread_id.is_some(),
                 })
             })
@@ -445,17 +577,17 @@ impl AppState {
 }
 
 /// A session gets a new name whenever it is opened to other devices, and Claude lists all of them.
-/// On this computer they are one, `here` by name, so only the one that is still in use stays.
+/// Where Mirk knows whose they are (`owners`, by name), only the one that is still in use stays.
 fn one_row_per_session(
     sessions: Vec<CloudSession>,
-    here: &HashMap<String, String>,
+    owners: &HashMap<String, String>,
 ) -> Vec<CloudSession> {
     let rank = |s: &CloudSession| (s.state != CloudState::Archived, s.online);
     let mut best: HashMap<&str, (&str, (bool, bool))> = HashMap::new();
     for session in &sessions {
-        if let Some(own) = here.get(&session.id) {
+        if let Some(owner) = owners.get(&session.id) {
             let this = (session.id.as_str(), rank(session));
-            let best = best.entry(own).or_insert(this);
+            let best = best.entry(owner).or_insert(this);
             // The newest one comes first.
             if this.1 > best.1 {
                 *best = this;
@@ -464,8 +596,34 @@ fn one_row_per_session(
     }
     let kept: HashSet<String> = best.values().map(|(id, _)| id.to_string()).collect();
     let mut rows = sessions;
-    rows.retain(|s| kept.contains(&s.id) || !here.contains_key(&s.id));
+    rows.retain(|s| kept.contains(&s.id) || !owners.contains_key(&s.id));
     rows
+}
+
+/// Of a computer that is not connected nobody can tell which names are one session. An offline one
+/// with the title of a connected or a newer one is most likely an earlier name of that. Two sessions
+/// can have the same title too, so these are only set apart, not left out. Returns their ids.
+fn earlier_names(rows: &[CloudSession], owners: &HashMap<String, String>) -> HashSet<String> {
+    let alike = |s: &CloudSession| (s.title.clone(), s.repository.clone(), s.branch.clone());
+    let is_unknown = |s: &&CloudSession| {
+        s.place == Place::Computer
+            && s.state != CloudState::Archived
+            && s.title != claude_cloud::UNTITLED
+            && !owners.contains_key(&s.id)
+    };
+    let mut now = HashMap::new();
+    for session in rows.iter().filter(is_unknown) {
+        // The newest one comes first.
+        let best = now.entry(alike(session)).or_insert(session);
+        if session.online && !best.online {
+            *best = session;
+        }
+    }
+    let unknown = rows.iter().filter(is_unknown);
+    unknown
+        .filter(|s| !s.online && now[&alike(s)].id != s.id)
+        .map(|s| s.id.clone())
+        .collect()
 }
 
 fn tool_json(
@@ -669,7 +827,8 @@ impl AppState {
         let merged = self
             .store
             .merge_remote_messages(thread_id, reason, &messages)?;
-        if reference.sent.len() != sent {
+        let was_gone = std::mem::take(&mut reference.gone);
+        if was_gone || reference.sent.len() != sent {
             self.store
                 .set_cloud_reference(thread_id, &reference.json())?;
         }
@@ -689,15 +848,58 @@ impl AppState {
         Ok(same.unwrap_or_else(|| name.to_string()))
     }
 
+    fn note_gone(&self, thread_id: &str) {
+        let noted = self.change_remote_record(thread_id, |_, reference| reference.gone = true);
+        if let Err(err) = noted {
+            warn!("noting that a remote session is gone failed: {err}");
+        }
+    }
+
     /// Now that the session itself has a chat, one that never got any of its messages is no use.
-    fn remove_empty_copy(&self, id: &str) -> Result<()> {
+    pub(crate) fn remove_empty_copy(&self, id: &str) -> Result<()> {
         if let Some(copy) = self.store.remote_chat_of(id)? {
-            let messages = self.store.list_messages(&copy)?;
-            if !messages.iter().any(|message| message.role == "user") {
-                self.store.forget_thread(&copy)?;
+            self.store.forget_empty_thread(&copy)?;
+        }
+        Ok(())
+    }
+
+    /// The same for all sessions that have got a chat meanwhile, and for those that Claude no longer
+    /// has: `sessions` is its list, if there is a new one. A copy that is open stays for now.
+    fn remove_empty_copies(&self, sessions: Option<&[CloudSession]>) -> Result<()> {
+        let own = self.store.threads_by_remote_name("claude")?;
+        let listed: Option<HashSet<&str>> =
+            sessions.map(|all| all.iter().map(|s| s.id.as_str()).collect());
+        for record in self.store.cloud_threads_of(CLAUDE_REMOTE)? {
+            let (Some(reference), Some(copy)) = (
+                Reference::of(&record),
+                self.store.get_thread(&record.thread_id)?,
+            ) else {
+                continue;
+            };
+            let id = reference.session_id.as_str();
+            let is_gone = listed.as_ref().is_some_and(|listed| !listed.contains(id));
+            if (is_gone || own.contains_key(id))
+                && !self.remote_sessions.is_open(&copy.thread_id)
+                && self.store.forget_empty_thread(&copy.thread_id)?
+            {
+                self.tell_chat_changed(&copy);
             }
         }
         Ok(())
+    }
+
+    /// The chat of a session that is on this computer, but had none: its transcript is read now.
+    async fn import_session_here(&self, id: &str) -> Result<Option<String>> {
+        let Some(own_id) = self.sessions_without_chat()?.remove(id) else {
+            return Ok(None);
+        };
+        let state = self.clone();
+        let import = move || {
+            let thread_id = state.import_opened_session(AgentKind::Claude, &own_id);
+            state.sessions_here();
+            thread_id
+        };
+        Ok(tokio::task::spawn_blocking(import).await.ok().flatten())
     }
 
     async fn open_remote_session(
@@ -705,7 +907,12 @@ impl AppState {
         id: &str,
     ) -> Result<Result<String, axum::response::Response>> {
         // The chat that has the session itself comes before a copy.
-        let own = self.store.threads_by_remote_name("claude")?.remove(id);
+        let own = self.chats_by_remote_name()?.remove(id);
+        let own = own.and_then(|chats| chats.into_iter().next());
+        let own = match own {
+            Some(own) => Some(own),
+            None => self.import_session_here(id).await?,
+        };
         if let Some(thread_id) = own {
             self.remove_empty_copy(id)?;
             return Ok(Ok(thread_id));
@@ -714,11 +921,7 @@ impl AppState {
         if is_there.is_none_or(|session| session.place == Place::Computer) {
             // On a connected computer it goes on in Mirk itself, with all that Mirk does.
             if let Some((host, session)) = self.session_there(id).await {
-                let opened = self.open_session_there(&host, &session).await?;
-                if opened.is_ok() {
-                    self.remove_empty_copy(id)?;
-                }
-                return Ok(opened);
+                return self.open_session_there(&host, &session).await;
             }
         }
         if let Some(thread_id) = self.store.remote_chat_of(id)? {
@@ -731,22 +934,18 @@ impl AppState {
         let remote = &self.remote_sessions;
         if remote.session(id).is_none() {
             self.fetch_remote_sessions(program.clone(), true).await;
+            // This has also looked at what runs here.
+            if let Some(thread_id) = self.import_session_here(id).await? {
+                return Ok(Ok(thread_id));
+            }
         }
         let Some(session) = remote.session(id) else {
             let error = remote.known().error.clone().unwrap_or(CloudError::Gone);
             return Ok(Err(refusal(&error)));
         };
-        if let Some(own_id) = self.sessions_without_chat()?.remove(id) {
-            // Its transcript is on this computer, but has no chat.
-            let state = self.clone();
-            let import = move || {
-                let thread_id = state.import_opened_session(AgentKind::Claude, &own_id);
-                state.sessions_here();
-                thread_id
-            };
-            if let Ok(Some(thread_id)) = tokio::task::spawn_blocking(import).await {
-                return Ok(Ok(thread_id));
-            }
+        if self.sessions_without_chat()?.contains_key(id) {
+            // An empty copy would look like a session of another computer.
+            return Ok(Err(json_error(StatusCode::CONFLICT, NOTHING_HERE)));
         }
         let turns = match session.place {
             Place::Computer => Vec::new(),
@@ -794,7 +993,8 @@ pub(crate) async fn open_handler(
         let lock = state.remote_sessions.lock_of(&id);
         let _one = lock.lock().await;
         let opened = state.open_remote_session(&id).await;
-        if matches!(opened, Ok(Ok(_))) {
+        if let Ok(Ok(thread_id)) = &opened {
+            state.remote_sessions.note_open(thread_id);
             state.tell_remote_sessions_changed();
         }
         opened
@@ -831,6 +1031,11 @@ pub(crate) async fn refresh_handler(
         let word = state_word(state.remote_sessions.state_of(&id));
         Json(serde_json::json!({ "added": added, "state": word })).into_response()
     };
+    state.remote_sessions.note_open(&thread_id);
+    // A model of this computer goes on with the chat.
+    if thread.handoff_from.is_some() && is_gone(&state, &thread) {
+        return gone("gone", GONE);
+    }
     let lock = state.remote_sessions.lock_of(&id);
     // Somebody reads the messages already: another page, or the message that waits for its answer.
     let Ok(_one) = lock.try_lock() else {
@@ -853,6 +1058,10 @@ pub(crate) async fn refresh_handler(
     if readable && !remote.is_up_to_date(&thread_id, session.as_ref()) {
         let turns = match claude_cloud::messages(&program, &id).await {
             Ok(turns) => turns,
+            Err(CloudError::Gone) => {
+                state.note_gone(&thread_id);
+                return gone("gone", GONE);
+            }
             Err(error) => return refusal(&error),
         };
         added = match state.merge_remote(&thread_id, turns).await {
@@ -1063,6 +1272,17 @@ pub(crate) async fn run_message(
         reject_chat_turn(&state, &thread, &task_id, &prompt, status, why)
     };
     let thread_id = &thread.thread_id;
+    let refuse_error = |error: &CloudError, gone_text: &str| {
+        if *error != CloudError::Gone {
+            return refuse(status_of(error), &error.to_string());
+        }
+        state.note_gone(thread_id);
+        let refused = refuse(StatusCode::NOT_FOUND, gone_text);
+        match refused.status() {
+            StatusCode::NOT_FOUND => gone("failed", gone_text),
+            _ => refused,
+        }
+    };
     let id = match state.remote_reference(thread_id) {
         Ok(Some((_, reference))) => reference.session_id,
         Ok(None) => {
@@ -1096,7 +1316,7 @@ pub(crate) async fn run_message(
         // afterwards.
         let turns = match claude_cloud::messages(&program, &id).await {
             Ok(turns) => turns,
-            Err(error) => return refuse(status_of(&error), &error.to_string()),
+            Err(error) => return refuse_error(&error, GONE_NOT_SENT),
         };
         if let Err(err) = state.merge_remote(thread_id, turns).await {
             return internal_error("Saving the messages", &err);
@@ -1125,7 +1345,7 @@ pub(crate) async fn run_message(
         if !state.end_remote_run(thread_id, &task_id, error.was_not_sent()) {
             return was_stopped();
         }
-        return refuse(status_of(&error), &error.to_string());
+        return refuse_error(&error, GONE_NOT_SENT);
     }
     let sent = state.change_remote_record(thread_id, |_, reference| reference.sending = false);
     if let Err(err) = sent {
@@ -1159,13 +1379,13 @@ pub(crate) async fn run_message(
         End::Answer(key, text) => (Some(key), text),
         End::Note(text) => (None, text),
         End::Failed(error) => {
-            let why = match error {
-                CloudError::Gone => error.to_string(),
-                error => format!(
-                    "{error} Claude has your message, so do not send it again. The answer appears \
-                     here once it can be read."
-                ),
-            };
+            if error == CloudError::Gone {
+                return refuse_error(&error, GONE);
+            }
+            let why = format!(
+                "{error} Claude has your message, so do not send it again. The answer appears \
+                 here once it can be read."
+            );
             return refuse(StatusCode::BAD_GATEWAY, &why);
         }
     };
@@ -1260,6 +1480,68 @@ mod tests {
             end(&changed, CloudState::Idle, 130),
             answer("a0", "To the phone")
         );
+    }
+
+    #[test]
+    fn the_names_of_one_session_are_one_row_and_likely_ones_are_set_apart() {
+        let listed = |id: &str, title: &str, online: bool| CloudSession {
+            id: id.into(),
+            title: title.into(),
+            place: Place::Computer,
+            state: CloudState::Idle,
+            online,
+            repository: Some("me/app".into()),
+            branch: None,
+            detail: None,
+            last_event_at: String::new(),
+            updated_at: None,
+        };
+        let earlier = |rows: &[CloudSession], owners: &[(&str, &str)]| {
+            let owners = owners.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+            let owners = owners.collect();
+            let rows = one_row_per_session(rows.to_vec(), &owners);
+            let earlier = earlier_names(&rows, &owners);
+            let ids = rows.into_iter().map(|s| s.id);
+            let (mut now, mut before): (Vec<_>, Vec<_>) = ids.partition(|id| !earlier.contains(id));
+            now.sort();
+            before.sort();
+            (now.join(" "), before.join(" "))
+        };
+        let shop = [
+            listed("A", "Shop", false),
+            listed("B", "Shop", true),
+            listed("C", "Shop", false),
+        ];
+        let is = |now: &str, before: &str| (now.to_string(), before.to_string());
+        // Once Mirk knows whose names they are, no other row stays.
+        assert_eq!(
+            earlier(&shop, &[("A", "s"), ("B", "s"), ("C", "s")]),
+            is("B", "")
+        );
+        assert_eq!(
+            earlier(&shop, &[("A", "s"), ("B", "s"), ("C", "t")]),
+            is("B C", "")
+        );
+        assert_eq!(earlier(&shop, &[]), is("B", "A C"));
+        assert_eq!(
+            earlier(&[shop[0].clone(), shop[2].clone()], &[]),
+            is("A", "C")
+        );
+
+        // What works now is always a session of its own, and so is one that differs in anything.
+        let mut other = [listed("A", "Shop", true), listed("B", "Shop", true)];
+        assert_eq!(earlier(&other, &[]), is("A B", ""));
+        other[1].online = false;
+        other[1].branch = Some("fix".into());
+        assert_eq!(earlier(&other, &[]), is("A B", ""));
+        let untitled = [
+            listed("A", claude_cloud::UNTITLED, true),
+            listed("B", claude_cloud::UNTITLED, false),
+        ];
+        assert_eq!(earlier(&untitled, &[]), is("A B", ""));
+        let mut cloud = [listed("A", "Shop", true), listed("B", "Shop", false)];
+        cloud[1].place = Place::Cloud;
+        assert_eq!(earlier(&cloud, &[]), is("A B", ""));
     }
 
     #[test]

@@ -12,8 +12,10 @@ use crate::session_sync::Followed;
 use mirk_bridge::gentle_reading::{self, Stop};
 use mirk_bridge::known_transcripts::{KnownTranscripts, SavedTranscript};
 use mirk_bridge::session_importer::{
-    discover_local_sessions, read_long_transcript, FoundSession, SessionSink, Transcript,
+    discover_local_sessions, read_long_transcript, AppNotes, AppPart, FoundSession, SessionSink,
+    Transcript,
 };
+use mirk_store::ChatPart;
 use std::collections::VecDeque;
 use std::sync::{MutexGuard, Once, PoisonError};
 
@@ -24,7 +26,7 @@ const BOOT_IMPORT_DELAY: Duration = Duration::from_secs(60);
 
 /// Raise it when Mirk understands transcripts better or notes other things about them: files of
 /// another format are ignored, so everything is read again.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct KnownFile {
@@ -56,6 +58,8 @@ pub(crate) struct ImportTally {
     /// Sessions of providers whose connection is switched off.
     pub(crate) skipped_disconnected: usize,
     pub(crate) messages_added: usize,
+    /// Chats belong together in another way than before, or were put away or taken back.
+    pub(crate) regrouped: bool,
     pub(crate) scan: ScanReport,
 }
 
@@ -113,10 +117,31 @@ impl<'a> ImportSink<'a> {
         }
     }
 
-    pub(crate) fn finish(self, scan: ScanReport) -> ImportTally {
+    /// `is_all`: the scan looked at everything there is, so what it did not find is gone.
+    pub(crate) fn finish(self, scan: ScanReport, is_all: bool) -> ImportTally {
         agent_sessions::mark_remote(self.store, &self.remote);
-        ImportTally { scan, ..self.tally }
+        let mut tally = ImportTally { scan, ..self.tally };
+        let grouped = note_apps(self.store, &tally.scan.apps, is_all)
+            .and_then(|is_new| Ok(self.store.refresh_chat_parts()? || is_new));
+        match grouped {
+            Ok(grouped) => tally.regrouped |= grouped,
+            Err(err) => warn!("finding out which chats belong together failed: {err:#}"),
+        }
+        tally
     }
+}
+
+/// Returns whether something is new.
+fn note_apps(store: &MirkStore, apps: &AppNotes, is_all: bool) -> Result<bool> {
+    let sessions = apps.sessions.iter().map(|session| mirk_store::AppSession {
+        id: session.id.clone(),
+        archived: session.archived,
+        part_of: session.part_of.as_ref().map(|part| match part {
+            AppPart::Branch(main) => (main.clone(), ChatPart::Branch),
+            AppPart::Earlier(main) => (main.clone(), ChatPart::Earlier),
+        }),
+    });
+    store.note_app_sessions(&sessions.collect::<Vec<_>>(), is_all && !apps.is_partial)
 }
 
 impl SessionSink for ImportSink<'_> {
@@ -160,11 +185,19 @@ impl SessionSink for ImportSink<'_> {
         chat.is_ok_and(|chat| chat.is_some())
     }
 
+    fn title_of(&mut self, found: &FoundSession) -> Option<String> {
+        let title = self.store.source_title(&found.external_session_id);
+        title.ok().flatten()
+    }
+
     fn has_end(&mut self, end: ImportedAgentSession) -> Option<u64> {
         let remote = remote_mark_of(&end);
         let same = self.store.unchanged_end(&import_input(end, false)).ok()??;
         let mark = same.mark?;
         self.remote.extend(remote);
+        if same.updated > 0 {
+            self.changed.extend(same.thread_id.clone());
+        }
         self.tally.record(Some(same));
         Some(mark)
     }
@@ -193,6 +226,14 @@ impl SessionSink for ImportSink<'_> {
         // One database connection serves everybody: let a waiting request go first.
         std::thread::sleep(Duration::from_millis(1));
         mark
+    }
+
+    fn is_helper(&mut self, source: ExternalAgentSource, id: &str) {
+        let _storing = self.history.map(HistoryImport::storing);
+        match self.store.forget_import(source.as_str(), id) {
+            Ok(is_gone) => self.tally.regrouped |= is_gone,
+            Err(err) => warn!(session = %id, error = %err, "removing the chat of a helper failed"),
+        }
     }
 }
 
@@ -378,7 +419,10 @@ impl AppState {
             known.begin_scan();
             let mut sink = ImportSink::of(&self.history, &self.store, scope.only);
             let (scan, long) = discover_local_sessions(Some(known), !scope.reread, &mut sink);
-            let tally = sink.finish(scan);
+            let tally = sink.finish(scan, !gentle_reading::is_stopped());
+            if tally.regrouped {
+                self.tell_chats_changed();
+            }
             if gentle_reading::is_stopped() {
                 return None;
             }
@@ -451,7 +495,9 @@ impl AppState {
                     read_long_transcript(transcript, known, &mut sink);
                 });
                 let changed = std::mem::take(&mut sink.changed);
-                sink.finish(ScanReport::default());
+                if sink.finish(ScanReport::default(), false).regrouped {
+                    self.tell_chats_changed();
+                }
                 for id in changed {
                     if let Ok(Some(thread)) = self.store.get_thread(&id) {
                         self.tell_chat_changed(&thread);
@@ -490,11 +536,15 @@ impl AppState {
     pub(crate) fn load_known(&self) {
         let history = &self.history;
         history.loaded.call_once(|| {
-            let saved = history
-                .file
-                .as_ref()
-                .and_then(|file| std::fs::read(file).ok());
-            let Some(text) = saved else { return };
+            let Some(file) = &history.file else { return };
+            let Ok(text) = std::fs::read(file) else {
+                // Chats that are there already came from a Mirk that kept no such file.
+                let chats = self.store.list_threads_page(1, None, None);
+                if !chats.is_ok_and(|chats| chats.total == 0) {
+                    history.known.distrust_ends();
+                }
+                return;
+            };
             let format = serde_json::from_slice::<KnownFormat>(&text);
             if format.is_ok_and(|known| known.format != FORMAT) {
                 history.known.distrust_ends();
@@ -594,6 +644,30 @@ fn write_known(file: &Path, known: &KnownFile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_whole_look_forgets_what_an_app_said() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let session = |id: &str, part_of| mirk_bridge::session_importer::AppSession {
+            id: id.into(),
+            archived: false,
+            part_of,
+        };
+        let earlier = Some(AppPart::Earlier("new".into()));
+        let both = vec![session("new", None), session("old", earlier)];
+        let notes = |sessions: &[mirk_bridge::session_importer::AppSession], is_partial| AppNotes {
+            sessions: sessions.to_vec(),
+            is_partial,
+        };
+        let note = |notes: AppNotes, is_all| note_apps(&store, &notes, is_all).unwrap();
+        assert!(note(notes(&both, false), true));
+        assert!(!note(notes(&both, false), true), "nothing is new");
+        // One tool alone was read, or a note was just being written.
+        assert!(!note(notes(&both[..1], false), false));
+        assert!(!note(notes(&[], true), true));
+        assert!(note(notes(&both[..1], false), true));
+        assert!(!note(notes(&both[..1], false), true));
+    }
 
     /// Synthetic home with one Claude Code chat: never read the developer's real histories.
     struct FakeHome {
@@ -936,6 +1010,30 @@ mod tests {
     }
 
     #[test]
+    fn the_chat_of_a_helper_from_an_earlier_mirk_goes() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let mut sink = ImportSink::new(&store, None);
+        let text = r#"{"role":"user","content":"Do it"}"#;
+        let codex = ExternalAgentSource::CodexCli;
+        for name in ["helper.jsonl", "chat.jsonl"] {
+            let read = mirk_bridge::session_importer::parse_raw_transcript_payload(
+                name,
+                text,
+                None,
+                Some(codex),
+            );
+            let mut session = read.unwrap();
+            session.external_session_id = name.into();
+            sink.store(session);
+        }
+        assert_eq!(store.list_threads().unwrap().len(), 2);
+        sink.is_helper(codex, "helper.jsonl");
+        let left = store.list_threads().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].external_session_id.as_deref(), Some("chat.jsonl"));
+    }
+
+    #[test]
     fn a_strange_file_only_means_reading_again() {
         let home = FakeHome::new();
         import(&home.started(&home.db()));
@@ -1066,8 +1164,23 @@ mod tests {
         let counts =
             |state: &AppState| (state.history.still_reading(), state.history.known.reads());
 
-        // Only the short one is opened.
+        // The chats came from a Mirk that kept no such file: who knows what it understood.
         let state = first_start();
+        let tally = state.import_history(QUIET).await;
+        assert_eq!((tally.unchanged, tally.changed()), (1, 0));
+        assert_eq!(state.history.still_reading(), 1);
+        all_is_read(&state).await;
+        drop(state);
+
+        // This one understood it all, and only does not know the files: the short one is opened.
+        let forgotten = |noted: String| {
+            let mut noted: serde_json::Value = serde_json::from_str(&noted).unwrap();
+            noted["transcripts"] = serde_json::json!([]);
+            noted["trusts_ends"] = true.into();
+            std::fs::write(home.known_file(), noted.to_string()).unwrap();
+        };
+        forgotten(std::fs::read_to_string(home.known_file()).unwrap());
+        let state = home.started(&home.db());
         let tally = state.import_history(QUIET).await;
         assert_eq!((tally.unchanged, tally.changed()), (2, 0));
         assert_eq!(counts(&state), (0, 1));

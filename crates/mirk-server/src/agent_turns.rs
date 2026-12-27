@@ -233,6 +233,11 @@ pub(crate) fn must_stay_here(err: &anyhow::Error) -> bool {
 
 impl TurnScope<'_> {
     pub(crate) async fn run(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
+        // Also the next pass or step of an answer. No other model may take over either.
+        if self.state.is_closing() {
+            let why = "Mirk was closed before this could run.".to_string();
+            return Err(AgentError::Busy(why).into());
+        }
         let tested = AtomicBool::new(false);
         let out = self.run_call(call, &tested).await;
         if let Ok(out) = &out {
@@ -946,7 +951,7 @@ impl AppState {
                     .to_string(),
             ));
         }
-        if *self.shutdown_tx.borrow() {
+        if self.is_closing() {
             return Err(AgentError::Failed(
                 "Mirk is closing, so this message did not run. Send it again.".to_string(),
             ));
@@ -982,21 +987,28 @@ pub(crate) async fn list_approvals_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> axum::response::Response {
-    open_approvals(&state, |ask| ask.thread_id == thread_id)
+    let approvals = open_approvals(&state, |ask| ask.thread_id == thread_id);
+    Json(serde_json::json!({ "approvals": approvals })).into_response()
 }
 
-/// The open questions of every chat.
+/// The open questions of every chat, and in `gates` the chats that wait for approval before their
+/// turn starts.
 pub(crate) async fn all_approvals_handler(
     State(state): State<AppState>,
 ) -> axum::response::Response {
-    open_approvals(&state, |_| true)
+    let gates = match state.store.chats_waiting_for_approval() {
+        Ok(gates) => gates,
+        Err(err) => return internal_error("Reading what waits for approval", &err),
+    };
+    let approvals = open_approvals(&state, |_| true);
+    Json(serde_json::json!({ "approvals": approvals, "gates": gates })).into_response()
 }
 
 fn open_approvals(
     state: &AppState,
     wanted: impl Fn(&OpenApproval) -> bool,
-) -> axum::response::Response {
-    let approvals: Vec<_> = locked(&state.agent_turns.open)
+) -> Vec<serde_json::Value> {
+    locked(&state.agent_turns.open)
         .iter()
         .filter(|ask| wanted(ask))
         .map(|ask| {
@@ -1007,8 +1019,7 @@ fn open_approvals(
                 "approval": ask.approval,
             })
         })
-        .collect();
-    Json(serde_json::json!({ "approvals": approvals })).into_response()
+        .collect()
 }
 
 #[derive(Deserialize)]

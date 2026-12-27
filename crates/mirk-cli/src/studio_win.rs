@@ -331,6 +331,8 @@ fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
 #[cfg(target_os = "windows")]
 const DESKTOP_CHROME_SCRIPT: &str = r#"
 (() => {
+  // WebView2 also runs this in the frames of the page, such as a preview.
+  if (window.top !== window) return;
   if (window.__MIRK_CHROME_INIT__) return;
   window.__MIRK_CHROME_INIT__ = true;
   window.__MIRK_DESKTOP__ = true;
@@ -509,6 +511,13 @@ fn is_app_url(app_origin: &str, target: &str) -> bool {
         })
 }
 
+/// Files of a project that Mirk shows. They come from the app's address, but are not the app.
+#[cfg(target_os = "windows")]
+fn is_preview(app_origin: &str, target: &str) -> bool {
+    let path = target.strip_prefix(app_origin);
+    path.is_some_and(|path| path.starts_with("/preview/"))
+}
+
 /// Explorer keeps the picture of an app under this name. Never put the version into it.
 #[cfg(target_os = "windows")]
 const APP_USER_MODEL_ID: &str = "WAPISolutions.MirkStudio";
@@ -635,6 +644,7 @@ fn run_native_frameless_window(
     let app_origin = url.clone();
     let nav_origin = app_origin.clone();
     let popup_origin = app_origin.clone();
+    let last_popup = std::sync::Mutex::new(None::<std::time::Instant>);
     let page_proxy = proxy.clone();
     let title_proxy = event_loop.create_proxy();
     let webview_res = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -650,7 +660,15 @@ fn run_native_frameless_window(
             false
         })
         .with_new_window_req_handler(move |target, _features| {
-            if !is_app_url(&popup_origin, &target) {
+            // A shown page can ask for windows without end, and nobody has clicked.
+            let is_too_soon = {
+                let mut last = last_popup.lock().unwrap_or_else(|e| e.into_inner());
+                let last = last.replace(std::time::Instant::now());
+                last.is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(1))
+            };
+            let is_elsewhere =
+                !is_app_url(&popup_origin, &target) || is_preview(&popup_origin, &target);
+            if is_elsewhere && !is_too_soon {
                 open_in_system_browser(&target);
             }
             wry::NewWindowResponse::Deny
@@ -663,7 +681,8 @@ fn run_native_frameless_window(
         })
         .with_ipc_handler(move |req| {
             // Only the Mirk page commands the window, whatever else may ever be loaded here.
-            if !is_app_url(&app_origin, &req.uri().to_string()) {
+            let from = req.uri().to_string();
+            if !is_app_url(&app_origin, &from) || is_preview(&app_origin, &from) {
                 return;
             }
             if let Some(cmd) = parse_page_message(req.body()) {
@@ -945,6 +964,21 @@ mod spare_port_tests {
 mod desktop_tests {
     use super::*;
     use tao::{dpi::PhysicalSize, platform::windows::IconExtWindows, window::Icon};
+
+    #[test]
+    fn a_shown_page_is_not_the_app() {
+        let app = "http://127.0.0.1:7420";
+        assert!(is_preview(app, "http://127.0.0.1:7420/preview/p-1/a.html"));
+        for other in [
+            app,
+            "http://127.0.0.1:7420/",
+            "http://127.0.0.1:7420/?next=/preview/p-1",
+            "http://127.0.0.1:7421/preview/p-1/a.html",
+            "https://example.com/preview/p-1/a.html",
+        ] {
+            assert!(!is_preview(app, other), "{other}");
+        }
+    }
 
     #[test]
     fn only_the_mirk_that_answers_is_stopped() {
