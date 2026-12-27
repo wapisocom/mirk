@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-27
+
 ### Added
 - *Preview*, a third tab at the right of the chat: pages, pictures, PDFs and documents that the chat made, dev
   servers that run on this computer, and other pages of the folder. A page is shown again when its file changes.
@@ -29,7 +31,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ### Fixed
 - A message that was taken back or corrected in the tool no longer stays beside its new version.
 - Chats that the first versions of Mirk imported no longer hold the conversation twice, once with a row for each
-  run of a tool.
+  run of a tool. A message goes only when the source that was read has it: a shorter copy of a transcript, or the
+  tool's list of prompts alone, takes nothing away.
+- A second Mirk that starts while the database gets its new version waits for it.
 - A half-written answer is there again after a look at another chat or a reload, and a second pass no longer
   replaces the text of the first one.
 - A long answer no longer depends on one request that stays open for all of its time.
@@ -226,6 +230,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/wapisocom/mirk/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/wapisocom/mirk/compare/v0.8.1...v0.8.2
 [0.4.0]: https://github.com/wapisocom/mirk/compare/v0.3.1...v0.4.0
