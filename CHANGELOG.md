@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-27
+
 ### Added
 - **Token saver** (*On* by default, *Strong*, *Off*) next to the message box:
   - Long chats with Claude Code and Codex are summed up by the tool itself at about 200,000 tokens. A size that
@@ -183,5 +185,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/wapisocom/mirk/compare/v0.8.1...v0.8.2
 [0.4.0]: https://github.com/wapisocom/mirk/compare/v0.3.1...v0.4.0

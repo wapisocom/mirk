@@ -3533,6 +3533,41 @@ mod tests {
         }
     }
 
+    /// `AnthropicDiscovery` whose fingerprint covers only the endpoint and the key. The real one
+    /// also covers the sign-in file of the Claude CLI on this machine, and that file changes by
+    /// itself when the CLI renews its sign-in, also in the middle of a test.
+    struct KeyOnly(AnthropicDiscovery);
+
+    impl ModelDiscovery for KeyOnly {
+        fn provider(&self) -> ProviderId {
+            self.0.provider()
+        }
+        fn offline_models(&self, home: &Path) -> Vec<DiscoveredModel> {
+            self.0.offline_models(home)
+        }
+        fn discover_live<'a>(
+            &'a self,
+            http: &'a reqwest::Client,
+        ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, DiscoveryError>> {
+            self.0.discover_live(http)
+        }
+        fn discover_cli<'a>(
+            &'a self,
+            home: &'a Path,
+        ) -> BoxFuture<'a, Result<Option<Vec<DiscoveredModel>>, DiscoveryError>> {
+            self.0.discover_cli(home)
+        }
+        fn has_credentials(&self) -> bool {
+            self.0.has_credentials()
+        }
+        fn fingerprint(&self) -> u64 {
+            self.0
+                .api_key
+                .as_ref()
+                .map_or(0, |k| credential_fingerprint(&[&self.0.base, k]))
+        }
+    }
+
     // ---- Anthropic ----
 
     #[tokio::test]
@@ -3862,7 +3897,7 @@ mod tests {
                 Duration::ZERO,
             )
             .with_min_force_interval(Duration::ZERO);
-        let d = anthropic(&base);
+        let d = KeyOnly(anthropic(&base));
 
         // no previous list, 401 -> static/alias fallback, flagged stale with error kind
         flip.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -3913,7 +3948,7 @@ mod tests {
         })
         .await;
         let svc = DiscoveryService::with_clients(client(), client());
-        let d = anthropic(&base);
+        let d = KeyOnly(anthropic(&base));
         svc.discover(&d, &home, false).await;
         svc.discover(&d, &home, false).await;
         assert_eq!(
@@ -3927,18 +3962,18 @@ mod tests {
         assert_eq!(mock.requests().len(), 2);
 
         // key rotation invalidates the cache and the last-good list
-        let d2 = AnthropicDiscovery {
+        let d2 = KeyOnly(AnthropicDiscovery {
             base: base.clone(),
             api_key: Some("OTHER-KEY-456".to_string()),
-        };
+        });
         svc.discover(&d2, &home, false).await;
         assert_eq!(mock.requests().len(), 3);
 
         // key removed: no credentials -> offline models only, nothing stale-live is reused
-        let d3 = AnthropicDiscovery {
+        let d3 = KeyOnly(AnthropicDiscovery {
             base,
             api_key: None,
-        };
+        });
         let o = svc.discover(&d3, &home, false).await;
         assert!(o.models.iter().all(|m| m.source != ModelSource::Live));
         assert_eq!(mock.requests().len(), 3, "no key -> no request");
