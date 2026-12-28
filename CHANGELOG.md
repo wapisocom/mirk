@@ -22,7 +22,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   - A message that did not reach Mirk does not start after you pressed Stop, and its text comes back.
   - The messages of a chat arrive in the order in which you wrote them.
   - The answer and the text that is being written appear after a lost connection without a click.
-  - A new chat or a sync that comes late no longer takes you away from what you are writing.
+  - A new chat or a sync that comes late no longer takes you away from what you are writing, and a message for a
+    new chat goes to that chat, whatever you clicked before it was there.
+  - A message without an answer is in the box again when you close the page and come back, if it did not arrive.
   - The window loads its page again when the start did not succeed, instead of showing the start picture for good.
   - Mirk Studio and `mirk studio` no longer start a second Mirk beside a running one because one question to it got
     lost. The second one ended the work of the first.

@@ -80,6 +80,7 @@ struct RunningMirk {
 }
 
 /// Asks the instance on `addr` what it is. `None` = nothing answered as Mirk.
+#[cfg(target_os = "windows")]
 fn running_mirk(addr: &SocketAddr) -> Option<RunningMirk> {
     mirk_in(&local_request(addr, "GET", "/health", None, "")?.1)
 }

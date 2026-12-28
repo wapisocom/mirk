@@ -199,10 +199,15 @@ function sourceAgentMeta(source = "mirk") {
 /* ---------- Requests to the service ---------- */
 /** When a request is sent again after its connection broke, and when a second one goes beside it. */
 const REPEAT_AFTER_MS = [250, 1000];
+/** How it goes on when that did not help while another request hangs, which may never end. */
+const BESIDE_ONE_THAT_HANGS_MS = [2500, 5000, 10000];
 const SECOND_AFTER_MS = 2500;
+const THIRD_AFTER_MS = 15000;
 /** The same for what can take long: later than nearly all of these answers. */
 const SECOND_AFTER_LONG_MS = 90000;
-/** When a change is not sent again any more. The service knows its id somewhat longer. */
+/** When nobody waits any longer, and a change is not sent again any more. */
+const ENDS_AFTER_MS = 60000;
+/** The same for what can take long. The service knows the id of a change somewhat longer. */
 const STOPS_ASKING_AFTER_MS = 600000;
 
 const newRequestId = () =>
@@ -223,6 +228,8 @@ function api(path, options = {}, { patient = false, onlyReads = false, endsWithP
   const headers = { ...options.headers, ...(isChange && { "X-Mirk-Request": id }) };
   const { signal } = options;
   const waits = endsWithPage ? [] : [...REPEAT_AFTER_MS];
+  const more = [...BESIDE_ONE_THAT_HANGS_MS];
+  const isLate = () => isChange && Date.now() - began > (patient ? STOPS_ASKING_AFTER_MS : ENDS_AFTER_MS);
   const timers = [];
   const rest = new AbortController();
   const began = Date.now();
@@ -234,7 +241,10 @@ function api(path, options = {}, { patient = false, onlyReads = false, endsWithP
       rest.abort();
       settle(value);
     };
+    const giveUp = (err) => end(reject, Object.assign(err, { isUnreached: true }));
     const ask = async () => {
+      // The computer can have slept meanwhile.
+      if (open && isLate()) return;
       open += 1;
       for (;;) {
         try {
@@ -246,13 +256,9 @@ function api(path, options = {}, { patient = false, onlyReads = false, endsWithP
           return;
         } catch (err) {
           if (rest.signal.aborted) return;
-          const isLate = isChange && Date.now() - began > (patient ? STOPS_ASKING_AFTER_MS : 60000);
-          if (!waits.length || isLate) {
-            open -= 1;
-            if (!open) end(reject, Object.assign(err, { isUnreached: true }));
-            return;
-          }
-          await new Promise((done) => timers.push(setTimeout(done, waits.shift())));
+          const pause = waits.length || open === 1 ? waits.shift() : more.shift();
+          if (pause === undefined || isLate()) return giveUp(err);
+          await new Promise((done) => timers.push(setTimeout(done, pause)));
         }
       }
     };
@@ -260,7 +266,11 @@ function api(path, options = {}, { patient = false, onlyReads = false, endsWithP
     signal?.addEventListener("abort", () => end(reject, signal.reason), { signal: rest.signal });
     ask();
     // A request that hangs would otherwise keep whoever waits for it for ever.
-    if (!endsWithPage) timers.push(setTimeout(ask, patient || onlyReads ? SECOND_AFTER_LONG_MS : SECOND_AFTER_MS));
+    if (endsWithPage) return;
+    timers.push(setTimeout(ask, patient || onlyReads ? SECOND_AFTER_LONG_MS : SECOND_AFTER_MS));
+    if (patient || onlyReads) return;
+    timers.push(setTimeout(ask, THIRD_AFTER_MS));
+    timers.push(setTimeout(() => giveUp(new Error("No answer")), ENDS_AFTER_MS));
   });
 }
 
@@ -3796,7 +3806,7 @@ async function onChatsChanged(again = 0) {
   } else if (res.ok && !isSessionWorking()) {
     const { thread } = await res.json();
     if (!thread) return;
-    if (thread.part === "same" && thread.main_id) return void (await openThread(id));
+    if (thread.part === "same" && thread.main_id) return void (await openThread(id, { isReload: true }));
     // It is in none of the loaded lists, so its row is made of what is known here.
     const { archived = false, main_id = null, part = null } = thread;
     Object.assign(state.activeThread, { archived, main_id, part });
@@ -5089,7 +5099,7 @@ function showRemoteSessions() {
 /** The session of the open chat has a chat of its own by now, so nobody has to stay in an empty copy. */
 function leaveEmptyCopy() {
   const chat = openRemoteSessionOfChat()?.thread_id;
-  if (!chat || chat === state.activeThreadId || sessionPage.shown) return;
+  if (!chat || chat === state.activeThreadId || sessionPage.shown || leaving) return;
   if (state.messages.length || state.pendingQueue.length || isSessionWorking()) return;
   if (document.getElementById("composer-input")?.value.trim()) return;
   openThread(chat);
@@ -6668,22 +6678,31 @@ function applyThreadPayload(data) {
   if (prevMsgFp !== nextFp) loadChatTokens();
 }
 
+/** The new chat that was asked for last: { folder, seq, opening }. It opens as long as `seq` is the
+    `openThreadSeq`; whoever opened another chat since stays there. */
 let chatBeingMade = null;
-/** The `openThreadSeq` when a new chat was asked for the last time. Whoever opens another chat since stays there. */
-let newChatSeq = 0;
+/** The last new chat: its id and its computer. It is in no list yet. */
+let lastMade = null;
 
 /** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. Asked
     again before it is there, it is the same chat. */
-function createNewThread(folder) {
+function createNewThread(asked) {
+  const folder = asked || state.activeFolder || "workspace";
+  if (chatBeingMade?.folder === folder && chatBeingMade.seq === openThreadSeq) return chatBeingMade.opening;
   writesWithoutChat();
-  newChatSeq = openThreadSeq;
-  chatBeingMade ||= whileLeaving(makeNewThread(folder)).finally(() => (chatBeingMade = null));
-  return chatBeingMade;
+  const made = { folder, seq: ++openThreadSeq };
+  chatBeingMade = made;
+  made.opening = whileLeaving(makeNewThread(made)).finally(() => {
+    if (chatBeingMade === made) chatBeingMade = null;
+  });
+  return made.opening;
 }
 
-async function makeNewThread(folder) {
+async function makeNewThread(made) {
   setNavOpen(false);
-  let targetFolder = folder || state.activeFolder || "workspace";
+  let targetFolder = made.folder;
+  // The chat that stays open: a look at it that was on its way does not count any more.
+  const stay = () => made.seq === openThreadSeq && state.activeSessionId && refreshActiveChat(state.activeSessionId);
   // A cloud agent's folder has no directory on this computer.
   const cloudOnly = (name) => {
     const inIt = state.threads.filter((t) => t.folder === name);
@@ -6714,14 +6733,17 @@ async function makeNewThread(folder) {
     if (res.status === 400 && beside && beside !== own) res = await ask(own);
   } catch (_) {
     showToast("Could not reach the Mirk service.", true);
+    stay();
     return null;
   }
   if (!res.ok) {
     showToast(await responseErrorText(res, "Could not start a new chat"), true);
+    stay();
     return null;
   }
   const created = await res.json();
-  if (newChatSeq !== openThreadSeq) {
+  lastMade = { id: created.thread_id, computer: created.computer || HERE };
+  if (made.seq !== openThreadSeq) {
     loadFoldersAndThreads(false);
     return created.thread_id;
   }
@@ -6730,17 +6752,23 @@ async function makeNewThread(folder) {
   setHistoryTab("local");
   loadFoldersAndThreads(false);
   // What is written stays in the box when the chat does not come. Asked again, it is the same new chat.
-  if ((await openThread(created.thread_id)) === null) return null;
+  const opening = openThread(created.thread_id);
+  made.seq = openThreadSeq;
+  if ((await opening) === null) return null;
   document.getElementById("composer-input")?.focus();
   return created.thread_id;
 }
 
 let openThreadSeq = 0;
 /** Opens a chat. Returns the id of the one that is open now, which is another one for a copy, false when it is
-    gone or another one was opened, or null when it did not come. `quiet`: without a word about that. */
-async function openThread(threadId, { quiet = false } = {}) {
+    gone or another one was opened, or null when it did not come. `quiet`: without a word about that.
+    `isReload`: it is the open chat, so another one that the person has clicked meanwhile opens all the same. */
+async function openThread(threadId, { quiet = false, isReload = false } = {}) {
   if (!threadId) return false;
-  const mySeq = ++openThreadSeq;
+  const mySeq = isReload ? openThreadSeq : ++openThreadSeq;
+  const refresh = isReload ? ++sessionRefreshSeq : 0;
+  const from = state.activeThreadId;
+  const isLate = () => mySeq !== openThreadSeq || (isReload && from !== state.activeThreadId);
   const told = toldOfDraft;
   let isGone = false;
   // The chat that stays open: a look at it that was on its way does not count any more.
@@ -6756,22 +6784,29 @@ async function openThread(threadId, { quiet = false } = {}) {
     const main = data?.thread?.part === "same" && data.thread.main_id ? await load(data.thread.main_id) : null;
     if (main?.thread) data = main;
     // A later click won while this response was in flight: drop the stale one.
-    if (mySeq !== openThreadSeq) return false;
+    if (isLate()) return false;
     if (!data?.thread) {
       if (!quiet) showToast("Could not open this chat.", true);
       stay();
       return isGone ? false : null;
     }
     if (main?.thread) moveDraft(threadId, data.thread.thread_id);
+    if (isReload) sessionRefreshShown = Math.max(sessionRefreshShown, refresh);
     applyThreadPayload(withoutOldDraft(data, told));
     loadApprovals(data.thread.thread_id);
     return data.thread.thread_id;
   } catch (_) {
-    if (mySeq !== openThreadSeq) return false;
+    if (isLate()) return false;
     if (!quiet) showToast("Could not reach the Mirk service.", true);
     stay();
     return null;
   }
+}
+
+/** The computer on which the tools of a chat work, also of one that is not open. */
+function computerOfChat(threadId) {
+  if (lastMade?.id === threadId) return lastMade.computer;
+  return state.threads.find((t) => t.thread_id === threadId)?.computer || HERE;
 }
 
 /** Leaves the open chat, because it is not there any more. */
@@ -7325,7 +7360,7 @@ function renderMessages() {
       } catch (_) {
         showToast("Could not reach the Mirk service.", true);
       }
-      await openThread(state.activeThreadId);
+      await openThread(state.activeThreadId, { isReload: true });
       ensureSessionWatchdog();
     });
   });
@@ -7348,7 +7383,7 @@ function renderMessages() {
       } catch (_) {
         showToast("Could not reach the Mirk service.", true);
       }
-      await openThread(state.activeThreadId);
+      await openThread(state.activeThreadId, { isReload: true });
       ensureSessionWatchdog();
     });
   });
@@ -8264,6 +8299,7 @@ function syncWorkingChrome() {
 /* A stopped tool can need some seconds to end: the page says so from the first moment. */
 const stoppingChats = new Map();
 const isStopping = () => stoppingChats.has(state.activeThreadId || "");
+const STOPPING_MS = 25000;
 
 function beginStopping(threadId) {
   clearTimeout(stoppingChats.get(threadId));
@@ -8271,7 +8307,7 @@ function beginStopping(threadId) {
   const timer = setTimeout(() => {
     endStopping(threadId);
     if (threadId === state.activeThreadId) refreshActiveChat(state.activeSessionId);
-  }, 25000);
+  }, STOPPING_MS);
   stoppingChats.set(threadId, timer);
   paintStopping(threadId);
 }
@@ -8690,11 +8726,19 @@ async function isTakenOut(threadId, { queue_id: queueId, task_id: taskId }) {
   return !queue.some((q) => q.queue_id === queueId) && !hasTask(taskId, messages, queue, session?.active_task?.task_id);
 }
 
+/** The waiting messages that are on their way into the box. */
+const inEdit = new Set();
+
 /** Puts a waiting message back into the message box, below what is written there. */
 async function editQueued(queueId) {
   const threadId = state.activeThreadId;
   const waiting = state.pendingQueue.find((q) => q.queue_id === queueId);
-  if (!waiting || !((await cancelActiveTurn({ queueId })) || (await isTakenOut(threadId, waiting)))) return;
+  // The queue is drawn again meanwhile, and its new button can be clicked too.
+  if (!waiting || inEdit.has(queueId)) return;
+  inEdit.add(queueId);
+  const isOut = (await cancelActiveTurn({ queueId })) || (await isTakenOut(threadId, waiting));
+  inEdit.delete(queueId);
+  if (!isOut) return;
   const { prompt } = waiting;
   const skills = waiting.chat?.request?.attached_skills || [];
   giveBack(threadId, { prompt, skills }, { isBelow: true });
@@ -8708,14 +8752,17 @@ const unanswered = new Map();
     it could arrive first, and then Stop would be about the wrong one. */
 const lastSent = new Map();
 const IN_ORDER_MS = 5000;
-/** Those that wait for it: { threadId, message }. */
-const inLine = new Set();
+/** All that have no answer yet, in the order in which they were sent: { threadId, message, waits }. Those that
+    wait for the one before them were not sent yet. */
+const underWay = new Set();
+let messagesSent = 0;
 
-/** The page closes: what was not sent yet is there again the next time. */
+/** The page closes: a message without an answer is there again the next time, if it did not arrive. */
 function keepUnsent() {
-  // Each one goes before what is there already.
-  for (const { threadId, message } of [...inLine].reverse()) giveBack(threadId, message);
-  inLine.clear();
+  for (const one of [...underWay]) {
+    giveBack(one.threadId, one.message, { mayHaveArrived: Boolean(one.message.to) });
+    if (one.waits) underWay.delete(one);
+  }
   keepDraft();
 }
 
@@ -8748,6 +8795,9 @@ async function cancelActiveTurn(opts = {}) {
     message.stop = new Promise((done) => (tellMessage = done));
     message.gives.abort();
   }
+  // A Stop that arrives after the page has given it up would end what was begun since.
+  const ends = new AbortController();
+  const timer = queueEdit ? 0 : setTimeout(() => ends.abort(new Error("No answer")), STOPPING_MS);
   try {
     const res = await api(
       `/api/v1/threads/${encodeURIComponent(threadId)}/cancel`,
@@ -8760,6 +8810,7 @@ async function cancelActiveTurn(opts = {}) {
           queue_id: opts.queueId || null,
           ...(message && { message_request: message.id }),
         }),
+        signal: ends.signal,
       },
       { id }
     );
@@ -8803,6 +8854,7 @@ async function cancelActiveTurn(opts = {}) {
     }
     showToast("Could not reach the Mirk service.", true);
   } finally {
+    clearTimeout(timer);
     tellMessage();
   }
 }
@@ -8962,20 +9014,51 @@ function joinedDraft(first, second) {
   };
 }
 
+/** Chat id -> the messages that came back into its box last, in the order in which they were sent. */
+const cameBack = new Map();
+
+/** The text of the box with a message that came back: below those that were sent before it and came back too,
+    and above what was written since. */
+function textWithReturned(threadId, { at, prompt }, written = "") {
+  const text = written.trim();
+  const known = cameBack.get(threadId) || [];
+  const top = known.map((one) => one.prompt).join("\n\n");
+  const isThere = top && `${text}\n\n`.startsWith(`${top}\n\n`);
+  const others = isThere ? known.filter((one) => one.at !== at) : [];
+  const back = [...others, { at, prompt: prompt.trim() }].sort((a, b) => a.at - b.at);
+  cameBack.set(threadId, back);
+  const rest = isThere ? text.slice(top.length).trim() : text;
+  return joinedDraft({ prompt: back.map((one) => one.prompt).join("\n\n") }, { prompt: rest }).prompt;
+}
+
 /** Puts a message that was not sent before what is written in its chat by now, or below it. One from a
     button comes only into an empty box. `mayHaveArrived`: the next look at the chat tells whether it is
     there. */
 function giveBack(threadId, message, { mayHaveArrived = false, isBelow = false } = {}) {
   const isOpen = threadId === (state.activeThreadId || "");
+  // What is written for the chat that is about to open does not become a part of this one.
+  const next = isOpen && leaving?.from === threadId ? leaving : null;
+  const ahead = next ? takeWrittenSince(threadId) : "";
+  const goOn = () => {
+    if (!next) return;
+    leaving = next;
+    const input = document.getElementById("composer-input");
+    if (!input) return;
+    next.prompt = ahead && input.value.trim() ? `${input.value.trimEnd()}\n\n` : input.value;
+    input.value = next.prompt + ahead;
+  };
   if (isOpen) keepDraft(threadId);
   const written = drafts.get(threadId);
-  if (message.isFromButton && written?.prompt.trim()) return;
+  if (message.isFromButton && written?.prompt.trim()) return goOn();
   const { prompt, id, to, isHandOver } = message;
   const back = { ...message, unsent: mayHaveArrived ? [{ prompt, id, to, isHandOver }] : [] };
-  drafts.set(threadId, isBelow ? joinedDraft(written, back) : joinedDraft(back, written));
+  const whole = isBelow ? joinedDraft(written, back) : joinedDraft(back, written);
+  if (message.at) whole.prompt = textWithReturned(threadId, message, written?.prompt);
+  drafts.set(threadId, whole);
   storeDraft(threadId);
   if (!isOpen) return;
   fillComposer(drafts.get(threadId));
+  goOn();
   document.getElementById("composer-input")?.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
@@ -9069,8 +9152,8 @@ function changeDraft(from, to, isNew) {
   const written = takeWrittenSince(from);
   keepDraft(from);
   // What was written without a chat goes to the next one that is new.
-  if (isNew && drafts.has("") && !drafts.has(to)) {
-    drafts.set(to, drafts.get(""));
+  if (isNew && drafts.has("")) {
+    drafts.set(to, drafts.has(to) ? joinedDraft(drafts.get(""), drafts.get(to)) : drafts.get(""));
     storeDraft(to);
     dropDraft("");
   }
@@ -9085,6 +9168,7 @@ function changeDraft(from, to, isNew) {
 /** The text was sent, or its chat is gone. What another chat has in the box stays. */
 function dropDraft(threadId) {
   drafts.delete(threadId);
+  cameBack.delete(threadId);
   storeDraft(threadId);
   if (threadId === (state.activeThreadId || "")) fillComposer();
 }
@@ -9196,9 +9280,19 @@ async function sendPrompt(opts = {}) {
   if (!key && state.inFlight.get("")) return;
   // It was written for the chat that is about to open. If that fails, it stays in the box.
   if (fromBox && leaving?.from === key && input.value !== leaving.prompt) {
-    const opened = await leaving.opening;
+    const { prompt: before, opening } = leaving;
+    const written = input.value.startsWith(before) ? input.value.slice(before.length).trim() : "";
+    const opened = await opening;
     if (opened && opened === state.activeThreadId) await sendPrompt(opts);
-    else if (!opened && !leaving) showToast("The chat did not open, so your message is still in the box.", true);
+    else if (opened && written && input.value.trimEnd().endsWith(written)) {
+      // Another chat was opened since, and the text went along into its box.
+      input.value = input.value.trimEnd().slice(0, -written.length).trimEnd();
+      if (leaving) leaving.prompt = input.value;
+      keepDraft();
+      growComposer();
+      giveBack(opened, { prompt: written });
+      showToast("You opened another chat, so your message was not sent. It waits in the new chat.", true);
+    } else if (!leaving) showToast("The chat did not open, so your message is still in the box.", true);
     return;
   }
   const track = (id, by) => {
@@ -9234,11 +9328,13 @@ async function sendPrompt(opts = {}) {
     skills: fromBox ? Array.from(state.attachedSkills) : [],
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
     isFromButton: !fromBox,
+    at: ++messagesSent,
   };
   let requestOk = false;
   /** The daemon said that nothing runs or waits in this chat any more. */
   let turnOver = false;
   let targetThreadId = state.activeThreadId;
+  const way = { message: unsent, waits: false, get threadId() { return targetThreadId; } };
   const answered = () => {
     if (unanswered.get(targetThreadId) === unsent) unanswered.delete(targetThreadId);
     unsent.isAnswered?.();
@@ -9253,6 +9349,7 @@ async function sendPrompt(opts = {}) {
       key = targetThreadId;
     }
 
+    underWay.add(way);
     if (fromBox) {
       // Somebody went on writing while the chat was made.
       if (state.activeThreadId === targetThreadId) keepDraft();
@@ -9297,7 +9394,9 @@ async function sendPrompt(opts = {}) {
         { id: unsent.id }
       );
     };
-    const model = state.modelOverride === "auto" ? null : state.modelOverride;
+    // Another chat, on another computer, can be open by now.
+    const pinned = targetThreadId === state.activeThreadId ? state.modelOverride : pinnedModel(computerOfChat(targetThreadId));
+    const model = pinned === "auto" ? null : pinned;
     const settings = {
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
       arbiter_mode: state.arbiterMode,
@@ -9313,10 +9412,10 @@ async function sendPrompt(opts = {}) {
     const ahead = lastSent.get(targetThreadId);
     lastSent.set(targetThreadId, new Promise((done) => (unsent.isAnswered = done)));
     if (ahead) {
-      const waiting = { threadId: targetThreadId, message: unsent };
-      inLine.add(waiting);
+      way.waits = true;
       await Promise.race([ahead, sleepMs(IN_ORDER_MS)]);
-      if (!inLine.delete(waiting)) return; // It is in the box again.
+      if (!underWay.has(way)) return; // It is in the box again.
+      way.waits = false;
     }
     const told = toldOfTurn;
     let res = await (unsent.isHandOver ? handOver() : send());
@@ -9335,6 +9434,7 @@ async function sendPrompt(opts = {}) {
     toldOfTurn += 1;
     if (res.ok) {
       requestOk = true;
+      underWay.delete(way);
       const data = await res.json();
       const isStarted = data.status === "started";
       turnOver =
@@ -9368,6 +9468,9 @@ async function sendPrompt(opts = {}) {
       // goes back into the box.
       const answer = await res.json().catch(() => null);
       turnOver = answer?.status === "failed";
+      if (turnOver) underWay.delete(way);
+      // The service would say the same to its old id.
+      unsent.to = null;
       const isGone = answer?.code === "session_gone" || answer?.code === "cloud_chat_read_only";
       if (isGone && isRemoteCopy(thread)) noteSessionGone(targetThreadId);
       await messageRefused(targetThreadId, unsent, reason, { recorded: turnOver });
@@ -9387,6 +9490,7 @@ async function sendPrompt(opts = {}) {
     }
   } finally {
     answered();
+    underWay.delete(way);
     track(key, -1);
     endStopping("");
     if (key && !state.inFlight.has(key)) {
@@ -9433,7 +9537,7 @@ async function messageRefused(threadId, unsent, reason, { recorded = false, mayH
   const last = state.messages[state.messages.length - 1];
   if (last?.role === "user" && !last.message_id) state.messages = state.messages.slice(0, -1);
   updateSessionPill("IDLE");
-  const opened = await openThread(threadId);
+  const opened = await openThread(threadId, { isReload: true });
   if (recorded) return false;
   // Another chat can have been opened meanwhile.
   if (opened && opened === state.activeThreadId && messageArrived(unsent.id)) return true;
@@ -10133,7 +10237,7 @@ async function attachRealProjectFolder(folderName, workingDir, threadId) {
   }
   if (threadId) {
     await loadFoldersAndThreads(false);
-    if (state.activeThreadId === threadId) await openThread(threadId);
+    if (state.activeThreadId === threadId) await openThread(threadId, { isReload: true });
     showToast("Project directory updated. You can resend the request.");
     return true;
   }
@@ -10605,7 +10709,7 @@ async function takeFolderThere(path) {
   if (!answer?.data) return;
   if (threadId) {
     await loadFoldersAndThreads(false);
-    if (state.activeThreadId === threadId) await openThread(threadId);
+    if (state.activeThreadId === threadId) await openThread(threadId, { isReload: true });
     showToast("Project directory updated. You can resend the request.");
     leaveConnectForChat();
     return;
@@ -11979,6 +12083,7 @@ async function performExternalHistorySync({ quiet = false, keepView = false } = 
     return;
   }
   historySyncInFlight = true;
+  const hadNoChats = state.threads.length === 0;
   const done = () => {
     historySyncInFlight = false;
     state.lastAutoSyncAt = Date.now();
@@ -12017,7 +12122,9 @@ async function performExternalHistorySync({ quiet = false, keepView = false } = 
     showStillReading(Number(data.still_reading) || 0);
 
     // A quiet scan only touches the DOM when something actually changed.
-    if (!quiet || added > 0 || updated > 0 || remoteChanged || listIsBehind(data.threads || [])) {
+    // The first chats can be in the list already, but then none of them was opened.
+    const opensFirst = hadNoChats && !state.activeThreadId;
+    if (!quiet || added > 0 || updated > 0 || remoteChanged || opensFirst || listIsBehind(data.threads || [])) {
       const seen = openThreadUpdatedAt();
       await loadFoldersAndThreads(false);
       const openChatChanged = openThreadUpdatedAt() !== seen;
@@ -12568,6 +12675,9 @@ function bindEvents() {
     scheduleLivePreview();
   });
   window.addEventListener("pagehide", keepUnsent);
+  // The browser kept this page and shows it again. What it was sending is in the box too, so it starts anew and
+  // looks what arrived.
+  window.addEventListener("pageshow", (ev) => ev.persisted && underWay.size && window.location.reload());
   window.addEventListener("storage", (ev) => {
     if (ev.key === DRAFTS_KEY) followDrafts(ev.oldValue, ev.newValue);
   });
@@ -12788,19 +12898,17 @@ function bindEvents() {
     const inp = document.getElementById("new-task-input");
     const title = inp?.value.trim();
     if (!title) return;
+    // Empty at once: a second Enter would add the same step again.
+    inp.value = "";
     const threadId = state.activeThreadId || (await createNewThread(state.activeFolder || "workspace"));
-    if (!threadId) return;
-    const res = await taskRequest(
-      `/api/v1/threads/${encodeURIComponent(threadId)}/tasks`,
-      "POST",
-      {
-        title,
-        model_name: state.livePreviewRouting?.selected_model_name || "Auto",
-        effort: state.livePreviewRouting?.selected_effort || "Auto",
-      }
-    );
-    if (res) {
-      inp.value = "";
+    const step = {
+      title,
+      model_name: state.livePreviewRouting?.selected_model_name || "Auto",
+      effort: state.livePreviewRouting?.selected_effort || "Auto",
+    };
+    const res = threadId && (await taskRequest(`/api/v1/threads/${encodeURIComponent(threadId)}/tasks`, "POST", step));
+    if (!res) inp.value ||= title;
+    else {
       const data = await res.json();
       if (threadId !== state.activeThreadId) return;
       state.tasks = data.tasks || [];

@@ -223,8 +223,8 @@ function openPage(answer, { desktop = false, stored = new Map(), clock = false }
     const body = options.body ? JSON.parse(options.body) : undefined;
     const path = address.replace("?wait=false", "");
     const request = { path, body, ...(path !== address && { isFollowed: true }) };
-    // Random, so no part of what is compared.
-    requests.push(Object.defineProperty(request, "id", { value: options.headers?.["X-Mirk-Request"] }));
+    // No part of what is compared.
+    requests.push(Object.defineProperties(request, { id: { value: options.headers?.["X-Mirk-Request"] }, signal: { value: options.signal } }));
     const list = path.startsWith("/api/v1/threads?") || path === "/api/v1/threads";
     const reply = (await answer?.(options.method || "GET", path, body)) || (list ? { threads: THREADS } : {});
     const [status, data] = Array.isArray(reply) ? reply : [200, reply];
@@ -4961,10 +4961,151 @@ test("a message that waits for the one before it is not lost when the page close
     await page.pass(100);
   }
   page.window.fire("pagehide");
-  assert.equal(openComposer(null, { stored }).box.value, "Two\n\nThree");
+  // The first one was sent, and nobody knows yet whether it arrived.
+  const next = openComposer(null, { stored });
+  assert.equal(next.box.value, "One\n\nTwo\n\nThree");
+  assert.equal(next.run('unsentOf(drafts.get("a")).map((one) => one.prompt).join()'), "One");
   // The page can also come back.
   await page.pass(6000);
   assert.deepEqual(new Set(page.asked("/api/v1/threads/a/messages").map(({ body }) => body.prompt)), new Set(["One"]));
+});
+
+test("a request ends when one hangs and all others break", async () => {
+  for (const answersFrom of [Infinity, 6]) {
+    let calls = 0;
+    const page = openPage((_, path) => path === "/api/v1/x" && (++calls === 1 ? hangs() : calls < answersFrom ? broken() : { ok: 1 }), { clock: true });
+    page.run('api("/api/v1/x", { method: "POST" }).then(() => (window.ended = "answer"), (err) => (window.ended = err.isUnreached))');
+    await page.pass(10000);
+    assert.equal(page.window.ended, undefined, "it goes on for a while");
+    await page.pass(20000);
+    assert.equal(page.window.ended, answersFrom === 6 ? "answer" : true);
+  }
+  // Also when nothing breaks and nothing answers.
+  const page = openPage((_, path) => path === "/api/v1/x" && hangs(), { clock: true });
+  page.run('api("/api/v1/x").catch((err) => (window.ended = err.isUnreached))');
+  await page.pass(61000);
+  assert.equal(page.window.ended, true);
+  assert.equal(page.asked("/api/v1/x").length, 3);
+});
+
+test("a message comes back when its request hangs and the others break", async () => {
+  let calls = 0;
+  const page = openComposer((_, path) => isAbout(path, "messages") && (++calls === 1 ? hangs() : broken()), { clock: true });
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(40000);
+  assert.equal(page.box.value, "Paint it");
+  assert.match(page.toast(), /Could not reach/);
+});
+
+test("a message is not lost when the page closes before its answer came", async () => {
+  const stored = new Map();
+  const page = openComposer((_, path) => isAbout(path, "messages") && broken(), { clock: true, stored });
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(600);
+  assert.equal(page.box.value, "");
+  page.window.fire("pagehide");
+  assert.equal(openComposer(null, { stored }).box.value, "Paint it");
+  // Here it comes back only once.
+  await page.pass(5000);
+  assert.equal(page.box.value, "Paint it");
+});
+
+test("a refused message is a new one when the page closes before its text is back", async () => {
+  const stored = new Map();
+  const page = openComposer((_, path) => (isAbout(path, "messages") ? [503, { error: "No model is ready" }] : path === "/api/v1/threads/a" && hangs()), { clock: true, stored });
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(100);
+  assert.equal(page.box.value, "");
+  page.window.fire("pagehide");
+  const next = openComposer(null, { stored });
+  assert.equal(next.box.value, "Paint it");
+  assert.equal(next.run('unsentOf(drafts.get("a")).length'), 0);
+});
+
+test("a page that comes back while it was sending starts anew", async () => {
+  const page = openComposer((_, path) => isAbout(path, "messages") && hangs(), { clock: true });
+  let starts = 0;
+  page.window.location = { reload: () => (starts += 1) };
+  const comeBack = (persisted) => (page.window.fire("pagehide"), page.window.fire("pageshow", { persisted }));
+  comeBack(true);
+  assert.equal(starts, 0);
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(100);
+  comeBack(false);
+  assert.equal(starts, 0);
+  comeBack(true);
+  assert.equal(starts, 1);
+});
+
+test("messages that come back stand in the box in their order", async () => {
+  const page = openComposer((_, path) => isAbout(path, "messages") && broken(), { clock: true });
+  for (const text of ["First the logo", "Then the docs"]) {
+    await page.write(text);
+    page.run("sendPrompt()");
+    await page.pass(400);
+  }
+  await page.write("One more thing");
+  await page.pass(20000);
+  assert.equal(page.box.value, "First the logo\n\nThen the docs\n\nOne more thing");
+});
+
+test("a message comes back also when the Stop gets no answer", async () => {
+  let isAway = true;
+  const page = openComposer(
+    (_, path) => (isAbout(path, "messages") || (isAbout(path, "cancel") && isAway) ? hangs() : (isAbout(path, "cancel") || path === "/api/v1/threads/a") && chat("a", "IDLE")),
+    { clock: true }
+  );
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(300);
+  page.run("cancelActiveTurn({})");
+  await page.pass(24000);
+  assert.equal(page.box.value, "");
+  // The page says no longer that it stops, so the text is there again, and this Stop comes no more.
+  await page.pass(2000);
+  const stops = page.asked("/api/v1/threads/a/cancel");
+  assert.ok(stops.length > 1 && stops.every(({ signal }) => signal.aborted));
+  assert.equal(page.box.value, "Paint it");
+  assert.equal(page.run("state.inFlight.size + unanswered.size + underWay.size"), 0);
+});
+
+test("the first message goes out with the model of its own computer", async () => {
+  const far = { ...withMessages("b", "Before", "Done"), thread: { ...chat("b", "IDLE").thread, computer: "build" } };
+  const page = openWhereChatsAreMade(1000, (_, path) => path === "/api/v1/threads/b" && far);
+  page.run('closeOpenChat(); pinModel(HERE, "claude-opus"); pinModel("build", "codex-far")');
+  await page.write("Plan the week");
+  page.run("sendPrompt()");
+  await page.pass(300);
+  page.run('showThread("b")');
+  await page.pass(3000);
+  assert.equal(page.isAt()[0], "b");
+  const [{ body }] = page.requests.filter(({ path }) => /\/messages/.test(path));
+  assert.equal(body.model_override, "claude-opus");
+});
+
+test("a waiting message comes into the box once, however often Edit is clicked", async () => {
+  let calls = 0;
+  const waiting = { queue_id: "q1", task_id: "t-1", prompt: "Docs" };
+  const page = openComposer(
+    (_, path) =>
+      isAbout(path, "cancel")
+        ? ++calls === 1
+          ? hangs()
+          : { ...chat("a", "EXECUTING"), removed: calls === 2 }
+        : path === "/api/v1/threads/a" && chat("a", "EXECUTING"),
+    { clock: true }
+  );
+  page.run(`state.pendingQueue = [${JSON.stringify(waiting)}]; editQueued("q1")`);
+  await page.pass(500);
+  page.run('editQueued("q1")');
+  await page.pass(500);
+  if (page.box.value) await page.write("Docs, in English");
+  await page.pass(6000);
+  assert.equal(page.box.value, "Docs");
 });
 
 test("a sync in the background opens no chat over a text that is written without one", async () => {
@@ -5001,6 +5142,140 @@ test("a new chat that comes late does not take the place of one that was opened 
   page.run('createNewThread("demo")');
   await page.pass(500);
   assert.equal(page.run("state.activeThreadId"), "new");
+});
+
+/** A page with the chats a and b, on which new chats are made in `ms` each and are named by their folder. */
+function openWhereChatsAreMade(ms, more = () => undefined) {
+  const made = [];
+  const slow = (answer) => new Promise((done) => page.window.setTimeout(() => done(answer), ms));
+  const page = openComposer(
+    (method, path, body) => {
+      const own = more(method, path, body);
+      if (own) return own;
+      if (method === "POST" && path === "/api/v1/threads") return made.push(body.folder), slow({ thread_id: `new-${body.folder}` });
+      if (path === "/api/v1/threads/b") return slow(withMessages("b", "Before", "Done"));
+      const id = path.match(/^\/api\/v1\/threads\/([\w-]+)$/)?.[1];
+      return path.includes("/messages?") || path.endsWith("/messages") ? [202, chat(path.split("/")[4], "IDLE")] : id && chat(id, "IDLE");
+    },
+    { clock: true }
+  );
+  page.made = made;
+  page.sentTo = () => page.requests.filter(({ path }) => /\/messages/.test(path)).map(({ path, body }) => [path.split("/")[4], body.prompt]);
+  page.isAt = () => [page.run("state.activeThreadId"), page.box.value];
+  return page;
+}
+
+test("a message for a new chat goes there, whatever was opened before the click on New chat", async () => {
+  for (const back of [100, 700]) {
+    // New chat, then b, then New chat again; b comes before or after the last click.
+    const page = openWhereChatsAreMade(1000);
+    page.run('createNewThread("demo")');
+    await page.pass(300);
+    page.run('showThread("b")');
+    await page.pass(back);
+    page.run('createNewThread("demo")');
+    await page.pass(100);
+    await page.write("Start a new plan");
+    page.run("sendPrompt()");
+    await page.pass(4000);
+    assert.deepEqual(page.sentTo(), [["new-demo", "Start a new plan"]]);
+    assert.deepEqual(page.isAt(), ["new-demo", ""]);
+  }
+});
+
+test("a new chat of another project is not the one that is being made already", async () => {
+  const page = openWhereChatsAreMade(1000);
+  page.run('createNewThread("demo")');
+  await page.pass(200);
+  page.run('createNewThread("other"); createNewThread("other")');
+  await page.pass(3000);
+  assert.deepEqual(page.made, ["demo", "other"]);
+  assert.equal(page.isAt()[0], "new-other");
+});
+
+test("a new chat opens also when the message before it is refused meanwhile", async () => {
+  const { waits, release } = held();
+  const page = openWhereChatsAreMade(1000, (_, path) => isAbout(path, "messages") && waits.then(() => [409, { error: "Not signed in" }]));
+  await page.write("fix it");
+  page.run("sendPrompt()");
+  await page.pass(300);
+  page.run('createNewThread("demo")');
+  await page.write("Another plan");
+  release();
+  await page.pass(300);
+  assert.deepEqual(page.isAt(), ["a", "fix it\n\nAnother plan"]);
+  await page.pass(3000);
+  assert.deepEqual(page.isAt(), ["new-demo", "Another plan"]);
+  page.show("a");
+  assert.equal(page.box.value.trim(), "fix it");
+});
+
+test("a second Enter does not add a step twice", async () => {
+  const page = openWhereChatsAreMade(1000);
+  const form = page.element("add-task-form");
+  const field = page.element("new-task-input");
+  page.run("closeOpenChat()");
+  field.value = "Buy a domain";
+  form.fire("submit", { preventDefault() {} });
+  await page.pass(200);
+  form.fire("submit", { preventDefault() {} });
+  await page.pass(3000);
+  assert.equal(page.asked("/api/v1/threads/new-workspace/tasks").length + page.asked("/api/v1/threads/new-demo/tasks").length, 1);
+  // What is typed meanwhile stays, and a step that was not added comes back.
+  field.value = "Sell";
+  await page.pass(100);
+  assert.equal(field.value, "Sell");
+  page.window.fetch = async () => broken();
+  form.fire("submit", { preventDefault() {} });
+  assert.equal(field.value, "");
+  await page.pass(5000);
+  assert.equal(field.value, "Sell");
+});
+
+test("whoever opens another chat before the message could go to the new one is told", async () => {
+  const page = openWhereChatsAreMade(1000);
+  page.run('createNewThread("demo")');
+  await page.write("Start a new plan");
+  page.run("sendPrompt()");
+  await page.pass(500);
+  page.run('showThread("b")');
+  await page.pass(3000);
+  assert.deepEqual(page.sentTo(), []);
+  assert.deepEqual(page.isAt(), ["b", ""]);
+  assert.match(page.toast(), /waits in the new chat/);
+  page.show("new-demo");
+  assert.equal(page.box.value, "Start a new plan");
+});
+
+test("a chat stays up to date when no new one could be made", async () => {
+  const page = openWhereChatsAreMade(1000, (method, path) => method === "POST" && path === "/api/v1/threads" && [500, { error: "No room" }]);
+  page.run('createNewThread("demo")');
+  await page.pass(1000);
+  assert.equal(page.toast(), "No room");
+  assert.equal(page.asked("/api/v1/threads/a").length, 1);
+});
+
+test("a chat opens on the first start, also when the answer to the first sync got lost", async () => {
+  const page = openComposer((_, path) => {
+    if (path === SCAN) return { imported_count: 0, threads: THREADS };
+    if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+  });
+  page.run("closeOpenChat(); state.threads = []");
+  await page.run("performExternalHistorySync({ quiet: true })");
+  assert.equal(page.run("state.activeThreadId"), "a");
+  // Later nothing opens by itself.
+  page.run("closeOpenChat()");
+  await page.run("performExternalHistorySync({ quiet: true })");
+  assert.equal(page.run("state.activeThreadId"), null);
+});
+
+test("a text without a chat comes along to a new chat that has one already", async () => {
+  const page = openComposer((_, path) => path === "/api/v1/threads/b" && chat("b", "IDLE"));
+  page.run('closeOpenChat(); drafts.set("b", { prompt: "old words", skills: [], skillMeta: [] })');
+  await page.write("hello");
+  page.show("b");
+  // This order, because what is sent is taken off the beginning.
+  assert.equal(page.box.value, "hello\n\nold words");
 });
 
 test("the first words of an answer stay when a look from before them comes late", async () => {
