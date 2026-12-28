@@ -1,3 +1,8 @@
+// First of all: the window loads the page again when it does not hear that this script runs.
+sendDesktopIpc("win:ready");
+// In a browser start.js does the same.
+window.__MIRK_RUNS_SINCE__ = performance.now();
+
 // Clean up legacy sample folder cache from earlier versions
 localStorage.removeItem("mirk-folders");
 
@@ -189,6 +194,74 @@ function sourceAgentMeta(source = "mirk") {
     default:
       return { label: "Mirk", badge: "Mirk", brand: providerBrand("mirk") };
   }
+}
+
+/* ---------- Requests to the service ---------- */
+/** When a request is sent again after its connection broke, and when a second one goes beside it. */
+const REPEAT_AFTER_MS = [250, 1000];
+const SECOND_AFTER_MS = 2500;
+/** The same for what can take long: later than nearly all of these answers. */
+const SECOND_AFTER_LONG_MS = 90000;
+/** When a change is not sent again any more. The service knows its id somewhat longer. */
+const STOPS_ASKING_AFTER_MS = 600000;
+
+const newRequestId = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+/**
+ * `fetch` for the service; the whole answer is here when it returns. A connection can break or hang also
+ * inside one computer, so what gets no answer is asked again. Any HTTP status is an answer. A change has an
+ * `id`, and the service makes it only once however often it is asked for.
+ * `patient`: this can take long for a good reason, so the second request comes much later. `onlyReads`: a POST
+ * that changes nothing, and can take long too. It has no id, because the service finishes what has one, also
+ * for nobody.
+ * `endsWithPage`: a change that the service has to drop when the page gives it up. So it has no id either, and
+ * is asked for only once.
+ */
+function api(path, options = {}, { patient = false, onlyReads = false, endsWithPage = false, id = newRequestId() } = {}) {
+  const isChange = (options.method || "GET") !== "GET" && !onlyReads && !endsWithPage;
+  const headers = { ...options.headers, ...(isChange && { "X-Mirk-Request": id }) };
+  const { signal } = options;
+  const waits = endsWithPage ? [] : [...REPEAT_AFTER_MS];
+  const timers = [];
+  const rest = new AbortController();
+  const began = Date.now();
+  // Attempts that run or wait for their repeat.
+  let open = 0;
+  return new Promise((resolve, reject) => {
+    const end = (settle, value) => {
+      timers.forEach((timer) => clearTimeout(timer));
+      rest.abort();
+      settle(value);
+    };
+    const ask = async () => {
+      open += 1;
+      for (;;) {
+        try {
+          // Without `no-store` a browser lets the second of two equal requests wait for the first one.
+          const res = await fetch(path, { ...options, headers, cache: "no-store", signal: rest.signal });
+          const body = await res.arrayBuffer();
+          const { status, statusText } = res;
+          end(resolve, new Response([204, 205, 304].includes(status) ? null : body, { status, statusText, headers: res.headers }));
+          return;
+        } catch (err) {
+          if (rest.signal.aborted) return;
+          const isLate = isChange && Date.now() - began > (patient ? STOPS_ASKING_AFTER_MS : 60000);
+          if (!waits.length || isLate) {
+            open -= 1;
+            if (!open) end(reject, Object.assign(err, { isUnreached: true }));
+            return;
+          }
+          await new Promise((done) => timers.push(setTimeout(done, waits.shift())));
+        }
+      }
+    };
+    if (signal?.aborted) return end(reject, signal.reason);
+    signal?.addEventListener("abort", () => end(reject, signal.reason), { signal: rest.signal });
+    ask();
+    // A request that hangs would otherwise keep whoever waits for it for ever.
+    if (!endsWithPage) timers.push(setTimeout(ask, patient || onlyReads ? SECOND_AFTER_LONG_MS : SECOND_AFTER_MS));
+  });
 }
 
 /* ---------- Frameless Desktop Window Controls & Drag/Resize IPC ---------- */
@@ -1511,7 +1584,7 @@ function computerBadge(computer) {
 
 /* ---------- Providers & models ---------- */
 async function loadProviders({ knownOnly = false } = {}) {
-  const res = await fetch(`/api/v1/providers${knownOnly ? "?known=1" : ""}`);
+  const res = await api(`/api/v1/providers${knownOnly ? "?known=1" : ""}`, {}, { patient: !knownOnly });
   if (!res.ok) return;
   const data = await res.json();
   applyProvidersPayload(data);
@@ -1632,7 +1705,7 @@ function applyToolSetup(tools) {
   const nowReady = Object.keys(state.toolSetup).some(
     (program) => state.toolSetup[program].state === "ready" && before[program] && before[program].state !== "ready"
   );
-  if (nowReady) loadProviders();
+  if (nowReady) loadProviders().catch(() => {});
   else {
     renderConnectionsModal();
     syncStageStationStatuses();
@@ -1667,7 +1740,7 @@ async function toggleProvider(pid) {
     let data;
     do {
       sent = providerWants[pid];
-      const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/toggle`, {
+      const res = await api(`/api/v1/providers/${encodeURIComponent(pid)}/toggle`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: sent }),
@@ -1784,8 +1857,10 @@ function showSdkBanner(text, isError = false) {
 /** Per-provider connect-flow status: { phase, text, error, cancel } keyed by provider id. */
 const connectFlows = {};
 
-/** Best human-readable message of a failed API response (the server's `error`/`message`). */
+/** What the person reads about a request that failed: the words of the service, if it has some. Without
+    `res` no answer came. */
 async function responseErrorText(res, fallback) {
+  if (!res) return "Could not reach the Mirk service.";
   try {
     const j = await res.clone().json();
     const t = j.error || j.message || j.outcome?.message;
@@ -2567,7 +2642,7 @@ async function loadChatTokens() {
   if (state.chatTokens?.thread_id !== threadId) state.chatTokens = null;
   if (!threadId) return showChatTokens();
   try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/tokens`);
+    const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/tokens`);
     const data = res.ok ? await res.json() : null;
     if (seq !== chatTokensSeq) return;
     if (data) state.chatTokens = { ...data, thread_id: threadId };
@@ -2602,7 +2677,7 @@ async function loadTokenReport() {
   if (!box) return;
   let report = null;
   try {
-    const res = await fetch("/api/v1/tokens?days=30");
+    const res = await api("/api/v1/tokens?days=30", {}, { patient: true });
     if (res.ok) report = (await res.json()).report;
   } catch (_) {
     /* the numbers are an extra */
@@ -2643,7 +2718,7 @@ async function loadUsage(force = false) {
   if (!force && Date.now() - state.usageFetchedAt < 45000) return;
   state.usageFetchedAt = Date.now();
   try {
-    const res = await fetch(`/api/v1/providers/usage${force ? "?force=1" : ""}`);
+    const res = await api(`/api/v1/providers/usage${force ? "?force=1" : ""}`, {}, { patient: true });
     if (!res.ok) return;
     const data = await res.json();
     applyUsageSnapshot(data.usage, data.model_status);
@@ -2697,11 +2772,11 @@ async function submitProviderApiKey(pid, rawKey, opts = {}) {
   setConnectFlow(pid, { active: true, error: false, phase: "Verifying…", text: "Validating API key and loading live models…" });
   renderModelPopover();
   try {
-    const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/api-key`, {
+    const res = await api(`/api/v1/providers/${encodeURIComponent(pid)}/api-key`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: key }),
-    });
+    }, { patient: true });
     if (!res.ok) {
       const errMsg = await responseErrorText(res, "API key verification failed");
       setConnectFlow(pid, { active: false, error: true, phase: "", text: errMsg });
@@ -2752,7 +2827,7 @@ async function submitProviderApiKey(pid, rawKey, opts = {}) {
 
 async function removeProviderApiKey(pid) {
   try {
-    const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/api-key`, {
+    const res = await api(`/api/v1/providers/${encodeURIComponent(pid)}/api-key`, {
       method: "DELETE",
     });
     if (!res.ok) {
@@ -3101,10 +3176,12 @@ function renderConnectionsModal(remote) {
         ) {
           return;
         }
-        const res = await fetch(`/api/v1/providers/${encodeURIComponent(pid)}/history`, {
-          method: "DELETE",
-        });
-        if (res.ok) {
+        const res = await api(
+          `/api/v1/providers/${encodeURIComponent(pid)}/history`,
+          { method: "DELETE" },
+          { patient: true }
+        ).catch(() => null);
+        if (res?.ok) {
           const data = await res.json();
           showSdkBanner(`${data.removed_threads || 0} imported chats removed.`);
           await loadFoldersAndThreads(false);
@@ -3223,14 +3300,14 @@ async function connectProvider(pid, opts = {}) {
   connectFlows[pid].cancel = async () => {
     setConnectFlow(pid, { phase: "Cancelling…", text: `Cancelling ${name()}…` });
     try {
-      await fetch(`${base}/job`, { method: "DELETE" });
+      await api(`${base}/job`, { method: "DELETE" });
     } catch (_) {
       /* the poll below keeps going and reports what the server says */
     }
   };
 
   try {
-    const start = await fetch(`${base}/connect`, { method: "POST" });
+    const start = await api(`${base}/connect`, { method: "POST" });
     // 409: a flow for this provider already runs (another tab / earlier click): just follow it.
     if (!start.ok && start.status !== 409) {
       return fail(await responseErrorText(start, "Could not start connecting"));
@@ -3244,7 +3321,7 @@ async function connectProvider(pid, opts = {}) {
       await sleepMs(700);
       let r;
       try {
-        r = await fetch(`${base}/job`);
+        r = await api(`${base}/job`);
       } catch (_) {
         r = null;
       }
@@ -3276,7 +3353,7 @@ async function connectProvider(pid, opts = {}) {
 
     // finished: pull the new provider / model state
     try {
-      const g = await fetch("/api/v1/providers");
+      const g = await api("/api/v1/providers", {}, { patient: true });
       if (g.ok) applyProvidersPayload(await g.json());
       await loadFoldersAndThreads(false);
       await updateLivePreview();
@@ -3334,7 +3411,9 @@ async function legacyConnectProvider(pid, opts = {}) {
   const call = async (path, method = "POST") => {
     ctrl.controller = new AbortController();
     try {
-      return { res: await fetch(path, { method, signal: ctrl.controller.signal }) };
+      // Cancel ends the setup or the sign-in also in the service.
+      const how = path.endsWith("/probe") ? { onlyReads: true } : { endsWithPage: method === "POST" };
+      return { res: await api(path, { method, signal: ctrl.controller.signal }, how) };
     } catch (e) {
       if (ctrl.aborted) return { aborted: true };
       return { networkError: true };
@@ -3429,7 +3508,7 @@ async function probeAllSdksAndHistory() {
   if (probeBtn) probeBtn.textContent = "Verifying...";
   showSdkBanner("Verifying providers…");
   try {
-    const res = await fetch("/api/v1/providers/probe", { method: "POST" });
+    const res = await api("/api/v1/providers/probe", { method: "POST" }, { onlyReads: true });
     if (!res.ok) {
       showSdkBanner(await responseErrorText(res, "Verification failed"), true);
       return;
@@ -3504,7 +3583,7 @@ async function askForChats(list, { more = false } = {}) {
     qs.set("before_id", list.next.thread_id);
   }
   Object.entries(list.query).forEach(([name, value]) => qs.set(name, value));
-  const res = await fetch(`/api/v1/threads?${qs}`);
+  const res = await api(`/api/v1/threads?${qs}`);
   if (!res.ok) return null;
   const data = await res.json();
   const fresh = (data.threads || []).map(tidyThreadRecord);
@@ -3583,19 +3662,34 @@ function addFoldersOfChats(threads) {
   });
 }
 
-async function loadFoldersAndThreads(selectFirst = false) {
+/** When the list is asked for again after a part of it did not come. */
+const LIST_AGAIN_MS = [1000, 3000, 10000];
+/** No chat is open, and nobody wants it so: the next list that comes opens one. */
+let wantsChat = false;
+/** The `openThreadSeq` of the chat that opens by itself. */
+let opensByItself = -1;
+
+/** The person writes without a chat: none opens by itself any more, because it would bring its own text. */
+function writesWithoutChat() {
+  if (state.activeThreadId) return;
+  wantsChat = false;
+  if (opensByItself === openThreadSeq) openThreadSeq += 1;
+}
+
+/** Never rejects: what does not come is asked for again in the background, and `again` counts that. Returns
+    whether everything came. */
+async function loadFoldersAndThreads(selectFirst = false, again = 0) {
+  wantsChat ||= selectFirst;
   const turn = ++chatListTurn.asked;
   // A chat that the person opens meanwhile stays open.
   let navigation = openThreadSeq;
   const told = workingTold;
   const lists = [...chatLists.entries()];
   const [folders, ...answers] = await Promise.all([
-    fetch("/api/v1/folders").then((res) => (res.ok ? res.json() : null)),
-    ...lists.map(([key, list]) => {
-      const answer = askForChats(list);
-      return key === "local" ? answer : answer.catch(() => null);
-    }),
+    api("/api/v1/folders").then((res) => (res.ok ? res.json() : null)).catch(() => null),
+    ...lists.map(([, list]) => askForChats(list).catch(() => null)),
   ]);
+  let isMissing = !folders || lists.some(([key, list], i) => !answers[i] && chatLists.get(key) === list);
   // An answer that was asked for later is here already: this one can be older than what happened since.
   if (turn > chatListTurn.shown) {
     chatListTurn.shown = turn;
@@ -3631,24 +3725,39 @@ async function loadFoldersAndThreads(selectFirst = false) {
   renderMiniRail();
   renderConnectionsModal();
 
-  if (selectFirst && !state.activeThreadId && navigation === openThreadSeq) {
+  if (wantsChat && !state.activeThreadId && !leaving && navigation === openThreadSeq) {
     let savedId = null;
     try {
       savedId = localStorage.getItem("mirk-last-thread-id");
     } catch (_) {}
-    // The chat of the last time can be older than what is loaded.
-    if (savedId) {
+    // Another list that comes meanwhile does not begin with it again.
+    wantsChat = false;
+    const open = (id) => {
       navigation += 1;
-      if (await openThread(savedId, { quiet: true })) return;
-    }
+      opensByItself = navigation;
+      return openThread(id, { quiet: true });
+    };
+    // The chat of the last time can be older than what is loaded.
+    let opened = savedId ? await open(savedId) : false;
     const first = state.threads.find((t) => !t.archived && !t.main_id) || state.threads[0];
-    if (first && !state.activeThreadId && navigation === openThreadSeq) await openThread(first.thread_id, { quiet: true });
+    // Another one takes its place only when it is gone, not when it did not come.
+    if (opened === false && first && !state.activeThreadId && navigation === openThreadSeq) {
+      opened = await open(first.thread_id);
+    }
+    isMissing ||= opened === null;
+    if (navigation === openThreadSeq) wantsChat ||= isMissing;
+  }
+  if (state.activeThreadId) wantsChat = false;
+  const isOver = () => turn !== chatListTurn.asked && !wantsChat;
+  if (isMissing && !isOver() && again < LIST_AGAIN_MS.length) {
+    setTimeout(() => isOver() || loadFoldersAndThreads(false, again + 1), LIST_AGAIN_MS[again]);
   }
   if (!state.activeThreadId) {
     renderEmptyOrHeader();
     renderMessages();
     renderTasksDrawer();
   }
+  return !isMissing;
 }
 
 /** The open chat can have got another name, here or in the tool it is from. */
@@ -3666,16 +3775,22 @@ async function leaveGoneChat() {
   await loadFoldersAndThreads(true);
 }
 
-/** Chats were deleted, renamed, put away or found to be the same, maybe in another window. */
-async function onChatsChanged() {
-  await loadFoldersAndThreads(false);
+/** Chats were deleted, renamed, put away or found to be the same, maybe in another window. This is told only
+    once, so what does not come is asked for again, and `again` counts that. */
+async function onChatsChanged(again = 0) {
+  const repeat = () => {
+    if (again < LIST_AGAIN_MS.length) setTimeout(() => onChatsChanged(again + 1).catch(() => {}), LIST_AGAIN_MS[again]);
+  };
+  // Only the whole of this is repeated, not the lists by themselves.
+  if (!(await loadFoldersAndThreads(false, LIST_AGAIN_MS.length))) return repeat();
   const id = state.activeThreadId;
   // The list has just told what is at work. A chat that was deleted while it worked is not in there,
   // and no event says that it is over.
   if (!id || (isSessionWorking() && state.workingSessions.has(state.activeSessionId))) return;
   if ([...chatLists.values()].some((list) => list.threads.some((t) => t.thread_id === id))) return;
-  const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}?last=1`);
+  const res = await api(`/api/v1/threads/${encodeURIComponent(id)}?last=1`).catch(() => null);
   if (id !== state.activeThreadId) return;
+  if (!res) return repeat();
   if (res.status === 404) {
     await leaveGoneChat();
   } else if (res.ok && !isSessionWorking()) {
@@ -4049,7 +4164,7 @@ async function loadApprovals(threadId) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = approvalChanges.get(threadId) || 0;
     try {
-      const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/approvals`);
+      const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/approvals`);
       if (!res.ok) return;
       const list = ((await res.json()).approvals || []).filter((e) => e?.approval?.id);
       if ((approvalChanges.get(threadId) || 0) !== before) continue;
@@ -4066,7 +4181,7 @@ async function loadApprovals(threadId) {
 async function loadOpenApprovals() {
   const before = new Map(approvalChanges);
   try {
-    const res = await fetch("/api/v1/approvals");
+    const res = await api("/api/v1/approvals");
     if (!res.ok) return;
     const { approvals, gates } = await res.json();
     const known = String([...gatedChats]);
@@ -4241,7 +4356,7 @@ async function decideApproval(card, decision) {
   status.classList.remove("is-error");
   status.textContent = decision === "deny" ? "Denying…" : decision.answers ? "Sending…" : "Allowing…";
   try {
-    const res = await fetch(
+    const res = await api(
       `/api/v1/threads/${encodeURIComponent(threadId)}/approvals/${encodeURIComponent(id)}`,
       {
         method: "POST",
@@ -4388,7 +4503,7 @@ async function loadToolSessions(maxAgeMs = 0) {
   toolSessions.asking = true;
   if (maxAgeMs) toolSessions.askedAt = Date.now();
   try {
-    const res = await fetch("/api/v1/agent-sessions");
+    const res = await api("/api/v1/agent-sessions", {}, { patient: true });
     if (!res.ok) return;
     const data = await res.json();
     toolSessions.list = Array.isArray(data.sessions) ? data.sessions : [];
@@ -4746,11 +4861,11 @@ async function openToolSession(btn) {
   try {
     let threadId = known;
     if (!threadId) {
-      const res = await fetch("/api/v1/agent-sessions/open", {
+      const res = await api("/api/v1/agent-sessions/open", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ kind, id }),
-      });
+      }, { patient: true });
       if (!res.ok) {
         showToast(await responseErrorText(res, "Could not open this session"), true);
         return;
@@ -4827,7 +4942,7 @@ function cloudAgentOf(thread) {
 let codexCloud = null;
 async function loadRemoteStatus() {
   try {
-    const res = await fetch("/api/v1/remote/status");
+    const res = await api("/api/v1/remote/status", {}, { patient: true });
     if (!res.ok) return;
     codexCloud = (await res.json()).codex_cloud || null;
     renderRemotePanel();
@@ -4839,7 +4954,7 @@ async function loadRemoteStatus() {
 
 /** `GET /api/v1/remote/sessions`: what the tools list of the person's account. `tools` is null until
     the first answer. */
-const remoteList = { tools: null, problem: "", askedAt: 0, asking: false, again: null, trying: false, timer: 0 };
+const remoteList = { tools: null, problem: "", lost: 0, askedAt: 0, asking: false, again: null, trying: false, timer: 0 };
 const REMOTE_POLL_MS = 60000;
 /** Session id -> chat made since the list was last asked for: only that answer does not know it yet. */
 const openedRemote = new Map();
@@ -4920,8 +5035,9 @@ async function loadRemoteSessions(maxAgeMs = 0, { refresh = false } = {}) {
   const problems = () => [remoteList.problem, ...(remoteList.tools || []).map((t) => t.state === "error" && t.message)];
   const known = problems();
   try {
-    const res = await fetch(`/api/v1/remote/sessions${refresh ? "?refresh=1" : ""}`);
+    const res = await api(`/api/v1/remote/sessions${refresh ? "?refresh=1" : ""}`, {}, { patient: true });
     const tools = res.ok ? (await res.json()).tools : null;
+    remoteList.lost = 0;
     if (Array.isArray(tools)) {
       remoteList.problem = "";
       remoteList.tools = tools.map((tool) => ({
@@ -4933,7 +5049,11 @@ async function loadRemoteSessions(maxAgeMs = 0, { refresh = false } = {}) {
       }));
     } else remoteList.problem = "Could not load the remote sessions.";
   } catch (_) {
-    remoteList.problem = "Could not reach the Mirk service.";
+    remoteList.lost += 1;
+    // A list that is there stays without a word when a look in the background fails.
+    if (refresh || !remoteList.tools || remoteList.lost >= LOST_LOOKS_TOLD) {
+      remoteList.problem = "Could not reach the Mirk service.";
+    }
   }
   remoteList.asking = false;
   const unfinished = remoteList.trying || remoteList.tools?.some((tool) => tool.state === "loading");
@@ -5215,11 +5335,11 @@ async function openRemoteSession(id, { again = false } = {}) {
   if (state.historyTab === "remote") drawRemoteList();
   announce("Opening the session.");
   try {
-    const res = await fetch("/api/v1/remote/claude/open", {
+    const res = await api("/api/v1/remote/claude/open", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id }),
-    });
+    }, { patient: true });
     if (!res.ok) {
       showToast(await responseErrorText(res, "Could not open this session"), true);
       loadRemoteSessions();
@@ -5281,7 +5401,7 @@ async function refreshRemoteChat() {
   }
   Object.assign(remoteChat, { threadId, asking: true, failed: true });
   try {
-    const res = await fetch(`/api/v1/remote/claude/threads/${encodeURIComponent(threadId)}/refresh`, { method: "POST" });
+    const res = await api(`/api/v1/remote/claude/threads/${encodeURIComponent(threadId)}/refresh`, { method: "POST" }, { patient: true });
     const news = await res.json().catch(() => null);
     if (news?.code === "session_gone") noteSessionGone(threadId);
     if (!res.ok || !news) return;
@@ -5746,11 +5866,11 @@ function showNewCloudChat(open) {
 async function openCodexCloudChat(body) {
   const navigation = openThreadSeq;
   try {
-    const res = await fetch("/api/v1/remote/codex/threads", {
+    const res = await api("/api/v1/remote/codex/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    });
+    }, { patient: true });
     if (!res.ok) return { problem: await responseErrorText(res, "That did not work") };
     const { thread_id: threadId } = await res.json();
     await loadFoldersAndThreads(false);
@@ -6163,13 +6283,13 @@ function moreChatsHtml(loaded, tab) {
 let renaming = null;
 
 async function changeChat(threadId, change, problem) {
-  const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`, {
+  const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(change),
   }).catch(() => null);
   if (res?.ok) return true;
-  showToast(res ? await responseErrorText(res, problem) : "Could not reach the Mirk service.", true);
+  showToast(await responseErrorText(res, problem), true);
   return false;
 }
 
@@ -6375,13 +6495,32 @@ function noteOpenedThread(thread) {
   });
 }
 
-/** Counts up when a message is sent and when its answer is there. What was asked for before does not
-    know the message yet, so it says nothing about how far the chat is. */
-let promptsSent = 0;
+/** Counts up when a message is sent, when its answer is there and when an event tells how far the chat is.
+    What was asked for before does not know that yet, so it says nothing about it. */
+let toldOfTurn = 0;
 
-function withoutOldState(data, sent) {
-  if (sent === promptsSent || !data?.session) return data;
+function withoutOldState(data, told) {
+  if (told === toldOfTurn || !data?.session) return data;
   return { ...data, session: { ...data.session, state: state.sessionState } };
+}
+
+/** Shows the open chat as the answer to a change tells it. One that took long, or came only when it was asked for
+    again, is older than what happened since `told`: then the chat is loaded. Returns whether it was new. */
+function showChangedChat(data, told) {
+  const isNew = told === toldOfTurn;
+  if (isNew) applyThreadPayload(data);
+  else refreshActiveChat(state.activeSessionId);
+  toldOfTurn += 1;
+  return isNew;
+}
+
+/** Goes up with every event that brings the live text of the open chat. */
+let toldOfDraft = 0;
+
+/** The text of an answer that was asked for before the last event is older than what the page shows. */
+function withoutOldDraft(data, told) {
+  if (told === toldOfDraft || data?.thread?.thread_id !== state.activeThreadId) return data;
+  return { ...data, draft: null, isDraftOld: true };
 }
 
 /** The message that the person has just sent, until the daemon has it too. */
@@ -6410,8 +6549,8 @@ function applyThreadPayload(data) {
   state.activeThreadId = data.thread.thread_id;
   noteOpenedThread(data.thread);
   syncComputer();
+  noteArrival(data.thread.thread_id, data, prevThreadId === data.thread.thread_id);
   if (prevThreadId !== data.thread.thread_id) {
-    noteArrival(data.thread.thread_id, nextMsgs, nextQueue);
     changeDraft(prevThreadId || "", data.thread.thread_id, !nextMsgs.length && !nextQueue.length);
     // What was streaming belongs to the other chat.
     state.liveStreamDraft = null;
@@ -6433,13 +6572,15 @@ function applyThreadPayload(data) {
       state.liveStageModel = null;
       state.liveStageSource = null;
       stageOnSessionState(data.session.state);
-    } else if (task && applyThreadPayload._task && task !== applyThreadPayload._task) {
+    } else if (!data.isDraftOld && task && applyThreadPayload._task && task !== applyThreadPayload._task) {
       state.liveStreamDraft = null;
     }
   }
   applyThreadPayload._task = task;
-  // What was written while nobody looked, or before the page was loaded.
-  if (data.draft && !state.liveStreamDraft) {
+  // The page shows again what runs, so the next Stop is about that.
+  if (lostStop?.threadId === data.thread.thread_id) lostStop = null;
+  // What was written while nobody looked, before the page was loaded, or while events were lost.
+  if (data.draft) {
     state.liveStreamDraft = data.draft.text || null;
     state.liveStageModel ||= data.draft.model_name || null;
   }
@@ -6528,10 +6669,14 @@ function applyThreadPayload(data) {
 }
 
 let chatBeingMade = null;
+/** The `openThreadSeq` when a new chat was asked for the last time. Whoever opens another chat since stays there. */
+let newChatSeq = 0;
 
 /** Starts a chat and opens it. Returns its id, or null after telling the user what went wrong. Asked
     again before it is there, it is the same chat. */
 function createNewThread(folder) {
+  writesWithoutChat();
+  newChatSeq = openThreadSeq;
   chatBeingMade ||= whileLeaving(makeNewThread(folder)).finally(() => (chatBeingMade = null));
   return chatBeingMade;
 }
@@ -6553,7 +6698,7 @@ async function makeNewThread(folder) {
   }
   const folderRec = state.folders.find((f) => f.folder_name === targetFolder);
   const ask = (workingDir) =>
-    fetch("/api/v1/threads", {
+    api("/api/v1/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       // A new chat that nobody used yet is as good as another one.
@@ -6576,23 +6721,33 @@ async function makeNewThread(folder) {
     return null;
   }
   const created = await res.json();
+  if (newChatSeq !== openThreadSeq) {
+    loadFoldersAndThreads(false);
+    return created.thread_id;
+  }
   state.collapsedFolders.delete(targetFolder);
   clearSearch();
   setHistoryTab("local");
-  await loadFoldersAndThreads(false);
-  await openThread(created.thread_id);
+  loadFoldersAndThreads(false);
+  // What is written stays in the box when the chat does not come. Asked again, it is the same new chat.
+  if ((await openThread(created.thread_id)) === null) return null;
   document.getElementById("composer-input")?.focus();
   return created.thread_id;
 }
 
 let openThreadSeq = 0;
-/** Opens a chat. Returns the id of the one that is open now, which is another one for a copy, or false.
-    `quiet`: without a word when it is not there any more. */
+/** Opens a chat. Returns the id of the one that is open now, which is another one for a copy, false when it is
+    gone or another one was opened, or null when it did not come. `quiet`: without a word about that. */
 async function openThread(threadId, { quiet = false } = {}) {
   if (!threadId) return false;
   const mySeq = ++openThreadSeq;
+  const told = toldOfDraft;
+  let isGone = false;
+  // The chat that stays open: a look at it that was on its way does not count any more.
+  const stay = () => state.activeSessionId && refreshActiveChat(state.activeSessionId);
   const load = async (id) => {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}`);
+    const res = await api(`/api/v1/threads/${encodeURIComponent(id)}`);
+    isGone = res.status === 404;
     return res.ok ? res.json() : null;
   };
   try {
@@ -6604,15 +6759,18 @@ async function openThread(threadId, { quiet = false } = {}) {
     if (mySeq !== openThreadSeq) return false;
     if (!data?.thread) {
       if (!quiet) showToast("Could not open this chat.", true);
-      return false;
+      stay();
+      return isGone ? false : null;
     }
     if (main?.thread) moveDraft(threadId, data.thread.thread_id);
-    applyThreadPayload(data);
+    applyThreadPayload(withoutOldDraft(data, told));
     loadApprovals(data.thread.thread_id);
     return data.thread.thread_id;
   } catch (_) {
-    if (mySeq === openThreadSeq && !quiet) showToast("Could not reach the Mirk service.", true);
-    return false;
+    if (mySeq !== openThreadSeq) return false;
+    if (!quiet) showToast("Could not reach the Mirk service.", true);
+    stay();
+    return null;
   }
 }
 
@@ -6644,6 +6802,19 @@ function closeOpenChat() {
   if (resumePill) resumePill.style.display = "none";
   const openClaude = document.getElementById("open-in-claude-btn");
   if (openClaude) openClaude.style.display = "none";
+}
+
+let endSlowRow = () => {};
+/** Shows in the row of a chat that it is on its way, if that takes a moment. Returns what ends it. */
+function markSlowRow(row) {
+  endSlowRow();
+  const timer = setTimeout(() => row?.setAttribute("aria-busy", "true"), 300);
+  const end = () => {
+    clearTimeout(timer);
+    row?.removeAttribute("aria-busy");
+  };
+  endSlowRow = end;
+  return end;
 }
 
 /** A chat the person picked: it takes the place of the narrow sidebar. */
@@ -7126,9 +7297,9 @@ function renderMessages() {
       btn.disabled = true;
       btn.textContent = "Approving…";
       try {
-        const sRes = await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}`);
+        const sRes = await api(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}`);
         const sJson = sRes.ok ? await sRes.json() : {};
-        const evRes = await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
+        const evRes = await api(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -7164,7 +7335,7 @@ function renderMessages() {
       if (!state.activeSessionId) return;
       btn.disabled = true;
       try {
-        const rejected = await fetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
+        const rejected = await api(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/events`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -7366,7 +7537,7 @@ async function updateLivePreview() {
   // Skill suggestions come from the local catalog in milliseconds; they must not wait for the
   // routing preview, which waits for provider discovery on a cold start.
   if (rawVal) {
-    fetch(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(rawVal)}`, { signal })
+    api(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(rawVal)}`, { signal }, { patient: true })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d || seq !== livePreviewSeq) return;
@@ -7379,12 +7550,12 @@ async function updateLivePreview() {
     renderBackgroundSkillSuggestions();
   }
   try {
-    const res = await fetch("/api/v1/route/preview", {
+    const res = await api("/api/v1/route/preview", {
       signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    });
+    }, { onlyReads: true });
     if (!res.ok) {
       if (computer) noteModelsThere(computer, { problem: await responseErrorText(res, `${computer} did not answer`) });
       return;
@@ -7692,7 +7863,7 @@ async function refreshInstalledSkills(force = false) {
   installedSkills.loading = true;
   try {
     const q = key ? `?thread_id=${encodeURIComponent(key)}` : "";
-    const res = await fetch(`/api/v1/skills/installed${q}`);
+    const res = await api(`/api/v1/skills/installed${q}`, {}, { patient: true });
     if (res.ok) {
       const data = await res.json();
       installedSkills.project = data.project || [];
@@ -7739,11 +7910,11 @@ async function openSkillInstall(repo, hit) {
   let res;
   let data;
   try {
-    res = await fetch("/api/v1/skills/inspect", {
+    res = await api("/api/v1/skills/inspect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ repo, thread_id: state.activeThreadId || null }),
-    });
+    }, { onlyReads: true });
     data = await res.json().catch(() => ({}));
   } catch (_) {
     if (seq === skillInstall.seq) {
@@ -7909,7 +8080,7 @@ async function runSkillInstall() {
   skillInstall.busy = true;
   syncSkillInstallFoot();
   try {
-    const res = await fetch("/api/v1/skills/install", {
+    const res = await api("/api/v1/skills/install", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -7919,7 +8090,7 @@ async function runSkillInstall() {
         skills: chosen.length === (d.skills || []).length ? null : chosen,
         replace: chosen.every((f) => already.has(f)),
       }),
-    });
+    }, { patient: true });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) {
       showToast(out.error || "Could not install the skill.", true);
@@ -7992,7 +8163,7 @@ function formatCompactCount(n) {
 
 async function loadDevslyStatus() {
   try {
-    const res = await fetch("/api/v1/devsly/status");
+    const res = await api("/api/v1/devsly/status", {}, { patient: true });
     if (!res.ok) return;
     renderDevslyCard(await res.json());
   } catch (_) {}
@@ -8509,16 +8680,48 @@ function pendingQueueHtml() {
     .join("");
 }
 
+/** Whether a message that waited is gone from its chat: neither in the queue, nor at work, nor said. The
+    answer that says so can be lost, and with it the text. */
+async function isTakenOut(threadId, { queue_id: queueId, task_id: taskId }) {
+  const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}`).catch(() => null);
+  if (!res?.ok || !taskId) return false;
+  const { messages = [], session } = await res.json();
+  const queue = session?.pending_queue || [];
+  return !queue.some((q) => q.queue_id === queueId) && !hasTask(taskId, messages, queue, session?.active_task?.task_id);
+}
+
 /** Puts a waiting message back into the message box, below what is written there. */
 async function editQueued(queueId) {
   const threadId = state.activeThreadId;
   const waiting = state.pendingQueue.find((q) => q.queue_id === queueId);
-  if (!waiting || !(await cancelActiveTurn({ queueId }))) return;
+  if (!waiting || !((await cancelActiveTurn({ queueId })) || (await isTakenOut(threadId, waiting)))) return;
   const { prompt } = waiting;
   const skills = waiting.chat?.request?.attached_skills || [];
   giveBack(threadId, { prompt, skills }, { isBelow: true });
   if (state.activeThreadId === threadId) document.getElementById("composer-input")?.focus();
 }
+
+/** Chat id -> the message that began its turn here and has no answer yet: `id`, and `gives` ends its request.
+    `stop` is there once the person stopped it, and tells in the end "arrived", "refused", or nothing. */
+const unanswered = new Map();
+/** Chat id -> ends when the last message to it has its answer. The next one waits for that, but not for long:
+    it could arrive first, and then Stop would be about the wrong one. */
+const lastSent = new Map();
+const IN_ORDER_MS = 5000;
+/** Those that wait for it: { threadId, message }. */
+const inLine = new Set();
+
+/** The page closes: what was not sent yet is there again the next time. */
+function keepUnsent() {
+  // Each one goes before what is there already.
+  for (const { threadId, message } of [...inLine].reverse()) giveBack(threadId, message);
+  inLine.clear();
+  keepDraft();
+}
+
+/** The Stop that got no answer: { threadId, id }. The next click is the same Stop, because a new one could
+    end the next message of the queue. */
+let lostStop = null;
 
 /** Stops the turn, or changes only the queue. With `queueId` it returns whether that message was still
     waiting. */
@@ -8534,29 +8737,49 @@ async function cancelActiveTurn(opts = {}) {
   }
   if (!threadId) return;
   const queued = state.pendingQueue.length;
+  const told = toldOfTurn;
+  // The page sends this message no more, and the service takes it no more.
+  const message = queueEdit ? null : unanswered.get(threadId);
+  // A message that was sent since is another reason to stop.
+  const isAgain = !queueEdit && !message && lostStop?.threadId === threadId;
+  const id = isAgain ? lostStop.id : newRequestId();
+  let tellMessage = () => {};
+  if (message) {
+    message.stop = new Promise((done) => (tellMessage = done));
+    message.gives.abort();
+  }
   try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/cancel`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        clear_queue: !!opts.clearQueue,
-        queue_only: !!opts.queueOnly,
-        queue_id: opts.queueId || null,
-      }),
-    });
+    const res = await api(
+      `/api/v1/threads/${encodeURIComponent(threadId)}/cancel`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clear_queue: !!opts.clearQueue,
+          queue_only: !!opts.queueOnly,
+          queue_id: opts.queueId || null,
+          ...(message && { message_request: message.id }),
+        }),
+      },
+      { id }
+    );
+    if (!queueEdit) lostStop = null;
     if (res.ok) {
       const data = await res.json();
+      const { pending_queue: queue, active_task: task } = data.session || {};
+      const wasRefused = Boolean(message) && !hasTask(`t-${message.id}`, data.messages || [], queue, task?.task_id);
+      tellMessage(wasRefused ? "refused" : "arrived");
       const working = ["PLANNING", "EXECUTING", "VERIFYING"].includes(data.session?.state);
       const nextRuns = working && queued > (data.session?.pending_queue || []).length;
       if (!queueEdit && nextRuns) endStopping(threadId);
       if (state.activeThreadId !== threadId) return data.removed;
-      if (!queueEdit && (!working || nextRuns)) state.liveStreamDraft = null;
-      applyThreadPayload(data);
+      if (told === toldOfTurn && !queueEdit && (!working || nextRuns)) state.liveStreamDraft = null;
+      showChangedChat(data, told);
       ensureSessionWatchdog();
       if (opts.queueOnly) showToast("Queue cleared.");
       if (opts.queueId && !data.removed) showToast("This message is no longer waiting.");
       if (!queueEdit && nextRuns) showToast("Running next queued message…");
-      else if (!queueEdit && !working) {
+      else if (!queueEdit && !working && !wasRefused) {
         showToast(
           data.thread?.source_agent === "codex_cloud"
             ? "Stopped here. The task may still run in the cloud."
@@ -8573,8 +8796,14 @@ async function cancelActiveTurn(opts = {}) {
       showToast(await responseErrorText(res, "Could not stop the turn"), true);
     }
   } catch (_) {
-    if (!queueEdit) endStopping(threadId);
+    if (!queueEdit) {
+      endStopping(threadId);
+      lostStop = { threadId, id };
+      if (threadId === state.activeThreadId) refreshActiveChat(state.activeSessionId);
+    }
     showToast("Could not reach the Mirk service.", true);
+  } finally {
+    tellMessage();
   }
 }
 
@@ -8596,14 +8825,13 @@ async function compactActiveThread() {
   }
   const btn = document.getElementById("compact-context-btn");
   if (btn) btn.disabled = true;
+  const told = toldOfTurn;
   try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/compact`, {
-      method: "POST",
-    });
+    const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/compact`, { method: "POST" });
     if (res.ok) {
       const data = await res.json();
       // Another chat may be open by now.
-      if (state.activeThreadId === threadId) applyThreadPayload(data);
+      if (state.activeThreadId === threadId) showChangedChat(data, told);
       tellCompacted(data);
     } else {
       showToast(await responseErrorText(res, "Could not compact the conversation"), true);
@@ -8637,9 +8865,13 @@ function storedDrafts() {
   }
 }
 
-/** Chat id, "" while there is no chat -> { prompt, skills, skillMeta }, and with `unsent` the message at
-    its start that Mirk may have got although no answer came. */
+/** Chat id, "" while there is no chat -> { prompt, skills, skillMeta }, and with `unsent` the messages in it
+    that Mirk may have got although no answer came: [{ prompt, id, to, isHandOver }]. */
 const drafts = storedDrafts();
+
+/** Those of a draft. An older version kept something else there. */
+const unsentOf = (draft) => (Array.isArray(draft?.unsent) ? draft.unsent : []);
+const withUnsent = (unsent) => (unsent.length ? { unsent } : {});
 
 /** What the message box held when it was last filled or kept. */
 let boxAsKept = "";
@@ -8687,9 +8919,15 @@ function keepDraft(threadId = state.activeThreadId || "") {
   if (boxNow() === boxAsKept) return;
   boxAsKept = boxNow();
   const prompt = document.getElementById("composer-input")?.value || "";
+  const unsent = unsentOf(drafts.get(threadId)).filter((one) => prompt.includes(one.prompt));
   drafts.delete(threadId);
   if (prompt.trim() || state.attachedSkills.size) {
-    drafts.set(threadId, { prompt, skills: [...state.attachedSkills], skillMeta: [...state.attachedSkillMeta] });
+    drafts.set(threadId, {
+      prompt,
+      skills: [...state.attachedSkills],
+      skillMeta: [...state.attachedSkillMeta],
+      ...withUnsent(unsent),
+    });
   }
   storeDraft(threadId);
 }
@@ -8720,37 +8958,48 @@ function joinedDraft(first, second) {
     prompt: `${two}\n\n`.startsWith(`${one}\n\n`) ? two : [one, two].filter(Boolean).join("\n\n"),
     skills: [...new Set([...(first?.skills || []), ...(second?.skills || [])])],
     skillMeta: [...new Map([...(first?.skillMeta || []), ...(second?.skillMeta || [])])],
+    ...withUnsent([...unsentOf(first), ...unsentOf(second)]),
   };
 }
 
 /** Puts a message that was not sent before what is written in its chat by now, or below it. One from a
     button comes only into an empty box. `mayHaveArrived`: the next look at the chat tells whether it is
     there. */
-function giveBack(threadId, unsent, { mayHaveArrived = false, isBelow = false } = {}) {
+function giveBack(threadId, message, { mayHaveArrived = false, isBelow = false } = {}) {
   const isOpen = threadId === (state.activeThreadId || "");
   if (isOpen) keepDraft(threadId);
   const written = drafts.get(threadId);
-  if (unsent.isFromButton && written?.prompt.trim()) return;
-  drafts.set(threadId, {
-    ...(isBelow ? joinedDraft(written, unsent) : joinedDraft(unsent, written)),
-    ...(mayHaveArrived && { unsent: unsent.prompt }),
-  });
+  if (message.isFromButton && written?.prompt.trim()) return;
+  const { prompt, id, to, isHandOver } = message;
+  const back = { ...message, unsent: mayHaveArrived ? [{ prompt, id, to, isHandOver }] : [] };
+  drafts.set(threadId, isBelow ? joinedDraft(written, back) : joinedDraft(back, written));
   storeDraft(threadId);
   if (!isOpen) return;
   fillComposer(drafts.get(threadId));
   document.getElementById("composer-input")?.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+/** A text without one of the parts that `joinedDraft` made it of. */
+function withoutPart(text, part) {
+  const whole = `\n\n${text.trim()}\n\n`;
+  return whole.includes(`\n\n${part}\n\n`) ? whole.replace(`\n\n${part}\n\n`, () => "\n\n").trim() : text;
+}
+
 /** The chat was loaded: a message that is in it need not be sent again. */
-function noteArrival(threadId, messages, queue) {
-  const draft = drafts.get(threadId);
-  if (!draft?.unsent) return;
-  const { unsent, ...rest } = draft;
-  const isThere = messageArrived(unsent, messages, queue);
-  const prompt = isThere && rest.prompt.startsWith(unsent) ? rest.prompt.slice(unsent.length).trim() : rest.prompt;
-  if (prompt) drafts.set(threadId, { ...rest, prompt });
+function noteArrival(threadId, { messages = [], session }, isOpen) {
+  if (!drafts.get(threadId)?.unsent) return;
+  if (isOpen) keepDraft(threadId);
+  const { unsent, ...rest } = drafts.get(threadId) || {};
+  const isThere = ({ id }) => messageArrived(id, messages, session?.pending_queue, session?.active_task?.task_id);
+  const missing = unsentOf({ unsent }).filter((one) => !isThere(one));
+  if (missing.length === unsentOf({ unsent }).length) return;
+  // The same text can have been sent twice, and is in the box once.
+  const arrived = unsent.filter((one) => isThere(one) && missing.every(({ prompt }) => prompt !== one.prompt));
+  const prompt = arrived.reduce((text, one) => withoutPart(text, one.prompt), rest.prompt);
+  if (prompt) drafts.set(threadId, { ...rest, prompt, ...withUnsent(missing) });
   else drafts.delete(threadId);
   storeDraft(threadId);
+  if (isOpen) fillComposer(drafts.get(threadId));
 }
 
 /** The chat `from` turned out to be `to`: what was written for it goes along. */
@@ -8778,7 +9027,7 @@ async function moveDraftsOfCopies() {
     if (!id || listed.has(id) || unlistedDrafts.has(id) || id === state.activeThreadId) continue;
     unlistedDrafts.add(id);
     try {
-      const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}?last=1`);
+      const res = await api(`/api/v1/threads/${encodeURIComponent(id)}?last=1`);
       const { thread } = await res.json();
       if (thread?.part === "same" && thread.main_id) moveDraft(id, thread.main_id);
     } catch (_) {
@@ -8912,14 +9161,15 @@ function takeFiles(data, isPasted = false) {
 }
 
 /* ---------- Send Message ---------- */
-/** Whether the daemon has this message, as the last thing the user said or in the queue. */
-function messageArrived(prompt, messages = state.messages, queue = state.pendingQueue) {
-  const lastUser = [...messages].reverse().find((m) => m.role === "user");
-  return (
-    lastUser?.content?.trim() === prompt ||
-    queue.some((q) => String(q.prompt || "").trim() === prompt)
-  );
+/** Whether the daemon has the message that was sent with this id: said, at work or in the queue. */
+function messageArrived(id, messages = state.messages, queue = state.pendingQueue, working = applyThreadPayload._task) {
+  return hasTask(`t-${id}`, messages, queue, working);
 }
+
+const hasTask = (taskId, messages, queue, working) =>
+  working === taskId ||
+  Boolean(queue?.some((q) => q.task_id === taskId)) ||
+  messages.some((m) => m.message_id === `user-${taskId}`);
 
 /** Mirk sends nothing to a session whose page is shown: the answer, or the message if Claude refuses
     it, would end up out of sight. */
@@ -8938,6 +9188,7 @@ async function sendPrompt(opts = {}) {
   const prompt = (opts.prompt || input?.value || "").trim();
   if (!prompt) return;
   if (isWrittenOnItsPage()) return;
+  writesWithoutChat();
 
   const alreadyBusy = isSessionWorking();
   let key = state.activeThreadId || "";
@@ -8947,6 +9198,7 @@ async function sendPrompt(opts = {}) {
   if (fromBox && leaving?.from === key && input.value !== leaving.prompt) {
     const opened = await leaving.opening;
     if (opened && opened === state.activeThreadId) await sendPrompt(opts);
+    else if (!opened && !leaving) showToast("The chat did not open, so your message is still in the box.", true);
     return;
   }
   const track = (id, by) => {
@@ -8973,7 +9225,11 @@ async function sendPrompt(opts = {}) {
     previewTimer = null;
   }
 
+  // A message that came back, because nobody could tell whether it arrived, keeps its id: so it cannot run
+  // twice.
+  const before = fromBox && unsentOf(drafts.get(key)).find((one) => one.prompt === prompt);
   const unsent = {
+    ...(before || { isHandOver: false }),
     prompt,
     skills: fromBox ? Array.from(state.attachedSkills) : [],
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
@@ -8983,6 +9239,10 @@ async function sendPrompt(opts = {}) {
   /** The daemon said that nothing runs or waits in this chat any more. */
   let turnOver = false;
   let targetThreadId = state.activeThreadId;
+  const answered = () => {
+    if (unanswered.get(targetThreadId) === unsent) unanswered.delete(targetThreadId);
+    unsent.isAnswered?.();
+  };
   try {
     if (!targetThreadId) {
       targetThreadId = await createNewThread(state.activeFolder || "workspace");
@@ -9012,19 +9272,31 @@ async function sendPrompt(opts = {}) {
     ) {
       updateSessionPill("EXECUTING");
       state.messages = [...state.messages, { role: "user", content: prompt }];
-      promptsSent += 1;
+      toldOfTurn += 1;
       renderMessages();
+      // Stop is about this message from now on. One that only waits behind another is not meant by it.
+      unsent.gives = new AbortController();
+      unanswered.set(targetThreadId, unsent);
     }
 
     const thread = state.activeThreadId === targetThreadId ? state.activeThread : null;
-    const post = (path, body) =>
+    const post = (path, body) => {
+      // An id is good for one address.
+      const to = `${targetThreadId}/${path}`;
+      if (unsent.to !== to) Object.assign(unsent, { id: newRequestId(), to });
       // The events tell how it goes on. A request that waits for the reply would keep one of the few
       // connections that a browser has, and a few chats at work would block the whole page.
-      fetch(`/api/v1/threads/${encodeURIComponent(targetThreadId)}/${path}?wait=false`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      return api(
+        `/api/v1/threads/${encodeURIComponent(targetThreadId)}/${path}?wait=false`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: unsent.gives?.signal,
+        },
+        { id: unsent.id }
+      );
+    };
     const model = state.modelOverride === "auto" ? null : state.modelOverride;
     const settings = {
       effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
@@ -9037,13 +9309,30 @@ async function sendPrompt(opts = {}) {
     // A model of this computer takes over a chat of an old cloud connection.
     const handOver = () => post("handoff", { continuation_prompt: prompt, target_model_slug: model, ...settings });
     const send = () => post("messages", { prompt, model_override: model, ...settings });
-    let res = await (handedOver.has(targetThreadId) && !thread?.handoff_from ? handOver() : send());
-    if (res.status === 409 && thread?.handoff_from) {
-      const refused = await res.clone().json().catch(() => null);
-      if (refused?.code === "cloud_chat_read_only") res = await handOver();
+    unsent.isHandOver ||= handedOver.has(targetThreadId) && !thread?.handoff_from;
+    const ahead = lastSent.get(targetThreadId);
+    lastSent.set(targetThreadId, new Promise((done) => (unsent.isAnswered = done)));
+    if (ahead) {
+      const waiting = { threadId: targetThreadId, message: unsent };
+      inLine.add(waiting);
+      await Promise.race([ahead, sleepMs(IN_ORDER_MS)]);
+      if (!inLine.delete(waiting)) return; // It is in the box again.
     }
+    const told = toldOfTurn;
+    let res = await (unsent.isHandOver ? handOver() : send());
+    const refused = res.status === 409 ? await res.clone().json().catch(() => null) : null;
+    if (refused?.code === "cloud_chat_read_only" && thread?.handoff_from && !unsent.isHandOver) {
+      unsent.isHandOver = true;
+      res = await handOver();
+    } else if (refused?.code === "message_stopped") {
+      // It was stopped the last time, and now the person has sent it again.
+      unsent.to = null;
+      res = await (unsent.isHandOver ? handOver() : send());
+    }
+    answered();
 
-    promptsSent += 1;
+    const isNew = told === toldOfTurn;
+    toldOfTurn += 1;
     if (res.ok) {
       requestOk = true;
       const data = await res.json();
@@ -9056,17 +9345,16 @@ async function sendPrompt(opts = {}) {
       if (isStarted) {
         // The page took the chat for busy, so it has not shown the message yet.
         if (alreadyBusy && state.activeThreadId === targetThreadId) {
-          if (!messageArrived(prompt)) state.messages = [...state.messages, { role: "user", content: prompt }];
+          if (!messageArrived(unsent.id)) state.messages = [...state.messages, { role: "user", content: prompt }];
           refreshActiveChat(state.activeSessionId);
         }
       } else if (state.activeThreadId === targetThreadId) {
-        if (data.status !== "queued") {
-          state.liveStreamDraft = null;
-        }
         const isCompacted = ["compacted", "already_compact"].includes(data.status);
         // The command is no message: its bubble goes.
         if (isCompacted) state.messages = data.messages || [];
-        applyThreadPayload(data);
+        if (isNew && data.status !== "queued") state.liveStreamDraft = null;
+        if (isNew) applyThreadPayload(data);
+        else refreshActiveChat(state.activeSessionId);
         if (isCompacted) tellCompacted(data);
         if (data.status === "queued") {
           ensureSessionWatchdog();
@@ -9082,17 +9370,23 @@ async function sendPrompt(opts = {}) {
       turnOver = answer?.status === "failed";
       const isGone = answer?.code === "session_gone" || answer?.code === "cloud_chat_read_only";
       if (isGone && isRemoteCopy(thread)) noteSessionGone(targetThreadId);
-      await messageRefused(targetThreadId, unsent, reason, turnOver);
+      await messageRefused(targetThreadId, unsent, reason, { recorded: turnOver });
     }
-    await loadFoldersAndThreads(false);
+    loadFoldersAndThreads(false);
     // limits may have changed after a real SDK turn
     state.usageFetchedAt = 0;
     loadUsage(false);
   } catch (_) {
-    if (targetThreadId) {
-      await messageRefused(targetThreadId, unsent, "Could not reach the Mirk service.");
+    const stop = await unsent.stop;
+    // Once it was taken, only what came after that went wrong.
+    if (requestOk) refreshActiveChat(state.activeSessionId);
+    else if (stop === "arrived") requestOk = true;
+    else if (stop === "refused") await messageRefused(targetThreadId, unsent, "Stopped. The message was not sent.", { isStopped: true });
+    else if (targetThreadId) {
+      requestOk = await messageRefused(targetThreadId, unsent, "Could not reach the Mirk service.", { mayHaveArrived: true });
     }
   } finally {
+    answered();
     track(key, -1);
     endStopping("");
     if (key && !state.inFlight.has(key)) {
@@ -9123,30 +9417,36 @@ async function sendPrompt(opts = {}) {
   }
 }
 
-/** Shows why a message failed and gives the text back when the daemon never took it. */
-async function messageRefused(threadId, unsent, reason, recorded = false) {
-  showToast(reason.replace(/[*`]+/g, ""), true);
-  if (state.activeThreadId !== threadId) {
-    if (!recorded) giveBack(threadId, unsent, { mayHaveArrived: true });
-    return;
+/** Shows why a message failed and gives the text back, or returns true when the daemon has it after all.
+    `recorded`: the turn failed, and the chat shows that. `mayHaveArrived`: no answer came. `isStopped`: the
+    person wanted it so. */
+async function messageRefused(threadId, unsent, reason, { recorded = false, mayHaveArrived = false, isStopped = false } = {}) {
+  const tell = () => showToast(reason.replace(/[*`]+/g, ""), !isStopped);
+  const isOpen = state.activeThreadId === threadId;
+  if (!mayHaveArrived || !isOpen) tell();
+  if (!isOpen) {
+    if (!recorded) giveBack(threadId, unsent, { mayHaveArrived });
+    return false;
   }
   state.liveStreamDraft = null;
   // The optimistic bubble goes; what the daemon has is loaded again.
   const last = state.messages[state.messages.length - 1];
   if (last?.role === "user" && !last.message_id) state.messages = state.messages.slice(0, -1);
   updateSessionPill("IDLE");
-  const itsChat = (await openThread(threadId)) || threadId;
-  if (recorded) return;
+  const opened = await openThread(threadId);
+  if (recorded) return false;
   // Another chat can have been opened meanwhile.
-  if (state.activeThreadId !== itsChat) giveBack(itsChat, unsent, { mayHaveArrived: true });
-  else if (!messageArrived(unsent.prompt)) giveBack(itsChat, unsent);
+  if (opened && opened === state.activeThreadId && messageArrived(unsent.id)) return true;
+  if (mayHaveArrived) tell();
+  giveBack(opened || threadId, unsent, { mayHaveArrived });
+  return false;
 }
 
 /* ---------- Right drawer: tasks ---------- */
 /** A change to the step list. Returns the answer, or null after telling the user why it failed. */
 async function taskRequest(path, method, body) {
   try {
-    const res = await fetch(path, {
+    const res = await api(path, {
       method,
       headers: { "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
@@ -9282,7 +9582,7 @@ async function loadPreviews() {
   if (preview.why) return;
   let news = {};
   try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}/preview`);
+    const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/preview`, {}, { patient: true });
     if (res.ok) news = await res.json();
     else news.why = await responseErrorText(res, "Could not look for previews");
   } catch (_) {
@@ -9446,7 +9746,7 @@ async function followPreview() {
   const shown = paintPreview.shown;
   followPreview.isBusy = true;
   try {
-    const res = await fetch(`/api/v1/previews/${encodeURIComponent(preview.ticket)}`);
+    const res = await api(`/api/v1/previews/${encodeURIComponent(preview.ticket)}`, {}, { patient: true });
     if (res.status === 404) return void loadPreviews();
     if (!res.ok) return;
     const at = (await res.json()).changed_at_ms;
@@ -9691,7 +9991,7 @@ function renderTasksDrawer() {
 }
 
 async function loadWorkflowDrawer() {
-  const res = await fetch("/api/v1/workflows/default");
+  const res = await api("/api/v1/workflows/default");
   if (!res.ok) return;
   state.workflowData = await res.json();
   const container = document.getElementById("workflow-steps-container");
@@ -9779,7 +10079,7 @@ async function openFolderModal(threadId = null) {
 
   let projects;
   try {
-    const res = await fetch("/api/v1/fs/discover-projects");
+    const res = await api("/api/v1/fs/discover-projects", {}, { patient: true });
     if (!res.ok) throw new Error(await responseErrorText(res, "The scan failed"));
     projects = (await res.json()).projects || [];
   } catch (_) {
@@ -9819,17 +10119,16 @@ async function attachRealProjectFolder(folderName, workingDir, threadId) {
     showToast("Enter the full path to the project directory.", true);
     return false;
   }
-  const res = await fetch(threadId ? `/api/v1/threads/${encodeURIComponent(threadId)}` : "/api/v1/folders", {
+  const res = await api(threadId ? `/api/v1/threads/${encodeURIComponent(threadId)}` : "/api/v1/folders", {
     method: threadId ? "PATCH" : "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       folder_name: folderName || null,
       working_dir: workingDir || null,
     }),
-  });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    showToast(error.error || "Could not attach this directory.", true);
+  }).catch(() => null);
+  if (!res?.ok) {
+    showToast(await responseErrorText(res, "Could not attach this directory"), true);
     return false;
   }
   if (threadId) {
@@ -9854,10 +10153,12 @@ const computerOf = (host) => state.computers.list?.find((c) => c.host === host);
     `details`. */
 async function askMirk(path, method = "GET", body) {
   try {
-    const res = await fetch(path, {
-      method,
-      ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-    });
+    // Another computer can take its time.
+    const res = await api(
+      path,
+      { method, ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) },
+      { patient: true }
+    );
     if (!res.ok) {
       const problem = await responseErrorText(res, "That did not work");
       return { problem, details: await res.json().catch(() => ({})) };
@@ -10601,7 +10902,11 @@ function initConnect() {
 }
 
 /* ---------- WebSocket Live Sync ---------- */
+/** Looks at the open chat: the last one that was asked for, and the last one that is shown. */
 let sessionRefreshSeq = 0;
+let sessionRefreshShown = 0;
+/** When a look that failed is repeated. An event tells the end of a turn only once. */
+const CHAT_AGAIN_MS = [500, 2000, 5000];
 /** How many messages a page asks for that has the others already. */
 const NEWS_COUNT = 60;
 
@@ -10623,23 +10928,47 @@ function withoutOldNews({ plan, outside_work: work, ...data }, told) {
 
 /** The chat got messages from outside. A long one is not loaded again for each of them. */
 async function loadChatNews(sessionId) {
+  const look = lookAtChat(sessionId);
+  if (!look) return;
+  const data = await look.load(`?last=${NEWS_COUNT}`);
+  if (!data) return;
+  const messages = withLastMessages(state.messages, data.messages || [], data.message_count);
+  if (messages) look.show({ ...data, messages });
+  else await refreshActiveChat(sessionId);
+}
+
+/** One look at the open chat, or null when it is another one by now. `load` returns nothing when the answer
+    is of no use; when none came, the whole chat is asked for again, and `again` counts that. */
+function lookAtChat(sessionId, again = 0) {
   const threadId = state.activeThreadId;
-  const navigation = openThreadSeq;
+  if (!threadId || sessionId !== state.activeSessionId) return null;
   const refresh = ++sessionRefreshSeq;
-  const told = toldOfWork;
-  const sent = promptsSent;
-  if (!threadId || sessionId !== state.activeSessionId) return;
-  try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}?last=${NEWS_COUNT}`);
-    if (!res.ok) return;
-    const data = withoutOldState(withoutOldNews(await res.json(), told), sent);
-    if (refresh !== sessionRefreshSeq || navigation !== openThreadSeq || threadId !== state.activeThreadId) return;
-    const messages = withLastMessages(state.messages, data.messages || [], data.message_count);
-    if (messages) applyThreadPayload({ ...data, messages });
-    else await refreshActiveChat(sessionId);
-  } catch (_) {
-    /* the next event tries again */
-  }
+  const navigation = openThreadSeq;
+  const [work, turn, draft] = [toldOfWork, toldOfTurn, toldOfDraft];
+  const load = async (query = "") => {
+    const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}${query}`).catch(() => null);
+    if (navigation !== openThreadSeq || threadId !== state.activeThreadId) return null;
+    if (res?.status === 404) return void (await leaveGoneChat());
+    const data = res?.ok ? await res.json().catch(() => null) : null;
+    if (!data) {
+      const isLast = () => refresh === sessionRefreshSeq;
+      if (again < CHAT_AGAIN_MS.length) setTimeout(() => isLast() && refreshActiveChat(sessionId, again + 1), CHAT_AGAIN_MS[again]);
+      return null;
+    }
+    // One that was asked for later can fail, so an older one counts too, unless the chat went on since.
+    if (refresh < sessionRefreshShown || (refresh !== sessionRefreshSeq && turn !== toldOfTurn)) return null;
+    return withoutOldState(withoutOldDraft(withoutOldNews(data, work), draft), turn);
+  };
+  const show = (data) => {
+    sessionRefreshShown = refresh;
+    try {
+      applyThreadPayload(data);
+    } catch (err) {
+      // Whoever only wanted to look goes on.
+      console.error(err);
+    }
+  };
+  return { load, show };
 }
 
 /** An agent works in the session of this chat in another window, a terminal or on a phone. */
@@ -10663,30 +10992,20 @@ function renderOutsideWork() {
   if (wasHidden && chatEnd.isFollowed) scrollChatToEnd(document.getElementById("chat-scroller"));
 }
 
+const isConnected = () => state.ws?.readyState === WebSocket.OPEN;
+
 /** The daemon follows the open chat only while somebody can see it. */
 function tellVisibility() {
-  if (state.ws?.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify({ op: "watch", is_visible: !document.hidden }));
-  }
+  if (!isConnected()) return;
+  state.ws.send(JSON.stringify({ op: "watch", is_visible: !document.hidden }));
+  // The computer may have slept.
+  state.ws._ping?.();
 }
 
-async function refreshActiveChat(sessionId) {
-  const threadId = state.activeThreadId;
-  const navigation = openThreadSeq;
-  const refresh = ++sessionRefreshSeq;
-  const told = toldOfWork;
-  const sent = promptsSent;
-  if (!threadId || sessionId !== state.activeSessionId) return;
-  try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(threadId)}`);
-    if (res.status === 404 && threadId === state.activeThreadId) return void (await leaveGoneChat());
-    if (!res.ok) return;
-    const data = withoutOldState(withoutOldNews(await res.json(), told), sent);
-    if (refresh === sessionRefreshSeq && navigation === openThreadSeq &&
-        threadId === state.activeThreadId && sessionId === state.activeSessionId) {
-      applyThreadPayload(data);
-    }
-  } catch (_) {}
+async function refreshActiveChat(sessionId, again = 0) {
+  const look = lookAtChat(sessionId, again);
+  const data = await look?.load();
+  if (data) look.show(data);
 }
 
 let chatListTimer = 0;
@@ -10726,9 +11045,11 @@ async function pollActiveSession() {
   if (pollActiveSession.running || !sessionId) return;
   pollActiveSession.running = true;
   try {
+    // Then nobody tells what the answer says so far, so its text is asked for as well.
+    if (!isConnected()) return void (await loadChatNews(sessionId));
     let changed = Date.now() - lastFullSessionRefreshAt > 30000;
     if (!changed) {
-      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+      const res = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
       changed = !res.ok || sessionStamp(await res.json()) !== appliedSessionStamp;
     }
     if (changed && sessionId === state.activeSessionId) {
@@ -10794,24 +11115,59 @@ function ensureSessionWatchdog() {
 
 let lastUsageNews = "";
 
+/** The connection for events: how long it may take to open, how often it is tried while somebody looks, how
+    long an answer to that may take, and how long to wait before each new connection. */
+const SOCKET_OPEN_MS = 5000;
+const SOCKET_PING_MS = 15000;
+const SOCKET_PONG_MS = 8000;
+const SOCKET_AGAIN_MS = [0, 1000, 2500];
+/** Connections that were lost since something was heard, and whether one was lost at all. */
+let socketsLost = 0;
+let eventsMissed = false;
+
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/client`);
   ws._subscribedSessionId = null;
   state.ws = ws;
+  let heard = 0;
+  let pings = 0;
+  // A broken connection does not always say so, and closing it can take long: a new one does not wait.
+  const lose = () => {
+    if (state.ws !== ws) return;
+    state.ws = null;
+    clearTimeout(opens);
+    clearInterval(pings);
+    ws.close();
+    eventsMissed = true;
+    setTimeout(connectWebSocket, SOCKET_AGAIN_MS[Math.min(socketsLost, SOCKET_AGAIN_MS.length - 1)]);
+    socketsLost += 1;
+  };
+  const opens = setTimeout(lose, SOCKET_OPEN_MS);
+  ws._ping = () => {
+    if (document.hidden || state.ws !== ws || !isConnected()) return;
+    const before = heard;
+    ws.send(JSON.stringify({ op: "ping" }));
+    setTimeout(() => heard === before && lose(), SOCKET_PONG_MS);
+  };
 
   ws.addEventListener("open", () => {
+    if (state.ws !== ws) return;
+    clearTimeout(opens);
+    pings = setInterval(ws._ping, SOCKET_PING_MS);
     if (document.hidden) tellVisibility();
     if (state.activeSessionId) {
       subscribeWebSocketSession(state.activeSessionId);
     }
-    // Whatever happened while the connection was down is only in the daemon.
-    if (connectWebSocket._wasOpen) resyncAfterLostEvents();
+    // Whatever happened while there was no connection is only in the daemon.
+    if (eventsMissed) resyncAfterLostEvents();
     else loadOpenApprovals();
-    connectWebSocket._wasOpen = true;
   });
 
   ws.addEventListener("message", (ev) => {
+    if (state.ws !== ws) return;
+    heard += 1;
+    socketsLost = 0;
     try {
       const msg = JSON.parse(ev.data);
       // Only the chat's own events prove the turn is still being reported. Terminal output can
@@ -10900,6 +11256,7 @@ function connectWebSocket() {
       }
       if (msg.session_id === state.activeSessionId && msg.event === "agent_stream_chunk") {
         if (msg.stream === "assistant_draft" && typeof msg.line === "string") {
+          toldOfDraft += 1;
           state.liveStreamDraft = msg.line;
           if (isSessionWorking()) scheduleLivePendingDom();
           stageOnDraft(msg.line);
@@ -10935,6 +11292,7 @@ function connectWebSocket() {
         showPlanInWork();
       }
       if (msg.session_id === state.activeSessionId && msg.event === "state_transitioned") {
+        toldOfTurn += 1;
         stageOnSessionState(msg.state);
       }
       if (msg.session_id === state.activeSessionId &&
@@ -10993,9 +11351,7 @@ function connectWebSocket() {
     } catch (_) {}
   });
 
-  ws.addEventListener("close", () => {
-    setTimeout(connectWebSocket, 2500);
-  });
+  ws.addEventListener("close", lose);
 }
 
 function subscribeWebSocketSession(sessionId) {
@@ -11569,6 +11925,8 @@ function escapeHtml(str) {
 }
 
 let historySyncInFlight = false;
+/** Quiet looks in a row that did not reach the service. */
+let quietSyncsLost = 0;
 /** The person asked for a sync while a quiet one was running. */
 let manualSyncWaits = false;
 // Until the first scan is through, an empty list does not mean that there is nothing.
@@ -11577,6 +11935,9 @@ let firstScanOver = false;
 // is only for chats that began somewhere else.
 const QUIET_SYNC_MS = 5 * 60000;
 const QUIET_SYNC_AWAY_MS = 15 * 60000;
+/** One that failed is repeated sooner, and the person hears of it only when it goes on. */
+const LOST_SYNC_MS = 30000;
+const LOST_LOOKS_TOLD = 3;
 
 /** Looks for such chats, if the last look is long enough ago. */
 function quietHistorySync() {
@@ -11631,11 +11992,12 @@ async function performExternalHistorySync({ quiet = false, keepView = false } = 
     } else setSyncButtonBusy(false);
   };
   try {
-    const res = await fetch("/api/v1/external-sessions/scan", {
+    const res = await api("/api/v1/external-sessions/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(quiet ? {} : { cloud: true }),
-    });
+    }, { onlyReads: true });
+    quietSyncsLost = 0;
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = data.error || `Sync failed (HTTP ${res.status}).`;
@@ -11662,7 +12024,12 @@ async function performExternalHistorySync({ quiet = false, keepView = false } = 
       if (keepView) {
         // Asked for by a provider switch: the person stays where they are.
       } else if (data.threads?.length > 0 && !state.activeThreadId) {
-        await openThread(data.threads[0].thread_id);
+        // Not over a text that is being written, or a chat that is on its way.
+        const isFree = !document.getElementById("composer-input")?.value.trim() && !leaving && !state.inFlight.has("");
+        if (isFree) {
+          opensByItself = openThreadSeq + 1;
+          await openThread(data.threads[0].thread_id);
+        }
       } else if (openChatChanged && !isSessionWorking()) {
         // Another chat that grew leaves this one alone; its own news are added in place.
         await refreshActiveChat(state.activeSessionId);
@@ -11701,8 +12068,12 @@ async function performExternalHistorySync({ quiet = false, keepView = false } = 
   } catch (_) {
     // The service being briefly unreachable (restarting, laptop waking up) says nothing about
     // the history itself: show it now, but keep the last real result for the next launch.
-    renderSyncStatus("offline");
+    quietSyncsLost = quiet ? quietSyncsLost + 1 : 0;
+    renderSyncStatus(quiet && quietSyncsLost < LOST_LOOKS_TOLD ? undefined : "offline");
     if (!quiet) showToast("Could not reach the Mirk service.", true);
+    done();
+    if (quiet) state.lastAutoSyncAt -= paced(QUIET_SYNC_MS, QUIET_SYNC_AWAY_MS) - LOST_SYNC_MS;
+    return;
   }
   done();
 }
@@ -11929,6 +12300,12 @@ function bindEvents() {
   window.addEventListener("focus", quietHistorySync);
   document.addEventListener("visibilitychange", quietHistorySync);
   document.addEventListener("visibilitychange", tellVisibility);
+  // A click must not end without a word because nobody thought of a lost connection.
+  window.addEventListener("unhandledrejection", (ev) => {
+    if (!ev.reason?.isUnreached) return;
+    ev.preventDefault();
+    showToast("Could not reach the Mirk service.", true);
+  });
   setInterval(quietHistorySync, 60000);
 
   document.querySelectorAll("[data-history-tab]").forEach((btn) =>
@@ -11950,7 +12327,7 @@ function bindEvents() {
     btn.disabled = true;
     btn.classList.add("is-busy");
     try {
-      const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/open-in-claude`, {
+      const res = await api(`/api/v1/threads/${encodeURIComponent(tid)}/open-in-claude`, {
         method: "POST",
       });
       const data = await res.json().catch(() => ({}));
@@ -11982,10 +12359,9 @@ function bindEvents() {
       ev.stopPropagation();
       if (!armDestructive(removeFolderBtn, "Remove")) return;
       const name = removeFolderBtn.getAttribute("data-remove-folder");
-      const res = await fetch(`/api/v1/folders/${encodeURIComponent(name)}`, { method: "DELETE" });
-      if (!res.ok && res.status !== 404) {
-        const err = await res.json().catch(() => ({}));
-        showToast(err.error || "Could not remove the project", true);
+      const res = await api(`/api/v1/folders/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
+      if (!res?.ok && res?.status !== 404) {
+        showToast(await responseErrorText(res, "Could not remove the project"), true);
         disarmDestructive(removeFolderBtn);
         return;
       }
@@ -12003,7 +12379,7 @@ function bindEvents() {
       const id = delBtn.getAttribute("data-del-thread");
       const title = state.threads.find((t) => t.thread_id === id)?.title || "chat";
       const givePlace = keepPlaceInList(delBtn);
-      const res = await fetch(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
+      const res = await api(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
         () => null
       );
       if (!res || (!res.ok && res.status !== 404)) {
@@ -12121,7 +12497,9 @@ function bindEvents() {
       const tid =
         openTarget.getAttribute("data-open-thread") ||
         openTarget.getAttribute("data-thread-id");
+      const endSlow = markSlowRow(openTarget.closest(".thread-row")?.querySelector(".thread-select-btn"));
       await showThread(tid);
+      endSlow();
       return;
     }
 
@@ -12183,12 +12561,13 @@ function bindEvents() {
 
   const composer = document.getElementById("composer-input");
   composer?.addEventListener("input", () => {
+    writesWithoutChat();
     growComposer();
     keepDraftSoon();
     syncWorkingChrome();
     scheduleLivePreview();
   });
-  window.addEventListener("pagehide", () => keepDraft());
+  window.addEventListener("pagehide", keepUnsent);
   window.addEventListener("storage", (ev) => {
     if (ev.key === DRAFTS_KEY) followDrafts(ev.oldValue, ev.newValue);
   });
@@ -12409,11 +12788,10 @@ function bindEvents() {
     const inp = document.getElementById("new-task-input");
     const title = inp?.value.trim();
     if (!title) return;
-    if (!state.activeThreadId) {
-      if (!(await createNewThread(state.activeFolder || "workspace"))) return;
-    }
+    const threadId = state.activeThreadId || (await createNewThread(state.activeFolder || "workspace"));
+    if (!threadId) return;
     const res = await taskRequest(
-      `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/tasks`,
+      `/api/v1/threads/${encodeURIComponent(threadId)}/tasks`,
       "POST",
       {
         title,
@@ -12424,6 +12802,7 @@ function bindEvents() {
     if (res) {
       inp.value = "";
       const data = await res.json();
+      if (threadId !== state.activeThreadId) return;
       state.tasks = data.tasks || [];
       renderTasksDrawer();
     }
@@ -12497,7 +12876,7 @@ function bindEvents() {
     btn.textContent = "Refreshing…";
     let ok = false;
     try {
-      const res = await fetch("/api/v1/models/sync", { method: "POST" });
+      const res = await api("/api/v1/models/sync", { method: "POST" }, { patient: true });
       ok = res.ok;
       if (ok && (await res.json()).status === "offline") {
         ok = false;
@@ -12527,11 +12906,11 @@ function bindEvents() {
       btn.textContent = "Checking…";
     }
     try {
-      const res = await fetch("/api/v1/devsly/key", {
+      const res = await api("/api/v1/devsly/key", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: key }),
-      });
+      }, { patient: true });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         showToast(data.error || "DevSly did not accept the key.", true);
@@ -12554,13 +12933,12 @@ function bindEvents() {
     const btn = ev.currentTarget;
     if (!armDestructive(btn, "Remove key")) return;
     disarmDestructive(btn);
-    const res = await fetch("/api/v1/devsly/key", { method: "DELETE" });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast(data.error || "Could not remove the key.", true);
+    const res = await api("/api/v1/devsly/key", { method: "DELETE" }).catch(() => null);
+    if (!res?.ok) {
+      showToast(await responseErrorText(res, "Could not remove the key"), true);
       return;
     }
-    renderDevslyCard(data);
+    renderDevslyCard(await res.json().catch(() => ({})));
     showToast("DevSly key removed.");
   });
 
@@ -12870,7 +13248,7 @@ async function syncTerminalForActiveThread() {
     return;
   }
   try {
-    const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal`);
+    const res = await api(`/api/v1/threads/${encodeURIComponent(tid)}/terminal`);
     if (!res.ok) {
       if (tid === state.activeThreadId) {
         termState.entries = [];
@@ -13005,6 +13383,10 @@ function handleTerminalWsEvent(msg) {
   }
 }
 
+/** The command that got no answer, and nobody could tell whether it ran: { tid, cmd, id, known }, with the entries
+    that were there before it. */
+let lostCommand = null;
+
 async function execUserTerminalCommand() {
   const input = document.getElementById("terminal-cmd-input");
   const tid = state.activeThreadId;
@@ -13018,21 +13400,48 @@ async function execUserTerminalCommand() {
   termState.histIdx = -1;
   input.value = "";
 
-  const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/exec`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ command: cmd, shell: termState.shell }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    showToast(err.error || "Could not execute terminal command.", true);
-    input.value = cmd;
+  // One of the person that began after those: only one runs at a time.
+  const startedSince = (before) => termState.entries.some((e) => e.source === "user" && !before.has(e.cmd_id));
+  // The same command again is the same request, so it cannot run twice. Unless the terminal has shown it since.
+  const isAgain = lostCommand?.tid === tid && lostCommand.cmd === cmd && !startedSince(lostCommand.known);
+  const known = isAgain
+    ? lostCommand.known
+    : new Set([termState.runningCmdId, ...termState.entries.map((e) => e.cmd_id)]);
+  const id = isAgain ? lostCommand.id : newRequestId();
+  const res = await api(
+    `/api/v1/threads/${encodeURIComponent(tid)}/terminal/exec`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: cmd, shell: termState.shell }),
+    },
+    { id }
+  ).catch(() => null);
+  lostCommand = res ? null : { tid, cmd, id, known };
+  if (!res) {
+    // It can have started although no answer came. Then the terminal shows it, without the keys and passwords in
+    // it.
+    await syncTerminalForActiveThread();
+    const runs = termState.runningCmdId;
+    if (((runs && !known.has(runs)) || startedSince(known)) && tid === state.activeThreadId) {
+      lostCommand = null;
+      return;
+    }
+  }
+  if (!res?.ok) {
+    showToast(await responseErrorText(res, "Could not execute terminal command"), true);
+    // Another chat has a terminal of its own.
+    if (tid === state.activeThreadId) input.value ||= cmd;
     return;
   }
+  if (tid !== state.activeThreadId) return;
+  if (isAgain) return void (await syncTerminalForActiveThread());
   const data = await res.json().catch(() => ({}));
   if (data.cwd) termState.cwd = data.cwd;
   if (data.shell) termState.shell = data.shell;
-  if (data.status === "started" && data.cmd_id) {
+  // A short one can be over before the answer is here, and no event would say so again.
+  const isOver = termState.entries.some((e) => e.cmd_id === data.cmd_id && !e.running);
+  if (data.status === "started" && data.cmd_id && !isOver) {
     termState.runningCmdId = data.cmd_id;
   }
   syncTerminalChrome();
@@ -13041,17 +13450,15 @@ async function execUserTerminalCommand() {
 async function killActiveTerminalCommand() {
   const tid = state.activeThreadId;
   if (!tid) return;
-  await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/kill`, { method: "POST" }).catch(() => {});
+  await api(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/kill`, { method: "POST" }).catch(() => {});
 }
 
 async function clearActiveTerminal() {
   const tid = state.activeThreadId;
   if (!tid) return;
-  const res = await fetch(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/clear`, { method: "POST" }).catch(() => null);
-  if (res && res.ok) {
-    termState.entries = [];
-    renderTerminalEntries();
-  }
+  const res = await api(`/api/v1/threads/${encodeURIComponent(tid)}/terminal/clear`, { method: "POST" }).catch(() => null);
+  // An event has emptied it already, and since then another command can have begun.
+  if (res?.ok) await syncTerminalForActiveThread();
 }
 
 async function fixTerminalFailureWithAi(cmdId) {
@@ -13084,7 +13491,7 @@ function bindTerminalDockEvents() {
     termState.shell = nextShell;
     syncTerminalChrome();
     if (state.activeThreadId) {
-      await fetch(`/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/terminal/shell`, {
+      await api(`/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/terminal/shell`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ shell: nextShell }),
@@ -13227,7 +13634,7 @@ async function continueBootInBackground(chatsReady) {
   setTimeout(() => loadProviders({ knownOnly: true }).catch(() => {}), START_DELAYS.models);
   if (state.benchlmCatalog.length < 100) {
     try {
-      const r = await fetch("/api/v1/models/sync", { method: "POST" });
+      const r = await api("/api/v1/models/sync", { method: "POST" }, { patient: true });
       if (r.ok) await loadProviders();
     } catch (_) {
       /* the scores load on the next provider refresh */

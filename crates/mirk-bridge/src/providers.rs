@@ -1385,8 +1385,9 @@ pub async fn probe_all_providers_detailed_with(
             Some(o) => {
                 let (mut m, info) = models_for(ProviderId::OllamaLocal, discovered, &creds, &home);
                 let mut alive = o.error.is_none();
-                // One slow answer on a busy computer does not mean that Ollama was closed.
-                if !alive && bin.is_some() {
+                // One slow answer on a busy computer does not mean that Ollama was closed. Without a
+                // program here it can run in a container, and then its models are known from before.
+                if !alive && (bin.is_some() || !m.is_empty()) {
                     let (answers, models) = probe_ollama_models_quick().await;
                     alive = answers;
                     if m.is_empty() {
@@ -2693,10 +2694,8 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
             }));
 
             // A local model on the CPU can take many minutes, and loading it alone takes a while.
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(CLI_TURN_TIMEOUT)
-                .build()?;
+            let base = ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref());
+            let client = ollama_client(&base, CLI_TURN_TIMEOUT)?;
             let mut payload = serde_json::json!({
                 "model": model.api_model_id, "messages": msgs, "stream": false,
             });
@@ -2705,7 +2704,6 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .filter_map(|m| m["content"].as_str())
                 .map(|c| c.chars().count())
                 .sum();
-            let base = ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref());
             let configured = configured_ollama_context(&client, &base, &model.api_model_id).await;
             if let Some(num_ctx) =
                 ollama_context_size(chars, model.context_window_tokens, configured)
@@ -2715,15 +2713,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
             if let Some(level) = native_effort {
                 payload["think"] = Value::from(level);
             }
-            let resp = client
-                .post(format!("{base}/api/chat"))
-                .json(&payload)
-                .send()
-                .await
-                .context("Could not connect to the local Ollama service (127.0.0.1:11434)")?
-                .error_for_status()
-                .context("Ollama returned an error response")?;
-            let val: Value = resp.json().await?;
+            let val = ask_ollama(client.post(format!("{base}/api/chat")).json(&payload)).await?;
             val.get("message")
                 .and_then(|m| m.get("content"))
                 .and_then(Value::as_str)
@@ -2972,21 +2962,63 @@ fn ollama_context_size(prompt_chars: usize, model_max: usize, configured: usize)
     })
 }
 
+/// How long a connection to Ollama may take. Within the computer it is there at once or never, so
+/// waiting longer would only hold up the answer.
+fn ollama_connect_limit(base: &str) -> Duration {
+    let is_here = reqwest::Url::parse(base)
+        .is_ok_and(|url| url.host_str().is_some_and(crate::tunnel::is_loopback_host));
+    Duration::from_secs(if is_here { 1 } else { 10 })
+}
+
+fn ollama_client(base: &str, limit: Duration) -> Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(ollama_connect_limit(base))
+        .timeout(limit);
+    Ok(client.build()?)
+}
+
+/// One answer of a local model. A connection within the computer that breaks is tried again: asking
+/// twice costs nothing but time, and changes nothing. A model that is too slow is not asked again.
+async fn ask_ollama(request: reqwest::RequestBuilder) -> Result<Value> {
+    let ask = || async {
+        let request = request.try_clone().expect("the body is no stream");
+        request.send().await?.error_for_status()?.json().await
+    };
+    let (mut unreached, mut broken) = (0, 0);
+    loop {
+        let err: reqwest::Error = match ask().await {
+            Ok(answer) => return Ok(answer),
+            Err(err) => err,
+        };
+        if err.is_status() {
+            return Err(err).context("Ollama returned an error response");
+        }
+        let tries = if err.is_connect() {
+            unreached += 1;
+            unreached < 4
+        } else {
+            broken += 1;
+            broken < 2
+        };
+        // A connection that is not made in time has not asked for anything yet.
+        if (err.is_timeout() && !err.is_connect()) || !tries {
+            return Err(err)
+                .context("Could not connect to the local Ollama service (127.0.0.1:11434)");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 /// The context the user set for this model: in the model itself, else in Ollama's environment.
 async fn configured_ollama_context(client: &reqwest::Client, base: &str, model_id: &str) -> usize {
     let show = client
         .post(format!("{base}/api/show"))
         .timeout(Duration::from_secs(5))
-        .json(&serde_json::json!({ "model": model_id }))
-        .send();
-    let from_model = match show.await {
-        Ok(resp) => resp
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| num_ctx_parameter(v["parameters"].as_str()?)),
-        Err(_) => None,
-    };
+        .json(&serde_json::json!({ "model": model_id }));
+    let from_model = ask_ollama(show)
+        .await
+        .ok()
+        .and_then(|v| num_ctx_parameter(v["parameters"].as_str()?));
     let from_env = std::env::var("OLLAMA_CONTEXT_LENGTH").ok();
     effective_ollama_context(from_model, from_env.as_deref())
 }
@@ -3372,25 +3404,14 @@ pub async fn execute_arbiter_review_turn_with_creds(
     let mut usage = None;
     let raw_reply = match report.provider_id {
         ProviderId::OllamaLocal => {
-            let client = reqwest::Client::builder()
-                .timeout(ARBITER_REVIEW_TIMEOUT)
-                .build()?;
+            let base = ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref());
+            let client = ollama_client(&base, ARBITER_REVIEW_TIMEOUT)?;
             let payload = serde_json::json!({
                 "model": model.api_model_id,
                 "messages": [{ "role": "user", "content": review_prompt }],
                 "stream": false,
             });
-            let resp = client
-                .post(format!(
-                    "{}/api/chat",
-                    ollama_base_from_host(std::env::var("OLLAMA_HOST").ok().as_deref())
-                ))
-                .json(&payload)
-                .send()
-                .await
-                .context("Could not reach Ollama for Arbiter review")?
-                .error_for_status()?;
-            let val: Value = resp.json().await?;
+            let val = ask_ollama(client.post(format!("{base}/api/chat")).json(&payload)).await?;
             val.get("message")
                 .and_then(|m| m.get("content"))
                 .and_then(Value::as_str)
@@ -4608,6 +4629,20 @@ mod arbiter_review_tests {
         let mut plain = "Step 1 is done\n".to_string();
         assert!(take_finished_steps(&mut plain).is_empty());
         assert_eq!(plain, "Step 1 is done\n");
+    }
+
+    #[test]
+    fn a_model_of_this_computer_is_not_waited_for_when_its_connection_hangs() {
+        for (host, seconds) in [
+            (None, 1),
+            (Some("localhost:11434"), 1),
+            (Some("[::1]:11434"), 1),
+            (Some("192.168.1.20"), 10),
+            (Some("https://models.example"), 10),
+        ] {
+            let limit = ollama_connect_limit(&ollama_base_from_host(host));
+            assert_eq!(limit, Duration::from_secs(seconds), "{host:?}");
+        }
     }
 
     #[test]

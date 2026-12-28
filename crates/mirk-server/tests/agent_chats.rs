@@ -629,6 +629,161 @@ async fn a_stopped_answer_stays_and_the_queue_goes_on() {
     assert_eq!(prompts(&app.claude)[1], "And then");
 }
 
+/// The answer to a request can get lost on its way, and then the page or the browser asks again.
+#[tokio::test]
+async fn a_message_and_a_stop_that_arrive_twice_run_once() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![said("The first half.")],
+        interrupted(),
+        begin(&id),
+        answer("The next answer."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("/threads/{chat}/messages?wait=false");
+    let names: Vec<String> = (0..3).map(|n| n.to_string().repeat(32)).collect();
+    let first = json!({"prompt": "Write it"});
+    let (one, two) = tokio::join!(
+        app.post_as(&names[0], &path, first.clone()),
+        app.post_as(&names[0], &path, first.clone())
+    );
+    assert_eq!(one.0, 202, "{one:?}");
+    assert_eq!(one.1["task_id"], format!("t-{}", names[0]));
+    assert_eq!(one, two);
+    let mut shown = Vec::new();
+    while !shown.contains(&"The first half.".to_string()) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        shown.extend(app.drafts());
+    }
+    let next = json!({"prompt": "And then"});
+    for _ in 0..2 {
+        let (_, body) = app.post_as(&names[1], &path, next.clone()).await;
+        assert_eq!(body["status"], "queued", "{body}");
+        let waiting = body["session"]["pending_queue"].as_array().unwrap();
+        assert_eq!(waiting.len(), 1, "{body}");
+    }
+    // The second one would hit the message that begins with the first.
+    let stop = format!("/threads/{chat}/cancel");
+    for _ in 0..2 {
+        let (status, body) = app.post_as(&names[2], &stop, json!({})).await;
+        assert_eq!((status, &body["status"]), (200, &json!("cancelled")));
+    }
+    until("the next answer", || {
+        app.store.list_messages(&chat).unwrap().len() >= 4
+    })
+    .await;
+    let kept = format!("The first half.\n\n{STOPPED}");
+    let expected = ["Write it", &kept, "And then", "The next answer."];
+    let texts = |app: &App| -> Vec<String> {
+        let messages = app.store.list_messages(&chat).unwrap();
+        messages.into_iter().map(|m| m.content).collect()
+    };
+    assert_eq!(texts(&app), expected);
+    let messages = app.store.list_messages(&chat).unwrap();
+    assert_eq!(messages[2].message_id, format!("user-t-{}", names[1]));
+
+    // Also after a restart.
+    let store = app.store.clone();
+    drop(app);
+    let app = App::start_with(store, claude(&[]), codex(&[]), CLAUDE).await;
+    let (status, body) = app.post_as(&names[1], &path, next).await;
+    assert_eq!((status, &body["status"]), (202, &json!("started")));
+    assert_eq!(texts(&app), expected);
+    assert!(prompts(&app.claude).is_empty());
+}
+
+/// The connection hangs, the person presses Stop, and then the message arrives after all.
+#[tokio::test]
+async fn a_message_that_comes_after_its_stop_does_not_run() {
+    let app = App::start(claude(&[]), codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let (message, stop) = ("a".repeat(32), "b".repeat(32));
+    let body = json!({ "message_request": message });
+    let path = format!("/threads/{chat}/cancel");
+    let (status, _) = app.post_as(&stop, &path, body).await;
+    assert_eq!(status, 200);
+    let path = format!("/threads/{chat}/messages?wait=false");
+    let (status, body) = app.post_as(&message, &path, json!({"prompt": "Hi"})).await;
+    assert_eq!((status, &body["code"]), (409, &json!("message_stopped")));
+    assert!(app.messages(&chat).await.is_empty());
+    assert!(prompts(&app.claude).is_empty());
+}
+
+/// New usage credits can end a limit early, and only a message can find that out.
+#[tokio::test]
+async fn a_refusal_of_claude_holds_for_an_hour_at_most() {
+    let id = new_id();
+    let later = chrono::Utc::now() + chrono::Duration::hours(5);
+    let why = format!(
+        "You've hit your weekly limit · resets {} (UTC)",
+        later.format("%-I%P")
+    );
+    let refused = json!({"type": "result", "subtype": "success", "is_error": true,
+        "terminal_reason": "api_error", "result": why});
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![json!({ "send": refused })],
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let (_, body) = app.send(&chat, json!({"prompt": "Hi"})).await;
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("usage limit reached"), "{body}");
+    let now = chrono::Utc::now().timestamp();
+    let told = mirk_bridge::detect_limit_error(&why, now).unwrap();
+    assert!(told > now + 3 * 3600, "{why}");
+    let known = app.get("/providers/usage").await["model_status"].clone();
+    let mut models = known.as_object().unwrap().values();
+    let opus = models
+        .find(|one| one["exhausted"] == true && one["slug"].as_str().unwrap().contains("opus"))
+        .unwrap_or_else(|| panic!("{known}"));
+    let ends = opus["resets_at"].as_i64().unwrap();
+    assert!((now + 3500..=now + 3600).contains(&ends), "{opus}");
+}
+
+/// Mirk was closed before the message ran, and the page still has its text and its id.
+#[tokio::test]
+async fn a_message_that_a_restart_interrupted_runs_under_its_old_id() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        answer("Hello."),
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let name = "c".repeat(32);
+    let session = app.store.get_thread(&chat).unwrap().unwrap().session_id;
+    let turn = mirk_core::state_machine::ChatTurn {
+        thread_id: chat.clone(),
+        request: json!({"prompt": "Hi"}),
+        approval: Default::default(),
+        claimed: false,
+        needs_resubmission: false,
+    };
+    let (task, from) = (format!("t-{name}"), mirk_core::ClientOrigin::DesktopStudio);
+    app.store
+        .submit_with_chat(&session, &task, "Hi", from, false, Some(turn))
+        .unwrap();
+    app.store.recover_interrupted_sessions_on_boot().unwrap();
+    let path = format!("/threads/{chat}/messages");
+    let (status, body) = app.post_as(&name, &path, json!({"prompt": "Hi"})).await;
+    assert_eq!(status, 200, "{body}");
+    let messages = app.messages(&chat).await;
+    let texts: Vec<_> = messages.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!((texts[0], texts[2], texts[3]), ("Hi", "Hi", "Hello."));
+}
+
 /// A message from the queue leaves it when its turn begins, and is written down a moment later.
 #[tokio::test]
 async fn the_page_hears_when_the_message_of_a_turn_is_in_the_chat() {

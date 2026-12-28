@@ -201,6 +201,25 @@ async fn a_chat_goes_on_in_the_same_program() {
 }
 
 #[tokio::test]
+async fn claude_tells_its_limits_during_a_chat() {
+    let end = chrono::Utc::now().timestamp() + 3600;
+    let limits = json!({"status": "allowed", "unifiedWindows": {
+        "five_hour": {"utilization": 0.42, "resetsAt": end}}});
+    let limits = json!({"send": {"type": "rate_limit_event", "rate_limit_info": limits,
+        "uuid": "u", "session_id": "s"}});
+    let fake = script(&[
+        greeting(),
+        begin(&new_id()),
+        vec![limits, said("Yes."), result("Yes.")],
+    ]);
+    play(request(&fake)).await.1.unwrap();
+    let window = crate::usage::claude_usage().windows.remove(0);
+    let told = (window.key.as_str(), window.resets_at);
+    assert_eq!(told, ("five_hour", Some(end)));
+    assert_eq!(window.used_percent.round(), 42.0);
+}
+
+#[tokio::test]
 async fn other_settings_start_the_program_again_in_the_same_session() {
     let id = new_id();
     let turn = [greeting(), begin(&id), vec![said("Yes."), result("Yes.")]].concat();

@@ -177,9 +177,19 @@ impl AppState {
     pub(crate) async fn run_login(&self, pid: ProviderId) -> SdkActionDetail {
         match &self.provider_runner {
             Some(run) => detail_from_runner(run, pid, "login").await,
-            None => launch_provider_sdk_login_detailed(pid)
-                .await
-                .unwrap_or_else(|e| failed_detail(pid, "login", e.to_string())),
+            None => {
+                let done = launch_provider_sdk_login_detailed(pid).await;
+                if pid == ProviderId::ClaudeCode {
+                    mirk_bridge::forget_claude_limits();
+                    self.forget_claude_refusals();
+                    let mut known = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, usage)) = known.as_mut() {
+                        let is_claude = [ProviderId::ClaudeCode, ProviderId::Antigravity];
+                        usage.retain(|one| !is_claude.contains(&one.provider_id));
+                    }
+                }
+                done.unwrap_or_else(|e| failed_detail(pid, "login", e.to_string()))
+            }
         }
     }
 }

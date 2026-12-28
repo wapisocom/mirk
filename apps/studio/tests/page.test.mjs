@@ -155,13 +155,52 @@ function withContents(box, document) {
   return box;
 }
 
+const nextTick = () => new Promise((done) => setImmediate(done));
+/** Lets everything end that needs no time. */
+async function idle() {
+  for (let i = 0; i < 12; i++) await nextTick();
+}
+
+/** Time that only `pass(ms)` moves on: what is due by then runs, one after the other. */
+function fakeClock() {
+  let now = 0;
+  let last = 0;
+  const timers = new Map();
+  const add = (callback, ms = 0, every = 0) => (timers.set(++last, { callback, at: now + ms, every }), last);
+  const drop = (id) => timers.delete(id);
+  const pass = async (ms) => {
+    const end = now + ms;
+    await idle();
+    for (;;) {
+      const due = [...timers].filter(([, { at }]) => at <= end).sort(([, a], [, b]) => a.at - b.at);
+      if (!due.length) break;
+      const [id, timer] = due[0];
+      now = timer.at;
+      if (timer.every) timer.at += timer.every;
+      else drop(id);
+      timer.callback();
+      await idle();
+    }
+    now = end;
+  };
+  const setInterval = (callback, ms) => add(callback, ms, ms);
+  return { pass, functions: { setTimeout: add, setInterval, clearTimeout: drop, clearInterval: drop } };
+}
+
+/** What an `answer` calls for a connection that breaks. */
+const broken = () => {
+  throw new TypeError("Failed to fetch");
+};
+/** What it returns for one that hangs. */
+const hangs = () => new Promise(() => {});
+
 /**
  * The page with two chats, "a" is open. `answer(method, path, body)` plays the daemon: it returns the
  * body of the answer, or [status, body]. With `desktop` it runs in the window of Mirk, which can show
  * the page of a session; `sent` is what that window was told about it. `stored` is what the browser
- * keeps from one start to the next.
+ * keeps from one start to the next. With `clock`, time goes on with `pass(ms)`.
  */
-function openPage(answer, { desktop = false, stored = new Map() } = {}) {
+function openPage(answer, { desktop = false, stored = new Map(), clock = false } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, fakeElement());
@@ -183,13 +222,17 @@ function openPage(answer, { desktop = false, stored = new Map() } = {}) {
   const fetch = async (address, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : undefined;
     const path = address.replace("?wait=false", "");
-    requests.push({ path, body, ...(path !== address && { isFollowed: true }) });
+    const request = { path, body, ...(path !== address && { isFollowed: true }) };
+    // Random, so no part of what is compared.
+    requests.push(Object.defineProperty(request, "id", { value: options.headers?.["X-Mirk-Request"] }));
     const list = path.startsWith("/api/v1/threads?") || path === "/api/v1/threads";
     const reply = (await answer?.(options.method || "GET", path, body)) || (list ? { threads: THREADS } : {});
     const [status, data] = Array.isArray(reply) ? reply : [200, reply];
     return new Response(JSON.stringify(data), { status });
   };
   const sent = [];
+  const told = [];
+  const time = fakeClock();
   const listeners = new Map();
   const window = {
     document,
@@ -200,6 +243,7 @@ function openPage(answer, { desktop = false, stored = new Map() } = {}) {
     performance: { now: () => performance.now() + window.passed },
     Response,
     AbortController,
+    crypto: globalThis.crypto,
     URL,
     URLSearchParams,
     queueMicrotask,
@@ -223,7 +267,12 @@ function openPage(answer, { desktop = false, stored = new Map() } = {}) {
     fire: (type, more) => (listeners.get(type) || []).forEach((listener) => listener({ type, ...more })),
     ...(desktop && {
       __MIRK_REMOTE_PAGES__: true,
-      ipc: { postMessage: (message) => sent.push(JSON.parse(message.replace("remote:", ""))) },
+      ipc: {
+        postMessage(message) {
+          told.push(message);
+          if (message.startsWith("remote:")) sent.push(JSON.parse(message.slice(7)));
+        },
+      },
     }),
     MutationObserver: class {
       observe() {}
@@ -241,6 +290,7 @@ function openPage(answer, { desktop = false, stored = new Map() } = {}) {
     clearInterval() {},
     requestAnimationFrame: () => 0,
     cancelAnimationFrame() {},
+    ...(clock && time.functions),
   };
   window.window = window;
   vm.createContext(window);
@@ -251,7 +301,8 @@ function openPage(answer, { desktop = false, stored = new Map() } = {}) {
   run(`state.isBooting = false; state.threads = ${JSON.stringify(THREADS)}`);
   const show = (id) => run(`applyThreadPayload(${JSON.stringify(chat(id, "IDLE"))})`);
   show("a");
-  return { window, document, element, run, show, requests, sent };
+  const asked = (path) => requests.filter((request) => request.path === path);
+  return { window, document, element, run, show, requests, asked, sent, told, pass: time.pass };
 }
 
 const chat = (id, sessionState, status) => ({
@@ -1911,6 +1962,7 @@ test("what is written in a terminal shows in the open chat", async () => {
     addEventListener(type, listener) {
       this.on[type] = listener;
     }
+    send() {}
   };
   page.run("connectWebSocket()");
   const tell = (id) =>
@@ -2733,7 +2785,7 @@ function openComposer(answer, options) {
   box.dispatchEvent = () => box.fire("input");
   box.setRangeText = (text, start, end) => (box.value = box.value.slice(0, start) + text + box.value.slice(end));
   // The draft is written down a moment after the last key.
-  page.window.setTimeout = (callback, ms) => (ms === 400 ? void callback() : 0);
+  if (!options?.clock) page.window.setTimeout = (callback, ms) => (ms === 400 ? void callback() : 0);
   page.queue = withContents(page.element("chat-queue"), page.document);
   page.run("bindEvents()");
   page.box = box;
@@ -3030,11 +3082,10 @@ test("a message that was refused goes before what was written since", async () =
   let refuse;
   const refused = () => new Promise((done) => (refuse = () => done([409, { error: "No room" }])));
   const stored = new Map();
-  let messages = [];
   const page = openComposer(
     (_, path) => {
       if (isAbout(path, "messages")) return refused();
-      if (path === "/api/v1/threads/a") return { ...chat("a", "IDLE"), messages };
+      if (path === "/api/v1/threads/a") return chat("a", "IDLE");
     },
     { stored }
   );
@@ -3065,10 +3116,6 @@ test("a message that was refused goes before what was written since", async () =
   assert.equal(page.box.value, "");
   const next = openComposer(null, { stored });
   assert.equal(next.box.value, "third\n\nfourth");
-  // It had arrived all the same.
-  messages = [{ message_id: "m", role: "user", content: "third" }];
-  page.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", "IDLE"), messages })})`);
-  assert.equal(page.box.value, "fourth");
 });
 
 test("a summary that ends after another chat was opened does not bring its chat back", async () => {
@@ -3486,8 +3533,9 @@ test("the list shows which chats work, also those that are not open", async () =
 test("a half-written answer is there again after a look at another chat", async () => {
   const draft = { text: "The first half.", model_name: "Claude Opus 5.6" };
   const works = { ...withMessages("a", "Paint it"), session: { state: "EXECUTING", pending_queue: [] }, draft };
+  let slow = null;
   const page = openListening((_, path) => {
-    if (path === "/api/v1/threads/a") return works;
+    if (path === "/api/v1/threads/a") return slow ? slow.waits.then(() => works) : works;
     if (path === "/api/v1/threads/b") return chat("b", "IDLE");
   });
   await page.run('openThread("a")');
@@ -3500,9 +3548,20 @@ test("a half-written answer is there again after a look at another chat", async 
 
   // What the events bring is newer than what a slow answer says.
   const line = "The first half. And more.";
-  page.hear({ event: "agent_stream_chunk", session_id: "s-a", stream: "assistant_draft", line });
-  await page.run('openThread("a")');
-  assert.equal(page.run("state.liveStreamDraft"), line);
+  const hear = () => page.hear({ event: "agent_stream_chunk", session_id: "s-a", stream: "assistant_draft", line });
+  for (const look of ['openThread("a")', 'refreshActiveChat("s-a")']) {
+    slow = held();
+    const shown = page.run(look);
+    hear();
+    slow.release();
+    await shown;
+    assert.equal(page.run("state.liveStreamDraft"), line, look);
+  }
+  // But not newer than what was asked for later: the events between were lost.
+  slow = null;
+  draft.text = `${line} And the end.`;
+  await page.run('refreshActiveChat("s-a")');
+  assert.equal(page.run("state.liveStreamDraft"), draft.text);
 });
 
 /* ---------- Preview ---------- */
@@ -4093,4 +4152,1196 @@ test("a chat can only be summarized between two answers", async () => {
   page.show("a");
   page.run("syncWorkingChrome()");
   assert.equal(button.disabled, false);
+});
+
+/* ---------- Connections that break or hang ---------- */
+
+/** The page whose connections for events the test opens, breaks and speaks on. */
+function openConnected(answer, options) {
+  const page = openPage(answer, { clock: true, ...options });
+  const sockets = [];
+  page.window.WebSocket = class {
+    static OPEN = 1;
+    readyState = 0;
+    sent = [];
+    on = {};
+    constructor() {
+      sockets.push(this);
+    }
+    addEventListener(type, listener) {
+      this.on[type] = listener;
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text).op);
+    }
+    // The browser tells the end of a broken connection much later.
+    close() {
+      this.readyState = 2;
+    }
+    open() {
+      this.readyState = 1;
+      this.on.open();
+    }
+    end() {
+      this.readyState = 3;
+      this.on.close();
+    }
+    hear(event) {
+      this.on.message({ data: JSON.stringify(event) });
+    }
+  };
+  page.run("connectWebSocket()");
+  return Object.assign(page, { sockets, socket: () => sockets.at(-1) });
+}
+const contents = (page) => page.run("state.messages.map((m) => m.content).join()");
+const NO_SERVICE = "Could not reach the Mirk service.";
+
+test("the window hears first of all that the page runs", () => {
+  assert.equal(openPage(null, { desktop: true }).told[0], "win:ready");
+  assert.deepEqual(openPage().told, []);
+});
+
+test("nothing asks the service without a second try", () => {
+  const lines = fs.readFileSync(SCRIPT, "utf8").split("\n").filter((line) => /(?<![\w.`])fetch\(/.test(line));
+  // The helper itself, and the files of a preview.
+  assert.deepEqual(lines.map((line) => line.trim().replace(/, \{.*/, "")), [
+    "const res = await fetch(path",
+    "const res = await fetch(address);",
+  ]);
+});
+
+const X = "/api/v1/x";
+
+test("a request whose connection breaks is sent again, a change with the same id", async () => {
+  let left = 2;
+  const page = openPage((_, path) => path === X && (left-- > 0 ? broken() : { ok: "yes" }), { clock: true });
+  const { fetch } = page.window;
+  const caches = [];
+  page.window.fetch = (path, options) => (path === X && caches.push(options.cache), fetch(path, options));
+  const send = async (method) => {
+    page.requests.length = 0;
+    left = 2;
+    const answer = page.run(`api("/api/v1/x", { method: "${method}" }).then((res) => res.json())`);
+    await page.pass(249);
+    assert.equal(page.asked(X).length, 1);
+    await page.pass(1001);
+    assert.equal((await answer).ok, "yes");
+    assert.equal(page.asked(X).length, 3);
+    return [...new Set(page.asked(X).map(({ id }) => id))];
+  };
+  const [first, ...others] = await send("POST");
+  assert.match(first, /^[0-9a-f]{32}$/);
+  assert.deepEqual(others, []);
+  assert.notEqual((await send("DELETE"))[0], first);
+  assert.deepEqual(await send("GET"), [undefined]);
+  assert.deepEqual([...new Set(caches)], ["no-store"]);
+
+  // It gives up after the third time, and says that nobody was there.
+  left = 3;
+  const lost = page.run('api("/api/v1/x").catch((err) => err.isUnreached)');
+  await page.pass(5000);
+  assert.equal(await lost, true);
+});
+
+test("an answer that breaks off is no answer, and an error of the service is one", async () => {
+  const page = openPage(null, { clock: true });
+  let answers = [
+    new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError("network error")) })),
+    new Response('{"a":1}', { status: 201 }),
+  ];
+  page.window.fetch = async () => answers.shift();
+  const cut = page.run('api("/api/v1/x").then(async (res) => [res.status, (await res.json()).a])');
+  await page.pass(250);
+  assert.deepEqual([...(await cut)], [201, 1]);
+  answers = [new Response('{"error":"No"}', { status: 500 }), new Response("{}")];
+  assert.equal(await page.run('api("/api/v1/x").then((res) => responseErrorText(res, "Failed"))'), "No");
+  assert.equal(answers.length, 1);
+  answers = [new Response(null, { status: 204 })];
+  assert.equal((await page.run('api("/api/v1/x", { method: "DELETE" })')).status, 204);
+});
+
+test("a request that hangs gets a second one beside it, if it is not slow for a reason", async () => {
+  let calls = 0;
+  const page = openPage((_, path) => path === X && (++calls === 1 ? hangs() : { call: calls }), { clock: true });
+  const send = (how) => {
+    calls = 0;
+    page.requests.length = 0;
+    return page.run(`api("/api/v1/x", { method: "POST" }, ${JSON.stringify(how)}).then((res) => res.json())`);
+  };
+  const answer = send({});
+  await page.pass(2499);
+  assert.equal(page.asked(X).length, 1);
+  await page.pass(1);
+  assert.equal((await answer).call, 2);
+  assert.equal(page.asked(X)[0].id, page.asked(X)[1].id);
+  // Then much later, so that nobody waits for ever.
+  for (const how of [{ patient: true }, { onlyReads: true }]) {
+    const late = send(how);
+    await page.pass(89999);
+    assert.equal(page.asked(X).length, 1);
+    await page.pass(1);
+    assert.equal(page.asked(X).length, 2);
+    assert.equal((await late).call, 2);
+    const ids = page.asked(X).map(({ id }) => id);
+    assert.deepEqual([ids[0] === ids[1], Boolean(ids[0])], [true, !how.onlyReads]);
+  }
+  send({ endsWithPage: true });
+  await page.pass(600000);
+  assert.equal(page.asked(X).length, 1);
+});
+
+test("Connect, Compact and the wait for a sign-in go on although a request hangs", async () => {
+  const calls = new Map();
+  let hanging = ["POST connect", "POST compact"];
+  const provider = { provider_id: "claude_code", company_name: "Claude", installed: true, models: [] };
+  const page = openPage(
+    (method, path) => {
+      const call = `${method} ${path.split("/").at(-1)}`;
+      calls.set(call, (calls.get(call) || 0) + 1);
+      if (hanging.includes(call) && calls.get(call) === 1) return hangs();
+      if (call === "GET job") return { job: { active: false, phase: "done", models: 2 } };
+      if (call === "POST login") return { outcome: { ok: true }, providers: [provider] };
+      if (call === "GET providers" || call === "POST probe") return { providers: [{ ...provider, authenticated: true, ready: true }] };
+      if (call === "POST compact") return { ...chat("a", "IDLE"), status: "already_compact" };
+    },
+    { clock: true }
+  );
+  page.run(`state.providers = ${JSON.stringify([provider])}; compactActiveThread(); connectProvider("codex")`);
+  await page.pass(2500);
+  assert.equal(page.element("compact-context-btn").disabled, false);
+  await page.pass(5000);
+  assert.equal(page.run("connectFlows.codex.active"), false);
+  calls.clear();
+  hanging = ["GET providers"];
+  page.run('reconnectProvider("claude_code")');
+  await page.pass(5000);
+  assert.deepEqual([calls.get("POST login"), page.run("connectFlows.claude_code.phase")], [1, "Connected"]);
+});
+
+test("Stop also stops a message that has no answer yet, and it is not sent again", async () => {
+  /** What the service has of the message when it stops it. */
+  const ends = {
+    refused: [() => [], "Paint it", "Stopped. The message was not sent."],
+    arrived: [(id) => [{ message_id: `user-t-${id}`, role: "user", content: "Paint it" }], "", "Turn stopped."],
+  };
+  for (const [name, [saved, text, toast]] of Object.entries(ends)) {
+    for (const fault of [hangs, broken]) {
+      const messages = () => page.asked("/api/v1/threads/a/messages");
+      let isStopped = false;
+      const page = openComposer(
+        (_, path) => {
+          if (isAbout(path, "messages")) return isStopped ? [202, { status: "started" }] : fault();
+          if (isAbout(path, "cancel")) isStopped = true;
+          if (isAbout(path, "cancel") || path === "/api/v1/threads/a") return { ...chat("a", "IDLE"), messages: isStopped ? saved(messages()[0].id) : [] };
+        },
+        { clock: true }
+      );
+      await page.write("Paint it");
+      page.run("sendPrompt()");
+      await page.pass(100);
+      page.run("cancelActiveTurn({ clearQueue: false })");
+      await page.pass(20000);
+      assert.deepEqual([name, messages().length, page.box.value, page.toast()], [name, 1, text, toast]);
+      assert.equal(page.asked("/api/v1/threads/a/cancel")[0].body.message_request, messages()[0].id);
+      assert.deepEqual([page.run("isSessionWorking() || isStopping()"), page.run("state.inFlight.size + unanswered.size")], [false, 0]);
+      assert.equal(contents(page), text ? "" : "Paint it");
+      if (!text) continue;
+      page.run("sendPrompt()");
+      await page.pass(100);
+      const [first, second] = messages().map(({ id }) => id);
+      assert.notEqual(first, second, "the service takes the first id no more");
+      page.run("cancelActiveTurn({ clearQueue: false })");
+      await page.pass(0);
+      assert.equal(page.asked("/api/v1/threads/a/cancel")[1].body.message_request, undefined, "this one was answered");
+    }
+  }
+});
+
+test("a message whose Stop reached nobody keeps its id, and goes out as a new one if it was stopped", async () => {
+  let isBroken = true;
+  const page = openComposer(
+    (_, path) => {
+      const isMessage = isAbout(path, "messages");
+      if (isBroken && (isMessage || isAbout(path, "cancel"))) return isMessage ? hangs() : broken();
+      if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+      if (isMessage) return page.asked(path).at(-1).id === page.asked(path)[0].id ? [409, { error: "Stopped", code: "message_stopped" }] : [202, { status: "started" }];
+    },
+    { clock: true }
+  );
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(100);
+  page.run("cancelActiveTurn({ clearQueue: false })");
+  await page.pass(1300);
+  assert.deepEqual([page.box.value, page.toast()], ["Paint it", NO_SERVICE]);
+  isBroken = false;
+  page.run("sendPrompt()");
+  await page.pass(100);
+  const ids = page.asked("/api/v1/threads/a/messages").map(({ id }) => id);
+  assert.deepEqual([ids.length, new Set(ids).size, ids[0] === ids[1]], [3, 2, true]);
+  assert.equal(page.box.value, "");
+});
+
+test("a second click on Stop is the same Stop, until the page shows again what runs", async () => {
+  let isBroken = true;
+  const page = openPage((_, path) => (isAbout(path, "cancel") || path === "/api/v1/threads/a") && (isBroken ? broken() : chat("a", "EXECUTING")), { clock: true });
+  const stop = async () => {
+    page.run("cancelActiveTurn({ clearQueue: false })");
+    await page.pass(1300);
+    return page.asked("/api/v1/threads/a/cancel").at(-1).id;
+  };
+  page.run('updateSessionPill("EXECUTING")');
+  const first = await stop();
+  assert.equal(await stop(), first);
+  page.run('cancelActiveTurn({ queueId: "q1" })');
+  await page.pass(1300);
+  assert.notEqual(page.asked("/api/v1/threads/a/cancel").at(-1).id, first);
+  // The look that follows a lost Stop comes through.
+  isBroken = false;
+  await page.pass(5000);
+  assert.notEqual(await stop(), first);
+});
+
+test("a request that the page gives up ends at once and is not sent again", async () => {
+  const page = openPage((_, path) => path === X && broken(), { clock: true });
+  const ended = page.run('gives = new AbortController(); api("/api/v1/x", { signal: gives.signal }).catch((err) => err.name)');
+  await page.pass(100);
+  page.run("gives.abort()");
+  assert.equal(await ended, "AbortError");
+  await page.pass(60000);
+  assert.equal(page.asked(X).length, 1);
+  assert.equal(await page.run('api("/api/v1/x", { signal: gives.signal }).catch((err) => err.name)'), "AbortError");
+  assert.equal(page.asked(X).length, 1);
+});
+
+test("what only reads has no id, so that the service can drop it", async () => {
+  const page = openPage();
+  await page.run("performExternalHistorySync({ quiet: true })");
+  await page.run("probeAllSdksAndHistory()");
+  await page.run('document.getElementById("composer-input").value = "Hi"; updateLivePreview()');
+  await page.run("cancelActiveTurn({})");
+  for (const path of [SCAN, "/api/v1/providers/probe", "/api/v1/route/preview"]) assert.deepEqual([path, page.asked(path)[0]?.id], [path, undefined]);
+  assert.ok(page.asked("/api/v1/threads/a/cancel")[0].id);
+});
+
+test("Cancel ends a sign-in also in the service, and a sign-in is never begun twice", async () => {
+  const { waits, release } = held();
+  const page = openPage((_, path) => path.endsWith("/login") && waits, { clock: true });
+  page.run('state.providers = [{ provider_id: "claude_code", company_name: "Claude", installed: true }]');
+  const over = page.run('reconnectProvider("claude_code")');
+  await page.pass(10000);
+  const logins = page.asked("/api/v1/providers/claude_code/login");
+  assert.deepEqual(logins.map((login) => login.id), [undefined], "the service finishes what has an id");
+  page.run("connectFlows.claude_code.cancel()");
+  await over;
+  assert.equal(page.run("connectFlows.claude_code.text"), "Cancelled.");
+  release();
+});
+
+test("the answer of a turn is shown although the first look for it finds nobody", async () => {
+  const over = { ...withMessages("a", "Hi", "Hello"), session: { state: "COMPLETED", pending_queue: [] } };
+  let isBroken = true;
+  const page = openConnected((_, path) => path === "/api/v1/threads/a" && (isBroken ? broken() : over));
+  page.socket().open();
+  page.run('updateSessionPill("EXECUTING")');
+  page.socket().hear({ event: "state_transitioned", session_id: "s-a", state: "COMPLETED" });
+  await page.pass(1400);
+  assert.equal(contents(page), "");
+  isBroken = false;
+  await page.pass(500);
+  assert.equal(contents(page), "Hi,Hello");
+  const looks = page.asked("/api/v1/threads/a").length;
+  await page.pass(20000);
+  assert.equal(page.asked("/api/v1/threads/a").length, looks, "once is enough");
+});
+
+test("the answer of a turn is shown although another chat was clicked meanwhile and did not open", async () => {
+  const over = { ...withMessages("a", "Hi", "Hello"), session: { state: "COMPLETED", pending_queue: [] } };
+  for (const other of [broken, () => [404, {}]]) {
+    const { waits, release } = held();
+    let looks = 0;
+    const page = openConnected((_, path) => (path === "/api/v1/threads/a" ? (++looks === 1 ? waits.then(() => over) : over) : path === "/api/v1/threads/b" && other()));
+    page.socket().open();
+    page.run('updateSessionPill("EXECUTING")');
+    page.socket().hear({ event: "state_transitioned", session_id: "s-a", state: "COMPLETED" });
+    page.run('showThread("b")');
+    release();
+    await page.pass(1300);
+    assert.equal(contents(page), "Hi,Hello");
+  }
+});
+
+test("a look at the chat counts when a later one fails, but not when the chat went on since", async () => {
+  const { waits, release } = held();
+  let calls = 0;
+  const over = withMessages("a", "Hi", "Hello");
+  const page = openConnected((_, path) => path === "/api/v1/threads/a" && (++calls === 1 ? waits.then(() => over) : broken()));
+  page.socket().open();
+  page.run('refreshActiveChat("s-a"); refreshActiveChat("s-a")');
+  release();
+  await page.pass(0);
+  assert.equal(contents(page), "Hi,Hello");
+
+  // This one still says that nothing was said, and the turn ended after it was asked for.
+  const old = held();
+  calls = 0;
+  page.window.fetch = async (path) => {
+    if (path !== "/api/v1/threads/a") return new Response("{}");
+    return ++calls === 1 ? old.waits.then(() => new Response(JSON.stringify(chat("a", "EXECUTING")))) : hangs();
+  };
+  page.run('refreshActiveChat("s-a")');
+  page.socket().hear({ event: "state_transitioned", session_id: "s-a", state: "COMPLETED" });
+  old.release();
+  await page.pass(0);
+  assert.equal(contents(page), "Hi,Hello");
+  assert.equal(page.run("state.sessionState"), "COMPLETED");
+});
+
+test("a message that was taken stays sent when the list of chats does not come", async () => {
+  const page = openComposer(
+    (_, path) => {
+      if (isAbout(path, "messages")) return [202, { status: "started" }];
+      if (path === "/api/v1/folders" || path.startsWith("/api/v1/threads?")) broken();
+    },
+    { clock: true }
+  );
+  await page.write("Paint it");
+  page.run("sendPrompt()");
+  await page.pass(1300);
+  assert.equal(page.box.value, "");
+  assert.equal(contents(page), "Paint it");
+  assert.equal(page.run("state.inFlight.size"), 0);
+  assert.notEqual(page.toast(), NO_SERVICE);
+});
+
+test("a message without an answer comes back, also when the same was said before", async () => {
+  const stored = new Map();
+  let now = withMessages("a", "go on", "Done");
+  const answer = (_, path) => {
+    if (isAbout(path, "messages")) broken();
+    if (path === "/api/v1/threads/a") return now;
+  };
+  const page = openComposer(answer, { clock: true, stored });
+  const ids = (of) => [...new Set(of.asked("/api/v1/threads/a/messages").map(({ id }) => id))];
+  const send = async (of) => {
+    of.run("sendPrompt()");
+    await of.pass(2000);
+  };
+  page.run(`applyThreadPayload(${JSON.stringify(now)})`);
+  await page.write("go on");
+  await send(page);
+  assert.equal(page.box.value, "go on");
+  assert.equal(page.toast(), NO_SERVICE);
+  assert.equal(page.asked("/api/v1/threads/a/messages").length, 3);
+  // Nobody knows whether it arrived, so the same text goes out as the same message, also after a restart.
+  await send(page);
+  const next = openComposer(answer, { clock: true, stored });
+  next.run(`applyThreadPayload(${JSON.stringify(now)})`);
+  assert.equal(next.box.value, "go on");
+  await send(next);
+  const [id, ...others] = ids(page);
+  assert.deepEqual([others, ids(next)], [[], [id]]);
+  // Another text is another message.
+  await page.write("go on, please");
+  await send(page);
+  assert.equal(ids(page).length, 2);
+  await page.write("");
+  await page.pass(400);
+
+  // It had arrived all the same: what was written since stays.
+  await next.write("go on\n\nAnd then the docs");
+  now = { ...now, messages: [...now.messages, { message_id: `user-t-${id}`, role: "user", content: "go on" }] };
+  next.run('refreshActiveChat("s-a")');
+  await next.pass(0);
+  assert.equal(next.box.value, "And then the docs");
+});
+
+test("a message that arrived without an answer does not come back", async () => {
+  const arrivals = {
+    said: (task) => ({ messages: [{ message_id: `user-${task}`, role: "user", content: "Paint it" }] }),
+    "at work": (task) => ({ session: { state: "EXECUTING", pending_queue: [], active_task: { task_id: task } } }),
+    waiting: (task) => ({ session: { state: "EXECUTING", pending_queue: [{ queue_id: "q", task_id: task, prompt: "Paint it" }] } }),
+  };
+  for (const [name, arrived] of Object.entries(arrivals)) {
+    const page = openComposer(
+      (_, path) => {
+        if (isAbout(path, "messages")) broken();
+        if (path === "/api/v1/threads/a") return { ...chat("a", "IDLE"), ...arrived(`t-${page.asked("/api/v1/threads/a/messages")[0].id}`) };
+      },
+      { clock: true }
+    );
+    await page.write("Paint it");
+    page.run("sendPrompt()");
+    await page.pass(2000);
+    assert.deepEqual([name, page.box.value, page.toast()], [name, "", ""]);
+  }
+});
+
+test("each of several messages without an answer is known again", async () => {
+  let isBroken = true;
+  let said = [];
+  const page = openComposer(
+    (_, path) => {
+      if (isAbout(path, "messages")) return isBroken ? broken() : [202, { status: "started" }];
+      if (path === "/api/v1/threads/a") return isBroken ? broken() : { ...chat("a", "IDLE"), messages: said };
+    },
+    { clock: true }
+  );
+  const ids = () => [...new Set(page.asked("/api/v1/threads/a/messages").map(({ id }) => id))];
+  for (const text of ["Paint it", "Then the docs"]) {
+    await page.write(text);
+    page.run("sendPrompt()");
+    await page.pass(100);
+  }
+  // Another one is refused, or comes out of the queue.
+  page.run('giveBack("a", { prompt: "And the logo" }, { isBelow: true })');
+  await page.pass(9000);
+  assert.equal(ids().length, 2);
+  assert.deepEqual(page.box.value.split("\n\n").sort(), ["And the logo", "Paint it", "Then the docs"]);
+  isBroken = false;
+  said = [{ message_id: `user-t-${ids()[0]}`, role: "user", content: "Paint it" }];
+  page.run('refreshActiveChat("s-a")');
+  await page.pass(0);
+  assert.deepEqual(page.box.value.split("\n\n").sort(), ["And the logo", "Then the docs"]);
+  // The other one is still the same message.
+  await page.write("Then the docs");
+  page.run("sendPrompt()");
+  await page.pass(100);
+  assert.equal(ids().length, 2);
+});
+
+test("a message goes to another address under another id", async () => {
+  let isBroken = true;
+  const page = openComposer(
+    (_, path) => {
+      if (/\/(messages|handoff)$/.test(path)) return isBroken ? broken() : [202, { status: "started" }];
+      const id = path.match(/^\/api\/v1\/threads\/(\w+)$/)?.[1];
+      return id && chat(id, "IDLE");
+    },
+    { clock: true }
+  );
+  const lose = async () => {
+    isBroken = true;
+    await page.write("Paint it");
+    page.run("sendPrompt()");
+    await page.pass(1300);
+    assert.equal(page.box.value, "Paint it");
+    isBroken = false;
+  };
+  const idsOf = (path) => page.asked(path).map(({ id }) => id);
+  await lose();
+  page.run('handedOver.add("a"); sendPrompt()');
+  await page.pass(0);
+  const [handOver] = idsOf("/api/v1/threads/a/handoff");
+  assert.ok(handOver && !idsOf("/api/v1/threads/a/messages").includes(handOver));
+
+  page.run('handedOver.clear(); updateSessionPill("IDLE")');
+  await lose();
+  const before = idsOf("/api/v1/threads/a/messages").at(-1);
+  page.run('moveDraft("a", "b")');
+  page.show("b");
+  assert.equal(page.box.value, "Paint it");
+  page.run("sendPrompt()");
+  await page.pass(0);
+  const [there] = idsOf("/api/v1/threads/b/messages");
+  assert.ok(there && there !== before);
+});
+
+test("a message that was refused is a new one the next time", async () => {
+  const page = openComposer((_, path) => isAbout(path, "messages") && [503, { error: "No model" }], { clock: true });
+  for (let i = 0; i < 2; i++) {
+    await page.write("Paint it");
+    page.run("sendPrompt()");
+    await page.pass(100);
+    assert.equal(page.box.value, "Paint it");
+  }
+  const [one, two] = page.asked("/api/v1/threads/a/messages").map(({ id }) => id);
+  assert.ok(one && two && one !== two);
+});
+
+test("a message that a cloud chat refuses goes on here under a new id", async () => {
+  const copy = { ...chat("a", "IDLE"), thread: { ...chat("a").thread, handoff_from: "claude_remote" } };
+  const page = openComposer(
+    (_, path) => {
+      if (isAbout(path, "messages")) return [409, { error: "Read only", code: "cloud_chat_read_only" }];
+      if (isAbout(path, "handoff")) broken();
+      if (path === "/api/v1/threads/a") return copy;
+    },
+    { clock: true }
+  );
+  page.run(`applyThreadPayload(${JSON.stringify(copy)})`);
+  await page.write("Paint it");
+  for (let i = 0; i < 2; i++) {
+    page.run("sendPrompt()");
+    await page.pass(2000);
+  }
+  assert.equal(page.asked("/api/v1/threads/a/messages").length, 1, "the second time it goes the right way at once");
+  const ids = page.asked("/api/v1/threads/a/handoff").map(({ id }) => id);
+  assert.deepEqual([ids.length, new Set(ids).size], [6, 1]);
+  assert.notEqual(ids[0], page.asked("/api/v1/threads/a/messages")[0].id);
+});
+
+test("a new chat opens without the list, and keeps the text when it does not open", async () => {
+  let isBroken = false;
+  const page = openComposer(
+    (method, path) => {
+      if (method === "POST" && path === "/api/v1/threads") return { thread_id: "new" };
+      if (path === "/api/v1/threads/new") return isBroken ? broken() : chat("new", "IDLE");
+      if (path === "/api/v1/folders") return hangs();
+    },
+    { clock: true }
+  );
+  page.run('createNewThread("demo")');
+  await page.pass(0);
+  assert.equal(page.run("state.activeThreadId"), "new");
+
+  isBroken = true;
+  page.run("state.activeThreadId = null; state.activeThread = null");
+  await page.write("Plan the week");
+  page.run("sendPrompt()");
+  await page.pass(1300);
+  assert.equal(page.box.value, "Plan the week");
+  assert.equal(page.toast(), NO_SERVICE);
+  assert.equal(page.asked("/api/v1/threads/new/messages").length, 0);
+});
+
+/** The page at its start: nothing is loaded, and `last` was open the last time. */
+function openAtStart(answer, last = "old") {
+  const stored = new Map();
+  const page = openPage(answer, { clock: true, stored });
+  page.run("Object.assign(state, { threads: [], folders: [], activeThread: null, activeThreadId: null, activeSessionId: null })");
+  stored.set("mirk-last-thread-id", last);
+  page.open = () => page.run("state.activeThreadId");
+  return Object.assign(page, { stored });
+}
+
+test("the chat of the last time comes back, also when it did not come at first", async () => {
+  let old = broken;
+  const page = openAtStart((_, path) => {
+    if (path === "/api/v1/threads/old") return old();
+    if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+  });
+  page.run("loadFoldersAndThreads(true)");
+  await page.pass(1300);
+  assert.equal(page.open(), null, "no other one takes its place");
+  assert.equal(page.run("state.threads.length"), 2, "what came is used");
+  assert.equal(page.stored.get("mirk-last-thread-id"), "old");
+  old = () => chat("old", "IDLE");
+  await page.pass(1000);
+  assert.equal(page.open(), "old");
+  const looks = page.asked("/api/v1/folders").length;
+  await page.pass(60000);
+  assert.equal(page.asked("/api/v1/folders").length, looks);
+
+  const gone = openAtStart((_, path) => (path === "/api/v1/threads/old" ? [404, {}] : path === "/api/v1/threads/a" && chat("a", "IDLE")));
+  gone.run("loadFoldersAndThreads(true)");
+  await gone.pass(0);
+  assert.equal(gone.open(), "a");
+});
+
+test("no old chat opens over a text that is written without one", async () => {
+  // The lists come late, or the chat itself does.
+  for (const late of ["/api/v1/threads?", "/api/v1/threads/old"]) {
+    let isBroken = true;
+    const stored = new Map([["mirk-last-thread-id", "old"]]);
+    const page = openComposer(
+      (method, path) => {
+        if (path.startsWith(late) && isBroken) broken();
+        if (method === "POST" && path === "/api/v1/threads") broken();
+        const id = path.match(/^\/api\/v1\/threads\/(\w+)$/)?.[1];
+        return id && chat(id, "IDLE");
+      },
+      { clock: true, stored }
+    );
+    page.run("Object.assign(state, { threads: [], folders: [], activeThread: null, activeThreadId: null, activeSessionId: null })");
+    stored.set("mirk-last-thread-id", "old");
+    page.run("loadFoldersAndThreads(true)");
+    await page.pass(300);
+    await page.write("Plan the week");
+    page.run("sendPrompt()");
+    await page.pass(1300);
+    isBroken = false;
+    await page.pass(20000);
+    assert.deepEqual([late, page.run("state.activeThreadId"), page.box.value], [late, null, "Plan the week"]);
+    assert.equal(page.run("state.threads.length"), 2, "the list itself is there");
+  }
+});
+
+test("the chat of the last time opens once, however many lists come meanwhile", async () => {
+  const { waits, release } = held();
+  const page = openAtStart((_, path) => path === "/api/v1/threads/old" && waits.then(() => chat("old", "IDLE")));
+  page.run("loadFoldersAndThreads(true)");
+  await page.pass(100);
+  page.run("loadFoldersAndThreads(false)");
+  await page.pass(100);
+  assert.equal(page.asked("/api/v1/threads/old").length, 1);
+  release();
+  await page.pass(0);
+  assert.equal(page.open(), "old");
+});
+
+test("a chat that was deleted elsewhere closes, also when the first looks reach nobody", async () => {
+  // First the list breaks, then the look at the chat itself.
+  let isBroken = ["/api/v1/threads?", "/api/v1/threads/c"];
+  const page = openPage(
+    (_, path) => {
+      if (isBroken.some((start) => path.startsWith(start))) broken();
+      if (path.startsWith("/api/v1/threads/c")) return [404, {}];
+      return path === "/api/v1/threads/a" && chat("a", "IDLE");
+    },
+    { clock: true }
+  );
+  page.run("chatLists.get('local').threads = [...state.threads, { thread_id: 'c', title: 'Chat c', folder: 'demo' }]");
+  page.show("c");
+  page.run("chatsChangedSoon()");
+  await page.pass(300 + 1300);
+  isBroken = ["/api/v1/threads/c"];
+  await page.pass(1000 + 1300);
+  assert.equal(page.run("state.activeThreadId"), "c");
+  isBroken = [];
+  await page.pass(3000);
+  assert.equal(page.run("state.activeThreadId"), "a");
+  assert.equal(page.run("state.threads.some((t) => t.thread_id === 'c')"), false);
+});
+
+test("a list that does not come is asked for again, and a chat that was clicked meanwhile stays", async () => {
+  let isBroken = true;
+  const answer = (_, path) => {
+    if (path.startsWith("/api/v1/threads?") && isBroken) broken();
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo" }] };
+    const id = path.match(/^\/api\/v1\/threads\/(\w+)$/)?.[1];
+    return id && chat(id, "IDLE");
+  };
+  const page = openAtStart(answer, "");
+  await Promise.all([page.run("loadFoldersAndThreads(true)"), page.pass(1300)]);
+  assert.equal(page.run("state.folders.length"), 1);
+  isBroken = false;
+  page.run('showThread("b")');
+  await page.pass(1000);
+  assert.equal(page.run("state.threads.length"), 2);
+  assert.equal(page.open(), "b");
+
+  isBroken = true;
+  const none = openAtStart(answer, "");
+  none.run("loadFoldersAndThreads(true)");
+  await none.pass(1300);
+  isBroken = false;
+  await none.pass(1000);
+  assert.equal(none.open(), "a", "there was none from the last time");
+
+  // An event is told once, and it changed the list.
+  isBroken = true;
+  none.run("state.threads = []; chatLists.get('local').threads = []; refreshChatListSoon()");
+  await none.pass(500 + 1300);
+  assert.equal(none.run("state.threads.length"), 0);
+  isBroken = false;
+  await none.pass(1000);
+  assert.equal(none.run("state.threads.length"), 2);
+});
+
+test("a chat that takes a while to open says so in its row", async () => {
+  const { waits, release } = held();
+  const page = openLivePage((_, path) => (path === "/api/v1/threads/r" ? waits.then(() => chat("r", "IDLE")) : path === "/api/v1/threads/l" && hangs()), { clock: true });
+  page.tree("local");
+  const row = (id) => page.list.querySelector(`[data-open-thread="${id}"]`);
+  page.click('[data-open-thread="l"]');
+  await page.pass(299);
+  assert.equal(row("l").getAttribute("aria-busy"), null);
+  await page.pass(1);
+  assert.equal(row("l").getAttribute("aria-busy"), "true");
+  const second = page.click('[data-open-thread="r"]');
+  await page.pass(300);
+  assert.deepEqual([row("l").getAttribute("aria-busy"), row("r").getAttribute("aria-busy")], [null, "true"]);
+  const clicked = row("r");
+  release();
+  await second;
+  assert.equal(clicked.getAttribute("aria-busy"), null);
+});
+
+test("a message for a chat that does not open says that it was not sent", async () => {
+  const page = openComposer((_, path) => path === "/api/v1/threads/b" && broken(), { clock: true });
+  page.run('showThread("b")');
+  await page.write("for b");
+  page.run("sendPrompt()");
+  await page.pass(2000);
+  assert.equal(page.box.value, "for b");
+  assert.match(page.toast(), /did not open, so your message is still in the box/);
+  assert.equal(page.requests.filter(({ path }) => path.endsWith("/messages")).length, 0);
+});
+
+test("Stop works although its first request hangs", async () => {
+  let calls = 0;
+  const page = openPage((_, path) => isAbout(path, "cancel") && (++calls === 1 ? hangs() : chat("a", "IDLE")), { clock: true });
+  page.run('updateSessionPill("EXECUTING"); cancelActiveTurn({ clearQueue: false })');
+  assert.equal(page.run("isStopping()"), true);
+  await page.pass(2500);
+  assert.equal(page.run("isStopping() || isSessionWorking()"), false);
+  const [one, two] = page.asked("/api/v1/threads/a/cancel").map(({ id }) => id);
+  assert.ok(one && one === two, "the service stops one turn, not two");
+});
+
+/** The chat with these messages, as the service has it. */
+const chatWith = (texts, sessionState, { status, waiting = [] } = {}) => ({
+  ...chat("a", sessionState, status),
+  messages: texts.map((content, i) => ({ message_id: `m${i}`, role: i % 2 ? "assistant" : "user", content })),
+  session: { state: sessionState, pending_queue: waiting.map((prompt) => ({ queue_id: prompt, task_id: prompt, prompt })) },
+});
+
+test("an answer to Stop that comes late does not take the next message out of the chat", async () => {
+  let calls = 0;
+  const now = chatWith(["One", "Stopped.", "Two"], "EXECUTING");
+  const page = openPage(
+    (_, path) => {
+      // The second request gets the answer that the first one should have brought.
+      if (isAbout(path, "cancel")) return ++calls === 1 ? hangs() : chatWith(["One", "Stopped."], "IDLE");
+      if (isAbout(path, "messages")) return [202, { ...now, status: "started" }];
+      return path === "/api/v1/threads/a" && now;
+    },
+    { clock: true }
+  );
+  page.run(`applyThreadPayload(${JSON.stringify(chatWith(["One"], "EXECUTING"))}); cancelActiveTurn({})`);
+  await page.pass(100);
+  // The event says that the turn is over.
+  page.run(`applyThreadPayload(${JSON.stringify(chatWith(["One", "Stopped."], "IDLE"))}); sendPrompt({ prompt: "Two" })`);
+  await page.pass(2500);
+  assert.equal(calls, 2);
+  assert.deepEqual([...page.run("state.messages.map((m) => m.content)")], ["One", "Stopped.", "Two"]);
+  assert.equal(page.run("isSessionWorking()"), true);
+});
+
+test("a message that began while its answer was on the way is not shown as waiting", async () => {
+  let calls = 0;
+  const page = openConnected((_, path) => {
+    if (isAbout(path, "messages")) return ++calls === 1 ? hangs() : [202, chatWith(["One"], "EXECUTING", { status: "queued", waiting: ["Two"] })];
+    return path === "/api/v1/threads/a" && chatWith(["One", "Done.", "Two"], "EXECUTING");
+  });
+  page.socket().open();
+  page.run(`applyThreadPayload(${JSON.stringify(chatWith(["One"], "EXECUTING"))}); sendPrompt({ prompt: "Two" })`);
+  await page.pass(1000);
+  for (const now of ["COMPLETED", "EXECUTING"]) page.socket().hear({ event: "state_transitioned", session_id: "s-a", state: now });
+  await page.pass(2000);
+  assert.equal(calls, 2);
+  assert.deepEqual([...page.run("state.messages.map((m) => m.content)")], ["One", "Done.", "Two"]);
+  assert.equal(page.run("state.pendingQueue.length"), 0);
+});
+
+test("the messages of a chat arrive in the order in which they were written", async () => {
+  for (const isStopped of [false, true]) {
+    let calls = 0;
+    const page = openPage(
+      (_, path) => {
+        if (isAbout(path, "messages")) return ++calls === 1 ? hangs() : [202, chat("a", "EXECUTING", "started")];
+        return (isAbout(path, "cancel") || path === "/api/v1/threads/a") && chat("a", "IDLE");
+      },
+      { clock: true }
+    );
+    const sent = () => page.requests.filter(({ path }) => /messages|cancel/.test(path)).map(({ body }) => body.prompt || "Stop");
+    page.run('sendPrompt({ prompt: "One" })');
+    await page.pass(500);
+    page.run('sendPrompt({ prompt: "Two" })');
+    await page.pass(500);
+    assert.deepEqual(sent(), ["One"]);
+    if (isStopped) page.run("cancelActiveTurn({})");
+    await page.pass(3000);
+    assert.deepEqual(sent(), isStopped ? ["One", "Stop", "Two"] : ["One", "One", "Two"]);
+  }
+  // One that gets no answer at all does not hold up the others for long.
+  const page = openPage((_, path) => isAbout(path, "messages") && hangs(), { clock: true });
+  page.run('sendPrompt({ prompt: "One" }); sendPrompt({ prompt: "Two" })');
+  await page.pass(5000);
+  assert.equal(page.asked("/api/v1/threads/a/messages").at(-1).body.prompt, "Two");
+});
+
+test("a message that waits for the one before it is not lost when the page closes", async () => {
+  const stored = new Map();
+  const page = openComposer((_, path) => isAbout(path, "messages") && hangs(), { clock: true, stored });
+  for (const text of ["One", "Two", "Three"]) {
+    page.write(text);
+    page.run("sendPrompt()");
+    await page.pass(100);
+  }
+  page.window.fire("pagehide");
+  assert.equal(openComposer(null, { stored }).box.value, "Two\n\nThree");
+  // The page can also come back.
+  await page.pass(6000);
+  assert.deepEqual(new Set(page.asked("/api/v1/threads/a/messages").map(({ body }) => body.prompt)), new Set(["One"]));
+});
+
+test("a sync in the background opens no chat over a text that is written without one", async () => {
+  const page = openComposer((_, path) => {
+    if (path === SCAN) return { imported_count: 1, threads: THREADS };
+    if (path === "/api/v1/threads/a") return withMessages("a", "Before", "Done");
+  });
+  const sync = async (text) => {
+    page.run("closeOpenChat()");
+    await page.write(text);
+    await page.run("performExternalHistorySync({ quiet: true })");
+    return [page.run("state.activeThreadId"), page.box.value];
+  };
+  assert.deepEqual(await sync("Plan the week and"), [null, "Plan the week and"]);
+  assert.deepEqual(await sync(""), ["a", ""]);
+});
+
+test("a new chat that comes late does not take the place of one that was opened meanwhile", async () => {
+  let calls = 0;
+  const answer = (method, path) => {
+    if (method === "POST" && path === "/api/v1/threads") return ++calls === 1 ? hangs() : { thread_id: "new" };
+    if (path === "/api/v1/threads/new") return chat("new", "IDLE");
+    if (path === "/api/v1/threads/b") return withMessages("b", "Before", "Done");
+  };
+  const page = openComposer(answer, { clock: true });
+  page.run('createNewThread("demo")');
+  await page.pass(500);
+  page.run('showThread("b")');
+  await page.pass(500);
+  await page.write("Please look at the");
+  await page.pass(3000);
+  assert.deepEqual([calls, page.run("state.activeThreadId"), page.box.value], [2, "b", "Please look at the"]);
+  // Asked for once more, it opens.
+  page.run('createNewThread("demo")');
+  await page.pass(500);
+  assert.equal(page.run("state.activeThreadId"), "new");
+});
+
+test("the first words of an answer stay when a look from before them comes late", async () => {
+  let calls = 0;
+  const turn = (task) => ({ ...chat("a", "EXECUTING"), session: { state: "EXECUTING", pending_queue: [], active_task: { task_id: task } } });
+  const page = openConnected((_, path) => path.startsWith("/api/v1/threads/a") && !path.slice(17).startsWith("/") && (++calls === 1 ? hangs() : turn("t2")));
+  page.run(`scheduleLivePendingDom = () => {}; applyThreadPayload(${JSON.stringify(turn("t1"))})`);
+  page.socket().open();
+  calls = 0;
+  page.socket().hear({ event: "state_transitioned", session_id: "s-a", state: "PLANNING" });
+  await page.pass(1000);
+  page.socket().hear({ event: "agent_stream_chunk", session_id: "s-a", stream: "assistant_draft", line: "I look at the files first." });
+  assert.equal(page.run("state.liveStreamDraft"), "I look at the files first.");
+  await page.pass(3000);
+  assert.ok(calls > 1);
+  assert.equal(page.run("applyThreadPayload._task"), "t2");
+  assert.equal(page.run("state.liveStreamDraft"), "I look at the files first.");
+});
+
+test("a change is not sent again long after it was made", async () => {
+  let breaks;
+  const page = openPage((_, path) => path === X && new Promise((_, reject) => (breaks = reject)), { clock: true });
+  const ask = async (more, minutes) => {
+    page.requests.length = 0;
+    page.run(`then = Date.now; api("/api/v1/x", { method: "POST" }, ${more}).catch(() => {})`);
+    await page.pass(100);
+    page.run(`Date.now = () => then() + ${minutes * 60000}`);
+    breaks(new TypeError("Failed to fetch"));
+    await page.pass(300);
+    page.run("Date.now = then");
+    return page.asked(X).length;
+  };
+  assert.deepEqual([await ask("{}", 0.5), await ask("{}", 2)], [2, 1]);
+  assert.deepEqual([await ask("{ patient: true }", 5), await ask("{ patient: true }", 11)], [2, 1]);
+});
+
+test("a waiting message is not lost with the answer that it was taken out", async () => {
+  const waiting = { queue_id: "q1", task_id: "t1", prompt: "Docs" };
+  const state = (more) => ({ ...chat("a", "EXECUTING"), session: { state: "EXECUTING", pending_queue: [], ...more } });
+  const ends = {
+    "taken out": [state(), "Docs"],
+    "still there": [state({ pending_queue: [waiting] }), ""],
+    "at work": [state({ active_task: { task_id: "t1" } }), ""],
+    said: [{ ...state(), messages: [{ message_id: "user-t1", role: "user", content: "Docs" }] }, ""],
+  };
+  for (const [name, [now, text]] of Object.entries(ends)) {
+    const page = openComposer((_, path) => (isAbout(path, "cancel") ? broken() : path === "/api/v1/threads/a" && now), { clock: true });
+    page.run(`applyThreadPayload(${JSON.stringify(state({ pending_queue: [waiting] }))})`);
+    page.run('editQueued("q1")');
+    await page.pass(1300);
+    assert.deepEqual([name, page.box.value], [name, text]);
+  }
+});
+
+test("one quiet look that fails does not say that the service is gone", async () => {
+  let isBroken = true;
+  const page = openPage((_, path) => path === SCAN && (isBroken ? broken() : { scan: { sources: [] } }), { clock: true });
+  const text = () => page.element("sync-status-text").textContent;
+  const look = async (how) => {
+    page.run(`performExternalHistorySync(${JSON.stringify(how)})`);
+    await page.pass(1300);
+  };
+  page.run('saveSyncSnapshot({ at: new Date().toISOString(), sources: [{ found: true, sessions: 4 }] }); renderSyncStatus()');
+  await look({ quiet: true });
+  assert.match(text(), /^Synced just now · 4 chats/);
+  // The next one comes soon.
+  const waited = () => page.run("Date.now() - state.lastAutoSyncAt");
+  assert.ok(Math.abs(waited() - (5 * 60000 - 30000)) < 1000, String(waited()));
+  await look({ quiet: true });
+  assert.match(text(), /^Synced/);
+  await look({ quiet: true });
+  assert.equal(text(), "Could not reach the Mirk service");
+  isBroken = false;
+  await look({ quiet: true });
+  assert.doesNotMatch(text(), /Could not reach/);
+  assert.ok(waited() < 1000);
+  // Whoever asked for it hears it at once.
+  isBroken = true;
+  await look({});
+  assert.equal(text(), "Could not reach the Mirk service");
+  assert.equal(page.element("mirk-toast").textContent, NO_SERVICE);
+});
+
+test("the list of the remote sessions stays when a look in the background fails", async () => {
+  let isBroken = false;
+  const page = openPage((_, path) => path.startsWith("/api/v1/remote/sessions") && (isBroken ? broken() : { tools: [{ kind: "claude", state: "ready", sessions: [] }] }), { clock: true });
+  page.run('state.historyTab = "remote"');
+  const look = async (refresh = false) => {
+    page.run(`loadRemoteSessions(0, { refresh: ${refresh} })`);
+    await page.pass(1300);
+    return page.run("remoteList.problem");
+  };
+  assert.equal(await look(), "");
+  isBroken = true;
+  assert.deepEqual([await look(), await look(), await look()], ["", "", NO_SERVICE]);
+  isBroken = false;
+  assert.equal(await look(), "");
+  isBroken = true;
+  assert.equal(await look(true), NO_SERVICE, "the person asked");
+});
+
+test("a lost connection for events comes back at once, then after longer waits", async () => {
+  const page = openConnected();
+  const count = () => page.sockets.length;
+  page.socket().open();
+  page.socket().hear({ event: "pong" });
+  page.socket().end();
+  await page.pass(0);
+  assert.equal(count(), 2);
+  page.requests.length = 0;
+  page.socket().end();
+  await page.pass(999);
+  assert.equal(count(), 2);
+  await page.pass(1);
+  assert.equal(count(), 3);
+  page.socket().end();
+  await page.pass(2499);
+  assert.equal(count(), 3);
+  await page.pass(1);
+  assert.equal(count(), 4);
+  page.socket().open();
+  page.socket().hear({ event: "pong" });
+  page.socket().end();
+  await page.pass(0);
+  assert.equal(count(), 5, "it worked meanwhile");
+});
+
+test("a connection for events that does not open makes room, and what was missed is loaded", async () => {
+  const page = openConnected();
+  const [first] = page.sockets;
+  await page.pass(4999);
+  assert.equal(page.sockets.length, 1);
+  await page.pass(1);
+  assert.equal(page.sockets.length, 2);
+  assert.equal(first.readyState, 2);
+  page.requests.length = 0;
+  page.socket().open();
+  await page.pass(1000);
+  assert.ok(page.asked("/api/v1/threads/a").length, "nobody heard an event until now");
+  // The old one ends at last, and still says something.
+  first.end();
+  first.hear({ event: "state_transitioned", session_id: "s-a", state: "EXECUTING" });
+  await page.pass(5000);
+  assert.equal(page.sockets.length, 2);
+  assert.notEqual(page.run("state.sessionState"), "EXECUTING");
+});
+
+test("a connection for events that says nothing any more is replaced", async () => {
+  const page = openConnected();
+  const [first] = page.sockets;
+  first.open();
+  await page.pass(15000);
+  assert.deepEqual(first.sent.filter((op) => op === "ping"), ["ping"]);
+  first.hear({ event: "pong" });
+  await page.pass(8000);
+  assert.equal(page.sockets.length, 1);
+  await page.pass(7000);
+  await page.pass(8000);
+  assert.equal(page.sockets.length, 2, "the second one had no answer");
+  // Nobody looks: then nothing is tried.
+  const second = page.socket();
+  second.open();
+  page.document.hidden = true;
+  await page.pass(60000);
+  assert.deepEqual([second.sent.includes("ping"), page.sockets.length], [false, 2]);
+  page.document.hidden = false;
+  page.run("tellVisibility()");
+  assert.equal(second.sent.at(-1), "ping", "the computer may have slept");
+});
+
+test("the text of an answer grows also without a connection for events", async () => {
+  let text = "Once";
+  const now = (more) => ({ ...withMessages("a", "Tell"), message_count: 1, session: { state: "EXECUTING", transition_seq: 1, pending_queue: [], active_task: { task_id: "t1" } }, ...more });
+  const page = openConnected((_, path) => /^\/api\/v1\/threads\/a(\?last=60)?$/.test(path) && now({ draft: { text } }));
+  page.run(`applyThreadPayload(${JSON.stringify(now())})`);
+  await page.pass(3000);
+  assert.equal(page.run("state.liveStreamDraft"), "Once");
+  text = "Once upon a time";
+  await page.pass(3000);
+  assert.equal(page.run("state.liveStreamDraft"), "Once upon a time");
+});
+
+test("a command for the terminal is not lost, and not given back when it runs", async () => {
+  let snapshot = { entries: [] };
+  const page = openPage((_, path) => (isAbout(path, "terminal/exec") ? broken() : isAbout(path, "terminal") && snapshot), { clock: true });
+  const input = page.element("terminal-cmd-input");
+  const enter = async () => {
+    input.value = "npm test";
+    page.element("mirk-toast").textContent = "";
+    page.run("execUserTerminalCommand()");
+    await page.pass(2000);
+    return [input.value, page.element("mirk-toast").textContent];
+  };
+  assert.deepEqual(await enter(), ["npm test", NO_SERVICE]);
+  assert.equal(new Set(page.asked("/api/v1/threads/a/terminal/exec").map(({ id }) => id)).size, 1);
+  snapshot = { entries: [], running_cmd_id: "c1" };
+  assert.deepEqual(await enter(), ["", ""], "it runs");
+  // Keys and passwords do not stand in the terminal, so the command can look different.
+  const entry = (id, source) => ({ cmd_id: id, source, command: `npm test --token=[hidden ${id}]`, exit_code: 0 });
+  snapshot = { entries: [entry("c1", "user"), entry("c2", "user")] };
+  assert.deepEqual(await enter(), ["", ""], "it is over already");
+  assert.deepEqual(await enter(), ["npm test", NO_SERVICE], "that was the one before");
+  snapshot = { entries: [...snapshot.entries, entry("c3", "ai")] };
+  assert.deepEqual(await enter(), ["npm test", NO_SERVICE], "that was the agent");
+});
+
+test("the same command again is the same request while nobody knows whether it ran", async () => {
+  let isBroken = true;
+  const page = openPage(
+    (_, path) => {
+      if (path.includes("/terminal") && isBroken) broken();
+      if (isAbout(path, "terminal/exec")) return { status: "started", cmd_id: "c1" };
+      return isAbout(path, "terminal") && { entries: [{ cmd_id: "c1", source: "user", command: "npm test", exit_code: 0 }], running_cmd_id: null };
+    },
+    { clock: true }
+  );
+  const enter = async (command) => {
+    page.element("terminal-cmd-input").value = command;
+    page.run("execUserTerminalCommand()");
+    await page.pass(3000);
+    return page.asked("/api/v1/threads/a/terminal/exec").at(-1).id;
+  };
+  const first = await enter("npm test");
+  isBroken = false;
+  assert.equal(await enter("npm test"), first);
+  assert.equal(page.run("termState.runningCmdId"), null, "it was over long ago");
+  assert.notEqual(await enter("npm test"), first);
+  isBroken = true;
+  const other = await enter("npm run a");
+  assert.notEqual(await enter("npm run b"), other);
+});
+
+test("a lost command that the terminal has shown since is a new one the next time", async () => {
+  const page = openPage((_, path) => path.includes("/terminal") && broken(), { clock: true });
+  const enter = async () => {
+    page.element("terminal-cmd-input").value = "npm test";
+    page.run("execUserTerminalCommand()");
+    await page.pass(3000);
+    return page.asked("/api/v1/threads/a/terminal/exec").at(-1).id;
+  };
+  const first = await enter();
+  assert.equal(await enter(), first);
+  page.run('handleTerminalWsEvent({ thread_id: "a", cmd_id: "c1", source: "user", phase: "started" })');
+  page.run('handleTerminalWsEvent({ thread_id: "a", cmd_id: "c1", source: "user", phase: "exited", exit_code: 1 })');
+  assert.notEqual(await enter(), first);
+});
+
+test("the terminal is free again after a short command, also when the answer to it comes last", async () => {
+  let calls = 0;
+  const page = openPage((_, path) => isAbout(path, "terminal/exec") && (++calls === 1 ? hangs() : { status: "started", cmd_id: "c1" }), { clock: true });
+  page.element("terminal-cmd-input").value = "git status";
+  page.run("execUserTerminalCommand()");
+  await page.pass(100);
+  const event = (phase) => page.run(`handleTerminalWsEvent({ thread_id: "a", cmd_id: "c1", source: "user", phase: "${phase}", exit_code: 0 })`);
+  event("started");
+  assert.equal(page.run("termState.runningCmdId"), "c1");
+  event("exited");
+  await page.pass(3000);
+  assert.deepEqual([calls, page.run("termState.runningCmdId")], [2, null]);
+});
+
+test("a button that reaches nobody says so", async () => {
+  const page = openLivePage((method, path) => {
+    if (path === "/api/v1/folders" && method === "GET") return { folders: [{ folder_name: "none" }] };
+    if (method === "DELETE" || method === "PATCH") broken();
+  }, { clock: true });
+  const toast = page.element("mirk-toast");
+  page.run('state.historyTab = "local"; state.folders = [{ folder_name: "none" }]; state.threads = []; renderFolderTree()');
+  page.click('[data-remove-folder="none"]');
+  page.window.passed += 1000;
+  page.click('[data-remove-folder="none"]');
+  await page.pass(1300);
+  assert.equal(toast.textContent, NO_SERVICE);
+  assert.equal(page.run("state.folders.length"), 1);
+
+  toast.textContent = "";
+  const attached = page.run('attachRealProjectFolder("demo", "C:/work/demo", "a")');
+  await page.pass(1300);
+  assert.deepEqual([await attached, toast.textContent], [false, NO_SERVICE]);
+
+  // One that nobody thought of.
+  toast.textContent = "";
+  page.window.fire("unhandledrejection", { reason: new TypeError("x is undefined"), preventDefault() {} });
+  assert.equal(toast.textContent, "");
+  const reason = page.run('api("/api/v1/x", { method: "DELETE" }).catch((err) => err)');
+  await page.pass(1300);
+  page.window.fire("unhandledrejection", { reason: await reason, preventDefault() {} });
+  assert.equal(toast.textContent, NO_SERVICE);
+});
+
+test("a page whose files get lost on the way is loaded again", () => {
+  const source = fs.readFileSync(new URL("../public/start.js", import.meta.url), "utf8");
+  // What a browser keeps from one load of the tab to the next.
+  const kept = new Map();
+  const load = ({ isDesktop = false } = {}) => {
+    const page = { reloads: 0, timers: [], fail: null, sheet: {}, performance: { now: () => page.now }, now: 0 };
+    class HTMLScriptElement {}
+    class HTMLLinkElement {
+      rel = "stylesheet";
+    }
+    Object.assign(page, {
+      HTMLScriptElement,
+      HTMLLinkElement,
+      __MIRK_DESKTOP__: isDesktop,
+      sessionStorage: { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key) },
+      location: { reload: () => (page.reloads += 1) },
+      document: { querySelector: () => ({ sheet: page.sheet }) },
+      addEventListener: (_, listener) => (page.fail = (file) => listener({ target: new file() })),
+      setTimeout: (run, after) => page.timers.push({ run, after }),
+    });
+    page.window = page;
+    vm.runInNewContext(source, page);
+    return page;
+  };
+  const patience = (page) => page.timers[0].after;
+
+  // A hanging file: longer each time, and not for ever.
+  const waits = [];
+  for (let page = load(); waits.length < 10; page = load()) {
+    page.timers[0].run();
+    if (!page.reloads) break;
+    waits.push(patience(page));
+  }
+  assert.deepEqual(waits, [8000, 16000, 32000, 64000, 128000]);
+  kept.clear();
+
+  // One that breaks is known at once.
+  for (const file of ["HTMLScriptElement", "HTMLLinkElement"]) {
+    const page = load();
+    page.fail(page[file]);
+    page.timers[1].run();
+    assert.equal(page.reloads, 1);
+  }
+
+  // It runs: the next trouble begins at the first step again, and nothing takes typed text away.
+  const page = load();
+  page.__MIRK_RUNS_SINCE__ = 100;
+  page.now = 9000;
+  page.fail(page.HTMLScriptElement);
+  page.timers[0].run();
+  assert.deepEqual([page.timers.length, page.reloads, kept.size], [1, 0, 0]);
+
+  assert.equal(load({ isDesktop: true }).timers.length, 0);
 });

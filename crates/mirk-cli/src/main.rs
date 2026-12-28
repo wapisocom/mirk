@@ -308,17 +308,22 @@ async fn run() -> Result<()> {
     match command {
         Commands::Studio { bind, db, no_open } => {
             let url = format!("http://{bind}");
-            // A bare TCP connect only proves that *something* listens: ask /health.
-            if session_client::is_mirk_running(&url).await {
+            let is_taken = || {
+                let limit = std::time::Duration::from_millis(180);
+                std::net::TcpStream::connect_timeout(&bind, limit).is_ok()
+            };
+            // A bare TCP connect only proves that *something* listens: ask /health. The first
+            // question can get lost, so it is asked again when somebody is there.
+            if session_client::is_mirk_running(&url).await
+                || (is_taken() && session_client::is_mirk_running(&url).await)
+            {
                 println!("Mirk is already running -> opening window: {url}");
                 if !no_open {
                     open_native_desktop_window(&url);
                 }
                 return Ok(());
             }
-            if std::net::TcpStream::connect_timeout(&bind, std::time::Duration::from_millis(180))
-                .is_ok()
-            {
+            if is_taken() {
                 bail!("{bind} is in use by another program (it does not answer like Mirk). Stop it or pick another address with --bind.");
             }
 

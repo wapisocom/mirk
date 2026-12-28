@@ -14,6 +14,7 @@ pub mod paths;
 mod preview;
 mod provider_jobs;
 mod remote_sessions;
+mod repeats;
 mod session_sync;
 mod sign_ins;
 pub mod terminal;
@@ -50,8 +51,8 @@ use mirk_bridge::{
     RealGitDiff, ScanReport,
 };
 use mirk_bridge::{
-    compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
-    ProviderUsage,
+    compute_model_limit_status, detect_limit_error, fetch_provider_usage, limited_claude_family,
+    ModelLimitStatus, ProviderUsage, CLAUDE_REFUSAL_HOLDS,
 };
 use mirk_core::state_machine::{ChatTurn, ExecutionApproval};
 use mirk_core::{
@@ -190,6 +191,7 @@ impl std::fmt::Display for ExternalEventError {
     }
 }
 
+const USAGE_TTL: Duration = Duration::from_secs(300);
 /// `(fetched at, usage per company)`
 type UsageCache = Option<(std::time::Instant, Vec<ProviderUsage>)>;
 
@@ -214,6 +216,7 @@ pub struct AppState {
     auth_token: Arc<str>,
     limiter: Arc<auth::RateLimiter>,
     in_flight: Arc<Semaphore>,
+    repeats: Arc<repeats::Repeats>,
     client_ws: auth::ConnectionCounter,
     agent_ws: auth::ConnectionCounter,
     allowed_roots: Arc<Vec<PathBuf>>,
@@ -346,6 +349,7 @@ impl AppState {
             auth_token: Arc::from(token),
             limiter: Arc::new(auth::RateLimiter::new(600, Duration::from_secs(10))),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            repeats: Arc::default(),
             client_ws: auth::ConnectionCounter::new(MAX_CLIENT_WS_CONNECTIONS),
             agent_ws: auth::ConnectionCounter::new(MAX_AGENT_WS_CONNECTIONS),
             allowed_roots: Arc::new(paths::default_allowed_roots()),
@@ -391,6 +395,8 @@ impl AppState {
         let hub = Arc::new(mirk_bridge::DevslyHub::for_user(&self.discovery.home()));
         self.devsly = hub;
         self.discovery.known.use_file();
+        let mirk_home = self.discovery.home().join(".mirk");
+        mirk_bridge::keep_claude_limits(mirk_home.join("claude-limits.json"));
         self.enable_tool_setup();
         self
     }
@@ -600,11 +606,10 @@ impl AppState {
         reports: &[ProviderProbeReport],
         force: bool,
     ) -> Vec<ProviderUsage> {
-        const TTL: std::time::Duration = std::time::Duration::from_secs(300);
         if !force {
             if let Ok(c) = self.usage_cache.lock() {
                 if let Some((at, u)) = c.as_ref() {
-                    if at.elapsed() < TTL {
+                    if at.elapsed() < USAGE_TTL {
                         return u.clone();
                     }
                 }
@@ -612,8 +617,22 @@ impl AppState {
         }
         let previous = self.cached_usage();
         let mut fresh = fetch_provider_usage(reports).await;
+        let knows_claude = |all: &[ProviderUsage]| {
+            all.iter()
+                .any(|u| u.provider_id == ProviderId::ClaudeCode && !u.windows.is_empty())
+        };
+        if knows_claude(&previous) && !knows_claude(&fresh) {
+            self.forget_claude_refusals();
+        }
         for u in &mut fresh {
-            if u.windows.is_empty()
+            // These come from Claude Code itself. When there are none, the account has changed or
+            // their time is over.
+            let is_told = matches!(
+                u.provider_id,
+                ProviderId::ClaudeCode | ProviderId::Antigravity
+            );
+            if !is_told
+                && u.windows.is_empty()
                 && u.model_remaining.is_empty()
                 && u.balance_usd.is_none()
                 && !u.unlimited
@@ -630,6 +649,16 @@ impl AppState {
             *c = Some((std::time::Instant::now(), fresh.clone()));
         }
         fresh
+    }
+
+    /// What Claude said when it refused a message counts for one account, and until the person wants
+    /// to try again.
+    pub(crate) fn forget_claude_refusals(&self) {
+        let mut refused = self
+            .exhausted_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        refused.retain(|slug, _| !slug.starts_with("claude-") && !slug.starts_with("agy-claude-"));
     }
 
     /// Records a runtime limit hit for a model AND propagates account-wide exhaustion across
@@ -652,6 +681,11 @@ impl AppState {
             && (lower.contains("insufficient_balance")
                 || lower.contains("key_spend_limit_reached")
                 || lower.contains("credits"));
+        let until = if is_claude_backend {
+            until.min(Utc::now().timestamp() + CLAUDE_REFUSAL_HOLDS)
+        } else {
+            until
+        };
         let reason = if is_morse_balance {
             "Insufficient Morse balance".to_string()
         } else {
@@ -660,7 +694,7 @@ impl AppState {
 
         if let Ok(mut m) = self.exhausted_models.lock() {
             if is_claude_backend {
-                let opus_only = lower.contains("opus") && !lower.contains("weekly limit");
+                let family = limited_claude_family(text);
                 for rep in all_reports {
                     if matches!(
                         rep.provider_id,
@@ -670,7 +704,7 @@ impl AppState {
                             let sib_lower = sib.api_model_id.to_lowercase();
                             let sib_is_claude = rep.provider_id == ProviderId::ClaudeCode
                                 || sib_lower.contains("claude");
-                            if sib_is_claude && (!opus_only || sib_lower.contains("opus")) {
+                            if sib_is_claude && family.is_none_or(|name| sib_lower.contains(name)) {
                                 m.insert(sib.slug.clone(), (until, reason.clone()));
                             }
                         }
@@ -686,7 +720,9 @@ impl AppState {
         if let Ok(mut c) = self.usage_cache.lock() {
             if let Some((at, _)) = c.as_mut() {
                 // force a fresh usage fetch on next request
-                *at = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+                *at = std::time::Instant::now()
+                    .checked_sub(USAGE_TTL)
+                    .unwrap_or(*at);
             }
         }
         self.broadcast_usage_snapshot(all_reports);
@@ -1582,6 +1618,7 @@ async fn refresh_live_providers_and_router(
 const STUDIO_INDEX_HTML: &str = include_str!("../../../apps/studio/public/index.html");
 const STUDIO_STYLES_CSS: &str = include_str!("../../../apps/studio/public/styles.css");
 const STUDIO_APP_JS: &str = include_str!("../../../apps/studio/public/app.js");
+const STUDIO_START_JS: &str = include_str!("../../../apps/studio/public/start.js");
 const STUDIO_LOGO_SVG: &str = include_str!("../../../apps/studio/public/assets/logo-mark.svg");
 
 pub fn build_router(state: AppState) -> Router {
@@ -1589,6 +1626,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(studio_index_handler))
         .route("/styles.css", get(studio_css_handler))
         .route("/app.js", get(studio_js_handler))
+        .route("/start.js", get(studio_start_handler))
         .route("/preview/:ticket/*file", get(preview::file_handler))
         .route("/api/v1/previews/:ticket", get(preview::changed_handler))
         .route(
@@ -1821,6 +1859,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/agent", get(ws_agent_upgrade))
         .layer(axum::extract::DefaultBodyLimit::max(
             DEFAULT_BODY_LIMIT_BYTES,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            repeats::once,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2220,6 +2262,16 @@ async fn studio_css_handler() -> impl IntoResponse {
     )
 }
 
+async fn studio_start_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
+        STUDIO_START_JS,
+    )
+}
+
 /// Client-side glue injected in front of the studio script. It is the "same origin" token
 /// flow: the page that the daemon itself serves receives the daemon token (local mode only;
 /// a hub never embeds it and asks the operator for it instead) and attaches it to same-origin
@@ -2357,6 +2409,8 @@ struct HealthResponse {
     pid: u32,
     mode: DaemonMode,
     min_arbiter_score: f64,
+    /// A request with an id runs once, see [`repeats`].
+    request_ids: bool,
     connected_agents: Vec<ConnectedAgentInfo>,
 }
 
@@ -2374,6 +2428,7 @@ async fn health_handler(State(state): State<AppState>, headers: HeaderMap) -> Js
         pid: std::process::id(),
         mode: state.mode,
         min_arbiter_score: MIN_ARBITER_SCORE,
+        request_ids: true,
         connected_agents,
     })
 }
@@ -2449,6 +2504,9 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
     let refreshed = state.refresh_providers_forced().await;
     let discovery = discovery_summary(&refreshed.reports);
     if state.discovery.creds_override.is_none() {
+        // "Verify" also asks whether a limit is over, and only Claude itself knows.
+        mirk_bridge::try_claude_again();
+        state.forget_claude_refusals();
         state
             .refresh_and_broadcast_usage(&refreshed.reports, true)
             .await;
@@ -4205,10 +4263,12 @@ async fn post_thread_message_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
     Query(query): Query<WaitQuery>,
+    headers: HeaderMap,
     Json(mut body): Json<PostThreadMessageBody>,
 ) -> axum::response::Response {
     body.handoff = false;
-    submit_chat_message(thread_id, state, body, query.wait).await
+    let id = repeats::id_of(&headers);
+    submit_chat_message(thread_id, state, body, query.wait, id).await
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -4220,6 +4280,9 @@ struct CancelThreadBody {
     queue_only: bool,
     #[serde(default)]
     queue_id: Option<String>,
+    /// The id of the message that is meant, when the page has no answer to it yet (see [`repeats`]).
+    #[serde(default)]
+    message_request: Option<String>,
 }
 
 async fn cancel_thread_turn_handler(
@@ -4283,6 +4346,10 @@ async fn cancel_thread_turn_handler(
             })),
         )
             .into_response();
+    }
+
+    if let Some(id) = body.message_request.filter(|id| repeats::is_id(id)) {
+        state.repeats.stop(&id).await;
     }
 
     // The ending turn forgets its draft, so it is read on both sides of the stop.
@@ -4519,11 +4586,14 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
 
 /// Runs a message in its chat. With `wait` the answer comes when the turn is finished; without it
 /// as soon as the turn is started, for clients that do not stay connected for a whole turn.
+/// `id` is the client's own name for the message, see [`repeats`]: with it the client can tell
+/// whether the message is in the chat, and Mirk takes it only once, also after a restart.
 async fn submit_chat_message(
     thread_id: String,
     state: AppState,
     body: PostThreadMessageBody,
     wait: bool,
+    id: Option<String>,
 ) -> axum::response::Response {
     let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
         return (
@@ -4560,7 +4630,25 @@ async fn submit_chat_message(
 
     state.heal_stranded_chat_session(&thread.session_id);
 
-    let task_id = new_id("t");
+    let started = |task_id: &str| {
+        let answer = serde_json::json!({
+            "status": "started",
+            "task_id": task_id,
+            "thread_id": thread_id,
+            "session_id": thread.session_id,
+            "note": "Sent to the chat. Follow it with `mirk session watch`; if it needs approval, it waits there.",
+        });
+        (StatusCode::ACCEPTED, Json(answer)).into_response()
+    };
+    let is_named = id.is_some();
+    let task_id = id.map_or_else(|| new_id("t"), |id| format!("t-{id}"));
+    if is_named {
+        match state.store.knows_task(&thread.session_id, &task_id) {
+            Ok(false) => {}
+            Ok(true) => return started(&task_id),
+            Err(err) => return internal_error("Looking for the message", &err),
+        }
+    }
     let chat = ChatTurn {
         thread_id: thread_id.clone(),
         request: match serde_json::to_value(&body) {
@@ -4617,18 +4705,8 @@ async fn submit_chat_message(
 
     let session_id = thread.session_id.clone();
     if !wait {
-        drop(state.spawn_chat_turn(session_id.clone(), task_id.clone()));
-        return (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({
-                "status": "started",
-                "task_id": task_id,
-                "thread_id": thread_id,
-                "session_id": session_id,
-                "note": "Sent to the chat. Follow it with `mirk session watch`; if it needs approval, it waits there.",
-            })),
-        )
-            .into_response();
+        drop(state.spawn_chat_turn(session_id, task_id.clone()));
+        return started(&task_id);
     }
     match state.spawn_chat_turn(session_id.clone(), task_id).await {
         Ok(response) => response,
@@ -8040,6 +8118,7 @@ async fn handoff_thread_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
     Query(query): Query<WaitQuery>,
+    headers: HeaderMap,
     Json(body): Json<HandoffThreadBody>,
 ) -> axum::response::Response {
     let prompt = body
@@ -8062,7 +8141,8 @@ async fn handoff_thread_handler(
     };
     // A handoff is a chat turn. It uses the same FIFO, approval and provider execution
     // path, with a strict target and a compressed copy of the previous agent's context.
-    submit_chat_message(thread_id, state, message, query.wait).await
+    let id = repeats::id_of(&headers);
+    submit_chat_message(thread_id, state, message, query.wait, id).await
 }
 
 /// Closes the open tasks of the chat that only waited for tests which pass now.
@@ -8607,6 +8687,7 @@ struct RestSubmitBody {
 async fn post_command_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<RestSubmitBody>,
 ) -> axum::response::Response {
     let model = body
@@ -8652,7 +8733,8 @@ async fn post_command_handler(
                 .then_some(mirk_core::PermissionMode::Ask),
             handoff: false,
         };
-        return submit_chat_message(thread_id, state, message, false).await;
+        let id = repeats::id_of(&headers);
+        return submit_chat_message(thread_id, state, message, false, id).await;
     }
     if model.is_some() || body.effort_override.is_some() {
         let why = "A model or an effort can only be chosen for the session of a chat.";

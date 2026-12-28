@@ -153,6 +153,7 @@ jobs:
         with:
           node-version: "22"
       - run: node --check apps/studio/public/app.js
+      - run: node --check apps/studio/public/start.js
       - run: node --test apps/studio/tests/page.test.mjs
 
   audit:

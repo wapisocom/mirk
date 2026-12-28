@@ -112,6 +112,41 @@ async fn send(server: &str, req: reqwest::RequestBuilder) -> Result<Value> {
     read_json(resp).await
 }
 
+/// Whether the service knows a request that comes again by its id. An older one, e.g. on a hub, would
+/// run it twice.
+async fn knows_repeats(http: &Client, server: &str) -> bool {
+    let Ok(url) = endpoint(server, &["health"]) else {
+        return false;
+    };
+    for pause in [0, 250, 1000] {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        let asked = http.get(url.clone()).timeout(CONNECT_TIMEOUT).send().await;
+        if let Ok(answer) = asked {
+            let health = answer.json::<Value>().await;
+            return health.is_ok_and(|health| health["request_ids"] == true);
+        }
+    }
+    false
+}
+
+/// Sends something that must happen once, and again when the connection breaks and that is safe.
+async fn send_once(http: &Client, server: &str, req: reqwest::RequestBuilder) -> Result<Value> {
+    let req = req.header("x-mirk-request", uuid::Uuid::new_v4().simple().to_string());
+    for pause in [250, 1000] {
+        let Some(copy) = req.try_clone() else { break };
+        let err = match copy.send().await {
+            Ok(resp) => return read_json(resp).await,
+            Err(err) => err,
+        };
+        // Without a connection nothing was sent. Otherwise it may be at work by now.
+        if !err.is_connect() && (err.is_timeout() || !knows_repeats(http, server).await) {
+            return Err(describe_send_error(err, server));
+        }
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+    send(server, req).await
+}
+
 pub async fn session_status(server: &str, token: Option<&str>, session_id: &str) -> Result<Value> {
     let http = build_client(token)?;
     send(
@@ -138,7 +173,8 @@ pub async fn session_send(
     choice: &Choice,
 ) -> Result<Value> {
     let http = build_client(token)?;
-    send(
+    send_once(
+        &http,
         server,
         http.post(endpoint(
             server,
@@ -256,16 +292,18 @@ pub async fn watch_session(
             session_id: session_id.to_string(),
             origin: ClientOrigin::Cli,
         };
-        stream
-            .send(Message::Text(serde_json::to_string(&sub)?))
-            .await?;
-        out(&format!(
-            "Watching live session `{session_id}` on {ws_url}..."
-        ));
+        let sub = Message::Text(serde_json::to_string(&sub)?);
+        let is_watching = stream.send(sub).await.is_ok();
+        if is_watching {
+            out(&format!(
+                "Watching live session `{session_id}` on {ws_url}..."
+            ));
+        }
 
         loop {
             let frame = tokio::select! {
-                f = stream.next() => f,
+                f = stream.next(), if is_watching => f,
+                () = std::future::ready(()), if !is_watching => None,
                 _ = &mut shutdown => {
                     let _ = stream.close(None).await;
                     return Ok(WatchEnd::Stopped);
@@ -546,6 +584,51 @@ mod tests {
         .unwrap();
         assert!(r.is_err());
         h.abort();
+    }
+
+    /// The first connection of a command breaks after it was read.
+    #[tokio::test]
+    async fn a_command_is_repeated_only_where_its_id_is_known() {
+        use std::io::{Read, Write};
+        for is_known in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let service = std::thread::spawn(move || {
+                let mut commands = Vec::new();
+                loop {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0; 4096];
+                    let length = stream.read(&mut buf).unwrap();
+                    let asked = String::from_utf8_lossy(&buf[..length]).to_string();
+                    let body = if asked.starts_with("GET /health") {
+                        format!(r#"{{"status":"ok","request_ids":{is_known}}}"#)
+                    } else if asked.starts_with("POST") {
+                        let id = asked.lines().find(|l| l.starts_with("x-mirk-request"));
+                        commands.push(id.unwrap().to_string());
+                        if commands.len() == 1 {
+                            continue;
+                        }
+                        r#"{"status":"started"}"#.to_string()
+                    } else {
+                        return commands;
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            let http = build_client(None).unwrap();
+            let command = http.post(endpoint(&server, &["x"]).unwrap());
+            let answer = send_once(&http, &server, command).await;
+            assert_eq!(answer.is_ok(), is_known, "{answer:?}");
+            let _ = std::net::TcpStream::connect(server.trim_start_matches("http://"));
+            let commands = service.join().unwrap();
+            assert_eq!(commands.len(), if is_known { 2 } else { 1 });
+            assert_eq!(commands.first(), commands.last());
+        }
     }
 
     #[tokio::test]

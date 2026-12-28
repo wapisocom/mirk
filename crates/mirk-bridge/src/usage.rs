@@ -1,20 +1,21 @@
-//! Real usage / rate-limit information for connected company SDKs (no API keys).
+//! What is left of the usage limits, as the tools tell it themselves. Mirk reads no sign-in of a tool
+//! for this and asks no provider in its name.
 //!
-//! * Claude Code  → `GET https://api.anthropic.com/api/oauth/usage` with the local OAuth token
-//!   (`~/.claude/.credentials.json`), 5-hour + weekly windows.
-//! * OpenAI Codex → newest `~/.codex/sessions/**/rollout-*.jsonl` `token_count.rate_limits`.
-//! * Gemini CLI   → `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` (best effort,
-//!   only while the cached OAuth access token is still valid; never refreshes tokens).
-//! * Antigravity  → inherits live quotas from the underlying Claude Code & Gemini CLI runtimes
-//!   plus runtime limit detection.
-//! * Ollama       → local, unlimited.
+//! * Claude Code: `rate_limit_event` in its own chats, kept until the window is over.
+//! * OpenAI Codex: the newest `~/.codex/sessions/**/rollout-*.jsonl`, `token_count.rate_limits`.
+//! * Antigravity: its Claude models share the limits of Claude Code.
+//! * Gemini CLI: does not tell. A limit is known once a message was refused for it.
+//! * Morse: the balance, with the key that the person gave to Mirk.
+//! * Ollama: local, no limit.
 
+use crate::auth_detect::{self, AuthEnv};
 use crate::providers::{ProviderId, ProviderProbeReport};
 use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -28,6 +29,17 @@ pub struct UsageWindow {
     pub resets_at: Option<i64>,
     /// If set, the window only applies to models whose id/name contains this (lowercase) text.
     pub scope: Option<String>,
+}
+
+impl UsageWindow {
+    /// As it is `now`: after its end nothing is used yet.
+    fn at(mut self, now: i64) -> Self {
+        if self.resets_at.is_some_and(|end| end <= now) {
+            self.used_percent = 0.0;
+            self.resets_at = None;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,84 +106,182 @@ fn http_client() -> Option<reqwest::Client> {
 
 /* ------------------------------ Claude ------------------------------ */
 
-/// Parses the Claude OAuth usage payload (`five_hour`, `seven_day`, `seven_day_opus`, ...).
-pub fn parse_claude_usage_payload(val: &Value) -> Vec<UsageWindow> {
-    let specs: [(&str, &str, Option<&str>); 4] = [
-        ("five_hour", "5h", None),
-        ("seven_day", "Weekly", None),
-        ("seven_day_opus", "Weekly · Opus", Some("opus")),
-        ("seven_day_sonnet", "Weekly · Sonnet", Some("sonnet")),
-    ];
-    let mut out = Vec::new();
-    for (key, label, scope) in specs {
-        let Some(w) = val.get(key).filter(|w| w.is_object()) else {
-            continue;
-        };
-        let Some(used) = w.get("utilization").and_then(Value::as_f64) else {
-            continue;
-        };
-        out.push(UsageWindow {
-            key: key.to_string(),
-            label: label.to_string(),
-            used_percent: used.clamp(0.0, 100.0),
-            resets_at: w
-                .get("resets_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_to_unix),
-            scope: scope.map(str::to_string),
-        });
-    }
-    out
+/// Key, label and scope of the windows that Claude Code knows.
+const CLAUDE_WINDOWS: [(&str, &str, Option<&str>); 5] = [
+    ("five_hour", "5h", None),
+    ("seven_day", "Weekly", None),
+    ("seven_day_opus", "Weekly · Opus", Some("opus")),
+    ("seven_day_sonnet", "Weekly · Sonnet", Some("sonnet")),
+    (
+        "seven_day_overage_included",
+        "Weekly · Fable",
+        Some("fable"),
+    ),
+];
+
+/// Shown for a window that is full although Claude has not refused, or not lately: Mirk leaves out
+/// what is used up, and then nobody would ask Claude again.
+const ALMOST_FULL: f64 = 99.0;
+/// A refusal can end before its window does, with another plan or usage credits. So after this time, in
+/// seconds, a message may find out.
+pub const CLAUDE_REFUSAL_HOLDS: i64 = 3600;
+
+/// Usage credits pay for what goes past a full window, so that is no refusal.
+fn is_refused(info: &Value) -> bool {
+    info["status"] == "rejected" && info["isUsingOverage"] != true
 }
 
-async fn fetch_claude_usage(home: &Path) -> ProviderUsage {
-    let mut usage = ProviderUsage::empty(ProviderId::ClaudeCode, "claude_oauth_usage");
-    let creds_path = home.join(".claude").join(".credentials.json");
-    let Some(creds) = std::fs::read_to_string(&creds_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    else {
-        usage.note = Some("Could not read Claude OAuth credentials".to_string());
-        return usage;
+/// The windows in a `rate_limit_info`: all of them in `unifiedWindows`, or from an older Claude Code
+/// only the one that is closest to its end. Without a subscription there are none.
+fn claude_windows(info: &Value) -> Vec<UsageWindow> {
+    let window = |(key, label, scope): &(&str, &str, Option<&str>)| {
+        let is_closest = info["rateLimitType"] == *key;
+        let own = &info["unifiedWindows"][*key];
+        let told = if own.is_object() { own } else { info };
+        if !own.is_object() && !is_closest {
+            return None;
+        }
+        let used_percent = if is_refused(info) && (is_closest || own["status"] == "rejected") {
+            100.0
+        } else {
+            (told["utilization"].as_f64()? * 100.0).clamp(0.0, ALMOST_FULL)
+        };
+        Some(UsageWindow {
+            key: (*key).to_string(),
+            label: (*label).to_string(),
+            used_percent,
+            resets_at: Some(told["resetsAt"].as_i64()?),
+            scope: scope.map(str::to_string),
+        })
     };
-    let oauth = creds.get("claudeAiOauth").unwrap_or(&Value::Null);
-    let Some(token) = oauth.get("accessToken").and_then(Value::as_str) else {
-        usage.note = Some("Could not read Claude OAuth credentials".to_string());
-        return usage;
-    };
-    if let Some(exp_ms) = oauth.get("expiresAt").and_then(Value::as_i64) {
-        if exp_ms / 1000 <= Utc::now().timestamp() {
-            usage.note =
-                Some("Claude session token needs a refresh (run Claude Code once)".to_string());
-            return usage;
+    CLAUDE_WINDOWS.iter().filter_map(window).collect()
+}
+
+#[derive(Serialize, Deserialize)]
+struct ToldWindow {
+    window: UsageWindow,
+    told_at: i64,
+}
+
+/// What Claude Code said last about the account that is signed in on this computer.
+#[derive(Default, Serialize, Deserialize)]
+struct ClaudeLimits {
+    /// Whose limits these are: [`auth_detect::claude_account`].
+    account: Option<u64>,
+    windows: Vec<ToldWindow>,
+    /// Where it stays for the next start, if anywhere.
+    #[serde(skip)]
+    file: Option<PathBuf>,
+}
+
+static CLAUDE_LIMITS: LazyLock<Mutex<ClaudeLimits>> = LazyLock::new(Mutex::default);
+
+fn claude_limits() -> MutexGuard<'static, ClaudeLimits> {
+    CLAUDE_LIMITS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ClaudeLimits {
+    /// The person can sign in with another account outside Mirk. `None` says nothing: Claude Code writes the
+    /// file with the account often, and for a moment it cannot be read.
+    fn belong_to(&mut self, account: Option<u64>) {
+        if account.is_some() && self.account != account {
+            self.account = account;
+            self.windows.clear();
+            self.save();
         }
     }
-    let Some(client) = http_client() else {
-        return usage;
-    };
-    match client
-        .get("https://api.anthropic.com/api/oauth/usage")
-        .bearer_auth(token)
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(val) = resp.json::<Value>().await {
-                usage.windows = parse_claude_usage_payload(&val);
+
+    fn note(&mut self, info: &Value, now: i64) {
+        if !is_refused(info) {
+            // It answers, so no limit for all models is used up, and not the one it names.
+            let named = &info["rateLimitType"];
+            self.ask_again(|window| window.scope.is_none() || *named == *window.key);
+        }
+        let news = claude_windows(info);
+        self.windows
+            .retain(|old| news.iter().all(|new| new.key != old.window.key));
+        self.windows
+            .extend(news.into_iter().map(|window| ToldWindow {
+                window,
+                told_at: now,
+            }));
+        let place = |told: &ToldWindow| CLAUDE_WINDOWS.iter().position(|w| w.0 == told.window.key);
+        self.windows.sort_by_key(place);
+        self.save();
+    }
+
+    fn ask_again(&mut self, which: impl Fn(&UsageWindow) -> bool) {
+        for told in self.windows.iter_mut().filter(|told| which(&told.window)) {
+            told.window.used_percent = told.window.used_percent.min(ALMOST_FULL);
+        }
+    }
+
+    fn save(&self) {
+        if let (Some(file), Ok(text)) = (&self.file, serde_json::to_string(self)) {
+            // Without the file they are known again after the next answer.
+            let _ = std::fs::write(file, text);
+        }
+    }
+
+    fn usage(&self, now: i64) -> ProviderUsage {
+        let mut usage = ProviderUsage::empty(ProviderId::ClaudeCode, "claude_code");
+        // What is used of the next window, e.g. in a terminal, nobody has told.
+        let lasts = |told: &&ToldWindow| told.window.resets_at.is_none_or(|end| end > now);
+        for told in self.windows.iter().filter(lasts) {
+            let mut window = told.window.clone();
+            if now - told.told_at >= CLAUDE_REFUSAL_HOLDS {
+                window.used_percent = window.used_percent.min(ALMOST_FULL);
             }
+            usage.windows.push(window);
         }
-        Ok(resp) => {
-            usage.note = Some(format!(
-                "Claude usage service responded: HTTP {}",
-                resp.status().as_u16()
-            ));
+        match self.windows.iter().filter(lasts).map(|t| t.told_at).max() {
+            Some(told_at) => usage.fetched_at = told_at,
+            None => usage.note = Some("Known after the next answer of Claude Code".to_string()),
         }
-        Err(_) => {
-            usage.note = Some("Could not reach the Claude usage service".to_string());
-        }
+        usage
     }
-    usage
+}
+
+/// The limits, when they are those of the account that is signed in now.
+fn own_claude_limits() -> MutexGuard<'static, ClaudeLimits> {
+    let home = home_dir();
+    let account = auth_detect::claude_account(&AuthEnv::real(&home));
+    let mut limits = claude_limits();
+    limits.belong_to(account);
+    limits
+}
+
+/// Claude Code told a limit of the account on this computer.
+pub(crate) fn note_claude_limits(info: &Value) {
+    own_claude_limits().note(info, Utc::now().timestamp());
+}
+
+pub(crate) fn claude_usage() -> ProviderUsage {
+    own_claude_limits().usage(Utc::now().timestamp())
+}
+
+/// Keeps the limits of Claude in `file`, and begins with what is there.
+pub fn keep_claude_limits(file: PathBuf) {
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let known: ClaudeLimits = serde_json::from_str(&text).unwrap_or_default();
+    *claude_limits() = ClaudeLimits {
+        file: Some(file),
+        ..known
+    };
+}
+
+/// The person signs in anew.
+pub fn forget_claude_limits() {
+    let mut limits = claude_limits();
+    limits.windows.clear();
+    limits.save();
+}
+
+/// The person wants to know whether Claude answers again: the next message may ask it.
+pub fn try_claude_again() {
+    let mut limits = claude_limits();
+    limits.ask_again(|_| true);
+    limits.save();
 }
 
 /* ------------------------------ Codex ------------------------------ */
@@ -209,7 +319,7 @@ pub fn parse_codex_rate_limits_line(line: &str, now: i64) -> Option<Vec<UsageWin
         let Some(w) = limits.get(key).filter(|w| w.is_object()) else {
             continue;
         };
-        let Some(mut used) = w.get("used_percent").and_then(Value::as_f64) else {
+        let Some(used) = w.get("used_percent").and_then(Value::as_f64) else {
             continue;
         };
         let minutes = w.get("window_minutes").and_then(Value::as_i64).unwrap_or(0);
@@ -218,12 +328,7 @@ pub fn parse_codex_rate_limits_line(line: &str, now: i64) -> Option<Vec<UsageWin
                 .and_then(Value::as_i64)
                 .map(|s| event_ts + s)
         });
-        if let Some(r) = resets_at {
-            if r <= now {
-                used = 0.0; // window already rolled over since the last recorded turn
-            }
-        }
-        out.push(UsageWindow {
+        let window = UsageWindow {
             key: if minutes >= 10_000 {
                 "weekly".to_string()
             } else {
@@ -231,9 +336,10 @@ pub fn parse_codex_rate_limits_line(line: &str, now: i64) -> Option<Vec<UsageWin
             },
             label: codex_window_label(minutes),
             used_percent: used.clamp(0.0, 100.0),
-            resets_at: resets_at.filter(|r| *r > now),
+            resets_at,
             scope: None,
-        });
+        };
+        out.push(window.at(now));
     }
     if out.is_empty() {
         None
@@ -321,108 +427,7 @@ fn fetch_codex_usage(codex_home: &Path) -> ProviderUsage {
     usage
 }
 
-/* ------------------------------ Gemini ------------------------------ */
-
-/// Parses `retrieveUserQuota` buckets into `model_id → (remaining %, reset)`.
-pub fn parse_gemini_quota_buckets(val: &Value) -> Vec<(String, f64, Option<i64>)> {
-    let mut out = Vec::new();
-    for b in val
-        .get("buckets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(model) = b.get("modelId").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(frac) = b.get("remainingFraction").and_then(Value::as_f64) else {
-            continue;
-        };
-        let reset = b
-            .get("resetTime")
-            .and_then(Value::as_str)
-            .and_then(parse_iso_to_unix);
-        out.push((model.to_string(), (frac * 100.0).clamp(0.0, 100.0), reset));
-    }
-    out
-}
-
-async fn fetch_gemini_usage(home: &Path) -> ProviderUsage {
-    let mut usage = ProviderUsage::empty(ProviderId::GoogleGemini, "gemini_code_assist_quota");
-    let creds = std::fs::read_to_string(home.join(".gemini").join("oauth_creds.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let Some(creds) = creds else {
-        usage.note = Some("Could not read Gemini OAuth credentials".to_string());
-        return usage;
-    };
-    let Some(token) = creds.get("access_token").and_then(Value::as_str) else {
-        usage.note = Some("Could not read Gemini OAuth credentials".to_string());
-        return usage;
-    };
-    let expiry_ms = creds
-        .get("expiry_date")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if expiry_ms / 1000 <= Utc::now().timestamp() {
-        usage.note = Some("Run the Gemini CLI once to see limits".to_string());
-        return usage;
-    }
-    let Some(client) = http_client() else {
-        return usage;
-    };
-    let base = "https://cloudcode-pa.googleapis.com/v1internal";
-    let project = match client
-        .post(format!("{base}:loadCodeAssist"))
-        .bearer_auth(token)
-        .json(&serde_json::json!({
-            "metadata": {
-                "ideType": "IDE_UNSPECIFIED",
-                "platform": "PLATFORM_UNSPECIFIED",
-                "pluginType": "GEMINI"
-            }
-        }))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| {
-            let p = v.get("cloudaicompanionProject")?;
-            p.as_str()
-                .map(str::to_string)
-                .or_else(|| p.get("id").and_then(Value::as_str).map(str::to_string))
-        }),
-        _ => None,
-    };
-    let body = match &project {
-        Some(p) => serde_json::json!({ "project": p }),
-        None => serde_json::json!({}),
-    };
-    match client
-        .post(format!("{base}:retrieveUserQuota"))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {
-            if let Ok(val) = r.json::<Value>().await {
-                for (model, remaining, reset) in parse_gemini_quota_buckets(&val) {
-                    let entry = usage.model_remaining.entry(model.clone()).or_insert(100.0);
-                    if remaining < *entry {
-                        *entry = remaining;
-                    }
-                    if let Some(rs) = reset {
-                        usage.model_resets.insert(model, rs);
-                    }
-                }
-            }
-        }
-        _ => {
-            usage.note = Some("Could not reach the Gemini quota service".to_string());
-        }
-    }
-    usage
-}
+/* ------------------------------ Morse ------------------------------ */
 
 async fn fetch_morse_usage(home: &Path) -> ProviderUsage {
     let mut usage = ProviderUsage::empty(ProviderId::MorseApi, "morse_key_api");
@@ -494,110 +499,57 @@ async fn fetch_morse_usage(home: &Path) -> ProviderUsage {
     usage
 }
 
-/// Fetches real usage information for every ready provider (and propagates underlying Claude /
-/// Gemini CLI quotas onto Antigravity so exhausted accounts are skipped automatically on startup).
+/// The usage of every provider that is ready.
 pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<ProviderUsage> {
     let home = home_dir();
-    let network_checks =
-        !network_usage_checks_disabled(std::env::var("MIRK_USAGE_CHECKS").ok().as_deref());
-
-    let need_claude = reports.iter().any(|r| {
-        r.ready
-            && matches!(
-                r.provider_id,
-                ProviderId::ClaudeCode | ProviderId::Antigravity
-            )
-    });
-    let need_gemini = reports.iter().any(|r| {
-        r.ready
-            && matches!(
-                r.provider_id,
-                ProviderId::GoogleGemini | ProviderId::Antigravity
-            )
-    });
-
-    let claude_shared = if need_claude && network_checks {
-        Some(fetch_claude_usage(&home).await)
-    } else {
-        None
-    };
-    let gemini_shared = if need_gemini && network_checks {
-        Some(fetch_gemini_usage(&home).await)
-    } else {
-        None
-    };
-
     let mut out = Vec::new();
     for rep in reports.iter().filter(|r| r.ready) {
-        let u = match rep.provider_id {
-            // These two read another tool's OAuth token and call an undocumented provider
-            // endpoint with it; `MIRK_USAGE_CHECKS=off` switches that off entirely.
-            ProviderId::ClaudeCode | ProviderId::GoogleGemini if !network_checks => {
-                let mut u = ProviderUsage::empty(rep.provider_id, "disabled");
-                u.note = Some("Usage checks are disabled (MIRK_USAGE_CHECKS=off)".to_string());
-                u
-            }
-            ProviderId::ClaudeCode => claude_shared.clone().unwrap_or_else(|| {
-                ProviderUsage::empty(ProviderId::ClaudeCode, "claude_oauth_usage")
-            }),
+        let id = rep.provider_id;
+        let usage = match id {
+            ProviderId::ClaudeCode => claude_usage(),
             ProviderId::OpenAiCodex => {
-                let home = home.to_path_buf();
                 let codex_home = std::env::var_os("CODEX_HOME")
                     .map_or_else(|| home.join(".codex"), PathBuf::from);
                 tokio::task::spawn_blocking(move || fetch_codex_usage(&codex_home))
                     .await
-                    .unwrap_or_else(|_| {
-                        ProviderUsage::empty(ProviderId::OpenAiCodex, "codex_rollout")
-                    })
+                    .unwrap_or_else(|_| ProviderUsage::empty(id, "codex_rollout"))
             }
-            ProviderId::GoogleGemini => gemini_shared
-                .clone()
-                .unwrap_or_else(|| ProviderUsage::empty(ProviderId::GoogleGemini, "gemini_quota")),
+            ProviderId::GoogleGemini => {
+                let mut usage = ProviderUsage::empty(id, "gemini_cli");
+                usage.note = Some("Gemini CLI does not tell how much is left".to_string());
+                usage
+            }
             ProviderId::MorseApi => {
-                if network_checks {
-                    fetch_morse_usage(&home).await
+                if balance_checks_disabled(std::env::var("MIRK_USAGE_CHECKS").ok().as_deref()) {
+                    ProviderUsage::empty(id, "disabled")
                 } else {
-                    ProviderUsage::empty(ProviderId::MorseApi, "disabled")
+                    fetch_morse_usage(&home).await
                 }
             }
             ProviderId::OllamaLocal => {
-                let mut u = ProviderUsage::empty(ProviderId::OllamaLocal, "local");
-                u.unlimited = true;
-                u.note = Some("Local model · no limit".to_string());
-                u
+                let mut usage = ProviderUsage::empty(id, "local");
+                usage.unlimited = true;
+                usage.note = Some("Local model · no limit".to_string());
+                usage
             }
             ProviderId::Antigravity => {
-                let mut u = ProviderUsage::empty(ProviderId::Antigravity, "shared_sdk_quota");
-                if let Some(cu) = &claude_shared {
-                    for w in &cu.windows {
-                        let mut scoped = w.clone();
-                        scoped.scope = Some(match &w.scope {
-                            Some(s) => s.clone(),
-                            None => "claude".to_string(),
-                        });
-                        u.windows.push(scoped);
-                    }
+                let mut usage = claude_usage();
+                usage.provider_id = id;
+                for window in &mut usage.windows {
+                    window.scope.get_or_insert_with(|| "claude".to_string());
                 }
-                if let Some(gu) = &gemini_shared {
-                    u.model_remaining.extend(gu.model_remaining.clone());
-                    u.model_resets.extend(gu.model_resets.clone());
-                }
-                if u.windows.is_empty() && u.model_remaining.is_empty() {
-                    u.note = Some("Synced with local SDK quotas".to_string());
-                }
-                u
+                usage
             }
         };
-        out.push(u);
+        out.push(usage);
     }
     out
 }
 
 /* --------------------------- Runtime detection --------------------------- */
 
-/// `MIRK_USAGE_CHECKS=off|0|false|no|disabled` opts out of the network usage checks that reuse
-/// the Claude / Gemini CLI OAuth tokens.
-fn network_usage_checks_disabled(value: Option<&str>) -> bool {
+/// `MIRK_USAGE_CHECKS=off|0|false|no|disabled`: Morse is not asked for the balance.
+fn balance_checks_disabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -796,6 +748,22 @@ pub fn detect_limit_error(text: &str, now: i64) -> Option<i64> {
     Some(now + 3600)
 }
 
+/// The family of Claude models that a refusal names, e.g. in "You've hit your Fable limit". `None`: it
+/// counts for all of them.
+pub fn limited_claude_family(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    let is_named = |family: &&str| {
+        text.contains(&format!("{family} limit"))
+            || text.contains(&format!("{family} weekly limit"))
+            || (text.contains(*family) && text.contains("requires usage credits"))
+    };
+    let named = ["opus", "sonnet", "fable", "haiku"]
+        .into_iter()
+        .find(is_named);
+    let is_opus = text.contains("opus") && !text.contains("weekly limit");
+    named.or(is_opus.then_some("opus"))
+}
+
 /* --------------------------- Model status --------------------------- */
 
 fn window_applies(w: &UsageWindow, haystack: &str) -> bool {
@@ -898,18 +866,118 @@ pub fn compute_model_limit_status(
 mod tests {
     use super::*;
 
+    /// As Claude Code 2.1.337 sends it.
+    fn told(status: &str, five_hours: f64, week: f64) -> Value {
+        serde_json::json!({
+            "status": status, "resetsAt": 5_000, "rateLimitType": "five_hour",
+            "unifiedWindows": {
+                "five_hour": {"utilization": five_hours, "resetsAt": 5_000, "status": status},
+                "seven_day": {"utilization": week, "resetsAt": 90_000, "status": "allowed"},
+            },
+        })
+    }
+
+    fn used(limits: &ClaudeLimits, now: i64) -> Vec<(String, f64)> {
+        let windows = limits.usage(now).windows.into_iter();
+        let used = |w: UsageWindow| (w.label, w.used_percent.round());
+        windows.map(used).collect()
+    }
+
     #[test]
-    fn parses_claude_usage_windows() {
-        let v: Value = serde_json::json!({
-            "five_hour": {"utilization": 33.0, "resets_at": "2030-01-01T10:00:00Z"},
-            "seven_day": {"utilization": 100.0, "resets_at": "2030-01-03T10:00:00Z"},
-            "seven_day_opus": null
-        });
-        let w = parse_claude_usage_payload(&v);
-        assert_eq!(w.len(), 2);
-        assert_eq!(w[0].key, "five_hour");
-        assert!((w[0].used_percent - 33.0).abs() < f64::EPSILON);
-        assert!(w[1].resets_at.is_some());
+    fn claude_tells_its_limits_and_they_end_with_their_window() {
+        let mut limits = ClaudeLimits::default();
+        let is_unknown = |limits: &ClaudeLimits, now| limits.usage(now).note.is_some();
+        assert!(is_unknown(&limits, 0));
+        limits.note(&serde_json::json!({"status": "allowed"}), 1); // With an API key.
+        assert_eq!(used(&limits, 1), []);
+
+        limits.note(&told("allowed", 0.33, 0.12), 10);
+        let all = |five: f64, week: f64| [("5h".to_string(), five), ("Weekly".to_string(), week)];
+        assert_eq!(used(&limits, 20), all(33.0, 12.0));
+        assert_eq!(limits.usage(20).fetched_at, 10);
+        assert_eq!(used(&limits, 5_000), all(33.0, 12.0)[1..]);
+        assert!(!is_unknown(&limits, 5_000) && is_unknown(&limits, 90_000));
+
+        // An older Claude Code names only one, and the others stay.
+        let one = serde_json::json!({"status": "allowed_warning", "resetsAt": 90_000,
+            "rateLimitType": "seven_day", "utilization": 0.8});
+        limits.note(&one, 30);
+        assert_eq!(used(&limits, 40), all(33.0, 80.0));
+        let opus = serde_json::json!({"status": "rejected", "resetsAt": 90_000,
+            "rateLimitType": "seven_day_opus"});
+        limits.note(&opus, 50);
+        let last = limits.usage(60).windows.pop().unwrap();
+        assert_eq!(
+            (last.used_percent, last.scope.as_deref()),
+            (100.0, Some("opus"))
+        );
+    }
+
+    #[test]
+    fn a_full_window_stops_only_when_claude_refuses() {
+        let five_hours = |info: &Value| claude_windows(info)[0].used_percent;
+        assert_eq!(five_hours(&told("rejected", 0.99, 0.5)), 100.0);
+        assert_eq!(five_hours(&told("allowed", 1.2, 0.5)), 99.0);
+        let mut paid = told("rejected", 1.2, 0.5);
+        paid["isUsingOverage"] = true.into();
+        assert_eq!(five_hours(&paid), 99.0);
+        // The week is almost over as well, but it is not what Claude refuses for.
+        assert_eq!(
+            claude_windows(&told("rejected", 1.0, 0.997))[1].used_percent,
+            99.0
+        );
+    }
+
+    #[test]
+    fn a_refusal_does_not_hold_for_days() {
+        let refused = |kind: &str| serde_json::json!({"status": "rejected", "resetsAt": 900_000, "rateLimitType": kind});
+        let mut limits = ClaudeLimits::default();
+        limits.note(&refused("seven_day"), 0);
+        assert_eq!(used(&limits, 60)[0].1, 100.0);
+        assert_eq!(used(&limits, CLAUDE_REFUSAL_HOLDS)[0].1, 99.0);
+
+        // An older Claude Code names no numbers when it answers again.
+        limits.note(&refused("seven_day_opus"), 0);
+        let answers = serde_json::json!({"status": "allowed", "rateLimitType": "five_hour"});
+        limits.note(&answers, 60);
+        let left: Vec<f64> = used(&limits, 61).into_iter().map(|w| w.1).collect();
+        assert_eq!(left, [99.0, 100.0], "the week, and Opus alone");
+    }
+
+    #[test]
+    fn a_refusal_can_name_one_family() {
+        let of = limited_claude_family;
+        assert_eq!(
+            of("You've hit your Fable limit · resets 5am"),
+            Some("fable")
+        );
+        assert_eq!(of("You've hit your Sonnet limit"), Some("sonnet"));
+        assert_eq!(of("Fable 5 requires usage credits"), Some("fable"));
+        assert_eq!(of("Claude Opus usage limit reached"), Some("opus"));
+        assert_eq!(of("You've hit your weekly limit"), None);
+        assert_eq!(of("You've hit your 5-hour limit · resets 5pm"), None);
+    }
+
+    #[test]
+    fn the_limits_of_claude_outlive_mirk_but_not_the_account() {
+        let file = std::env::temp_dir().join(format!("mirk-limits-{}", uuid::Uuid::new_v4()));
+        let mut limits = ClaudeLimits {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        limits.belong_to(Some(1));
+        limits.note(&told("allowed", 0.33, 0.12), 10);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut later: ClaudeLimits = serde_json::from_str(&text).unwrap();
+        later.belong_to(Some(1));
+        assert_eq!(used(&later, 20), used(&limits, 20));
+        assert_eq!(used(&later, 20).len(), 2);
+        later.belong_to(None); // It could not be read at that moment.
+        later.belong_to(Some(1));
+        assert_eq!(used(&later, 20).len(), 2);
+        later.belong_to(Some(2));
+        assert_eq!(used(&later, 20), []);
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
@@ -1034,7 +1102,7 @@ mod tests {
             has_api_key: false,
             api_key_prefix: None,
         };
-        let mut cu = ProviderUsage::empty(ProviderId::ClaudeCode, "claude_oauth_usage");
+        let mut cu = ProviderUsage::empty(ProviderId::ClaudeCode, "claude_code");
         cu.windows.push(UsageWindow {
             key: "seven_day".into(),
             label: "Weekly".into(),
@@ -1051,23 +1119,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_gemini_buckets() {
-        let v = serde_json::json!({"buckets":[
-            {"modelId":"gemini-2.5-pro","tokenType":"REQUESTS","remainingFraction":0.0,"resetTime":"2030-01-01T00:00:00Z"},
-            {"modelId":"gemini-2.5-flash","tokenType":"REQUESTS","remainingFraction":0.62}
-        ]});
-        let b = parse_gemini_quota_buckets(&v);
-        assert_eq!(b.len(), 2);
-        assert!(b[0].1.abs() < f64::EPSILON);
-        assert!((b[1].1 - 62.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn usage_checks_can_be_disabled_by_env_value() {
-        assert!(network_usage_checks_disabled(Some("off")));
-        assert!(network_usage_checks_disabled(Some(" FALSE ")));
-        assert!(network_usage_checks_disabled(Some("0")));
-        assert!(!network_usage_checks_disabled(Some("on")));
-        assert!(!network_usage_checks_disabled(None));
+    fn balance_checks_can_be_disabled_by_env_value() {
+        assert!(balance_checks_disabled(Some("off")));
+        assert!(balance_checks_disabled(Some(" FALSE ")));
+        assert!(balance_checks_disabled(Some("0")));
+        assert!(!balance_checks_disabled(Some("on")));
+        assert!(!balance_checks_disabled(None));
     }
 }

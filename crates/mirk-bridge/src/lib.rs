@@ -94,6 +94,7 @@ pub use tunnel::{
     AGENT_TOKEN_ENV,
 };
 pub use usage::{
-    compute_model_limit_status, detect_limit_error, fetch_provider_usage, ModelLimitStatus,
-    ProviderUsage, UsageWindow,
+    compute_model_limit_status, detect_limit_error, fetch_provider_usage, forget_claude_limits,
+    keep_claude_limits, limited_claude_family, try_claude_again, ModelLimitStatus, ProviderUsage,
+    UsageWindow, CLAUDE_REFUSAL_HOLDS,
 };

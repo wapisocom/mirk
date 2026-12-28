@@ -284,6 +284,31 @@ pub fn claude_config_dir(env: &AuthEnv) -> PathBuf {
         .unwrap_or_else(|| env.home.join(".claude"))
 }
 
+/// What Claude Code notes about the account in its settings. The sign-in itself is not in there.
+fn claude_oauth_account(env: &AuthEnv) -> Option<Value> {
+    let mut state_files = [
+        claude_config_dir(env).join(".claude.json"),
+        env.home.join(".claude.json"),
+    ];
+    if (env.get)("CLAUDE_CONFIG_DIR").is_none() {
+        // Claude Code uses only the second one then, and the first one can name an account from before.
+        state_files.reverse();
+    }
+    let account = |file: &PathBuf| read_json(file)?.get_mut("oauthAccount").map(Value::take);
+    state_files
+        .iter()
+        .filter_map(account)
+        .find(Value::is_object)
+}
+
+/// Tells the accounts of Claude Code apart, and nothing else about them.
+pub(crate) fn claude_account(env: &AuthEnv) -> Option<u64> {
+    let account = claude_oauth_account(env)?;
+    let part = |name: &str| account[name].as_str().unwrap_or_default();
+    let names = ["accountUuid", "organizationUuid", "emailAddress"].map(part);
+    Some(crate::model_discovery::credential_fingerprint(&names))
+}
+
 /// File / variable fallback (also the whole check when the CLI is unavailable).
 pub fn claude_auth_from_files(env: &AuthEnv) -> AuthReport {
     for key in [
@@ -313,21 +338,12 @@ pub fn claude_auth_from_files(env: &AuthEnv) -> AuthReport {
             );
         }
     }
-    let state_files = [
-        dir.join(".claude.json"),
-        env.home.join(".claude.json"), // default location when CLAUDE_CONFIG_DIR is unset
-    ];
-    for f in state_files {
-        if let Some(v) = read_json(&f) {
-            if let Some(acct) = v.get("oauthAccount").filter(|a| a.is_object()) {
-                let _ = acct;
-                return AuthReport::new(
-                    AuthState::Authenticated,
-                    AuthSource::SettingsFile,
-                    "Claude Code account connected",
-                );
-            }
-        }
+    if claude_oauth_account(env).is_some() {
+        return AuthReport::new(
+            AuthState::Authenticated,
+            AuthSource::SettingsFile,
+            "Claude Code account connected",
+        );
     }
     if env.platform == Platform::Macos {
         return AuthReport::new(
@@ -887,6 +903,31 @@ mod tests {
         let d = std::env::temp_dir().join(format!("mirk-auth-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_account_is_read_where_claude_code_writes_it() {
+        let home = tmp("account");
+        let config = home.join(".claude");
+        std::fs::create_dir(&config).unwrap();
+        let note = |folder: &Path, id: &str| {
+            let text = serde_json::json!({"oauthAccount": {"accountUuid": id}}).to_string();
+            std::fs::write(folder.join(".claude.json"), text).unwrap();
+        };
+        let set = config.to_string_lossy().into_owned();
+        let account = |is_set: bool| {
+            let get = |name: &str| (is_set && name == "CLAUDE_CONFIG_DIR").then(|| set.clone());
+            let map = HashMap::new();
+            claude_account(&env_with(&home, &map, &get, Platform::Windows))
+        };
+        note(&config, "from before");
+        note(&home, "one");
+        let one = account(false);
+        note(&home, "two");
+        assert!(one.is_some() && account(false).is_some());
+        assert_ne!(one, account(false));
+        assert_ne!(account(true), account(false));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn env_with<'a>(

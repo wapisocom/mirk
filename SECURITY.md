@@ -19,7 +19,7 @@ the code; where a protection is planned but not implemented it says so.
 | Pages of the *Remote* tab (Windows) | `%LOCALAPPDATA%\MirkStudio\RemotePages` | A browser profile of its own for claude.ai, chatgpt.com and antigravity.google.com: cookies, sign-ins and cache, written by WebView2. Mirk does not read it. Sign out on the page, or delete the folder while Mirk is closed, to remove it. |
 | Transcripts of connected computers | `~/.mirk/computers` | Copies of the transcripts of the chats that you open or continue there, so that Mirk can show them. Deleting a chat removes its copy, and *Disconnect* removes all copies of that computer; its chats stay in Mirk until you delete them. |
 | Keys for connected computers | `~/.mirk/ssh` | One ed25519 key for each computer that asked for a password. The private key has no passphrase and never leaves this computer; only your user can read it on macOS/Linux (0600), on Windows the file has the profile ACLs. *Disconnect* deletes it here and, if the computer can be reached, there. So does Mirk itself ten minutes after a sign-in when the computer was not connected by then. If Mirk is closed before that, the key stays until you connect and disconnect the computer. |
-| Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads or logs these tokens. It reads them only to check sign-in status and limits. |
+| Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads, logs or uses these tokens. It reads these files only to see whether you are signed in. |
 | API keys you enter | `~/.mirk/credentials.json` | Plain text. Readable only by your user on macOS/Linux (0600); on Windows the file inherits the profile ACLs. Keys for cloud chats from earlier versions are no longer used, but they stay in this file until you delete them; revoke them at the vendor if you do not need them. |
 
 - **Questions of the tools** (permissions and answers in the chat) go to the tool that asked. A
@@ -72,11 +72,10 @@ third-party fonts, scripts or images. The outbound connections made by the code 
   vendor's own terms, cookies and analytics.
 - **Morse** (`inference.trymorse.ai`), only with a key you add: your prompts, and the project
   text its tools read for them, go directly to its API.
-- **Usage-limit checks.** Using the OAuth access token already held by Claude Code or the
-  Gemini CLI, Mirk calls **undocumented, internal provider endpoints**
-  (`api.anthropic.com/api/oauth/usage`, `cloudcode-pa.googleapis.com/v1internal`). These
-  may break or be restricted by the providers' terms; the token is sent only to that
-  provider's own host.
+- **Usage limits** need no request. Claude Code tells them in the chats that Mirk runs, Mirk keeps the last
+  numbers in `~/.mirk/claude-limits.json` with a fingerprint of the account, so that they are not shown for
+  another one, and Codex writes them into its own files. Only the balance of your
+  Morse key is asked for at Morse; `MIRK_USAGE_CHECKS=off` turns that off.
 - **BenchLM.ai** (`benchlm.ai/api/data/leaderboard` and `/pricing`) public benchmark data
   (no user data is sent).
 - **GitHub** (`github.com/wapisocom/mirk`): the local download endpoint for the Windows

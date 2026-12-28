@@ -145,11 +145,20 @@ pub fn help_ssh() -> Option<i32> {
     })
 }
 
+/// Only until Mirk is reached: a question that is sent twice would look like a wrong answer.
+fn reach_mirk(port: u16) -> Option<std::net::TcpStream> {
+    let mirk = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    (0..5).find_map(|tries| {
+        std::thread::sleep(std::time::Duration::from_millis(tries * 150));
+        std::net::TcpStream::connect_timeout(&mirk, std::time::Duration::from_secs(2)).ok()
+    })
+}
+
 fn pass_on(place: &str, prompt: String, hint: String) -> Option<String> {
     use std::io::{BufRead, Read, Write};
     let (port, secret) = place.split_once(':')?;
     let port: u16 = port.parse().ok()?;
-    let mut mirk = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let mut mirk = reach_mirk(port)?;
     let asked = Asked {
         secret: secret.to_string(),
         hint,

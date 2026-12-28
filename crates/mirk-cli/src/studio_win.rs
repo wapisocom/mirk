@@ -26,11 +26,14 @@ use std::time::Duration;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The second question needs no connection, and connections within the computer break now and then.
 fn port_in_use(addr: &SocketAddr) -> bool {
     TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        || std::net::TcpListener::bind(addr).is_err()
 }
 
-/// One small HTTP call to a Mirk on this computer: the status and the body of the answer.
+/// One small HTTP call to a Mirk on this computer: the status and the body of the answer, when all of
+/// it came.
 fn local_request(
     addr: &SocketAddr,
     method: &str,
@@ -52,11 +55,19 @@ fn local_request(
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n")?;
+    let has_ended = stream.read_to_end(&mut buf).is_ok();
+    let end = buf.windows(4).position(|end| end == b"\r\n\r\n")?;
+    let (head, body) = (String::from_utf8_lossy(&buf[..end]), &buf[end + 4..]);
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let is_length = name.eq_ignore_ascii_case("content-length");
+        is_length.then(|| value.trim().parse::<usize>().ok())?
+    });
+    if !length.map_or(has_ended, |length| body.len() >= length) {
+        return None;
+    }
     let status = head.split_whitespace().nth(1)?.parse().ok()?;
-    Some((status, body.to_string()))
+    Some((status, String::from_utf8_lossy(body).into_owned()))
 }
 
 /// A Mirk that answers on this computer.
@@ -70,8 +81,11 @@ struct RunningMirk {
 
 /// Asks the instance on `addr` what it is. `None` = nothing answered as Mirk.
 fn running_mirk(addr: &SocketAddr) -> Option<RunningMirk> {
-    let (_, body) = local_request(addr, "GET", "/health", None, "")?;
-    let json: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    mirk_in(&local_request(addr, "GET", "/health", None, "")?.1)
+}
+
+fn mirk_in(health: &str) -> Option<RunningMirk> {
+    let json: serde_json::Value = serde_json::from_str(health.trim()).ok()?;
     json.get("status")?;
     Some(RunningMirk {
         version: json["version"].as_str().map(str::to_string),
@@ -229,16 +243,36 @@ fn spare_ports(taken: u16) -> impl Iterator<Item = u16> {
     (1..=5).filter_map(move |step| taken.checked_add(step))
 }
 
+/// Like [`running_mirk`], but asks again when no answer comes at all. Connections within the computer
+/// break now and then, and a second Mirk on the same data would end the work of the first.
+fn surely_running_mirk(addr: &SocketAddr) -> Option<RunningMirk> {
+    let begin = std::time::Instant::now();
+    for pause in [0, 200, 600, 1500] {
+        // Another program can hold the port and stay silent, and the window waits for this.
+        if begin.elapsed() > Duration::from_secs(8) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        if let Some((_, health)) = local_request(addr, "GET", "/health", None, "") {
+            return mirk_in(&health);
+        }
+    }
+    None
+}
+
+fn is_this_release(mirk: &RunningMirk) -> bool {
+    mirk.version.as_deref() == Some(APP_VERSION)
+}
+
 fn ensure_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service> {
+    let shared = Service {
+        addr: bind,
+        own: None,
+    };
     if port_in_use(&bind) {
-        match running_mirk(&bind) {
+        match surely_running_mirk(&bind) {
             // The same release already serves here (e.g. `mirkd`): share it.
-            Some(mirk) if mirk.version.as_deref() == Some(APP_VERSION) => {
-                return Ok(Service {
-                    addr: bind,
-                    own: None,
-                })
-            }
+            Some(mirk) if is_this_release(&mirk) => return Ok(shared),
             // An older Mirk (or unknown version) is holding the port: replace it.
             Some(mirk) => {
                 stop_other_mirk(&mirk);
@@ -260,6 +294,10 @@ fn ensure_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service
     if !port_in_use(&bind) {
         if let Ok(service) = start_service(bind, store.clone(), hook.clone()) {
             return Ok(service);
+        }
+        // It looked free only because the connection broke.
+        if surely_running_mirk(&bind).is_some_and(|mirk| is_this_release(&mirk)) {
+            return Ok(shared);
         }
     }
     // Port still occupied: run on another one so the current UI always loads. The page's saved
@@ -286,6 +324,10 @@ enum DesktopCmd {
     Resize(tao::window::ResizeDirection),
     /// The Mirk page changed its title, e.g. because a chat needs the person.
     PageTitle(String),
+    /// The script of the Mirk page runs; which load of the page it was.
+    PageReady(u32),
+    /// A file of the Mirk page did not arrive; for which load of the page.
+    PageBroken(u32),
     /// The Mirk page got (`true`) or lost the keyboard.
     PageFocus(bool),
     /// The Mirk page asks for something about the page of a session.
@@ -302,7 +344,7 @@ enum DesktopCmd {
 }
 
 #[cfg(target_os = "windows")]
-fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
+fn parse_page_message(raw: &str, from: &str) -> Option<DesktopCmd> {
     use tao::window::ResizeDirection;
     let raw = raw.trim();
     if raw.starts_with("remote:") {
@@ -313,6 +355,8 @@ fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
         "win:minimize" => Some(DesktopCmd::Minimize),
         "win:toggle_maximize" => Some(DesktopCmd::ToggleMaximize),
         "win:close" => Some(DesktopCmd::Close),
+        "win:ready" => Some(DesktopCmd::PageReady(load_of(from))),
+        "win:broken" => Some(DesktopCmd::PageBroken(load_of(from))),
         "win:focus" => Some(DesktopCmd::PageFocus(true)),
         "win:blur" => Some(DesktopCmd::PageFocus(false)),
         "win:resize:n" => Some(DesktopCmd::Resize(ResizeDirection::North)),
@@ -324,6 +368,89 @@ fn parse_page_message(raw: &str) -> Option<DesktopCmd> {
         "win:resize:sw" => Some(DesktopCmd::Resize(ResizeDirection::SouthWest)),
         "win:resize:se" => Some(DesktopCmd::Resize(ResizeDirection::SouthEast)),
         _ => None,
+    }
+}
+
+/// The address of a repeated load. The old page stays alive until the new one is there, so each says
+/// which one it is.
+#[cfg(target_os = "windows")]
+fn load_address(url: &str, load: u32) -> String {
+    format!("{}/?load={load}", url.trim_end_matches('/'))
+}
+
+/// Which load the page at this address is.
+#[cfg(target_os = "windows")]
+fn load_of(address: &str) -> u32 {
+    let number = address.split_once("?load=").map_or("", |(_, rest)| rest);
+    let end = number.find(|c: char| !c.is_ascii_digit());
+    number[..end.unwrap_or(number.len())].parse().unwrap_or(0)
+}
+
+/// Loads the page again until its script runs. A connection that breaks while the page loads would
+/// leave the start picture there for good, and a broken page cannot help itself. A page that runs is
+/// never loaded again: it may hold typed text.
+#[cfg(target_os = "windows")]
+struct FirstLoad {
+    /// `None` when the page is there, or when there is no use in trying again.
+    again_at: Option<std::time::Instant>,
+    runs_since: Option<std::time::Instant>,
+    is_broken: bool,
+    tries: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl FirstLoad {
+    const TRIES: u32 = 6;
+    /// The news about a lost file and the first words of the page overtake each other. Later files are
+    /// not part of the start.
+    const START: Duration = Duration::from_secs(2);
+
+    fn begin(now: std::time::Instant) -> Self {
+        Self {
+            again_at: Some(now + Self::patience(0)),
+            runs_since: None,
+            is_broken: false,
+            tries: 0,
+        }
+    }
+
+    /// Longer each time, because the first start on a busy computer can be slow for good reasons.
+    fn patience(tries: u32) -> Duration {
+        Duration::from_secs(8) * 2u32.pow(tries)
+    }
+
+    fn page_runs(&mut self, load: u32, now: std::time::Instant) {
+        if load != self.tries {
+            return;
+        }
+        self.runs_since.get_or_insert(now);
+        if !self.is_broken {
+            self.again_at = None;
+        }
+    }
+
+    /// The script can run without the styles, and the other way round.
+    fn page_is_broken(&mut self, load: u32, now: std::time::Instant) {
+        let is_start = self
+            .runs_since
+            .is_none_or(|since| now < since + Self::START);
+        if load == self.tries && is_start && !self.is_broken && self.tries < Self::TRIES {
+            self.is_broken = true;
+            self.again_at = Some(now + Duration::from_millis(500));
+        }
+    }
+
+    /// Whether the page has to be loaded again now.
+    fn is_due(&mut self, now: std::time::Instant) -> bool {
+        if self.again_at.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.tries += 1;
+        self.runs_since = None;
+        self.is_broken = false;
+        let goes_on = self.tries < Self::TRIES;
+        self.again_at = goes_on.then(|| now + Self::patience(self.tries));
+        true
     }
 }
 
@@ -343,6 +470,11 @@ const DESKTOP_CHROME_SCRIPT: &str = r#"
   window.__MIRK_REMOTE_PAGES__ = true;
 
   const send = (cmd) => { try { window.ipc.postMessage(cmd); } catch (_) {} };
+  // A file that does not arrive tells nobody but its own element.
+  window.addEventListener('error', (ev) => {
+    const file = ev.target;
+    if (file instanceof HTMLScriptElement || (file instanceof HTMLLinkElement && file.rel === 'stylesheet')) send('win:broken');
+  }, true);
   window.addEventListener('focus', () => send('win:focus'));
   window.addEventListener('blur', () => send('win:blur'));
   const INTERACTIVE = 'button, a, input, textarea, select, option, label, summary, [role="button"], [contenteditable=""], [contenteditable="true"], [data-no-drag]';
@@ -687,7 +819,7 @@ fn run_native_frameless_window(
             if !is_app_url(&app_origin, &from) || is_preview(&app_origin, &from) {
                 return;
             }
-            if let Some(cmd) = parse_page_message(req.body()) {
+            if let Some(cmd) = parse_page_message(req.body(), &from) {
                 let _ = page_proxy.send_event(cmd);
             }
         })
@@ -727,6 +859,7 @@ fn run_native_frameless_window(
     let mut quitting = false;
     let mut in_tray = false;
     let mut page_in_sight = true;
+    let mut first_load = FirstLoad::begin(std::time::Instant::now());
     let link = link.clone();
     *link.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
 
@@ -787,6 +920,12 @@ fn run_native_frameless_window(
                         title
                     });
                 }
+                DesktopCmd::PageReady(load) => {
+                    first_load.page_runs(load, std::time::Instant::now());
+                }
+                DesktopCmd::PageBroken(load) => {
+                    first_load.page_is_broken(load, std::time::Instant::now());
+                }
                 DesktopCmd::PageFocus(focused) => remote.mirk_page_focused(focused),
                 DesktopCmd::RemoteRequest(request) => remote.request(request),
                 DesktopCmd::Remote(event) => remote.handle(event),
@@ -845,8 +984,12 @@ fn run_native_frameless_window(
             _ => {}
         }
 
-        remote.tick(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        remote.tick(now);
         if let Some(page) = &webview {
+            if !quitting && first_load.is_due(now) {
+                let _ = page.load_url(&load_address(&url, first_load.tries));
+            }
             // A page that knows that nobody sees it stops its timers and animations.
             let in_sight = !in_tray && !window.is_minimized();
             if in_sight != page_in_sight {
@@ -861,8 +1004,11 @@ fn run_native_frameless_window(
                 let _ = page.evaluate_script(&script);
             }
         }
-        *control_flow = remote
-            .next_tick()
+        let load_again = first_load.again_at.filter(|_| !quitting);
+        *control_flow = [remote.next_tick(), load_again]
+            .into_iter()
+            .flatten()
+            .min()
             .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
     });
 }
@@ -1046,23 +1192,107 @@ mod desktop_tests {
     }
 
     #[test]
+    fn only_a_page_that_does_not_run_is_loaded_again() {
+        let start = std::time::Instant::now();
+        let after = |seconds: u64| start + Duration::from_secs(seconds);
+
+        let mut load = FirstLoad::begin(start);
+        load.page_runs(0, start);
+        load.page_is_broken(0, after(60));
+        assert!(!load.is_due(after(1000)));
+
+        // Without its styles the script runs all the same, before or after the news about them.
+        for is_first in [true, false] {
+            let mut load = FirstLoad::begin(start);
+            if is_first {
+                load.page_runs(0, start);
+            }
+            load.page_is_broken(0, start);
+            load.page_runs(0, start);
+            assert!(!load.is_due(start));
+            assert!(load.is_due(after(1)));
+            // The page before is not gone yet.
+            load.page_runs(0, after(2));
+            assert!(load.is_due(after(100)));
+            load.page_runs(2, after(101));
+            assert!(!load.is_due(after(1000)));
+        }
+
+        // Nothing is heard at all. It does not go on for ever.
+        let mut load = FirstLoad::begin(start);
+        let loads = (1..4000).filter(|second| load.is_due(after(*second)));
+        assert_eq!(loads.collect::<Vec<_>>(), [8, 24, 56, 120, 248, 504]);
+    }
+
+    #[test]
+    fn a_mirk_is_asked_again_when_the_connection_breaks() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mirk = std::thread::spawn(move || {
+            // Nothing comes, then only a half, then all.
+            for part in [0, 1, 2] {
+                let (mut stream, _) = listener.accept().unwrap();
+                if part == 0 {
+                    continue;
+                }
+                let _ = stream.read(&mut [0; 1024]).unwrap();
+                let health = format!(r#"{{"status":"ok","version":"{APP_VERSION}"}}"#);
+                let length = health.len();
+                let told = &health[..length * part / 2];
+                write!(
+                    stream,
+                    "HTTP/1.0 200 OK\r\nContent-Length: {length}\r\n\r\n{told}"
+                )
+                .unwrap();
+            }
+        });
+        assert!(surely_running_mirk(&addr).is_some_and(|mirk| is_this_release(&mirk)));
+        mirk.join().unwrap();
+    }
+
+    #[test]
+    fn a_page_says_which_load_it_is() {
+        let url = "http://127.0.0.1:7420";
+        assert_eq!(load_of(url), 0);
+        assert_eq!(load_of("http://127.0.0.1:7420/"), 0);
+        for load in [1, 12] {
+            let address = load_address(url, load);
+            assert!(is_app_url(url, &address));
+            assert_eq!(load_of(&address), load);
+            assert_eq!(load_of(&format!("{address}#chat")), load);
+        }
+    }
+
+    #[test]
+    fn a_taken_port_is_known_without_a_connection() {
+        // It listens, but takes no connection: its line for them is full after a few.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        assert!(port_in_use(&addr));
+        assert!(std::net::TcpListener::bind(addr).is_err());
+        drop(taken);
+        assert!(!port_in_use(&addr));
+    }
+
+    #[test]
     fn page_messages_become_commands() {
         assert!(matches!(
-            parse_page_message("win:close"),
+            parse_page_message("win:close", ""),
             Some(DesktopCmd::Close)
         ));
         assert!(matches!(
-            parse_page_message("win:blur"),
+            parse_page_message("win:blur", ""),
             Some(DesktopCmd::PageFocus(false))
         ));
         assert!(matches!(
-            parse_page_message(r#"remote:{"action":"hide"}"#),
+            parse_page_message(r#"remote:{"action":"hide"}"#, ""),
             Some(DesktopCmd::RemoteRequest(
                 remote_rules::RemoteRequest::Hide {}
             ))
         ));
         for unknown in ["", "win:", "win:quit", "quit", "remote:hide"] {
-            assert!(parse_page_message(unknown).is_none(), "{unknown}");
+            assert!(parse_page_message(unknown, "").is_none(), "{unknown}");
         }
     }
 

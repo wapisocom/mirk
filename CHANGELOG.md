@@ -6,6 +6,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Changed
+- The usage limits of Claude come from Claude Code itself: it tells them in the chats that Mirk runs, and Mirk
+  remembers them until their time is over or another account signs in. They are known after the first answer. The
+  limits of the Gemini CLI are known only after it refused a message, because it does not tell them.
+- A refused limit blocks Claude in Mirk for one hour at most, not until the end of the week. Then the next message
+  may ask again, because a new plan or usage credits can end the limit early. *Verify* does so at once.
+- When only the limit of one model family is used up (Opus, Sonnet or Fable), the others stay available.
+- `MIRK_USAGE_CHECKS=off` now turns off only the question for the balance of your Morse key.
+
+### Fixed
+- Connections within the computer can break or hang, for example because of other software. Mirk now lives with it:
+  - The page asks again when an answer does not come, and one request without an answer no longer holds up others.
+  - A message, a Stop or a command that arrives twice runs once, also when Mirk was restarted in between.
+  - A message that did not reach Mirk does not start after you pressed Stop, and its text comes back.
+  - The messages of a chat arrive in the order in which you wrote them.
+  - The answer and the text that is being written appear after a lost connection without a click.
+  - A new chat or a sync that comes late no longer takes you away from what you are writing.
+  - The window loads its page again when the start did not succeed, instead of showing the start picture for good.
+  - Mirk Studio and `mirk studio` no longer start a second Mirk beside a running one because one question to it got
+    lost. The second one ended the work of the first.
+  - Local models, `mirk session` and the sign-in for a computer over SSH try again. A connection to a local model
+    that hangs holds up the answer for a second, not for up to 15.
+- Windows: a usage limit that was reached in the first hour after the computer was started broke off the running
+  message without a reason. It is now noted like any other limit.
+
+### Security
+- Mirk no longer uses the sign-in tokens of Claude Code and the Gemini CLI, and no longer calls internal addresses
+  of Anthropic and Google to read usage limits.
+
 ## [0.8.4] - 2026-12-28
 
 ### Added

@@ -3956,7 +3956,13 @@ impl MirkStore {
     /// have changed files already), and queued messages would otherwise vanish with their text.
     fn note_lost_chat_work(tx: &Transaction<'_>, machine: &SessionMachine) -> Result<()> {
         let note = |thread_id: &str, id: String, role: &str, content: String| {
-            Self::insert_note(tx, thread_id, id, role, content)
+            // A message can be sent again under its old id and be interrupted once more.
+            let (mut free, mut place) = (id.clone(), 1);
+            while Self::is_taken(tx, &free)? {
+                place += 1;
+                free = format!("{id}-{place}");
+            }
+            Self::insert_note(tx, thread_id, free, role, content)
         };
         let thread_exists = |thread_id: &str| Self::has_thread(tx, thread_id);
         if let Some((task, chat)) = machine
@@ -4081,13 +4087,27 @@ impl MirkStore {
         )?)
     }
 
-    /// Whether the chat has the message that this task answers.
-    fn has_prompt_of(tx: &Transaction<'_>, task_id: &str) -> Result<bool> {
+    fn is_taken(tx: &Transaction<'_>, message_id: &str) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE message_id = ?1)",
-            params![format!("user-{task_id}")],
+            params![message_id],
             |r| r.get(0),
         )?)
+    }
+
+    /// Whether the chat has the message that this task answers.
+    fn has_prompt_of(tx: &Transaction<'_>, task_id: &str) -> Result<bool> {
+        Self::is_taken(tx, &format!("user-{task_id}"))
+    }
+
+    /// Whether the session works on this task, has it in the queue, or a chat has its message.
+    pub fn knows_task(&self, session_id: &str, task_id: &str) -> Result<bool> {
+        let mut guard = self.lock();
+        let tx = guard.transaction()?;
+        let machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let active = machine.active_task.iter().map(|task| &task.task_id);
+        let mut known = active.chain(machine.pending_queue.iter().map(|next| &next.task_id));
+        Ok(known.any(|id| id == task_id) || Self::has_prompt_of(&tx, task_id)?)
     }
 
     /// Cancels/unlocks the active turn on `session_id` (optionally clearing `pending_queue`),
@@ -6332,6 +6352,31 @@ mod tests {
         // A second start has nothing left to report.
         assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 0);
         assert_eq!(store.list_messages("th-q").unwrap().len(), messages.len());
+    }
+
+    /// The page sends a message that had no answer again under its old id.
+    #[test]
+    fn a_message_can_be_interrupted_twice() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let sid = store.create_thread("chat", "proj", "").unwrap().session_id;
+        for _ in 0..2 {
+            for task in ["t-1", "t-2"] {
+                assert!(!store.knows_task(&sid, task).unwrap());
+                let chat = mirk_core::state_machine::ChatTurn {
+                    thread_id: "chat".to_string(),
+                    request: serde_json::json!({ "prompt": task }),
+                    approval: Default::default(),
+                    claimed: true,
+                    needs_resubmission: false,
+                };
+                let from = ClientOrigin::DesktopStudio;
+                store
+                    .submit_with_chat(&sid, task, task, from, false, Some(chat))
+                    .unwrap();
+            }
+            assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
+        }
+        assert_eq!(store.list_messages("chat").unwrap().len(), 8);
     }
 
     #[test]

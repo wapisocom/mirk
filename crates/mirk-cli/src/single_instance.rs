@@ -91,6 +91,7 @@ fn try_claim(data_dir: &Path) -> std::io::Result<Option<Instance>> {
 pub fn start(data_dir: &Path, token: impl Fn() -> Option<String>) -> Start {
     let begin = Instant::now();
     let mut asked_to_quit: Option<Instant> = None;
+    let mut is_quitting = false;
     let mut was_stopped = false;
     loop {
         match try_claim(data_dir) {
@@ -108,25 +109,33 @@ pub fn start(data_dir: &Path, token: impl Fn() -> Option<String>) -> Start {
                     Some(mirk) if mirk.version.as_deref() == Some(APP_VERSION) => {
                         // Only the program the person just started may pass the foreground on.
                         let _ = winsafe::AllowSetForegroundWindow(None);
-                        if token().is_some_and(|token| activate(&addr, &token, "open")) {
+                        if token().is_some_and(|token| activate(&addr, &token, "open") == Some(204))
+                        {
                             return Start::HandedOver;
                         }
                     }
                     // Another release: this one takes its place.
-                    Some(mirk) => match asked_to_quit {
-                        None => {
-                            asked_to_quit = Some(Instant::now());
-                            let quits = token().is_some_and(|t| activate(&addr, &t, "quit"));
-                            if !quits {
-                                stop_other_mirk(&mirk);
+                    Some(mirk) if !was_stopped => {
+                        asked_to_quit.get_or_insert_with(Instant::now);
+                        if !is_quitting {
+                            match token().map(|token| activate(&addr, &token, "quit")) {
+                                Some(Some(204)) => {
+                                    is_quitting = true;
+                                    // Its time to end the work begins now.
+                                    asked_to_quit = Some(Instant::now());
+                                }
+                                // The answer got lost, and it may be working: ask again.
+                                Some(None) => {}
+                                // It does not know how to quit.
+                                Some(Some(_)) | None => was_stopped = true,
                             }
                         }
-                        Some(asked) if asked.elapsed() > QUIT_PATIENCE && !was_stopped => {
-                            was_stopped = true;
+                        was_stopped |= asked_to_quit.is_some_and(|t| t.elapsed() > QUIT_PATIENCE);
+                        if was_stopped {
                             stop_other_mirk(&mirk);
                         }
-                        Some(_) => {}
-                    },
+                    }
+                    Some(_) => {}
                     None => {}
                 }
             }
@@ -144,10 +153,11 @@ pub fn start(data_dir: &Path, token: impl Fn() -> Option<String>) -> Start {
     }
 }
 
-fn activate(addr: &SocketAddr, token: &str, action: &str) -> bool {
+/// The status of the answer; 204 means that the window does it. `None`: no answer came.
+fn activate(addr: &SocketAddr, token: &str, action: &str) -> Option<u16> {
     let body = serde_json::json!({ "action": action }).to_string();
     local_request(addr, "POST", "/api/v1/desktop/activate", Some(token), &body)
-        .is_some_and(|(status, _)| status == 204)
+        .map(|(status, _)| status)
 }
 
 fn bring_window_forward() -> bool {

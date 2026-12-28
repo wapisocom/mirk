@@ -163,7 +163,21 @@ impl App {
     }
 
     pub async fn call(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
-        let request = self.http.request(method, format!("{}{path}", self.base));
+        self.answer_to(
+            self.http.request(method, format!("{}{path}", self.base)),
+            body,
+        )
+        .await
+    }
+
+    /// As a page does it: with a name for the request, so that a repeat of it is known.
+    pub async fn post_as(&self, name: &str, path: &str, body: Value) -> (u16, Value) {
+        let request = self.http.post(format!("{}{path}", self.base));
+        self.answer_to(request.header("x-mirk-request", name), body)
+            .await
+    }
+
+    async fn answer_to(&self, request: reqwest::RequestBuilder, body: Value) -> (u16, Value) {
         let answer = request.json(&body).send().await.unwrap();
         let status = answer.status().as_u16();
         (status, answer.json().await.unwrap_or_default())

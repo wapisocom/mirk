@@ -709,6 +709,10 @@ impl Running {
                     return Some(End::Ready(Ok(self.outcome("", TurnStatus::Stopped, None))));
                 }
             }
+            // Another computer may be signed in to another account.
+            "rate_limit_event" if !crate::ssh::is_address(&self.launch.program) => {
+                crate::usage::note_claude_limits(&message["rate_limit_info"]);
+            }
             "result" if self.is_ours(message) => return Some(self.on_result(message)),
             _ => {}
         }
