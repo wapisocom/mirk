@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-28
+
 ### Added
 - Before Mirk changes the database for a new version, it saves a copy of it in the same folder, for example
   `~/.mirk/mirk.db.backup-v11-20261228T005912Z`. With the copy you can go back to an older Mirk: see *Going back
@@ -16,6 +18,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 - The database gets its new version as a whole or not at all. When it fails, older versions can still open it.
 - When the database cannot be opened, Mirk Studio says so at once and no longer tries it again for each port. A
   large database has the time it needs to get its new version.
+
+### Security
+- Linux: a package of the window toolkit (`field-offset`) is updated, because its earlier versions were withdrawn for
+  a memory error. The programs for Windows do not contain it.
 
 ## [0.8.3] - 2026-12-27
 
@@ -241,7 +247,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/wapisocom/mirk/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/wapisocom/mirk/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/wapisocom/mirk/compare/v0.8.1...v0.8.2
 [0.4.0]: https://github.com/wapisocom/mirk/compare/v0.3.1...v0.4.0
