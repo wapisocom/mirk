@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 mod agent_sessions;
+mod backup;
 mod chat_parts;
 mod cloud;
 mod remote_chats;
@@ -25,13 +26,14 @@ pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
 pub use token_use::{ChatTokens, TokenReport, TokenShare, TokenSums, TokenUse};
 
+use backup::Copies;
 use chat_parts::ARCHIVED_SQL;
 
 const SQLITE_SCHEMA: &str = include_str!("../migrations/001_init_sqlite.sql");
 
 /// How long a write waits for another process that writes.
 const BUSY_LIMIT: Duration = Duration::from_secs(5);
-/// The same while the database gets its new form. The app gives up on its start after 90 seconds.
+/// The same while the database gets its new form.
 const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
@@ -710,14 +712,8 @@ fn purge_freed_pages(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Applies a single schema migration. Each step runs inside its own IMMEDIATE transaction and
-/// bumps `PRAGMA user_version` atomically with the schema change.
-fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= version {
-        // Another Mirk has done it meanwhile.
-        return Ok(());
-    }
+/// Applies a single schema migration, as a part of the transaction of [`migrate`].
+fn apply_migration(tx: &Transaction<'_>, version: i64) -> Result<()> {
     match version {
         1 => {
             tx.execute_batch(SQLITE_SCHEMA)?;
@@ -732,7 +728,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
             )?;
             // Pre-existing user DBs created before `working_dir` existed. Only a genuinely
             // missing column is added; any other error is surfaced instead of swallowed.
-            if !column_exists(&tx, "chat_threads", "working_dir")? {
+            if !column_exists(tx, "chat_threads", "working_dir")? {
                 tx.execute(
                     "ALTER TABLE chat_threads ADD COLUMN working_dir TEXT NULL",
                     [],
@@ -799,7 +795,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                 ("discovered_at", "discovered_at TEXT NULL"),
                 ("benchlm_match", "benchlm_match TEXT NULL"),
             ] {
-                if !column_exists(&tx, "connected_models", col)? {
+                if !column_exists(tx, "connected_models", col)? {
                     tx.execute(
                         &format!("ALTER TABLE connected_models ADD COLUMN {ddl}"),
                         [],
@@ -814,7 +810,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
             // Idempotent chat-history import: a stable per-message key (so re-importing a grown
             // transcript appends only the new turns), a bookkeeping row per imported source
             // session, and tombstones so deleted history does not come back on the next Sync.
-            if !column_exists(&tx, "chat_messages", "external_message_key")? {
+            if !column_exists(tx, "chat_messages", "external_message_key")? {
                 tx.execute(
                     "ALTER TABLE chat_messages ADD COLUMN external_message_key TEXT NULL",
                     [],
@@ -840,7 +836,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
             )?;
         }
         6 => {
-            if !column_exists(&tx, "chat_threads", "dir_binding")? {
+            if !column_exists(tx, "chat_threads", "dir_binding")? {
                 tx.execute(
                     "ALTER TABLE chat_threads ADD COLUMN dir_binding TEXT
                      CHECK (dir_binding IN ('source', 'folder', 'thread'))",
@@ -856,7 +852,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
             )?;
         }
         7 => {
-            if !column_exists(&tx, "chat_messages", "arbiter_json")? {
+            if !column_exists(tx, "chat_messages", "arbiter_json")? {
                 tx.execute(
                     "ALTER TABLE chat_messages ADD COLUMN arbiter_json TEXT NULL",
                     [],
@@ -902,7 +898,7 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
                  );",
             )?;
             for table in ["chat_threads", "project_folders"] {
-                if !column_exists(&tx, table, "computer")? {
+                if !column_exists(tx, table, "computer")? {
                     tx.execute_batch(&format!(
                         "ALTER TABLE {table} ADD COLUMN computer TEXT NULL"
                     ))?;
@@ -912,13 +908,11 @@ fn apply_migration(conn: &mut Connection, version: i64) -> Result<()> {
         11 => tx.execute_batch(token_use::TABLE)?,
         12 => {
             tx.execute_batch(chat_parts::TABLES)?;
-            chat_parts::tidy(&tx)?;
+            chat_parts::tidy(tx)?;
         }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
-    tx.pragma_update(None, "user_version", version)?;
-    tx.commit()?;
-    Ok(())
+    Ok(tx.pragma_update(None, "user_version", version)?)
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -933,23 +927,58 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 }
 
 /// Brings the database up to [`LATEST_SCHEMA_VERSION`], refusing databases from newer builds.
-fn migrate(conn: &mut Connection) -> Result<()> {
-    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if current > LATEST_SCHEMA_VERSION {
-        anyhow::bail!(
-            "database schema version {current} is newer than this build supports ({LATEST_SCHEMA_VERSION}); upgrade Mirk"
-        );
+/// It gets the new form as a whole or not at all, and a copy of the old form stays next to it.
+fn migrate(conn: &mut Connection, copies: Option<&Copies<'_>>) -> Result<()> {
+    let version_in = |conn: &Connection| {
+        let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if current > LATEST_SCHEMA_VERSION {
+            let copy = copies.and_then(|copies| copies.newest(LATEST_SCHEMA_VERSION));
+            let copy = copy.map(|copy| {
+                format!(
+                    ", or go back to the copy from before that: {}",
+                    copy.display()
+                )
+            });
+            anyhow::bail!(
+                "database schema version {current} is newer than this build supports ({LATEST_SCHEMA_VERSION}); upgrade Mirk{}",
+                copy.unwrap_or_default()
+            );
+        }
+        Ok(current)
+    };
+    if version_in(conn)? < LATEST_SCHEMA_VERSION {
+        // With a large database it takes a while, and another Mirk may be at it.
+        conn.busy_timeout(MIGRATION_LIMIT)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = version_in(&tx)?;
+        let is_new = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)";
+        let copy = match copies {
+            Some(copies)
+                if current < LATEST_SCHEMA_VERSION
+                    && !tx.query_row(is_new, [], |r| r.get::<_, bool>(0))? =>
+            {
+                Some(copies.start(current).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Mirk saves a copy of your chats before it changes their database, and that failed, so nothing was changed. Check the free disk space and start Mirk again. ({e:#})"
+                    )
+                })?)
+            }
+            _ => None,
+        };
+        let new_form = || {
+            for version in (current + 1)..=LATEST_SCHEMA_VERSION {
+                apply_migration(&tx, version)
+                    .with_context(|| format!("schema migration to version {version} failed"))?;
+            }
+            tx.commit().context("the new form could not be stored")
+        };
+        new_form().inspect_err(|_| copy.iter().for_each(|copy| backup::remove(copy)))?;
+        conn.busy_timeout(BUSY_LIMIT)?;
     }
-    if current == LATEST_SCHEMA_VERSION {
-        return Ok(());
+    if let Some(copies) = copies {
+        copies.finish(LATEST_SCHEMA_VERSION);
     }
-    // With a large database it takes a while, and another Mirk may be at it.
-    conn.busy_timeout(MIGRATION_LIMIT)?;
-    for version in (current + 1)..=LATEST_SCHEMA_VERSION {
-        apply_migration(conn, version)
-            .with_context(|| format!("schema migration to version {version} failed"))?;
-    }
-    Ok(conn.busy_timeout(BUSY_LIMIT)?)
+    Ok(())
 }
 
 /// Surfaces a corrupt JSON column as a SQL conversion error instead of silently dropping it.
@@ -1056,20 +1085,21 @@ impl MirkStore {
                     .with_context(|| format!("Failed to create DB directory {:?}", parent))?;
             }
         }
+        let copies = Copies::of(path.as_ref());
         create_private_db_file(path.as_ref())?;
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("Failed to open SQLite database {:?}", path.as_ref()))?;
-        let store = Self::init_conn(conn)?;
+        let store = Self::init_conn(conn, Some(&copies))?;
         restrict_db_permissions(path.as_ref(), created_parent);
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("Failed to open in-memory SQLite DB")?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, None)
     }
 
-    fn init_conn(mut conn: Connection) -> Result<Self> {
+    fn init_conn(mut conn: Connection, copies: Option<&Copies<'_>>) -> Result<Self> {
         conn.busy_timeout(BUSY_LIMIT)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -1078,7 +1108,7 @@ impl MirkStore {
              PRAGMA secure_delete = ON;",
         )?;
         add_search_function(&conn)?;
-        migrate(&mut conn)?;
+        migrate(&mut conn, copies)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             import_marks: Arc::default(),
@@ -1102,6 +1132,14 @@ impl MirkStore {
 
     fn lock_import_marks(&self) -> MutexGuard<'_, ImportMarks> {
         self.import_marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Removes the copies from before an update that have been there for a month. A start does it
+    /// too, but Mirk may run for longer than that.
+    pub fn remove_old_copies(&self) {
+        if let Some(db) = self.path() {
+            Copies::of(&db).finish(LATEST_SCHEMA_VERSION);
+        }
     }
 
     /// The file of the database. `None` when it is in memory only.
@@ -5322,7 +5360,7 @@ mod tests {
         assert_eq!(legacy.working_dir.as_deref(), Some("/existing-attachment"));
         assert_eq!(tracked.working_dir.as_deref(), Some("/new-source"));
         drop(store);
-        std::fs::remove_file(path).unwrap();
+        remove_database(&path);
     }
 
     #[test]
@@ -6121,6 +6159,16 @@ mod tests {
         std::env::temp_dir().join(format!("mirk-store-{tag}-{}-{nanos}", std::process::id()))
     }
 
+    /// Removes the database and everything that stands next to it.
+    fn remove_database(path: &Path) {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        for file in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            if file.file_name().to_string_lossy().starts_with(name) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+
     fn count(store: &MirkStore, sql: &str) -> i64 {
         store.lock().query_row(sql, [], |r| r.get(0)).unwrap()
     }
@@ -6607,9 +6655,8 @@ mod tests {
             .enabled_model_slugs()
             .unwrap()
             .contains("claude-sonnet-5-5"));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        drop(store);
+        remove_database(&path);
     }
 
     #[test]
@@ -6667,9 +6714,7 @@ mod tests {
         );
         assert_eq!(store.list_messages("other").unwrap()[0].seq, 8);
         drop(store);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        remove_database(&path);
     }
 
     #[test]

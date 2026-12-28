@@ -218,6 +218,24 @@ The Windows x64 programs are code-signed (Authenticode, `CN=WAPI Solutions LLC`,
 arm64 and Linux x64 files, GitHub built them: they are listed in `SHA256SUMS`, have a build-provenance
 attestation (`gh attestation verify <file> --repo wapisocom/mirk`) and are not notarized, so Gatekeeper may warn.
 
+### Going back to an older version
+
+An older Mirk cannot open a database that a newer one has changed. Since v0.8.4, Mirk saves a copy next to the
+database before such a change and keeps it for 30 days, for example `~/.mirk/mirk.db.backup-v11-20261228T005912Z`
+(`v11` is the version of the database, not of Mirk). Mirk 0.8.3 changed the database without a copy.
+
+1. Look for the copy in `~/.mirk` (Windows: `%USERPROFILE%\.mirk`). Without one you cannot take your chats to the
+   older version. If there are several, take the newest; when the older Mirk says that the database is too new for
+   it, take the one before.
+2. Quit Mirk. Windows: choose *Quit Mirk* in the menu of its icon next to the clock. macOS and Linux: press Ctrl+C
+   in the terminal where it runs; it is not enough to close the browser tab.
+3. Move `mirk.db`, `mirk.db-wal` and `mirk.db-shm` to another folder. The last two are often not there. Do not leave
+   them: they belong to the newer database.
+4. Rename the copy to `mirk.db` and start the older Mirk.
+
+What was written in Mirk after the update is not in the copy, and chats that you deleted since then are there again.
+Chats of Claude Code, Codex and the other tools are read again from their own files.
+
 ### Build from source
 
 Requires a recent stable Rust toolchain (see `rust-toolchain.toml`).

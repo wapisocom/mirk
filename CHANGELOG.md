@@ -6,6 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- Before Mirk changes the database for a new version, it saves a copy of it in the same folder, for example
+  `~/.mirk/mirk.db.backup-v11-20261228T005912Z`. With the copy you can go back to an older Mirk: see *Going back
+  to an older version* in the README. Copies are removed after 30 days. If the copy cannot be written, Mirk changes
+  nothing and says so.
+
+### Changed
+- The database gets its new version as a whole or not at all. When it fails, older versions can still open it.
+- When the database cannot be opened, Mirk Studio says so at once and no longer tries it again for each port. A
+  large database has the time it needs to get its new version.
+
 ## [0.8.3] - 2026-12-27
 
 ### Added

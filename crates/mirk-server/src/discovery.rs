@@ -564,6 +564,8 @@ impl AppState {
                     _ = tokio::time::sleep(PRUNE_EVERY) => {}
                     _ = stop.wait_for(|s| *s) => return,
                 }
+                // Not at the start: it has done so by a time that a wrong clock cannot change.
+                store.remove_old_copies();
             }
         });
     }

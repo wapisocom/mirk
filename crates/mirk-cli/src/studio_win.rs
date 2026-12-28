@@ -147,7 +147,7 @@ async fn stop_requested(mut stop: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-fn start_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service> {
+fn start_service(bind: SocketAddr, store: MirkStore, hook: Option<DesktopHook>) -> Result<Service> {
     let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<Result<SocketAddr>>(1);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (ended_tx, ended_rx) = std::sync::mpsc::channel();
@@ -166,8 +166,7 @@ fn start_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service>
         rt.block_on(async move {
             // same-origin token flow: the Studio page receives this token from the daemon it
             // is served by; other tools read it from ~/.mirk/token
-            let state = MirkStore::open(default_user_db_path()).and_then(|store| {
-                let token = load_or_create_token(&default_token_path())?;
+            let state = load_or_create_token(&default_token_path()).and_then(|token| {
                 let state = AppState::with_token(DaemonMode::Local, store, token)?;
                 Ok(state.with_user_integrations())
             });
@@ -255,8 +254,11 @@ fn ensure_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service
         }
     }
 
+    // Once, and not within the time that the service has to start: after an update the database is
+    // copied and gets its new form. When that fails, another port does not help.
+    let store = MirkStore::open(default_user_db_path())?;
     if !port_in_use(&bind) {
-        if let Ok(service) = start_service(bind, hook.clone()) {
+        if let Ok(service) = start_service(bind, store.clone(), hook.clone()) {
             return Ok(service);
         }
     }
@@ -265,12 +267,12 @@ fn ensure_service(bind: SocketAddr, hook: Option<DesktopHook>) -> Result<Service
     for port in spare_ports(bind.port()) {
         let spare = SocketAddr::new(bind.ip(), port);
         if !port_in_use(&spare) {
-            if let Ok(service) = start_service(spare, hook.clone()) {
+            if let Ok(service) = start_service(spare, store.clone(), hook.clone()) {
                 return Ok(service);
             }
         }
     }
-    start_service(SocketAddr::from(([127, 0, 0, 1], 0)), hook)
+    start_service(SocketAddr::from(([127, 0, 0, 1], 0)), store, hook)
 }
 
 /// Everything the window reacts to besides its own window events.
