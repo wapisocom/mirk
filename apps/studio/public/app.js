@@ -9283,8 +9283,12 @@ async function sendPrompt(opts = {}) {
     const { prompt: before, opening } = leaving;
     const written = input.value.startsWith(before) ? input.value.slice(before.length).trim() : "";
     const opened = await opening;
-    if (opened && opened === state.activeThreadId) await sendPrompt(opts);
-    else if (opened && written && input.value.trimEnd().endsWith(written)) {
+    if (opened && opened === state.activeThreadId) {
+      // A text that waited in the box of that chat is not sent before anybody has seen it.
+      if (written && input.value.trimStart().startsWith(written)) await sendPrompt(opts);
+      else if (written) showToast("This chat already had a text in its box, so nothing was sent. Check it, then press Enter.", true);
+      else showToast("Another chat opened first, so your message was not sent. It waits in the chat where you wrote it.", true);
+    } else if (opened && written && input.value.trimEnd().endsWith(written)) {
       // Another chat was opened since, and the text went along into its box.
       input.value = input.value.trimEnd().slice(0, -written.length).trimEnd();
       if (leaving) leaving.prompt = input.value;
@@ -9334,6 +9338,7 @@ async function sendPrompt(opts = {}) {
   /** The daemon said that nothing runs or waits in this chat any more. */
   let turnOver = false;
   let targetThreadId = state.activeThreadId;
+  const isFirst = !targetThreadId;
   const way = { message: unsent, waits: false, get threadId() { return targetThreadId; } };
   const answered = () => {
     if (unanswered.get(targetThreadId) === unsent) unanswered.delete(targetThreadId);
@@ -9343,7 +9348,17 @@ async function sendPrompt(opts = {}) {
     if (!targetThreadId) {
       targetThreadId = await createNewThread(state.activeFolder || "workspace");
       if (!targetThreadId || stoppingChats.has("")) return; // The text is still in the box.
-      if (fromBox) dropDraft("");
+      if (fromBox) {
+        // Another chat is about to open instead: what was written since goes along with it.
+        const text = state.activeThreadId ? "" : input.value.trimStart();
+        dropDraft("");
+        const rest = (text.startsWith(prompt) ? text.slice(prompt.length) : text).trimStart();
+        if (rest) {
+          input.value = rest;
+          keepDraft("");
+          growComposer();
+        }
+      }
       track(targetThreadId, 1);
       track(key, -1);
       key = targetThreadId;
@@ -9492,7 +9507,8 @@ async function sendPrompt(opts = {}) {
     answered();
     underWay.delete(way);
     track(key, -1);
-    endStopping("");
+    // The first message of another chat may still wait for its chat, stopped.
+    if (isFirst) endStopping("");
     if (key && !state.inFlight.has(key)) {
       // The answer can be "queued", or the next message has begun: only the daemon knows what is open.
       await loadApprovals(key);
@@ -10095,7 +10111,8 @@ function renderTasksDrawer() {
 }
 
 async function loadWorkflowDrawer() {
-  const res = await api("/api/v1/workflows/default");
+  // Until the first check of the tools is over there is no answer, and each request holds a connection.
+  const res = await api("/api/v1/workflows/default", {}, { patient: !state.providers.length });
   if (!res.ok) return;
   state.workflowData = await res.json();
   const container = document.getElementById("workflow-steps-container");

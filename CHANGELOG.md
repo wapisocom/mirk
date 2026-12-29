@@ -32,6 +32,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
     lost. The second one ended the work of the first.
   - Local models, `mirk session` and the sign-in for a computer over SSH try again. A connection to a local model
     that hangs holds up the answer for a second, not for up to 15.
+- What you write while a new chat is being made is no longer erased when you click another chat meanwhile.
+- A text that waited in the box of a chat is no longer sent together with a new one before you have seen it.
+- A first message that you stopped stays in the box, also when you send one in another chat meanwhile.
 - Windows: a usage limit that was reached in the first hour after the computer was started broke off the running
   message without a reason. It is now noted like any other limit.
 

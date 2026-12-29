@@ -5165,6 +5165,73 @@ function openWhereChatsAreMade(ms, more = () => undefined) {
   return page;
 }
 
+test("what is written while the first chat is made goes along into the chat that is opened instead", async () => {
+  for (const [first, more, isAfterClick] of [["hello and then the docs", "and then the docs", false], ["for b", "for b", true], ["hello\nfor b", "for b", true]]) {
+    // The new chat is there after a second, b half a second later.
+    const page = openWhereChatsAreMade(1000);
+    page.run("state.activeThreadId = null; state.activeSessionId = null");
+    await page.write("hello");
+    page.run("sendPrompt()");
+    await page.pass(500);
+    if (!isAfterClick) await page.write(first);
+    page.run('showThread("b")');
+    if (isAfterClick) await page.write(first);
+    await page.pass(3000);
+    assert.deepEqual(page.sentTo().map(([, text]) => text), ["hello"]);
+    assert.deepEqual(page.isAt(), ["b", more]);
+  }
+});
+
+test("a text that waited in the box of a chat is not sent unseen", async () => {
+  const page = openWhereChatsAreMade(1000);
+  page.run('drafts.set("b", { prompt: "old half" })');
+  page.run('showThread("b")');
+  await page.pass(300);
+  await page.write("hello");
+  page.run("sendPrompt()");
+  await page.pass(3000);
+  assert.deepEqual(page.sentTo(), []);
+  assert.deepEqual(page.isAt(), ["b", "old half hello"]);
+  page.run("sendPrompt()");
+  await page.pass(100);
+  assert.deepEqual(page.sentTo(), [["b", "old half hello"]]);
+
+  // The text of the chat before was changed, not a new one written: it stays there.
+  const other = openWhereChatsAreMade(1000);
+  other.run('drafts.set("b", { prompt: "old half" })');
+  await other.write("the plan");
+  other.run('showThread("b")');
+  await other.write("change the plan");
+  other.run("sendPrompt()");
+  await other.pass(3000);
+  assert.deepEqual(other.sentTo(), []);
+  assert.deepEqual([...other.isAt(), other.run('drafts.get("a").prompt')], ["b", "old half", "change the plan"]);
+});
+
+test("a first message that was stopped is not sent because another chat got one", async () => {
+  const page = openWhereChatsAreMade(1000, (_, path) => path === "/api/v1/threads/b" && withMessages("b", "Before", "Done"));
+  page.run("state.activeThreadId = null; state.activeSessionId = null");
+  await page.write("hello");
+  page.run("sendPrompt()");
+  await page.pass(300);
+  page.run("cancelActiveTurn()");
+  page.run('showThread("b")');
+  await page.pass(100);
+  await page.write("other");
+  page.run("sendPrompt()");
+  await page.pass(3000);
+  assert.deepEqual(page.sentTo(), [["b", "other"]]);
+});
+
+test("the plan is asked for once while the tools are checked for the first time", async () => {
+  for (const [providers, times] of [["[]", 1], ['[{ id: "claude", models: [] }]', 3]]) {
+    const page = openComposer((_, path) => path === "/api/v1/workflows/default" && hangs(), { clock: true });
+    page.run(`state.providers = ${providers}; loadWorkflowDrawer().catch(() => {})`);
+    await page.pass(20000);
+    assert.equal(page.asked("/api/v1/workflows/default").length, times);
+  }
+});
+
 test("a message for a new chat goes there, whatever was opened before the click on New chat", async () => {
   for (const back of [100, 700]) {
     // New chat, then b, then New chat again; b comes before or after the last click.
