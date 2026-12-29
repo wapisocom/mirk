@@ -1697,7 +1697,8 @@ mod tests {
         demo.add(&answered("m2", Some(("Bash", run)), ""));
         let (mut plan, mut doing) = (None, None);
         let told = async {
-            while plan.is_none() || doing.is_none() {
+            // The first line may be about the plan, if the session is read between the two.
+            while plan.is_none() || doing.as_deref() != Some("Running: npm test") {
                 match events.recv().await.unwrap() {
                     ServerWsEvent::PlanUpdated { plan: news, .. } => plan = Some(news),
                     ServerWsEvent::OutsideWork {
@@ -1715,7 +1716,6 @@ mod tests {
             state.store.agent_plan(&chat).unwrap().unwrap().steps[0].title,
             "Look"
         );
-        assert_eq!(doing.unwrap(), "Running: npm test");
         demo.until(&chat, 4).await;
         assert!(demo.texts(&chat)[3].starts_with("Tools run: "));
 
