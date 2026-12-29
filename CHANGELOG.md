@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-29
+
 ### Changed
 - The usage limits of Claude come from Claude Code itself: it tells them in the chats that Mirk runs, and Mirk
   remembers them until their time is over or another account signs in. They are known after the first answer. The
@@ -278,7 +280,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/wapisocom/mirk/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/wapisocom/mirk/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/wapisocom/mirk/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/wapisocom/mirk/compare/v0.8.1...v0.8.2
