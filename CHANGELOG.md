@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-30
+
 ### Added
 - **Open a project without copying paths.** One small window shows the projects that Mirk finds on this computer. You
   type a few letters of the name and press Enter, step into folders, or make a new one.
@@ -331,7 +333,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.5...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.6...HEAD
+[0.8.6]: https://github.com/wapisocom/mirk/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/wapisocom/mirk/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/wapisocom/mirk/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/wapisocom/mirk/compare/v0.8.2...v0.8.3
