@@ -145,7 +145,7 @@
                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
               </button>
             </div>
-            <button id="new-folder-btn" type="button" class="tb-icon-btn" title="Add project folder" aria-label="Add project folder" aria-haspopup="dialog">
+            <button id="new-folder-btn" type="button" class="tb-icon-btn" title="Open a project" aria-label="Open a project" aria-haspopup="dialog">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
             </button>
           </div>
@@ -239,7 +239,19 @@
       <!-- CENTER STAGE: Calm Pure Chat -->
       <main id="main-content" class="center-stage">
         <div id="calm-workspace-pane" class="calm-workspace-pane">
+          <div id="chat-find" class="chat-find" role="search" hidden>
+            <input id="chat-find-input" type="text" spellcheck="false" autocomplete="off" aria-label="Find in this chat" placeholder="Find in this chat" />
+            <span id="chat-find-count" class="chat-find-count" role="status"></span>
+            <button type="button" class="tb-icon-btn" data-find-step="-1" title="Earlier (Enter)" aria-label="Earlier message">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+            </button>
+            <button type="button" class="tb-icon-btn" data-find-step="1" title="Later (Shift+Enter)" aria-label="Later message">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="tb-icon-btn" data-find-close title="Close (Esc)" aria-label="Close"><span aria-hidden="true">✕</span></button>
+          </div>
           <div id="chat-scroller" class="chat-scroller" role="region" aria-label="Conversation" tabindex="0">
+            <button id="chat-earlier" type="button" class="quiet-btn chat-earlier" hidden>Show earlier messages</button>
             <div id="chat-messages-column" class="chat-column"></div>
             <div id="chat-outside" class="chat-column chat-tail outside-work" hidden></div>
             <div id="chat-approvals" class="chat-column chat-tail"></div>
@@ -611,31 +623,27 @@
     </div>
   </div>
 
-  <!-- Add project folder -->
+  <!-- Open a project: search, the folder window of the system, or a list where Mirk runs in a browser -->
   <div id="folder-modal-backdrop" class="modal-backdrop">
-    <div class="modal-sheet" style="max-width:540px;" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title" tabindex="-1">
+    <div class="modal-sheet folder-sheet" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title" tabindex="-1">
       <div class="modal-header">
-        <strong id="folder-modal-title" style="font-size:14.5px;">Add Project Folder</strong>
+        <div class="connect-head">
+          <button id="folder-back" type="button" class="tb-icon-btn" aria-label="Back" title="Back" hidden>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <strong id="folder-modal-title">Open a project</strong>
+        </div>
         <button id="close-folder-modal-btn" type="button" class="tb-icon-btn" aria-label="Close dialog"><span aria-hidden="true">✕</span></button>
       </div>
-      <div class="modal-body">
-        <div style="font-size:12.5px;color:var(--text-secondary);">
-          Pick a folder on this computer. Agents work directly in it.
-        </div>
-        <form id="attach-folder-form" style="display:flex;flex-direction:column;gap:8px;">
-          <input id="folder-path-input" type="text" class="sidebar-search" style="height:36px;" aria-label="Directory path or folder name" placeholder="Directory path (e.g. C:\Users\Name\Projects\app) or folder name..." />
-          <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;">
-            <button id="folder-elsewhere-btn" type="button" class="text-btn folder-elsewhere">On another computer…</button>
-            <button type="submit" class="solid-action-btn" style="width:auto;padding:8px 16px;">Add folder</button>
-          </div>
-        </form>
-        <div style="font-size:11px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;margin-top:4px;">
-          Projects found on this computer
-        </div>
-        <div id="discovered-projects-list" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;"></div>
-      </div>
+      <form id="folder-form" class="folder-form" autocomplete="off" novalidate>
+        <input id="folder-search" class="remote-input" type="text" spellcheck="false" aria-label="Search projects or paste a path" placeholder="Search projects or paste a path" />
+      </form>
+      <div id="folder-body" class="modal-body folder-body"></div>
     </div>
   </div>
+
+  <!-- While something is dragged over the desktop window -->
+  <div id="drop-hint" class="drop-hint" hidden aria-hidden="true"><div><strong></strong><span></span></div></div>
 
   <!-- Connect another computer through ssh, then choose a folder or a session there -->
   <div id="connect-modal-backdrop" class="modal-backdrop">

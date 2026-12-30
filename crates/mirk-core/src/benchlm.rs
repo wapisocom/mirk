@@ -2,9 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::router::{
-    count_prompt_keywords, has_math_expression, EngineId, RoutingMode, TaskCategory, TaskProfile,
-};
+use crate::router::{EngineId, RoutingMode, TaskCategory, TaskProfile};
 
 /// Eight canonical capability dimensions published by BenchLM (`categoryScores`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -254,7 +252,7 @@ impl BenchLmLeaderboardRow {
 }
 
 /// Words (English and Turkish) that raise the weight of the Math axis.
-const MATH_AXIS_KEYWORDS: &[&str] = &[
+pub(crate) const MATH_AXIS_KEYWORDS: &[&str] = &[
     "math",
     "mathematics",
     "matemati",
@@ -322,19 +320,10 @@ pub fn project_task_to_benchlm_axes(task: &TaskProfile) -> [f64; 8] {
         TaskCategory::GraphicsVisual => [0.10, 0.24, 0.14, 0.36, 0.04, 0.03, 0.07, 0.02],
     };
 
-    // Boost Multilingual axis when non-English letters (e.g., Turkish `ş, ğ, ı, ö, ü, ç`) are
-    // present. Symbols, emoji and Greek letters in a formula are not a language.
-    if task
-        .raw_prompt
-        .chars()
-        .any(|c| !c.is_ascii() && c.is_alphabetic() && !('\u{370}'..='\u{3ff}').contains(&c))
-    {
+    if task.is_multilingual {
         w[5] += 0.10;
     }
-    // Boost Math axis when mathematical/algorithmic keywords appear
-    if count_prompt_keywords(&task.raw_prompt, MATH_AXIS_KEYWORDS) > 0
-        || has_math_expression(&task.raw_prompt)
-    {
+    if task.has_maths {
         w[7] += 0.14;
     }
     // Boost Agentic axis when multi-step decomposition or local tool execution is needed

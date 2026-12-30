@@ -78,6 +78,12 @@ pub fn default_token_path() -> PathBuf {
     mirk_home_dir().join("token")
 }
 
+/// `~/.mirk/chosen-folders.json`: folders outside the home folder that the person chose in the
+/// window. The window writes it and the daemon reads it, so both have to ask here.
+pub fn chosen_folders_path() -> PathBuf {
+    mirk_home_dir().join("chosen-folders.json")
+}
+
 /// `~/.mirk/agent_id`
 pub fn default_agent_id_path() -> PathBuf {
     mirk_home_dir().join("agent_id")

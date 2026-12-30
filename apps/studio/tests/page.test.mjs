@@ -55,6 +55,7 @@ function fakeElement() {
       return inside.get(selector);
     },
     querySelectorAll: () => [],
+    scrollIntoView() {},
     getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
     setAttribute() {},
     getAttribute: () => null,
@@ -226,7 +227,16 @@ function openPage(answer, { desktop = false, stored = new Map(), clock = false }
     // No part of what is compared.
     requests.push(Object.defineProperties(request, { id: { value: options.headers?.["X-Mirk-Request"] }, signal: { value: options.signal } }));
     const list = path.startsWith("/api/v1/threads?") || path === "/api/v1/threads";
-    const reply = (await answer?.(options.method || "GET", path, body)) || (list ? { threads: THREADS } : {});
+    const method = options.method || "GET";
+    let reply = await answer?.(method, path, body);
+    const [, chatPath, last] = path.match(/^(.*)\?last=(\d+)$/) || [];
+    if (!reply && last) {
+      // The end of the same chat, as the daemon cuts it.
+      const whole = await answer?.(method, chatPath, body);
+      const messages = whole?.messages;
+      reply = messages ? { ...whole, messages: messages.slice(-last), message_count: messages.length } : whole;
+    }
+    reply ||= list ? { threads: THREADS } : {};
     const [status, data] = Array.isArray(reply) ? reply : [200, reply];
     return new Response(JSON.stringify(data), { status });
   };
@@ -1530,7 +1540,7 @@ test("Claude's page of a session on another computer takes the place of the chat
   assert.notEqual(page.isShown(), true);
   assert.notEqual(page.document.querySelector(".composer-zone").inert, true);
   assert.match(column.innerHTML, /data-take-over="A1">Connect this computer</);
-  await column.fire("click", column.querySelector("[data-claude-page]"));
+  await page.element("chat-scroller").fire("click", column.querySelector("[data-claude-page]"));
   const [message, ...more] = page.news();
   assert.deepEqual(more, []);
   assert.deepEqual(Object.keys(message).sort(), ["action", "area", "dark", "keyboard", "session"]);
@@ -2148,7 +2158,7 @@ async function startPage({ chats = THREADS, tab = "local", scan = { scan: { sour
   const page = openPage((_, path) => {
     if (path === "/api/v1/folders") return { folders: chats.length ? [{ folder_name: "demo" }] : [] };
     if (path.startsWith("/api/v1/threads?")) return { threads: chats, total: chats.length };
-    if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+    if (path === "/api/v1/threads/a") return chats.length ? chat("a", "IDLE") : [404, { error: "Thread not found" }];
     if (path.startsWith("/api/v1/providers")) {
       return { providers: [provider("claude_code", "Claude")], active_models: [], benchlm_catalog: Array(100).fill({}) };
     }
@@ -2665,7 +2675,7 @@ async function openUnconnectedPage(opened) {
   page.column = withContents(page.element("chat-messages-column"), page.document);
   withConnect(page);
   page.choose("A");
-  await page.pick("[data-take-over]", page.column);
+  await page.element("chat-scroller").fire("click", page.column.querySelector("[data-take-over]"));
   assert.ok(page.isOpen());
   assert.equal(page.element("connect-intro").hidden, false);
   await page.type(DEVBOX.host);
@@ -3771,7 +3781,7 @@ test("Copy message takes all but the thoughts", async () => {
   for (const i of [0, 1]) {
     const btn = Object.assign(fakeElement(), { getAttribute: () => String(i) });
     btn.closest = (selector) => (selector === "[data-msg-copy]" ? btn : null);
-    await page.element("chat-messages-column").fire("click", btn);
+    await page.element("chat-scroller").fire("click", btn);
   }
   assert.deepEqual(copied, [asked, answer]);
 });
@@ -5527,7 +5537,14 @@ test("the text of an answer grows also without a connection for events", async (
 
 test("a command for the terminal is not lost, and not given back when it runs", async () => {
   let snapshot = { entries: [] };
-  const page = openPage((_, path) => (isAbout(path, "terminal/exec") ? broken() : isAbout(path, "terminal") && snapshot), { clock: true });
+  let started = () => {};
+  const page = openPage(
+    (_, path) => {
+      if (isAbout(path, "terminal/exec")) return started(), broken();
+      return isAbout(path, "terminal") && snapshot;
+    },
+    { clock: true }
+  );
   const input = page.element("terminal-cmd-input");
   const enter = async () => {
     input.value = "npm test";
@@ -5538,14 +5555,20 @@ test("a command for the terminal is not lost, and not given back when it runs", 
   };
   assert.deepEqual(await enter(), ["npm test", NO_SERVICE]);
   assert.equal(new Set(page.asked("/api/v1/threads/a/terminal/exec").map(({ id }) => id)).size, 1);
-  snapshot = { entries: [], running_cmd_id: "c1" };
+  started = () => (snapshot = { entries: [], running_cmd_id: "c1" });
   assert.deepEqual(await enter(), ["", ""], "it runs");
+  const [input2, said] = await enter();
+  assert.equal(input2, "npm test");
+  assert.match(said, /still runs/);
+  assert.equal(new Set(page.asked("/api/v1/threads/a/terminal/exec").map(({ id }) => id)).size, 1, "one at a time");
   // Keys and passwords do not stand in the terminal, so the command can look different.
   const entry = (id, source) => ({ cmd_id: id, source, command: `npm test --token=[hidden ${id}]`, exit_code: 0 });
-  snapshot = { entries: [entry("c1", "user"), entry("c2", "user")] };
+  snapshot = { entries: [entry("c1", "user")] };
+  started = () => (snapshot = { entries: [entry("c1", "user"), entry("c2", "user")] });
   assert.deepEqual(await enter(), ["", ""], "it is over already");
+  started = () => {};
   assert.deepEqual(await enter(), ["npm test", NO_SERVICE], "that was the one before");
-  snapshot = { entries: [...snapshot.entries, entry("c3", "ai")] };
+  started = () => (snapshot = { entries: [...snapshot.entries, entry("c3", "ai")] });
   assert.deepEqual(await enter(), ["npm test", NO_SERVICE], "that was the agent");
 });
 
@@ -5686,4 +5709,620 @@ test("a page whose files get lost on the way is loaded again", () => {
   assert.deepEqual([page.timers.length, page.reloads, kept.size], [1, 0, 0]);
 
   assert.equal(load({ isDesktop: true }).timers.length, 0);
+});
+/* ---------- Opening a project ---------- */
+
+const HOME = "C:\\Users\\me";
+const FOUND = [
+  { name: "shop-old", path: `${HOME}\\Documents\\shop-old`, used_at: "2026-12-30T10:00:00Z", folder_name: null },
+  { name: "shop", path: `${HOME}\\Desktop\\shop`, used_at: "2026-12-29T10:00:00Z", folder_name: null },
+  { name: "api", path: "D:\\work\\api", used_at: "2026-12-28T10:00:00Z", folder_name: "api", needs_choice: true },
+  { name: "site", path: `${HOME}\\Desktop\\site`, used_at: null, folder_name: "site (Desktop)" },
+];
+
+async function openFolderPage(answer, { desktop = false, threadId = null, projects = FOUND } = {}) {
+  const page = openPage(
+    (method, path, body) => {
+      const own = answer?.(method, path, body);
+      if (own) return own;
+      if (path === "/api/v1/fs/discover-projects") return { home: HOME, projects };
+      if (path === "/api/v1/folders" && method === "POST") return [201, { folder_name: body.folder_name || "chosen" }];
+    },
+    { desktop }
+  );
+  page.body = withContents(page.element("folder-body"), page.document);
+  page.element("folder-search").focus = () => (page.document.activeElement = page.element("folder-search"));
+  page.run("initFolderDialog(); createNewThread = async (folder) => (state.openedIn = folder)");
+  page.isOpen = () => page.element("folder-modal-backdrop").classList.has("is-open");
+  page.rows = () => [...page.body.innerHTML.matchAll(/connect-item-title">([^<]*)</g)].map(([, title]) => title);
+  page.type = async (text) => {
+    page.element("folder-search").value = text;
+    await page.element("folder-search").fire("input");
+  };
+  page.pick = async (selector) => {
+    await page.body.fire("click", page.body.querySelector(selector));
+    await settled();
+  };
+  page.enter = async () => {
+    await page.element("folder-form").fire("submit");
+    await settled();
+  };
+  page.taken = () => page.requests.filter(({ body }) => body && ("working_dir" in body)).map(({ path, body }) => ({ path, ...body }));
+  await page.run(`openFolderModal(${JSON.stringify(threadId)})`);
+  return page;
+}
+
+test("everything the project dialog needs is in index.html", () => {
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const ids = new Set(fs.readFileSync(SCRIPT, "utf8").match(/(?<=(?:getElementById|on)\(")(?:folder-|close-folder|new-folder|drop-hint)[\w-]*(?=")/g));
+  assert.ok(ids.size >= 8);
+  ids.forEach((id) => assert.ok(html.includes(`id="${id}"`), id));
+});
+
+test("a project is opened with one click, new ones stand first", async () => {
+  const page = await openFolderPage();
+  assert.equal(page.document.activeElement, page.element("folder-search"));
+  assert.deepEqual(page.rows(), ["Choose a folder…", "On another computer…", "shop-old", "shop", "api", "site (Desktop)"]);
+  assert.match(page.body.innerHTML, /On this computer[\s\S]*shop-old[\s\S]*~\\Documents[\s\S]*Already in Mirk[\s\S]*D:\\work/);
+  await page.pick(`[data-folder-path="${FOUND[1].path}"]`);
+  assert.deepEqual(page.taken(), [{ path: "/api/v1/folders", folder_name: "shop", working_dir: FOUND[1].path }]);
+  assert.deepEqual([page.isOpen(), page.run("state.openedIn")], [false, "shop"]);
+
+  // One that has another name in Mirk keeps it.
+  await page.run("openFolderModal()");
+  await page.pick(`[data-folder-path="${FOUND[3].path}"]`);
+  assert.equal(page.taken()[1].folder_name, "site (Desktop)");
+});
+
+test("typing finds a project, and Enter takes the one that is marked", async () => {
+  const page = await openFolderPage();
+  await page.enter();
+  assert.deepEqual(page.taken(), [], "nothing is typed yet");
+  await page.type("SHOP");
+  assert.deepEqual(page.rows().slice(0, 2), ["shop", "shop-old"], "the whole name comes first");
+  assert.ok(!page.rows().some((title) => title.startsWith("Create")));
+  assert.equal(page.body.innerHTML.match(/is-next/g).length, 1);
+  await page.enter();
+  assert.equal(page.taken()[0].working_dir, FOUND[1].path);
+
+  await page.run("openFolderModal()");
+  await page.type("bakery");
+  assert.equal(page.rows()[0], "Create “bakery”");
+  await page.enter();
+  assert.deepEqual(page.taken()[1], { path: "/api/v1/folders", folder_name: "bakery", working_dir: null });
+
+  // As "Copy as path" in Windows writes it.
+  await page.run("openFolderModal()");
+  await page.type(' "C:\\Users\\me\\My app" ');
+  await page.enter();
+  assert.deepEqual(page.taken()[2], { path: "/api/v1/folders", folder_name: null, working_dir: "C:\\Users\\me\\My app" });
+});
+
+test("the project with exactly the typed name comes first, also one that Mirk has already", async () => {
+  const more = { name: "my api", path: `${HOME}\\Desktop\\my api`, used_at: null, folder_name: null };
+  const page = await openFolderPage(null, { projects: [...FOUND, more] });
+  await page.type("API");
+  assert.deepEqual(page.rows(), ["api", "my api", "Choose a folder…", "On another computer…"]);
+  // By the name that it has in the list of chats too, before one whose folder has that name.
+  const twin = { name: "site (Desktop)", path: "D:\\site (Desktop)", used_at: null, folder_name: "other" };
+  page.run(`foundProjects.list.unshift(${JSON.stringify(twin)})`);
+  await page.type("site (desktop)");
+  assert.deepEqual(page.rows(), ["site (Desktop)", "other", "Choose a folder…", "On another computer…"]);
+  assert.match(page.body.innerHTML, /site \(Desktop\)<\/span>\s*<span class="connect-item-sub">~\\Desktop\\site</, "the folder has another name");
+  await page.enter();
+  assert.deepEqual(page.taken(), [{ path: "/api/v1/folders", folder_name: "site (Desktop)", working_dir: FOUND[3].path }]);
+  await page.run("openFolderModal()");
+  // The way to the home folder is not shown, so a word of it finds nothing.
+  await page.type("users");
+  assert.equal(page.rows()[0], "Create “users”");
+});
+
+test("nothing is made while the projects are still looked for", async () => {
+  const page = await openFolderPage();
+  page.run("foundProjects.list = null; foundProjects.problem = null; renderFolderDialog()");
+  await page.type("bakery");
+  assert.deepEqual(page.rows(), ["Choose a folder…", "On another computer…"]);
+  await page.enter();
+  assert.deepEqual([page.taken(), page.isOpen()], [[], true]);
+  // A path needs no list.
+  await page.type("D:\\work\\new");
+  await page.enter();
+  assert.equal(page.taken()[0].working_dir, "D:\\work\\new");
+});
+
+test("a project that cannot be opened leaves the dialog there", async () => {
+  const page = await openFolderPage((method, path) => path === "/api/v1/folders" && method === "POST" && [400, { error: "It is gone" }]);
+  await page.pick(`[data-folder-path="${FOUND[1].path}"]`);
+  assert.equal(page.isOpen(), true);
+  assert.match(page.element("mirk-toast").textContent, /It is gone/);
+  assert.equal(page.run("folderChoice.busy"), "");
+});
+
+test("the Mirk window asks Windows for the folder", async () => {
+  const page = await openFolderPage(null, { desktop: true });
+  const asks = () => page.told.filter((message) => message === "win:choose_folder").length;
+  await page.pick('[data-folder-act="choose"]');
+  await page.pick('[data-folder-act="choose"]');
+  assert.equal(asks(), 1, "one folder window at a time");
+  page.window.__mirkFolderChosen({ path: null, problem: null });
+  assert.deepEqual([page.taken(), page.run("folderChoice.busy"), page.isOpen()], [[], "", true]);
+
+  await page.pick('[data-folder-act="choose"]');
+  page.window.__mirkFolderChosen({ path: null, problem: "Choose a folder on the drive" });
+  assert.match(page.body.innerHTML, /role="alert">Choose a folder on the drive/);
+
+  // Outside the home folder: only a choice there allows it.
+  await page.pick('[data-folder-path="D:\\work\\api"]');
+  assert.deepEqual([asks(), page.taken()], [3, []]);
+  page.window.__mirkFolderChosen({ path: "D:\\work\\api", problem: null });
+  await settled();
+  assert.deepEqual(page.taken(), [{ path: "/api/v1/folders", folder_name: null, working_dir: "D:\\work\\api" }]);
+  assert.equal(page.isOpen(), false);
+});
+
+test("in a browser the folders are listed to step into", async () => {
+  const inside = { [HOME]: ["Desktop", "Music"], [`${HOME}\\Desktop`]: ["shop"] };
+  const page = await openFolderPage((_, path) => {
+    if (!path.startsWith("/api/v1/fs/folder")) return null;
+    const wanted = decodeURIComponent(path.split("?path=")[1] || HOME);
+    if (!inside[wanted]) return [400, { error: "No such folder" }];
+    return { path: wanted, parent: wanted === HOME ? null : HOME, folders: inside[wanted] };
+  });
+  await page.pick('[data-folder-act="choose"]');
+  assert.deepEqual(page.rows(), ["Desktop", "Music"]);
+  assert.equal(page.element("folder-back").hidden, false);
+  await page.pick(`[data-connect-folder="${HOME}\\Desktop"]`);
+  assert.deepEqual([page.rows(), page.element("folder-search").value], [["Up one folder", "shop"], `${HOME}\\Desktop`]);
+  await page.type("C:\\nowhere");
+  await page.enter();
+  assert.match(page.body.innerHTML, /No such folder/);
+  assert.deepEqual(page.rows(), ["Up one folder", "shop"], "the last list stays");
+  await page.type("D:\\typed");
+  await page.pick('[data-folder-act="take"]');
+  assert.equal(page.taken()[0].working_dir, "D:\\typed", "what the field says, not the list");
+
+  await page.run("openFolderModal()");
+  await page.pick('[data-folder-act="choose"]');
+  await page.element("folder-back").fire("click");
+  assert.equal(page.rows()[0], "Choose a folder…");
+});
+
+test("a chat without its folder is offered the one with the same name first", async () => {
+  const page = await openFolderPage((method, path) => method === "PATCH" && path === "/api/v1/threads/a" && chat("a", "IDLE"), { threadId: "a" });
+  page.run('state.threads = [{ thread_id: "a", folder: "demo", working_dir: "E:\\\\old\\\\Shop" }]; renderFolderDialog()');
+  assert.deepEqual(page.rows(), ["Choose a folder…", "shop", "shop-old", "api", "site (Desktop)"]);
+  assert.equal(page.element("folder-modal-title").textContent, "Where is the folder of this chat?");
+  await page.pick(`[data-folder-path="${FOUND[1].path}"]`);
+  assert.deepEqual(page.taken(), [{ path: "/api/v1/threads/a", folder_name: "shop", working_dir: FOUND[1].path }]);
+});
+
+test("a folder dropped on the window opens, one on the message box is named there", async () => {
+  const page = await openFolderPage(null, { desktop: true });
+  page.run('closeModal(document.getElementById("folder-modal-backdrop")); var written = []; writeAtCursor = (text) => written.push(text)');
+  page.window.devicePixelRatio = 2;
+  let at;
+  page.document.elementFromPoint = (...place) => ((at = place), { closest: () => null });
+  const hint = page.element("drop-hint");
+  page.window.__mirkDragged(true);
+  assert.deepEqual([hint.hidden, hint.querySelector("strong").textContent], [false, "Drop to open it as a project"]);
+  const folder = "D:\\work\\new app";
+  const opened = () => page.told.filter((message) => message === "win:open_dropped").length;
+  page.window.__mirkDropped({ folders: [folder], files: [], x: 400, y: 200 });
+  assert.deepEqual([hint.hidden, at.join(), opened()], [true, "200,100", 1]);
+  page.window.__mirkFolderChosen({ path: folder, problem: null });
+  await settled();
+  assert.equal(page.taken()[0].working_dir, folder);
+
+  page.document.elementFromPoint = () => ({ closest: (selector) => selector === ".composer-zone" });
+  page.window.__mirkDropped({ folders: [folder], files: ["C:\\a.txt"], x: 0, y: 0 });
+  page.window.__mirkDropped({ folders: [folder], files: [], x: 0, y: 0 });
+  assert.equal(page.run("JSON.stringify(written)"), JSON.stringify(['"D:\\work\\new app" C:\\a.txt', '"D:\\work\\new app"']));
+  assert.deepEqual([page.taken().length, opened()], [1, 1], "a path in a message opens nothing");
+
+  page.document.elementFromPoint = () => null;
+  page.window.__mirkDropped({ folders: ["D:\\"], files: [], x: 0, y: 0 });
+  page.window.__mirkFolderChosen({ path: null, problem: "Not a whole drive" });
+  assert.match(page.element("mirk-toast").textContent, /Not a whole drive/);
+  assert.equal(page.run("folderChoice.busy"), "");
+  page.window.__mirkDragged(null);
+  assert.equal(hint.hidden, true);
+
+  // It promises only what happens.
+  page.run('folderChoice.threadId = "a"');
+  page.window.__mirkDragged(true);
+  assert.equal(hint.querySelector("strong").textContent, "Drop to open it as a project");
+  page.run('openFolderModal("a")');
+  page.window.__mirkDragged(true);
+  assert.equal(hint.querySelector("strong").textContent, "Drop to use this folder");
+  page.window.__mirkDragged(false);
+  assert.equal(hint.querySelector("strong").textContent, "Drop one folder");
+  page.run('closeModal(document.getElementById("folder-modal-backdrop")); isDialogOpen = () => true');
+  page.window.__mirkDragged(true);
+  assert.equal(hint.hidden, true, "over another dialog nothing happens");
+});
+
+test("a project whose chat does not come leaves the dialog there", async () => {
+  const page = await openFolderPage();
+  page.run("createNewThread = async () => null");
+  await page.pick(`[data-folder-path="${FOUND[1].path}"]`);
+  assert.equal(page.isOpen(), true);
+});
+
+/* ---------- The panel on the right, the shortcuts and the stage ---------- */
+
+/** Presses a key with Ctrl. Returns whether the page kept it. */
+function pressCtrl(page, key) {
+  let kept = false;
+  page.window.fire("keydown", { key, ctrlKey: true, target: page.element("composer-input"), preventDefault: () => (kept = true) });
+  return kept;
+}
+
+test("the tasks panel opens in every width, and lies over the chat in a small window", async () => {
+  const page = openPage();
+  page.run("bindEvents()");
+  const root = page.element("ide-root").classList;
+  const button = page.element("toggle-right-btn");
+  await button.fire("click");
+  assert.deepEqual([root.contains("right-collapsed"), page.run('localStorage.getItem("mirk-drawer")')], [true, "closed"]);
+  pressCtrl(page, "j");
+  assert.equal(root.contains("right-collapsed"), false);
+
+  page.window.narrow = true;
+  assert.equal(page.run("drawerIsOpen()"), false);
+  await button.fire("click");
+  assert.deepEqual([root.contains("drawer-over"), page.run("drawerIsOpen()")], [true, true]);
+  assert.equal(page.run('localStorage.getItem("mirk-drawer")'), "open", "a wide window keeps what was chosen there");
+  page.window.fire("keydown", { key: "Escape", target: button, preventDefault() {} });
+  assert.equal(root.contains("drawer-over"), false);
+  page.run('openPreview({ kind: "page", name: "a.html", path: "C:\\\\a.html" })');
+  assert.equal(page.run("isPreviewSeen()"), true);
+  page.window.narrow = false;
+  page.run("moveDrawer()");
+  assert.deepEqual([root.contains("drawer-over"), page.run("isPreviewSeen()")], [false, true]);
+});
+
+test("the shortcuts do nothing behind an open dialog", () => {
+  const page = openPage();
+  page.run("bindEvents(); var made = 0; createNewThread = async () => made++; var isOver = true; isDialogOpen = () => isOver");
+  const root = page.element("ide-root").classList;
+  const before = [...root];
+  for (const key of ["n", "b", "j", "k", "`"]) assert.equal(pressCtrl(page, key), true, `${key} does nothing in the browser either`);
+  assert.equal(pressCtrl(page, "c"), false, "copying works");
+  assert.deepEqual([page.run("made"), [...root]], [0, before]);
+  page.run("isOver = false; state.stageTakeover = true; toggleImmersiveStage = (on) => (state.stageTakeover = on)");
+  pressCtrl(page, "n");
+  assert.deepEqual([page.run("made"), page.run("state.stageTakeover")], [1, false], "the new chat can be seen");
+});
+
+test("the stage names a Judge only when one has looked", () => {
+  const said = (verdict) => {
+    const page = openPage();
+    page.run("var said = []; stageRecord = (kind, text) => said.push(text); stageLive.turn = { endedAt: 0 }");
+    page.run(`stageOnJudge(${JSON.stringify(verdict)})`);
+    return page.run("said.join()");
+  };
+  const own = "mirk-internal-arbiter";
+  assert.equal(said({ judge_model_slug: own, verdict: "unverified", score: 100 }), "");
+  assert.equal(said({ judge_model_slug: own, verdict: "approved", score: 100 }), "");
+  assert.equal(said({ judge_model_slug: own, verdict: "needs_changes", score: 40 }), "Run checks 40/100 · asked for changes");
+  assert.equal(said({ judge_model_slug: "gpt", verdict: "approved", score: 91 }), "Judge 91/100 · passed");
+  assert.equal(said({ judge_model_slug: "gpt", verdict: "unverified", judge_unscored: true }), "Judge gave no score · not reviewed");
+});
+
+test("a provider that is not ready says what it needs", () => {
+  const page = openPage();
+  const label = (id) => page.run(`notReadyLabel({ provider_id: "${id}" })`);
+  assert.deepEqual(["ollama_local", "morse_api", "codex"].map(label), ["Not running", "API key missing", "Sign-in required"]);
+});
+
+test("the start page follows the providers", () => {
+  const page = openPage();
+  page.run("var drawn = 0; renderMessages = () => drawn++; state.messages = []");
+  const answer = (ready) => page.run(`applyProvidersPayload(${JSON.stringify({ providers: [{ ...provider("claude_code", "Claude"), ready }] })}); drawn`);
+  assert.deepEqual([answer(false), answer(true), answer(true), answer(false)], [0, 1, 1, 2]);
+  page.run('state.messages = [{ role: "user", content: "Hi" }]');
+  assert.equal(answer(true), 2, "a chat is not drawn again for that");
+});
+
+test("a command that failed is forgotten when a later one works", () => {
+  const page = openPage();
+  const failed = (...codes) => page.run(`termState.entries = ${JSON.stringify(codes.map((exit_code, i) => ({ cmd_id: `c${i}`, exit_code, running: exit_code === undefined })))}; latestFailedTerminalEntry()?.cmd_id`);
+  assert.deepEqual([failed(0, 1), failed(1, 0), failed(1, undefined), failed(130), failed()], ["c1", undefined, "c0", undefined, undefined]);
+});
+
+test("a project that was folded stays so after the next start", () => {
+  const stored = new Map();
+  openPage(null, { stored }).run('foldProject("shop", true); foldProject("api", true); foldProject("api", false)');
+  assert.equal(openPage(null, { stored }).run("[...state.collapsedFolders].join()"), "shop");
+});
+
+test("the open chat has its row, also when the list does not hold it", async () => {
+  const page = openPage((_, path) => (path === "/api/v1/threads/old" ? { ...chat("old", "IDLE"), thread: local("old", "01") } : undefined));
+  await page.run('openThread("old")');
+  assert.equal(page.run('state.threads.filter((t) => t.thread_id === "old").length'), 1);
+  page.run("gatherChats(); gatherChats()");
+  assert.equal(page.run('state.threads.filter((t) => t.thread_id === "old").length'), 1);
+});
+
+/* ---------- The part of a long chat that is drawn ---------- */
+
+/** A page in which chat "a" has `count` messages. `drawn()` says which of them the page shows. */
+function openLongChat(count, text = (i) => `Message ${i}`) {
+  const page = openPage();
+  const { createElement } = page.document;
+  page.document.createElement = (tag) =>
+    tag !== "template" ? createElement(tag) : { set innerHTML(html) { this.content = TreeNode.of(html); } };
+  const blocks = [];
+  page.element("chat-earlier").after = (block) => {
+    blocks.unshift(block);
+    block.remove = () => blocks.splice(blocks.indexOf(block), 1);
+    block.offsetHeight = 900;
+    for (const el of block.children) el.replaceWith = (next) => block.children.splice(block.children.indexOf(el), 1, next);
+  };
+  let last = [];
+  page.window.keepColumn = (html) => (last = html);
+  page.run("patchMessageColumn = (col, key, html) => { keepColumn(html); return true; }; watchChatStart(); initFind()");
+  const messages = Array.from({ length: count }, (_, i) => ({ message_id: `m${i}`, role: i % 2 ? "assistant" : "user", content: text(i) }));
+  const show = (list = messages, chatId = "a") => {
+    page.window.shown = JSON.parse(JSON.stringify(list));
+    page.run(`state.activeThreadId = "${chatId}"; state.messages = shown; renderMessages()`);
+  };
+  const places = (html) => [...html.matchAll(/data-msg-copy="(\d+)"/g)].map(([, i]) => Number(i));
+  const inBlock = (block) =>
+    block.children.flatMap(function all(el) {
+      const own = el.getAttribute("data-msg-copy");
+      return [...(own ? [Number(own)] : []), ...el.children.flatMap(all)];
+    });
+  const drawn = () => {
+    const all = [...blocks.flatMap(inBlock), ...places(last.join(""))];
+    assert.deepEqual(all, all.map((_, i) => all[0] + i), "each message once and in order");
+    return [all[0], all.length];
+  };
+  show();
+  return { ...page, messages, blocks, show, drawn, button: page.element("chat-earlier") };
+}
+
+test("a long chat begins with its last messages, and the others are one click away", async () => {
+  const { show, drawn, button, messages } = openLongChat(400);
+  assert.deepEqual(drawn(), [250, 150]);
+  assert.equal(button.hidden, false);
+  assert.equal(button.textContent, "Show earlier messages (250)");
+  await button.fire("click");
+  assert.deepEqual(drawn(), [150, 250]);
+  // What comes in leaves it as it is.
+  show([...messages, { message_id: "new", role: "user", content: "And now?" }]);
+  assert.deepEqual(drawn(), [150, 251]);
+  await button.fire("click");
+  await button.fire("click");
+  assert.deepEqual(drawn(), [0, 401]);
+  assert.equal(button.hidden, true);
+  show(messages.slice(0, 300), "b");
+  assert.deepEqual(drawn(), [150, 150], "another chat begins at its own end");
+});
+
+test("a short chat is drawn whole and has no button", () => {
+  const { drawn, button } = openLongChat(150);
+  assert.deepEqual(drawn(), [0, 150]);
+  assert.equal(button.hidden, true);
+});
+
+test("earlier messages that change are drawn again, as many as before", async () => {
+  const { show, drawn, blocks, button, messages } = openLongChat(400);
+  await button.fire("click");
+  await button.fire("click");
+  const before = [...blocks];
+  show();
+  assert.deepEqual(blocks, before, "the same messages stay as they are");
+  const elements = [...blocks[0].children];
+  show(messages.map((m, i) => (i === 100 ? { ...m, content: "Rewritten" } : m)));
+  assert.deepEqual(blocks, before);
+  const isOther = blocks[0].children.flatMap((el, i) => (el === elements[i] ? [] : [i]));
+  assert.deepEqual(isOther, [50, 51], "it, and the one behind it, whose name depends on it");
+  assert.match(blocks[0].children[50].textContent, /Rewritten/);
+  assert.deepEqual(drawn(), [50, 350]);
+  // A chat that was compacted has fewer than the page began with.
+  show(messages.slice(0, 40));
+  assert.deepEqual(drawn(), [0, 40]);
+  assert.equal(blocks.length, 0);
+});
+
+test("whoever reads further up stays there when messages before it come or go", () => {
+  const { run, element, show, messages } = openLongChat(400);
+  // Each message is 100 high, the 300th is at the top of the view.
+  run("messageElement = (i) => ({ getBoundingClientRect: () => ({ top: (i - 300) * 100, bottom: (i - 299) * 100 }) }); chatEnd.isFollowed = false");
+  run("patchMessageColumn = () => false");
+  const box = element("chat-scroller");
+  const at = (list) => {
+    box.scrollTop = 5000;
+    show(list);
+    return box.scrollTop;
+  };
+  assert.equal(at([...messages, { message_id: "new", role: "assistant", content: "More" }]), 5000);
+  const merged = ["x", "y"].map((id) => ({ message_id: id, role: "user", content: "From elsewhere" }));
+  assert.equal(at([...messages.slice(0, 280), ...merged, ...messages.slice(280)]), 5200);
+  assert.equal(at(messages), 4800);
+  run("chatEnd.isFollowed = true");
+  assert.equal(run("placeOfReader()"), null);
+});
+
+test("earlier messages come by themselves near the top, and far ones rest with their real size", async () => {
+  const { element, window, blocks, drawn } = openLongChat(700);
+  window.requestAnimationFrame = (draw) => setTimeout(draw);
+  const box = element("chat-scroller");
+  box.scrollTop = 5000;
+  await box.fire("scroll");
+  await settled();
+  assert.equal(blocks.length, 0);
+  box.scrollTop = 900;
+  for (let i = 0; i < 4; i++) {
+    await box.fire("scroll");
+    await settled();
+  }
+  assert.deepEqual(drawn(), [150, 550]);
+  assert.deepEqual(blocks.map((block) => block.classList.contains("is-resting")), [false, false, true, true]);
+  assert.equal(blocks[2].style.containIntrinsicSize, "auto 900px");
+});
+
+test("Ctrl+F finds a text anywhere in the chat, the newest message first", async () => {
+  const { run, element, drawn } = openLongChat(400, (i) => (i % 100 === 5 ? `A FIŞ and İstanbul ${i}` : `Message ${i}`));
+  run("markFound = () => []; messageElement = ((find) => (i) => (find(i), document.createElement('div')))(messageElement)");
+  const [input, count] = [element("chat-find-input"), element("chat-find-count")];
+  input.select = () => {};
+  element("chat-find").hidden = true;
+  assert.equal(run("openFind()"), true);
+  assert.equal(element("chat-find").hidden, false);
+  const look = async (text) => {
+    input.value = text;
+    await input.fire("input");
+    return count.textContent;
+  };
+  for (const text of ["fiş", "istanbul", "ISTANBUL", " İstanbul "]) assert.equal(await look(text), "4 of 4", text);
+  assert.deepEqual(drawn(), [250, 150]);
+  run("goToHit(chatFind.at - 1)");
+  assert.equal(count.textContent, "3 of 4");
+  assert.equal(drawn()[0] <= 205, true, "it was not drawn before");
+  run("goToHit(chatFind.at + 1); goToHit(chatFind.at + 1)");
+  assert.equal(count.textContent, "1 of 4", "and round again");
+  assert.equal(drawn()[0], 0);
+  assert.equal(await look("nowhere"), "Not found");
+  assert.equal(await look(""), "");
+  run("closeFind()");
+  assert.equal(element("chat-find").hidden, true);
+  run("state.messages = []");
+  assert.equal(run("openFind()"), false, "there is nothing to search");
+});
+
+test("what is found is what can be read, not how it was written", () => {
+  const { run } = openLongChat(1);
+  const has = (message, text) => run(`searchedText(${JSON.stringify({ role: "assistant", ...message })}).includes(foldCase(${JSON.stringify(text)}))`);
+  const content = "The **total price** is wrong in `app.js` and [there](https://x.example/y) & <here>\n\nNext\n\n```js\nlet a = 2 ** 3;\nrun(a);\n```";
+  for (const text of ["total price is wrong", "app.js and there & <here>", "a = 2 ** 3"]) assert.equal(has({ content }, text), true, text);
+  for (const text of ["**total", "x.example", "<strong", "Copy", "hereNext", "3;run"]) assert.equal(has({ content }, text), false, text);
+  assert.equal(has({ role: "user", content: "a **b**" }, "**b**"), true, "a message of the person is shown as written");
+  assert.equal(has({ content: "Tools run: Bash, mcp__x__read_page" }, "ran bash, read page"), true);
+  const change = { file_path: "src/invoice.rs", additions: 1, deletions: 0, lines: ["+let sum_of_lines = 1;"] };
+  assert.equal(has({ content: "Done", code_diff: change }, "invoice.rs"), true);
+  assert.equal(has({ content: "Done", code_diff: change }, "sum_of_lines"), true);
+});
+
+test("the count of the search belongs to the messages that are there now", async () => {
+  const { run, element, show, messages } = openLongChat(10, (i) => (i === 3 || i === 7 ? "zebra" : `Message ${i}`));
+  run("markFound = () => []; messageElement = () => document.createElement('div')");
+  const [input, count] = [element("chat-find-input"), element("chat-find-count")];
+  const look = async (text) => ((input.value = text), await input.fire("input"));
+  input.select = () => {};
+  element("chat-find").hidden = true;
+  run("openFind()");
+  await look("zebra");
+  run("stepToHit(-1)");
+  assert.equal(count.textContent, "1 of 2");
+  const more = [...messages, { message_id: "new", role: "assistant", content: "One more zebra and a lion" }];
+  show(more);
+  assert.equal(count.textContent, "1 of 3");
+  await look("lion");
+  show(messages);
+  assert.equal(count.textContent, "Not found");
+  show(more);
+  assert.equal(count.textContent, "1 found", "nobody was taken there");
+  run("stepToHit(-1)");
+  assert.equal(count.textContent, "1 of 1");
+  show(messages, "b");
+  assert.equal(element("chat-find").hidden, true, "another chat");
+});
+
+test("a change too large for its card says how many lines are missing", () => {
+  const { run } = openLongChat(1);
+  const card = (additions, lines) => {
+    const change = { file_path: "a.txt", additions, deletions: 1, lines };
+    return run(`messageHtml(${JSON.stringify({ role: "assistant", content: "Done", code_diff: change })}, 0)`);
+  };
+  const lines = ["@@ -1 +1,2 @@", "-old", "+new", " same", "+more"];
+  assert.doesNotMatch(card(2, lines), /diff-more/);
+  assert.match(card(3, lines), />1 more changed line</);
+  assert.match(card(9, lines), />7 more changed lines</);
+});
+
+test("the taskbar button lights up when a chat asks or has answered, unless Mirk is in front", async () => {
+  const page = openPage(
+    (_, path) => {
+      if (isAbout(path, "approvals")) return { approvals: [] };
+      if (isAbout(path, "messages")) return chat("a", "COMPLETED", "completed");
+    },
+    { desktop: true }
+  );
+  const lit = () => page.told.splice(0).filter((message) => message === "win:attention").length;
+  await page.run('sendPrompt({ prompt: "go on" })');
+  assert.equal(lit(), 0);
+  page.window.focused = false;
+  await page.run('sendPrompt({ prompt: "go on" })');
+  assert.equal(lit(), 1);
+  page.run(`addApproval("a", ${JSON.stringify(question("q1"))}); paintAttention()`);
+  assert.equal(lit(), 1, "once for a question, however often it is painted");
+  // Most turns end like this: the message is only taken, and the daemon says later that it is through.
+  page.run('noteWorkingSessions(["s-a", "s-b"])');
+  assert.equal(lit(), 0);
+  page.run('noteWorkingSessions(["s-b"])');
+  assert.equal(lit(), 1);
+  // A second question lights it up again, an answered one does not.
+  page.run(`addApproval("b", ${JSON.stringify(question("q2"))}); paintAttention()`);
+  assert.equal(lit(), 1);
+  page.run('approvalsOf("a").length = 0; paintAttention()');
+  assert.equal(page.run("toldWaiting.size"), 1);
+  assert.equal(lit(), 0);
+});
+
+test("a very long text asks for skills only with its beginning and its end", async () => {
+  const page = openPage();
+  // A cut through a character of two parts must not stop the request.
+  const text = `Fill in the form ${"😀".repeat(5000)}!${"😀".repeat(5000)} by tonight`;
+  page.element("composer-input").value = text;
+  await page.run("updateLivePreview()");
+  await settled();
+  const asked = page.requests.filter(({ path }) => path.startsWith("/api/v1/devsly/skills")).at(-1).path;
+  const words = new URLSearchParams(asked.split("?")[1]).get("q");
+  assert.ok(words.startsWith("Fill in the form") && words.endsWith("by tonight"));
+  assert.equal(words.length, 6001);
+  assert.equal(page.requests.find(({ path }) => path === "/api/v1/route/preview").body.prompt, text, "the choice of the model sees all");
+});
+
+test("the finished answer goes on with what was drawn while it was written", () => {
+  const page = openPage();
+  const node = (html, is) => ({
+    html, is,
+    isEqualNode: (other) => html === other.html,
+    replaceWith(other) {
+      const all = page.window.finished.children;
+      all[all.indexOf(this)] = other;
+    },
+  });
+  const finish = (written, finished, { thoughts = false } = {}) => {
+    page.window.written = { children: written.map((html) => node(html, "live")) };
+    const children = [...(thoughts ? ["thoughts"] : []), ...finished].map((html) => node(html, "new"));
+    page.window.finished = { children, firstElementChild: { matches: () => thoughts } };
+    page.run("keepWrittenAnswer(window.written, window.finished)");
+    return children.map((el) => el.is).join(" ");
+  };
+  assert.equal(finish(["One", "code", "Tw"], ["One", "code", "Two"], { thoughts: true }), "new live live new", "the last one was not whole yet");
+  assert.equal(finish(["One", "code"], ["One", "code", "Two", "You stopped this answer"]), "live live new new");
+  assert.equal(finish(["One", '<a href="old">docs</a>', "Two"], ["One", '<a href="new">docs</a>', "Two"]), "live new new");
+  page.run("keepWrittenAnswer(window.written, undefined)");
+});
+
+test("Ctrl with + and - makes the desktop window larger and smaller, and it stays so", async () => {
+  const stored = new Map();
+  const open = () => {
+    const page = openPage(undefined, { desktop: true, stored });
+    page.run("initDesktopZoom()");
+    page.zooms = () => page.told.splice(0).filter((message) => message.startsWith("win:zoom:"));
+    return page;
+  };
+  const page = open();
+  assert.deepEqual(page.zooms(), []);
+  for (const key of ["+", "=", "-", "a"]) await page.document.fire("keydown", undefined, { key, ctrlKey: true });
+  await page.document.fire("keydown", undefined, { key: "+" });
+  assert.deepEqual(page.zooms(), ["win:zoom:110", "win:zoom:125", "win:zoom:110"]);
+  const next = open();
+  assert.deepEqual(next.zooms(), ["win:zoom:110"]);
+  await next.document.fire("keydown", undefined, { key: "0", ctrlKey: true });
+  assert.deepEqual(next.zooms(), ["win:zoom:100"]);
 });

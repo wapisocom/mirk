@@ -267,7 +267,7 @@ pub(crate) async fn open_handler(
     let Some(cwd) = session.cwd.as_deref() else {
         return json_error(StatusCode::CONFLICT, "This session has no project folder.");
     };
-    let dir = match paths::validate_user_dir(cwd, &state.allowed_roots) {
+    let dir = match state.places.check(cwd) {
         Ok(dir) => dir.to_string_lossy().into_owned(),
         Err(why) => {
             let why = format!("The folder of this session cannot be used: {why}");

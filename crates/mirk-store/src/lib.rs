@@ -37,7 +37,7 @@ const BUSY_LIMIT: Duration = Duration::from_secs(5);
 const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 13;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -82,7 +82,7 @@ pub struct DiscoveredModelRecord {
 }
 
 /// Input for [`MirkStore::upsert_discovered_models`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredModelInput {
     pub slug: String,
     pub api_model_id: String,
@@ -910,6 +910,22 @@ fn apply_migration(tx: &Transaction<'_>, version: i64) -> Result<()> {
             tx.execute_batch(chat_parts::TABLES)?;
             chat_parts::tidy(tx)?;
         }
+        13 => {
+            if !column_exists(tx, "connected_models", "default_on")? {
+                // Without this: nobody noted whether the switch was moved by the person.
+                tx.execute_batch(
+                    "ALTER TABLE connected_models ADD COLUMN default_on INTEGER NULL",
+                )?;
+            }
+            // Still with the time of the list that came with an early version, so nobody ever
+            // touched the switch. That list had some of the best models off.
+            tx.execute(
+                "UPDATE connected_models SET default_on = 0
+                 WHERE provider_id IS NOT NULL AND enabled = 0 AND updated_at IN
+                    (SELECT updated_at FROM connected_models WHERE provider_id IS NULL)",
+                [],
+            )?;
+        }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
     Ok(tx.pragma_update(None, "user_version", version)?)
@@ -1449,7 +1465,8 @@ impl MirkStore {
         guard.execute(
             "INSERT INTO connected_models (slug, enabled, auth_source, updated_at)
              VALUES (?1, ?2, 'sdk_or_cli', ?3)
-             ON CONFLICT(slug) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+             ON CONFLICT(slug) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at,
+                default_on = 1",
             params![slug, i32::from(enabled), Utc::now().to_rfc3339()],
         )?;
         Ok(())
@@ -1457,7 +1474,9 @@ impl MirkStore {
 
     /// Records the result of a discovery run for `provider`: every model in `models` becomes
     /// (or stays) `available`, refreshing its metadata and `discovered_at`, while the user's
-    /// `enabled` choice of existing rows is never touched. Rows of this provider that are NOT in
+    /// `enabled` choice of existing rows is never touched. A model that is off only because it was
+    /// off by default is no such choice: it goes on once its provider lists it as a main model. (The
+    /// built-in list comes first and has all models of Claude off.) Rows of this provider that are NOT in
     /// `models` are marked unavailable (not deleted, so a later reconnect restores the choice).
     /// Callers must not pass a fallback/failed result here unless they want it to supersede the
     /// previous list; on a failed discovery simply do not call this.
@@ -1470,17 +1489,41 @@ impl MirkStore {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         let mut seen: HashSet<&str> = HashSet::new();
+        // Whoever wants none of the main models switches the provider off. Before `default_on` was
+        // noted, all of them could end up off by themselves.
+        let is_on = |slug: &str| -> Result<bool> {
+            let found = tx
+                .query_row(
+                    "SELECT enabled FROM connected_models WHERE slug = ?1 AND provider_id = ?2",
+                    params![slug, provider],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(found.unwrap_or(false))
+        };
+        let mut has_main_model = false;
+        for m in models.iter().filter(|m| m.default_enabled) {
+            has_main_model |= is_on(&m.slug)?;
+        }
         for m in models {
             seen.insert(m.slug.as_str());
             tx.execute(
                 "INSERT INTO connected_models
                     (slug, enabled, auth_source, updated_at, provider_id, api_model_id, display_name,
-                     context_window, source, runnable_via, available, discovered_at, benchlm_match)
-                 VALUES (?1, ?2, 'provider_discovery', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?3, ?10)
+                     context_window, source, runnable_via, available, discovered_at, benchlm_match,
+                     default_on)
+                 VALUES (?1, ?2, 'provider_discovery', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?3, ?10, ?2)
                  ON CONFLICT(slug) DO UPDATE SET
                     enabled = CASE
                         WHEN connected_models.provider_id IS NULL THEN excluded.enabled
+                        WHEN COALESCE(connected_models.default_on, ?11) = 0
+                            THEN MAX(connected_models.enabled, excluded.enabled)
                         ELSE connected_models.enabled
+                    END,
+                    default_on = CASE
+                        WHEN connected_models.provider_id IS NULL OR excluded.default_on = 1
+                            THEN excluded.default_on
+                        ELSE connected_models.default_on
                     END,
                     auth_source = 'provider_discovery',
                     provider_id = excluded.provider_id,
@@ -1503,6 +1546,7 @@ impl MirkStore {
                     m.source,
                     m.runnable_via,
                     m.benchlm_match,
+                    i32::from(has_main_model),
                 ],
             )?;
         }
@@ -5973,7 +6017,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mirk-both-{}.db", std::process::id()));
         drop(MirkStore::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION - 1)
+            .unwrap();
         // The first one is at it. The other one waits and then has nothing to do.
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         let other = {
@@ -5981,9 +6026,10 @@ mod tests {
             std::thread::spawn(move || MirkStore::open(path).unwrap().schema_version().unwrap())
         };
         std::thread::sleep(BUSY_LIMIT + Duration::from_secs(1));
-        conn.pragma_update(None, "user_version", 12).unwrap();
+        conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)
+            .unwrap();
         conn.execute_batch("COMMIT").unwrap();
-        assert_eq!(other.join().unwrap(), 12);
+        assert_eq!(other.join().unwrap(), LATEST_SCHEMA_VERSION);
         drop(conn);
         std::fs::remove_file(path).unwrap();
     }
@@ -6605,6 +6651,78 @@ mod tests {
     }
 
     #[test]
+    fn models_that_nobody_switched_off_go_on() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let models = ["m1", "m2", "m3"].map(|slug| input(slug, true));
+        let list = || {
+            store
+                .upsert_discovered_models("claude_code", &models)
+                .unwrap()
+        };
+        let enabled = || {
+            let mut slugs: Vec<_> = store
+                .enabled_available_provider_model_slugs()
+                .unwrap()
+                .into_iter()
+                .collect();
+            slugs.sort();
+            slugs
+        };
+        let as_before = |sql: &str| {
+            let sql = format!("UPDATE connected_models SET default_on = NULL WHERE provider_id IS NOT NULL; {sql}");
+            store.lock().execute_batch(&sql).unwrap();
+        };
+        list();
+        // An earlier version left all of them off.
+        as_before("UPDATE connected_models SET enabled = 0 WHERE provider_id IS NOT NULL");
+        list();
+        assert_eq!(enabled(), ["m1", "m2", "m3"]);
+        // One that is off among others can be the choice of the person.
+        as_before("UPDATE connected_models SET enabled = 0, updated_at = 'x' WHERE slug = 'm2'");
+        list();
+        assert_eq!(enabled(), ["m1", "m3"]);
+        // Also when the list that comes with Mirk is there first: it has no main models.
+        as_before("");
+        let built_in = ["m1", "m2", "m3"].map(|slug| input(slug, false));
+        store
+            .upsert_discovered_models("claude_code", &built_in)
+            .unwrap();
+        list();
+        assert_eq!(enabled(), ["m1", "m3"]);
+        // But not when it was never touched since the list that came with Mirk.
+        as_before(
+            "UPDATE connected_models SET enabled = 0, updated_at =
+                (SELECT updated_at FROM connected_models WHERE provider_id IS NULL LIMIT 1)
+             WHERE slug = 'm3'",
+        );
+        {
+            let guard = store.lock();
+            let tx = guard.unchecked_transaction().unwrap();
+            apply_migration(&tx, 13).unwrap();
+            tx.commit().unwrap();
+        }
+        list();
+        assert_eq!(enabled(), ["m1", "m3"]);
+    }
+
+    #[test]
+    fn a_model_that_was_switched_on_and_off_again_stays_off() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let list = |is_main| {
+            let models = [input("m1", true), input("m2", is_main)];
+            store
+                .upsert_discovered_models("claude_code", &models)
+                .unwrap();
+        };
+        list(false);
+        store.set_model_connection("m2", true).unwrap();
+        store.set_model_connection("m2", false).unwrap();
+        list(true);
+        let enabled = store.enabled_available_provider_model_slugs().unwrap();
+        assert!(enabled.contains("m1") && !enabled.contains("m2"));
+    }
+
+    #[test]
     fn discovered_models_keep_user_choice_and_track_availability() {
         let store = MirkStore::open_in_memory().unwrap();
         store
@@ -6617,6 +6735,23 @@ mod tests {
         assert!(enabled.contains("m1") && !enabled.contains("m2"));
         // BenchLM seeded rows stay out of the provider slug space.
         assert!(!enabled.contains("claude-sonnet-5-5"));
+
+        // m2 was off by default, and is a main model now
+        store
+            .upsert_discovered_models("claude_code", &[input("m1", true), input("m2", true)])
+            .unwrap();
+        let enabled = || store.enabled_available_provider_model_slugs().unwrap();
+        assert!(enabled().contains("m2"));
+        // a shorter list for a while changes nothing, and neither does a choice made meanwhile
+        store
+            .upsert_discovered_models("claude_code", &[input("m1", true), input("m2", false)])
+            .unwrap();
+        assert!(enabled().contains("m2"));
+        store.set_model_connection("m2", false).unwrap();
+        store
+            .upsert_discovered_models("claude_code", &[input("m1", true), input("m2", true)])
+            .unwrap();
+        assert!(!enabled().contains("m2"));
 
         // user turns m1 off
         store.set_model_connection("m1", false).unwrap();

@@ -336,7 +336,11 @@ fn extract_explicit_clauses(prompt: &str) -> Vec<String> {
         if paren_depth == 0 && matches!(bytes[pos], b' ' | b',' | b'.' | b';') {
             let tail = &trimmed[pos..];
             let mut matched_len = None;
+            let next = bytes.get(pos + 1).map(u8::to_ascii_lowercase);
             for (conn_len, conn) in &folded_connectors {
+                if next.is_some_and(|next| next.is_ascii() && next != conn.as_bytes()[1]) {
+                    continue;
+                }
                 let conn_len = *conn_len;
                 // Case-insensitive prefix check on `tail` preserving exact UTF-8 byte length in `trimmed`.
                 if tail.len() >= conn_len && tail.is_char_boundary(conn_len) {
@@ -664,10 +668,36 @@ pub fn decompose_and_plan(
     connected_slugs: Option<&HashSet<String>>,
     effort_override: Option<EffortLevel>,
 ) -> Option<DecompositionPlan> {
-    let mono_profile = classify_task(prompt, estimated_repo_context_tokens);
+    plan_task(
+        router,
+        session_id,
+        &classify_task(prompt, estimated_repo_context_tokens),
+        estimated_repo_context_tokens,
+        mode,
+        session_budget_usd,
+        excluded,
+        connected_slugs,
+        effort_override,
+    )
+}
+
+/// [`decompose_and_plan`] for a message that was judged already, together with the chat it is in.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_task(
+    router: &SmartRouter,
+    session_id: &str,
+    mono_profile: &TaskProfile,
+    estimated_repo_context_tokens: usize,
+    mode: RoutingMode,
+    session_budget_usd: f64,
+    excluded: &HashSet<EngineId>,
+    connected_slugs: Option<&HashSet<String>>,
+    effort_override: Option<EffortLevel>,
+) -> Option<DecompositionPlan> {
+    let prompt = mono_profile.raw_prompt.as_str();
     let monolithic_routing = router.route_with_connections(
         session_id,
-        &mono_profile,
+        mono_profile,
         mode,
         session_budget_usd,
         excluded,
@@ -901,13 +931,7 @@ pub fn decompose_and_plan(
     // Pick Judge distinct from final worker (or Fable across the whole pipeline).
     let final_worker = &coalesced.last().unwrap().routing.selected_model_slug;
     let recommended_arbiter = router
-        .select_arbiter(
-            &mono_profile,
-            final_worker,
-            connected_slugs,
-            excluded,
-            false,
-        )
+        .select_arbiter(mono_profile, final_worker, connected_slugs, excluded, false)
         .or_else(|| monolithic_routing.recommended_arbiter.clone());
 
     Some(DecompositionPlan {

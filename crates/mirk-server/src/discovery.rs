@@ -20,6 +20,7 @@ use mirk_bridge::{
     ModelSource, ProviderCredentials, ProviderId, ProviderProbeDetail, RunnableVia,
 };
 use mirk_core::protocol::ServerWsEvent;
+use mirk_core::{infer_model_archetype, ModelArchetype};
 use mirk_store::DiscoveredModelInput;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,8 +48,8 @@ pub(crate) struct DiscoveryRuntime {
     pub home_override: Option<PathBuf>,
     bg_running: AtomicBool,
     last_bg: Mutex<Option<Instant>>,
-    /// Last applied `(fetched_at, ready)` per provider: skips redundant store writes.
-    applied: Mutex<HashMap<ProviderId, (DateTime<Utc>, bool)>>,
+    /// What was last applied per provider: skips redundant store writes.
+    applied: Mutex<HashMap<ProviderId, Applied>>,
     seeded: AtomicBool,
     /// Spacing for person-triggered forced refreshes (`ZERO` when a custom service is injected:
     /// that service brings its own limiter).
@@ -135,6 +136,15 @@ pub fn router_runnable(m: &ProviderModelSpec) -> bool {
 pub(crate) fn is_switched_on(switches: &HashMap<String, bool>, r: &ProviderProbeReport) -> bool {
     let switch = switches.get(r.provider_id.as_str()).copied();
     switch.unwrap_or(r.installed && r.authenticated)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Applied {
+    fetched_at: DateTime<Utc>,
+    is_ready: bool,
+    /// The models themselves: of two checks at the same time, one can bring the older list with the
+    /// time of the newer one. With only the time, the right list was never stored.
+    models: Option<Vec<DiscoveredModelInput>>,
 }
 
 fn model_input(m: &ProviderModelSpec) -> DiscoveredModelInput {
@@ -431,13 +441,19 @@ impl AppState {
         for rep in reports {
             let pid = rep.provider_id;
             let outcome = outcomes.get(&pid);
-            let prev = applied.get(&pid).copied();
+            let prev = applied.get(&pid).cloned();
+            let was_ready = prev.as_ref().map(|prev| prev.is_ready);
             if !rep.ready {
-                if prev.map(|(_, r)| r) != Some(false) {
+                if was_ready != Some(false) {
                     if let Err(err) = self.store.mark_provider_models_unavailable(pid.as_str()) {
                         warn!("marking {} models unavailable failed: {err}", pid.as_str());
                     }
-                    applied.insert(pid, (prev.map(|(t, _)| t).unwrap_or_else(Utc::now), false));
+                    let now = Applied {
+                        fetched_at: prev.map_or_else(Utc::now, |prev| prev.fetched_at),
+                        is_ready: false,
+                        models: None,
+                    };
+                    applied.insert(pid, now);
                 }
                 continue;
             }
@@ -445,14 +461,19 @@ impl AppState {
             let Some(o) = outcome else { continue };
             if o.error.is_some() || o.source == ModelSource::LastGood {
                 // Its list could not be read anew, but it is on: the known models work again.
-                if !matches!(prev, Some((_, true))) {
+                if was_ready != Some(true) {
                     let slugs: Vec<String> = rep.models.iter().map(|m| m.slug.clone()).collect();
                     match self
                         .store
                         .mark_provider_models_available(pid.as_str(), &slugs)
                     {
                         Ok(_) => {
-                            applied.insert(pid, (o.fetched_at, true));
+                            let now = Applied {
+                                fetched_at: o.fetched_at,
+                                is_ready: true,
+                                models: None,
+                            };
+                            applied.insert(pid, now);
                         }
                         Err(err) => {
                             warn!("marking {} models available failed: {err}", pid.as_str());
@@ -461,13 +482,18 @@ impl AppState {
                 }
                 continue;
             }
-            if prev == Some((o.fetched_at, true)) {
+            let now = Applied {
+                fetched_at: o.fetched_at,
+                is_ready: true,
+                models: Some(rep.models.iter().map(model_input).collect()),
+            };
+            if prev.as_ref() == Some(&now) {
                 continue;
             }
-            let inputs: Vec<DiscoveredModelInput> = rep.models.iter().map(model_input).collect();
-            match self.store.upsert_discovered_models(pid.as_str(), &inputs) {
+            let inputs = now.models.as_deref().unwrap_or_default();
+            match self.store.upsert_discovered_models(pid.as_str(), inputs) {
                 Ok(()) => {
-                    applied.insert(pid, (o.fetched_at, true));
+                    applied.insert(pid, now);
                 }
                 Err(err) => warn!(
                     "storing discovered models of {} failed: {err}",
@@ -506,6 +532,23 @@ impl AppState {
             {
                 set.insert(p.to_string());
             }
+        }
+        // A model on this computer that nobody measured and whose name says nothing can be made for
+        // anything, such as answering customers. The person can choose it; by itself it only helps out.
+        let unknown: Vec<ProviderModelSpec> = active_models
+            .iter()
+            .filter(|m| m.provider_id == ProviderId::OllamaLocal && pinned != Some(m.slug.as_str()))
+            .filter(|m| m.benchlm_match.is_none() && set.contains(&m.slug))
+            .cloned()
+            .collect();
+        let unknown: HashSet<String> = build_provider_routing_profiles(&unknown, &[])
+            .into_iter()
+            .filter(|m| infer_model_archetype(m) == ModelArchetype::General)
+            .map(|m| m.slug)
+            .collect();
+        let is_unknown = |slug: &String| unknown.contains(slug);
+        if !set.iter().all(is_unknown) {
+            set.retain(|slug| !is_unknown(slug));
         }
         set
     }
@@ -606,5 +649,45 @@ impl AppState {
             })
             .collect();
         serde_json::Value::Object(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonMode;
+    use mirk_bridge::providers::specs_from_discovered;
+    use mirk_store::MirkStore;
+
+    #[test]
+    fn an_unknown_local_model_only_helps_out() {
+        let state = AppState::new(DaemonMode::Local, MirkStore::open_in_memory().unwrap());
+        let specs = |provider, id| {
+            let model = DiscoveredModel::new(id, id, ModelSource::Live, RunnableVia::Cli);
+            let specs = specs_from_discovered(provider, &[model]);
+            let inputs: Vec<_> = specs.iter().map(model_input).collect();
+            state
+                .store
+                .upsert_discovered_models(provider.as_str(), &inputs)
+                .unwrap();
+            specs
+        };
+        let local = specs(ProviderId::OllamaLocal, "shop-assistant");
+        let slug = local[0].slug.clone();
+        let allowed = |models: &[ProviderModelSpec], pinned: Option<&str>| {
+            state
+                .chat_allowed_slugs(models, pinned, &|_| false)
+                .contains(&slug)
+        };
+        assert!(allowed(&local, None), "there is no other one");
+        let all = [local.clone(), specs(ProviderId::ClaudeCode, "claude-zz-9")].concat();
+        assert!(!allowed(&all, None));
+        assert!(allowed(&all, Some(&slug)), "the person has chosen it");
+        let mut measured = all.clone();
+        measured[0].benchlm_match = Some("known".into());
+        assert!(allowed(&measured, None));
+        let known_family = specs(ProviderId::OllamaLocal, "qwen4-coder");
+        let slugs = state.chat_allowed_slugs(&[all, known_family].concat(), None, &|_| false);
+        assert_eq!(slugs.len(), 2, "{slugs:?}");
     }
 }

@@ -290,7 +290,8 @@ pub(crate) async fn folder_state(
     let script = format!(
         "{functions}\n\
          cd -- {folder} || return {gone}\n\
-         tracked() {{ {GIT} diff --no-color --no-ext-diff --no-textconv --unified=3 \
+         tracked() {{ {GIT} diff --no-color --no-ext-diff --no-textconv --no-renames --unified=3 \
+         --src-prefix=a/ --dst-prefix=b/ --submodule=short \
          | head -c {MOST_TEXT}; }}\n\
          part inside {GIT} rev-parse --is-inside-work-tree\n\
          part tracked tracked\n\

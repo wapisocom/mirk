@@ -927,7 +927,18 @@ impl SkillIndex {
     /// Skills that fit `text`, best first. A match in the repository name or topics counts most;
     /// popularity only breaks near-ties so a famous but unrelated repository never wins.
     pub fn search(&self, text: &str, limit: usize) -> Vec<SkillHit> {
-        let terms: Vec<(String, String, f64)> = query_terms_shown(text)
+        // What is wanted stands before or after a pasted log, whose words fit everything.
+        let length = text.chars().count();
+        let parts: String = text
+            .chars()
+            .enumerate()
+            .filter_map(|(at, c)| match at {
+                _ if at < 4_000 || at + 2_000 >= length => Some(c),
+                4_000 => Some(' '),
+                _ => None,
+            })
+            .collect();
+        let terms: Vec<(String, String, f64)> = query_terms_shown(&parts)
             .into_iter()
             .filter(|(t, _)| self.doc_freq.contains_key(t))
             .map(|(t, shown)| {
@@ -1437,6 +1448,23 @@ mod tests {
         assert_eq!(design[0].github_url, "https://github.com/huge/ui-kit");
         // Nothing meaningful to match: no suggestions.
         assert!(ix.search("merhaba nasılsın", 3).is_empty());
+        // A pasted log neither hides what is wanted nor counts itself.
+        let log = "spreadsheet xlsx ".repeat(10_000);
+        for asked in [
+            format!("Fill in this PDF form\n{}{log}", "- ".repeat(2_000)),
+            format!(
+                "{}{log}{}Fill in this PDF form",
+                "- ".repeat(2_000),
+                "- ".repeat(1_000)
+            ),
+        ] {
+            let names: Vec<String> = ix.search(&asked, 3).into_iter().map(|h| h.name).collect();
+            assert_eq!(
+                names.first().map(String::as_str),
+                Some("acme/pdf-forms"),
+                "{names:?}"
+            );
+        }
         // Owner names and domains are not topics.
         let hub = DevslyHub::disabled();
         hub.install_catalog_for_tests(vec![

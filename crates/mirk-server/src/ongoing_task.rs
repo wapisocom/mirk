@@ -9,6 +9,8 @@ pub(crate) struct Kept {
     pub slug: String,
     /// `None`: the provider's own setting.
     pub effort: Option<EffortLevel>,
+    /// Its tests or its review failed, so `effort` is one level higher than it was.
+    pub did_not_pass: bool,
 }
 
 pub(crate) struct Ongoing {
@@ -27,12 +29,17 @@ pub(crate) fn look_at(
         .filter(|message| message.role == "user")
         .map(|message| message.content.as_str())
         .collect();
-    Ongoing {
-        profile: classify_in_chat(prompt, &asked, context_tokens),
-        kept: (message_kind(prompt) == MessageKind::GoOn)
-            .then(|| last_answer(earlier))
-            .flatten(),
+    let mut profile = classify_in_chat(prompt, &asked, context_tokens);
+    let mut kept = None;
+    if message_kind(prompt) == MessageKind::GoOn {
+        kept = last_answer(earlier);
+        if let Some(kept) = kept.as_mut().filter(|kept| kept.did_not_pass) {
+            profile.is_second_try = true;
+            // Going on as before would most likely end as before.
+            kept.effort = kept.effort.map(EffortLevel::one_up);
+        }
     }
+    Ongoing { profile, kept }
 }
 
 /// The last answer to the task at hand, not to small talk or a question on the side. When the task
@@ -62,8 +69,12 @@ fn last_answer(earlier: &[ChatMessageRecord]) -> Option<Kept> {
         if let (None, Some(slug), Some(label)) = (&place, &message.model_slug, &message.effort) {
             let effort = EffortLevel::from_label(label);
             if slug != COMPACT_CHECKPOINT_SLUG && (effort.is_some() || label == PROVIDER_DEFAULT) {
-                let slug = slug.clone();
-                *place = Some(Kept { slug, effort });
+                let review = message.arbiter.as_ref();
+                *place = Some(Kept {
+                    slug: slug.clone(),
+                    effort,
+                    did_not_pass: review.is_some_and(|review| review.verdict == NEEDS_CHANGES),
+                });
             }
         }
     }
@@ -104,6 +115,37 @@ mod tests {
     }
 
     #[test]
+    fn work_that_did_not_pass_goes_on_with_more_effort() {
+        let answer = |verdict: &str| {
+            let mut answer = message("assistant", "m1", "Done", "opus", "Medium");
+            answer.arbiter = serde_json::from_value(serde_json::json!({
+                "judge_model_slug": "", "judge_model_name": "", "verdict": verdict,
+                "score": 40.0, "summary": "2 tests fail",
+            }))
+            .expect("a review");
+            vec![message("user", "u1", "Fix the login bug", "", ""), answer]
+        };
+        let failed = answer(NEEDS_CHANGES);
+        let next = look_at("devam et", &failed, 0);
+        assert!(next.profile.is_second_try);
+        assert_eq!(next.kept.unwrap().effort, Some(EffortLevel::High));
+        // Small talk or a compacted chat in between does not make it right.
+        let mut later = failed.clone();
+        later.push(message("user", "u2", "teşekkürler", "", ""));
+        later.push(message("assistant", "m2", "Rica ederim", "haiku", "Low"));
+        later.push(message("assistant", "compact-1", "Summary", "", ""));
+        let next = look_at("devam et", &later, 0);
+        assert!(next.profile.is_second_try);
+        assert_eq!(next.kept.unwrap().effort, Some(EffortLevel::High));
+        let next = look_at("devam et", &answer("approved"), 0);
+        assert!(!next.profile.is_second_try);
+        assert_eq!(next.kept.unwrap().effort, Some(EffortLevel::Medium));
+        // Something else has not been tried.
+        let other = look_at("Write a poem about rain", &failed, 0).profile;
+        assert!(!other.is_second_try);
+    }
+
+    #[test]
     fn go_on_keeps_the_last_real_answer() {
         let mut chat = vec![
             message("user", "u1", "Plan the payment service migration", "", ""),
@@ -116,6 +158,7 @@ mod tests {
         let kept = Kept {
             slug: "opus".into(),
             effort: Some(EffortLevel::Max),
+            did_not_pass: false,
         };
         assert_eq!(look_at("Şimdi uygula", &chat, 0).kept, Some(kept.clone()));
         chat.push(message("user", "u4", "Bu ne demek?", "", ""));

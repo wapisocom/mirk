@@ -6,6 +6,54 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Open a project without copying paths.** One small window shows the projects that Mirk finds on this computer. You
+  type a few letters of the name and press Enter, step into folders, or make a new one.
+  - Mirk Studio on Windows also opens the folder window of Windows, and takes a folder that you drop on it.
+  - A folder outside your home folder, such as one on another drive, can be used once you chose it there yourself.
+- **Find in a chat** with Ctrl+F (⌘F): it also searches messages that are not on the screen yet.
+- The card with the changed files says how many lines it does not show, and shows up to 180.
+- Mirk Studio on Windows: Ctrl with + and - makes everything larger or smaller, Ctrl+0 sets it back. The button in the
+  taskbar lights up when an answer is there or a chat asks something while you are in another window.
+
+### Changed
+- Long chats are fast. A chat opens with its last 150 messages, and earlier ones come as you scroll up. With 4,900
+  messages it opens in a quarter of a second, not in more than one, and typing and scrolling no longer stutter.
+- The first words of an answer appear at once, and the end of an answer loads only the last messages again.
+- *Auto* chooses the effort from the kind of the work. The length of a message alone no longer leads to the highest
+  level, which used up your plan quickly. When you say that something still does not work, it goes one level up.
+- *Auto* looks at the whole chat when it chooses the model, not only at the last message.
+- Choosing the model for a long text takes a moment instead of seconds: 60 milliseconds, not 13 seconds, for 190,000
+  characters. Suggestions while you type come sooner too.
+- Below 1,080 pixels, the panel on the right opens over the chat; until now its button did nothing there. The title bar
+  and the Live Stage fit narrow windows.
+- Projects that you folded in the list stay folded after a restart.
+- Mirk Studio on Windows: because a folder can be dropped on the window now, text and pictures that are not a file can
+  no longer be dragged into it. Copy and paste them.
+
+### Fixed
+- After a first start, the models of Claude could stay switched off for *Auto*. Models that only Mirk itself had
+  switched off go on; the ones that you switched off stay off.
+- *Auto* no longer takes a local model that nobody knows, such as one for customer service, while there are others.
+  You can still choose it.
+- Models of Google for pictures, music, speech, robots and live talk are no longer offered for a chat.
+- The card with the changed files shows exactly what the agent did in its turn: also work that it staged, committed or
+  took back and new files that it deleted, and not the lines that you had changed before in the same file. A pull, a
+  merge, a rebase or another branch adds nothing of others to it. A moved file stands there once, with what is
+  different in it, and files are named from the folder of the project. A turn that made only pictures or other files
+  without lines has a card too.
+- The content of a private key no longer stands on that card or goes to the Judge. Passwords and keys are hidden in
+  removed lines too, and where they are given as an option, such as `--password=`.
+- A review by Mirk's own checks is no longer shown as one by the Judge.
+- When a project folder was moved, choosing the new place in one of its chats moves the whole project.
+- A name for a new project that Windows does not allow is refused with the reason, instead of making a folder with
+  another name.
+- What you selected or unfolded in an answer stays so when the answer is finished.
+- Keyboard shortcuts no longer work on the page behind an open window, and the keyboard keeps its place in lists that
+  are drawn again.
+- A second command in the terminal says that the first one still runs. It disappeared without a word.
+- The note about a message that is too long says how long it is and what to do.
+
 ## [0.8.5] - 2026-12-29
 
 ### Changed

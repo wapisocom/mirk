@@ -176,6 +176,14 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+/// Whether a word can begin at `at`. Dashes before it belong to an option or to a removed line, as in
+/// `--password=` and `-API_KEY=`, unless they stand inside of a word.
+fn begins_word(text: &[u8], at: usize) -> bool {
+    let dashes = text[..at].iter().rev().take_while(|&&b| b == b'-').count();
+    let before = text[..at - dashes].last();
+    before.is_none_or(|&before| !is_word_byte(before))
+}
+
 fn redact_pem_private_keys(input: &str) -> String {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "-----END ";
@@ -267,10 +275,9 @@ fn redact_auth_schemes(input: &str) -> String {
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
         let scheme_len = ["bearer ", "basic "]
             .iter()
-            .find(|kw| at_boundary && lower[i..].starts_with(kw.as_bytes()))
+            .find(|kw| lower[i..].starts_with(kw.as_bytes()) && begins_word(bytes, i))
             .map(|kw| kw.len());
         if let Some(len) = scheme_len {
             let mut j = i + len;
@@ -373,8 +380,7 @@ fn redact_sensitive_key_values(input: &str) -> String {
     let mut copied = 0;
     let mut i = 0;
     while i < n {
-        let starts_key =
-            (b[i].is_ascii_alphabetic() || b[i] == b'_') && (i == 0 || !is_word_byte(b[i - 1]));
+        let starts_key = (b[i].is_ascii_alphabetic() || b[i] == b'_') && begins_word(b, i);
         if !starts_key {
             i += 1;
             continue;
@@ -555,8 +561,8 @@ fn redact_token_literals(input: &str) -> String {
     let mut copied = 0;
     let mut i = 0;
     while i < b.len() {
-        let at_boundary = i == 0 || !(is_word_byte(b[i - 1]) || b[i - 1] == b'.');
-        if at_boundary && b[i].is_ascii_alphanumeric() {
+        let is_after_dot = i > 0 && b[i - 1] == b'.';
+        if b[i].is_ascii_alphanumeric() && !is_after_dot && begins_word(b, i) {
             if let Some(end) = secret_literal_end(input, i) {
                 out.push_str(&input[copied..i]);
                 out.push_str(REDACTED_SECRET);
@@ -8490,6 +8496,30 @@ mod tests {
         for text in samples {
             assert_eq!(redact_sensitive_text(text), text, "changed: {text}");
         }
+    }
+
+    #[test]
+    fn redacts_secrets_behind_dashes() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for text in [
+            "curl --password=hunter22".to_string(),
+            "-DB_PASSWORD=hunter22".to_string(),
+            "tool --verbose --api-key=hunter22".to_string(),
+            format!("-{token}"),
+            format!("tool --{token}"),
+        ] {
+            let clean = redact_sensitive_text(&text);
+            assert!(!clean.contains("hunter22"), "{clean}");
+            assert!(!clean.contains(&token), "{clean}");
+        }
+        for text in ["pre--fix", "a well-known --option value", "----"] {
+            assert_eq!(redact_sensitive_text(text), text);
+        }
+        // A long rule costs no more than other text.
+        let rule = "-".repeat(400_000);
+        let begun = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&rule), rule);
+        assert!(begun.elapsed().as_secs() < 5);
     }
 
     #[test]

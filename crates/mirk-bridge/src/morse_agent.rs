@@ -12,7 +12,7 @@ use crate::sdk_bin::apply_no_window_tokio;
 use crate::session_importer::{
     redact_sensitive_text, ExternalAgentSource, ImportedAgentSession, ImportedTurn,
 };
-use crate::turn_diff::FileChange;
+use crate::turn_diff::{FileChange, Texts};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -901,66 +901,12 @@ impl WorkspaceEditTracker {
         let mut files = Vec::with_capacity(changed.len());
 
         for rel in &changed {
-            let before_norm = self
-                .before_by_file
-                .get(rel.as_str())
-                .and_then(|v| v.as_deref())
-                .unwrap_or("")
-                .replace("\r\n", "\n");
-            let after_norm = self
-                .after_by_file
-                .get(rel.as_str())
-                .map(String::as_str)
-                .unwrap_or("")
-                .replace("\r\n", "\n");
-            let b_lines: Vec<&str> = if before_norm.is_empty() {
-                Vec::new()
-            } else {
-                before_norm.lines().collect()
+            let texts = Texts {
+                before: self.before_by_file.get(rel.as_str()).cloned().flatten(),
+                after: self.after_by_file.get(rel.as_str()).cloned(),
             };
-            let a_lines: Vec<&str> = if after_norm.is_empty() {
-                Vec::new()
-            } else {
-                after_norm.lines().collect()
-            };
-
-            let mut prefix = 0usize;
-            while prefix < b_lines.len()
-                && prefix < a_lines.len()
-                && b_lines[prefix] == a_lines[prefix]
-            {
-                prefix += 1;
-            }
-            let mut b_end = b_lines.len();
-            let mut a_end = a_lines.len();
-            while b_end > prefix && a_end > prefix && b_lines[b_end - 1] == a_lines[a_end - 1] {
-                b_end -= 1;
-                a_end -= 1;
-            }
-
-            let del_slice = &b_lines[prefix..b_end];
-            let add_slice = &a_lines[prefix..a_end];
-            // Only this call's part: git may not be there, so nothing else is known of the file.
-            let mut file = FileChange::new(rel, false);
-            file.push(&format!(
-                "@@ -{},{} +{},{} @@",
-                prefix + 1,
-                del_slice.len(),
-                prefix + 1,
-                add_slice.len()
-            ));
-            for ctx in &b_lines[prefix.saturating_sub(1)..prefix] {
-                file.push(&format!(" {ctx}"));
-            }
-            for line in del_slice {
-                file.push(&format!("-{line}"));
-            }
-            for line in add_slice {
-                file.push(&format!("+{line}"));
-            }
-            for ctx in &a_lines[a_end..(a_end + 1).min(a_lines.len())] {
-                file.push(&format!(" {ctx}"));
-            }
+            let file = FileChange::of_texts(rel, texts);
+            let file = file.unwrap_or_else(|| FileChange::new(rel, false));
             files.push(file);
         }
         RealGitDiff::of(files)

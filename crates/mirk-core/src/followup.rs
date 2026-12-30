@@ -5,7 +5,7 @@
 
 use crate::router::{
     classify_task, describes_a_fault, fold_text, has_keyword, score_task_categories,
-    tokenize_words, TaskProfile,
+    tells_of_a_fault, tokenize_words, TaskProfile,
 };
 
 /// How a chat message relates to the ones before it.
@@ -392,13 +392,15 @@ const LOOK_BACK: usize = 12;
 /// [`classify_task`] for a message in a chat. `earlier` are the person's messages before it, the
 /// newest last. A message that only goes on, or does not say what it is about, takes the category of
 /// the task it belongs to; a short report of a fault keeps its own, but counts as at least as hard as
-/// that task.
+/// that task, and as a second try.
 pub fn classify_in_chat(prompt: &str, earlier: &[&str], context_tokens: usize) -> TaskProfile {
     let mut profile = classify_task(prompt, context_tokens);
     let kind = message_kind(prompt);
     let short = prompt.split_whitespace().count() <= MAX_UNCLEAR_WORDS;
     let takes_over = matches!(kind, MessageKind::GoOn | MessageKind::Unclear);
-    if !(takes_over || (kind == MessageKind::Own && short && describes_a_fault(prompt))) {
+    let is_fault = kind == MessageKind::Own
+        && (short && describes_a_fault(prompt) || says_still(prompt) && tells_of_a_fault(prompt));
+    if !(takes_over || is_fault) {
         return profile;
     }
     let task = earlier
@@ -422,7 +424,17 @@ pub fn classify_in_chat(prompt: &str, earlier: &[&str], context_tokens: usize) -
             .max(task.estimated_output_tokens);
     }
     profile.requires_local_access |= task.requires_local_access;
+    profile.is_second_try = is_fault;
     profile
+}
+
+/// "Hâlâ çalışmıyor", "the button is still dead": it was to be repaired before.
+fn says_still(prompt: &str) -> bool {
+    const STILL: [&str; 7] = ["hala", "halen", "yine", "gene", "still", "again", "anymore"];
+    let lower = fold_text(prompt);
+    tokenize_words(&lower)
+        .iter()
+        .any(|word| STILL.contains(word))
 }
 
 #[cfg(test)]
@@ -541,5 +553,13 @@ mod tests {
         let inside = classify_in_chat("aynı sipariş iki kez işleniyor", &[task], 0);
         assert_eq!(inside.category, TaskCategory::Debugging);
         assert!(inside.complexity > alone.complexity);
+        assert!(inside.is_second_try);
+        assert!(!alone.is_second_try, "nothing was done yet");
+        assert!(!classify_in_chat("devam et", &[task], 0).is_second_try);
+        let long =
+            "Butona bastıktan sonra sayfa hâlâ açılmıyor ve beyaz bir ekran geliyor sonra da \
+                    pencere kendi kendine kapanıyor";
+        assert!(classify_in_chat(long, &[task], 0).is_second_try);
+        assert!(!classify_in_chat(&long.replace("hâlâ ", ""), &[task], 0).is_second_try);
     }
 }

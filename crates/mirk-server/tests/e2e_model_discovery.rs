@@ -508,6 +508,31 @@ async fn router_picks_only_enabled_available_runnable_models_and_disconnect_clea
     assert_eq!(submit(&state, 9).unwrap(), slug_of("sonnet"));
 }
 
+/// Right after the first start the built-in list comes before the one of Claude, and both can have the
+/// time of the later one.
+#[tokio::test]
+async fn the_right_list_counts_even_when_an_older_one_has_the_same_time() {
+    let state = AppState::new(DaemonMode::Local, MirkStore::open_in_memory().unwrap());
+    let model =
+        |source| DiscoveredModel::new("claude-zz-9", "Claude ZZ 9", source, RunnableVia::Cli);
+    let mut built_in = model(ModelSource::Fallback);
+    built_in.supplemental = true;
+    let own = model(ModelSource::CliCache);
+    let outcomes = alias_outcome(vec![own.clone()]);
+    let is_on = || {
+        let on = state
+            .store
+            .enabled_available_provider_model_slugs()
+            .unwrap();
+        on.contains("claude-zz-9")
+    };
+    for (list, expected) in [(&built_in, false), (&own, true), (&built_in, true)] {
+        let report = cli_report(ProviderId::ClaudeCode, std::slice::from_ref(list), true);
+        state.apply_provider_reports(&[report], &outcomes);
+        assert_eq!(is_on(), expected);
+    }
+}
+
 #[tokio::test]
 async fn probe_requires_the_token_and_the_loopback_guard() {
     let (h, _fake) = harness(Mode::Models(FAKE_IDS.to_vec())).await;

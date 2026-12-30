@@ -765,7 +765,7 @@ impl WorkspaceTerminalHub {
         thread_id: String,
         session_id: String,
         workspace_root: PathBuf,
-        allowed_roots: Arc<Vec<PathBuf>>,
+        places: paths::Places,
         raw_command: String,
         shell_override: Option<String>,
         events_tx: broadcast::Sender<ServerWsEvent>,
@@ -793,7 +793,7 @@ impl WorkspaceTerminalHub {
         let cmd_id = format!("term-{}", uuid::Uuid::new_v4());
         let safe_cmd_display = redact_sensitive_text(&trimmed);
 
-        // Built-in persistent `cd` / `Set-Location` handler validated against `allowed_roots`.
+        // Built-in persistent `cd` / `Set-Location` handler that stays within `places`.
         if let Some(cd_target) = parse_builtin_cd(&trimmed) {
             let (shell_str, final_cwd, code, msg) = {
                 let mut map = self.lock_map();
@@ -823,7 +823,7 @@ impl WorkspaceTerminalHub {
                     .and_then(|canon| {
                         let s = canon.to_string_lossy();
                         let input = paths::stored_dir_input(&s);
-                        paths::validate_user_dir(&input, &allowed_roots)
+                        places.check(&input)
                     });
                 let sh = st.shell.as_str().to_string();
                 match resolved {
@@ -1244,7 +1244,7 @@ mod tests {
             "t".into(),
             "s".into(),
             root.clone(),
-            Arc::new(vec![root.clone()]),
+            paths::Places::default().with(&root),
             command.into(),
             Some(shell.into()),
             tx,

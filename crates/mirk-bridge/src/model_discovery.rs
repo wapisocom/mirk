@@ -2057,11 +2057,26 @@ pub struct GeminiDiscovery {
     pub api_key: Option<String>,
 }
 
+/// The API says of models for pictures, music, speech, robots or live talk that they answer like a
+/// chat model too. Only the name tells them apart.
 fn gemini_name_excluded(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
-    ["embedding", "aqa", "imagen", "veo", "tts", "-image"]
-        .iter()
-        .any(|x| id.contains(x))
+    const EXCLUDE: [&str; 13] = [
+        "embedding",
+        "aqa",
+        "imagen",
+        "veo",
+        "tts",
+        "-image",
+        "nano-banana",
+        "lyria",
+        "transcribe",
+        "genie",
+        "robotics",
+        "deep-research",
+        "computer-use",
+    ];
+    EXCLUDE.iter().any(|x| id.contains(x)) || id.split('-').any(|part| part == "live")
 }
 
 impl ModelDiscovery for GeminiDiscovery {
@@ -3646,6 +3661,24 @@ mod tests {
     }
 
     // ---- Gemini ----
+
+    #[test]
+    fn gemini_filter_keeps_chat_models_only() {
+        for ok in ["gemini-4-argon", "gemini-flash-latest", "gemma-4-31b-it"] {
+            assert!(!gemini_name_excluded(ok), "{ok}");
+        }
+        for bad in [
+            "gemini-3.5-transcribe",
+            "gemini-live-duplex-1",
+            "gemini-2.5-flash-image",
+            "gemini-robotics-er-2-preview",
+            "gemini-2.5-computer-use-preview-10-2025",
+            "Lyria-4",
+            "nano-banana-3",
+        ] {
+            assert!(gemini_name_excluded(bad), "{bad}");
+        }
+    }
 
     #[tokio::test]
     async fn gemini_pages_filters_and_key_is_header_only() {

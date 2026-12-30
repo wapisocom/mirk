@@ -84,6 +84,9 @@ imported from a small sample Claude Code transcript.
 ### Workspace
 - **Three-pane Studio** served by the local daemon: project folders and chat history, the chat itself, and a
   task / workflow panel. Dark and light themes, keyboard-accessible, reduced-motion aware.
+- **Open a project** by typing a few letters of its name: Mirk lists the projects it finds on your computer. On
+  Windows, Mirk Studio also opens the folder window of the system and takes a folder that you drop on it.
+- **Find in a chat** with Ctrl+F (⌘F), also in the earlier messages of a long chat.
 - **Agent history import.** *Sync* scans this computer for Claude Code, Codex, Gemini CLI, Antigravity and
   Cursor histories; *Import* accepts a `.jsonl` / `.json` transcript or a Claude export file. Imported chats
   keep their original working directory and a ready-to-run resume command.
@@ -269,7 +272,7 @@ In the Studio:
 
 1. **Connect providers** in the bottom-left card. Mirk detects the CLIs installed on your machine.
 2. **Sync** to import existing agent history, or **Import** a transcript.
-3. **Add a project folder** and start a chat. Model and effort are chosen automatically; use the model
+3. **Open a project** (the folder button beside the search) and start a chat. Model and effort are chosen automatically; use the model
    selector to pin one.
 
 ### Access token
@@ -327,7 +330,8 @@ mirk/
   checks `Host`, `Origin` and `Sec-Fetch-Site`.
 - Clients cannot forge verification results: security-critical events (`VerificationPassed`,
   `PlanReady`, ...) are rejected from REST and WebSocket clients, and approvals need a single-use nonce.
-- Working directories are validated, canonicalised and restricted (credential folders are refused).
+- Working directories are validated, canonicalised and restricted (credential folders are refused). A folder outside
+  your home folder can be used only after you chose it in the folder window or dropped it on Mirk Studio.
 - *Preview* serves files of a chat's folder without the access token, below an address that cannot be guessed:
   only pages, pictures, documents, styles, scripts, fonts and media, never hidden files or files outside of the
   folder. A page runs in a sandbox with an origin of its own and cannot call Mirk or read the folder. What it

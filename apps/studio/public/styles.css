@@ -245,6 +245,8 @@ body.is-desktop-app .win-resize-layer {
   height: 100vh;
   width: 100vw;
   overflow: hidden;
+  /* Showing an element deep inside must not move the whole page. */
+  overflow: clip;
 }
 
 .app-titlebar {
@@ -332,6 +334,20 @@ body.is-desktop-app .app-titlebar {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  /* The name of the chat needs the room of all other words. */
+  .titlebar-wordmark,
+  .crumb-folder,
+  .crumb-sep,
+  .open-claude-btn span,
+  #immersive-stage-btn-label {
+    display: none;
+  }
+  .titlebar-center {
+    padding: 0 4px;
+  }
 }
 
 .origin-source-pill {
@@ -1119,6 +1135,7 @@ body.is-desktop-app .app-titlebar {
 }
 
 .calm-workspace-pane {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -1327,12 +1344,20 @@ body.is-desktop-app .app-titlebar {
   color: var(--text-secondary);
 }
 
+.diff-more {
+  padding: 7px 14px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .diff-body {
+  max-height: 420px;
   padding: 10px 0;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.6;
-  overflow-x: auto;
+  overflow: auto;
 }
 
 .diff-line {
@@ -2089,6 +2114,7 @@ body.is-desktop-app .app-titlebar {
 }
 
 .task-title {
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1.4;
@@ -2187,6 +2213,10 @@ body.is-desktop-app .app-titlebar {
 }
 
 .sdk-action-banner {
+  /* It answers a button that can be far down in the list. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
   padding: 9px 12px;
   border-radius: 9px;
   background-color: var(--bg-elevated);
@@ -2691,6 +2721,13 @@ body.is-desktop-app .app-titlebar {
 
 .ide-shell.stage-takeover .ide-layout {
   grid-template-columns: 0px minmax(0, 1fr) 0px !important;
+}
+
+@media (max-width: 760px) {
+  /* The sidebar has no column here. */
+  .ide-shell.stage-takeover .ide-layout {
+    grid-template-columns: minmax(0, 1fr) 0px !important;
+  }
 }
 
 .ide-shell.stage-takeover .sidebar-left,
@@ -3936,6 +3973,76 @@ html.theme-switching *::after {
 .chat-column > * {
   content-visibility: auto;
   contain-intrinsic-size: auto 160px;
+}
+
+/* Earlier messages of a long chat, see "The part of a long chat that is drawn" in app.js. */
+.chat-block {
+  margin-bottom: 24px;
+}
+
+.chat-block.is-resting {
+  content-visibility: auto;
+  /* Some messages reach out of their place to stand closer to the one before. */
+  overflow-clip-margin: 14px;
+}
+
+.chat-earlier {
+  display: flex;
+  margin: 0 auto 24px;
+}
+
+.chat-earlier[hidden],
+.chat-find[hidden] {
+  display: none;
+}
+
+.chat-find {
+  position: absolute;
+  top: 10px;
+  right: 18px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background-color: var(--bg-sidebar);
+  box-shadow: var(--shadow-composer);
+}
+
+.chat-find input {
+  width: 190px;
+  height: 28px;
+  border: none;
+  outline: none;
+  background: none;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.chat-find:focus-within {
+  border-color: var(--focus-ring);
+}
+
+.chat-find-count {
+  min-width: 58px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+::highlight(chat-find) {
+  background-color: #FBBF24;
+  color: #121215;
+}
+
+.is-found {
+  border-radius: 8px;
+  outline: 1px solid var(--border-strong);
+  outline-offset: 6px;
 }
 
 /* With a guessed size, a finished answer would be short for a moment when it takes the place of the
@@ -5681,6 +5788,50 @@ html.theme-switching *::after {
 @media (max-width: 1180px) {
   .immersive-stage-overlay { --slp-w: 286px; }
   .slp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+  /* No room side by side: the panel stands below the scene, which gets the whole width. */
+  .immersive-stage-overlay { --slp-w: -20px; --slp-h: 44%; }
+  .stage-live-panel {
+    top: auto;
+    left: 16px;
+    width: auto;
+    height: var(--slp-h);
+    padding: 12px;
+    gap: 8px;
+    overflow-y: auto;
+  }
+  .stage-live-panel > * { flex-shrink: 0; }
+  .slp-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .slp-timeline { flex: 1 0 84px; }
+  /* The title bar tells that this is the stage. */
+  .immersive-top-badge { display: none; }
+  .immersive-stage-overlay .spatial-stage-canvas,
+  .immersive-stage-overlay .spatial-nodes-container {
+    bottom: auto;
+    height: calc(100% - var(--slp-h) - 100px);
+  }
+  .immersive-stage-overlay .immersive-hud-dock {
+    bottom: calc(var(--slp-h) + 28px);
+    width: calc(100% - 32px);
+  }
+}
+
+@media (max-width: 760px) and (max-height: 660px) {
+  .spatial-satellite { display: none; }
+}
+
+@media (max-width: 560px) {
+  /* The names stand in the panel. */
+  .station-info { display: none; }
+  .spatial-station {
+    padding: 9px;
+  }
+  .hud-actions-group {
+    flex-wrap: wrap;
+    flex-shrink: 1;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -7774,6 +7925,8 @@ label.approval-option:hover {
   .ide-shell.nav-open .sidebar-left {
     visibility: visible;
     transform: none;
+    /* Seen at once: the search field in it cannot get the keyboard before. */
+    transition: transform 240ms var(--ease-apple), visibility 0s;
     box-shadow: var(--shadow-modal);
   }
   .ide-shell.nav-open .nav-scrim {
@@ -8048,7 +8201,8 @@ label.approval-option:hover {
 .crumb-computer[hidden],
 .connect-form[hidden],
 .connect-body[hidden],
-.folder-elsewhere[hidden] {
+.connect-head .tb-icon-btn[hidden],
+.drop-hint[hidden] {
   display: none;
 }
 
@@ -8118,10 +8272,6 @@ label.approval-option:hover {
   color: var(--text-primary);
   text-decoration: underline;
   text-underline-offset: 3px;
-}
-
-.folder-elsewhere {
-  margin-right: auto;
 }
 
 .computers-part,
@@ -8385,6 +8535,101 @@ label.approval-option:hover {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* ---------- Opening a project ---------- */
+.folder-sheet {
+  max-width: 460px;
+  /* The list under the field gets shorter while somebody types: the field stays where it is. */
+  align-self: flex-start;
+  margin-top: min(16vh, 150px);
+}
+
+.folder-form {
+  display: flex;
+  padding: 12px 14px 0;
+}
+
+.folder-form .remote-input {
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+
+.folder-body {
+  gap: 8px;
+  padding: 8px 14px 12px;
+  overflow: hidden;
+}
+
+.folder-body .connect-list {
+  max-height: min(380px, 50vh);
+}
+
+.folder-body[aria-busy="true"] .connect-list {
+  opacity: 0.55;
+}
+
+.folder-list .remote-label {
+  margin: 8px 8px 3px;
+}
+
+.folder-list [role="group"] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* All in one line: name, where it is, when it was used. */
+.connect-item.is-line {
+  grid-template-columns: 16px auto minmax(0, 1fr) auto;
+}
+
+.connect-item.is-line .connect-item-title {
+  max-width: 210px;
+}
+
+.connect-item.is-line .connect-item-sub {
+  grid-area: auto;
+}
+
+.connect-item.is-next {
+  background-color: var(--bg-hover);
+}
+
+.connect-item kbd {
+  font-family: var(--font-sans);
+  font-size: 11px;
+}
+
+.drop-hint {
+  position: fixed;
+  inset: 8px;
+  z-index: 170;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--focus-ring);
+  border-radius: 14px;
+  background-color: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  /* What is under it decides what a drop does. */
+  pointer-events: none;
+}
+
+.drop-hint > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+}
+
+.drop-hint strong {
+  font-size: 15px;
+}
+
+.drop-hint span {
+  color: var(--text-secondary);
+  font-size: 12.5px;
 }
 
 .connect-item:focus-visible,
@@ -8755,22 +9000,25 @@ label.approval-option:hover {
 }
 
 @media (max-width: 1080px) {
-  /* The drawer has no column here, so an open preview lies over the chat. */
+  /* The drawer has no column here, so it lies over the chat. */
   .ide-shell.is-previewing .ide-layout {
     grid-template-columns: 240px minmax(0, 1fr) 0px;
   }
   .ide-shell.left-collapsed.is-previewing .ide-layout {
     grid-template-columns: 56px minmax(0, 1fr) 0px;
   }
-  .ide-shell.is-previewing .drawer-right {
+  .ide-shell.drawer-over:not(.stage-takeover) .drawer-right {
     visibility: visible;
     position: fixed;
     top: 38px;
     right: 0;
     bottom: 0;
     z-index: 40;
-    width: min(620px, 100vw);
+    width: min(360px, 100vw);
     box-shadow: var(--shadow-modal);
+  }
+  .ide-shell.drawer-over.is-previewing .drawer-right {
+    width: min(620px, 100vw);
   }
 }
 

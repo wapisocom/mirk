@@ -67,6 +67,91 @@ async fn change(app: &App, chat: &str, body: Value) -> (u16, Value) {
 }
 
 #[tokio::test]
+async fn a_project_that_was_moved_is_found_again_with_one_of_its_chats() {
+    let mut app = quiet_app().await;
+    let dir = |name: &str| app.root.join(name);
+    let made = |name: &str| std::fs::create_dir_all(dir(name)).unwrap();
+    made("old");
+    made("new");
+    made("other");
+    let project = json!({ "folder_name": "shop", "working_dir": dir("old") });
+    let (status, body) = app.call(Method::POST, "/folders", project).await;
+    assert_eq!(status, 201, "{body}");
+    let chat = || async {
+        let body = json!({ "folder": "shop", "working_dir": dir("old"), "title": "Fix" });
+        let (status, body) = app.call(Method::POST, "/threads", body).await;
+        assert_eq!(status, 201, "{body}");
+        body["thread_id"].as_str().unwrap().to_owned()
+    };
+    let (one, two) = (chat().await, chat().await);
+    let place = |body: Value| {
+        let path = body["working_dir"].as_str().unwrap().replace('\\', "/");
+        path.rsplit('/').next().unwrap().to_owned()
+    };
+    let shop = || async {
+        let folders = app.get("/folders").await["folders"].clone();
+        let folders = folders.as_array().unwrap().clone();
+        let shop = folders.into_iter().find(|f| f["folder_name"] == "shop");
+        place(shop.unwrap())
+    };
+
+    // The project is where it was, so only this chat goes to another folder.
+    let (status, _) = change(&app, &one, json!({ "working_dir": dir("other") })).await;
+    assert_eq!((status, shop().await), (204, "old".into()));
+
+    std::fs::remove_dir(dir("old")).unwrap();
+    let (status, _) = change(&app, &two, json!({ "working_dir": dir("new") })).await;
+    assert_eq!((status, shop().await), (204, "new".into()));
+    let of = |chat: String| {
+        let app = &app;
+        async move { place(app.get(&format!("/threads/{chat}")).await["thread"].clone()) }
+    };
+    assert_eq!(
+        (of(one).await, of(two).await),
+        ("other".into(), "new".into())
+    );
+    app.close().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_name_that_windows_does_not_allow_makes_no_project() {
+    let mut app = quiet_app().await;
+    for name in ["Acme Inc.", "con", "aux.old", "what?", "a|b", "a:b"] {
+        let (status, body) = app
+            .call(Method::POST, "/folders", json!({ "folder_name": name }))
+            .await;
+        assert_eq!(status, 400, "{name}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("Windows does not allow"), "{error}");
+    }
+    assert_eq!(app.get("/folders").await["folders"], json!([]));
+    app.close().await;
+}
+
+#[tokio::test]
+async fn a_message_that_is_too_long_says_by_how_much_and_what_to_do() {
+    let mut app = quiet_app().await;
+    let chat = app.chat().await;
+    let path = format!("/threads/{chat}/messages");
+    for (prompt, expected) in [
+        (
+            "ş".repeat(200_001),
+            "This message has 200001 characters, and 200000 is the most.",
+        ),
+        (" \n".to_string(), "The message is empty"),
+    ] {
+        let body = json!({ "prompt": prompt });
+        let (status, body) = app.call(Method::POST, &path, body).await;
+        assert_eq!(status, 400, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.starts_with(expected), "{error}");
+    }
+    assert!(app.messages(&chat).await.is_empty());
+    app.close().await;
+}
+
+#[tokio::test]
 async fn a_message_can_be_sent_without_waiting_for_the_reply() {
     let mut app = app_that_says("Painted.").await;
     let chat = app.chat().await;

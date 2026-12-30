@@ -3,6 +3,7 @@
 use mirk_bridge::is_path_hygienic;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 const MAX_PATH_LEN: usize = 4096;
 
@@ -152,14 +153,125 @@ pub fn validate_user_dir(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String
     }
     if !roots.iter().any(|r| canon.starts_with(r)) {
         return Err(
-            "Directory is outside the allowed roots (your home folder, the daemon's working directory or MIRK_ALLOWED_ROOTS)"
-                .into(),
+            if cfg!(windows) {
+                "This folder is outside your home folder. In the Mirk window, open it with \"Choose a folder\", or drop it there"
+            } else {
+                "This folder is outside your home folder. Name it in MIRK_ALLOWED_ROOTS, then start Mirk again"
+            }
+            .into(),
         );
     }
     if is_sensitive(&canon, home_dir().as_deref()) {
         return Err("Directory holds credentials and cannot be used".into());
     }
     Ok(canon)
+}
+
+/// Where Mirk may work on this computer: the usual places, and folders that the person chose in a
+/// window of the system or dropped on the Mirk window. A request alone never adds a folder: a page
+/// or a program could send it without the person.
+#[derive(Debug, Clone, Default)]
+pub struct Places {
+    /// The home folder, where every Mirk may work.
+    home: Option<PathBuf>,
+    fixed: Vec<PathBuf>,
+    chosen: Arc<RwLock<Vec<PathBuf>>>,
+    /// Remembers the chosen folders. Another Mirk process can add to it.
+    file: Option<PathBuf>,
+}
+
+impl Places {
+    /// The home folder and what `MIRK_ALLOWED_ROOTS` names.
+    pub fn usual() -> Self {
+        Self {
+            home: home_dir().and_then(|home| canonical(&home).ok()),
+            fixed: default_allowed_roots(),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn kept_in(mut self, file: PathBuf) -> Self {
+        self.file = Some(file);
+        self.read_chosen();
+        self
+    }
+
+    #[must_use]
+    pub fn with(mut self, root: impl AsRef<Path>) -> Self {
+        self.fixed.extend(canonical(root.as_ref()));
+        self
+    }
+
+    /// [`validate_user_dir`] for these places.
+    pub fn check(&self, raw: &str) -> Result<PathBuf, String> {
+        let is_fine = validate_user_dir(raw, &self.roots());
+        if is_fine.is_err() && self.read_chosen() {
+            return validate_user_dir(raw, &self.roots());
+        }
+        is_fine
+    }
+
+    /// Allows a folder that the person chose. Only for what a window of the system tells.
+    pub fn choose(&self, folder: &Path) -> Result<PathBuf, String> {
+        let raw = folder.to_string_lossy();
+        self.read_chosen();
+        // The other places are only those of this process, and only until it ends.
+        let mut lasting = self.chosen();
+        lasting.extend(self.home.clone());
+        if let Ok(folder) = validate_user_dir(&raw, &lasting) {
+            return Ok(folder);
+        }
+        let real = canonical(folder).map_err(|_| "This folder cannot be opened".to_string())?;
+        if real.parent().is_none() {
+            return Err("Choose a folder on the drive, not the whole drive".into());
+        }
+        let folder = validate_user_dir(&raw, std::slice::from_ref(&real))?;
+        let mut chosen = self.chosen.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = chosen.clone();
+        next.push(folder.clone());
+        if let Some(file) = &self.file {
+            write_list(file, &next).map_err(|err| format!("Mirk could not note this: {err}"))?;
+        }
+        *chosen = next;
+        Ok(folder)
+    }
+
+    fn chosen(&self) -> Vec<PathBuf> {
+        let chosen = self.chosen.read().unwrap_or_else(|e| e.into_inner());
+        chosen.clone()
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.fixed.clone();
+        roots.extend(self.home.clone());
+        roots.extend(self.chosen());
+        roots
+    }
+
+    /// Whether the file has folders that were not known yet.
+    fn read_chosen(&self) -> bool {
+        let text = self.file.as_ref().map(std::fs::read_to_string);
+        let Some(Ok(text)) = text else {
+            return false;
+        };
+        let listed: Vec<PathBuf> = serde_json::from_str(&text).unwrap_or_default();
+        let mut chosen = self.chosen.write().unwrap_or_else(|e| e.into_inner());
+        let before = chosen.len();
+        for folder in listed {
+            if folder.is_absolute() && folder.parent().is_some() && !chosen.contains(&folder) {
+                chosen.push(folder);
+            }
+        }
+        chosen.len() > before
+    }
+}
+
+fn write_list(file: &Path, folders: &[PathBuf]) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(folders)?;
+    let new = file.with_extension("new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(new, file)
 }
 
 /// Light check for a directory that is about to be *used* (e.g. as a chat turn's cwd):
@@ -234,6 +346,68 @@ mod tests {
         assert!(validate_user_dir(link.to_str().unwrap(), std::slice::from_ref(&root)).is_err());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_chosen_folder_is_allowed_from_then_on() {
+        let (home, elsewhere, data) = (tmp(), tmp(), tmp());
+        std::fs::create_dir_all(elsewhere.join("app/src")).unwrap();
+        let file = data.join("chosen-folders.json");
+        let open = || Places {
+            home: Some(home.clone()),
+            ..Places::default().kept_in(file.clone())
+        };
+        let app = elsewhere.join("app");
+        // This one was started in the folder, so it may work there anyway. Others may not.
+        let (places, other_process) = (open().with(&app), open());
+        assert_eq!(places.choose(&app).unwrap(), app);
+        assert!(other_process.check(app.to_str().unwrap()).is_ok());
+        std::fs::remove_file(&file).unwrap();
+
+        let (places, other_process) = (open(), open());
+        let app_text = app.to_str().unwrap();
+        assert!(places.check(app_text).is_err());
+
+        assert_eq!(places.choose(&app).unwrap(), app);
+        assert_eq!(places.check(app_text).unwrap(), app);
+        assert!(places.check(app.join("src").to_str().unwrap()).is_ok());
+        assert!(places.check(elsewhere.to_str().unwrap()).is_err());
+        assert_eq!(other_process.check(app_text).unwrap(), app);
+        let after_restart = Places::default().kept_in(file.clone());
+        assert_eq!(after_restart.check(app_text).unwrap(), app);
+
+        // Again, or a folder that is allowed anyway: nothing to remember.
+        let before = std::fs::read_to_string(&file).unwrap();
+        places.choose(&app).unwrap();
+        places.choose(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        // Not noted is not allowed, however often it is tried.
+        let nowhere = open().kept_in(data.join("gone/list.json"));
+        let other = elsewhere.join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(nowhere.choose(&other).is_err() && nowhere.choose(&other).is_err());
+        assert!(nowhere.check(other.to_str().unwrap()).is_err());
+        for dir in [home, elsewhere, data] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_whole_drive_or_a_file_cannot_be_chosen() {
+        let dir = tmp();
+        let places = Places::default();
+        let drive = dir.ancestors().last().unwrap();
+        assert!(places.choose(drive).is_err());
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        assert!(places.choose(&dir.join("a.txt")).is_err());
+        assert!(places.choose(&dir.join("missing")).is_err());
+        // A damaged list does no harm.
+        std::fs::write(dir.join("list.json"), "{").unwrap();
+        assert!(Places::default()
+            .kept_in(dir.join("list.json"))
+            .roots()
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

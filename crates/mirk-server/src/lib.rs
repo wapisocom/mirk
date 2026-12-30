@@ -8,6 +8,7 @@ mod drafts;
 mod history_import;
 mod known_providers;
 mod live_chat;
+mod local_folders;
 pub mod measure;
 mod ongoing_task;
 pub mod paths;
@@ -60,8 +61,8 @@ use mirk_core::{
         measure_routing_choice, RoutingChoiceCheck, MIN_ARBITER_SCORE, TURN_HYGIENE_FINDING,
     },
     circuit_breaker::{BreakerDecision, CircuitBreaker},
-    classify_task, compile_relay_baton, decompose_and_plan, embedded_benchlm_catalog,
-    extract_completed_step_relay, pack_context_within_budget,
+    classify_task, compile_relay_baton, embedded_benchlm_catalog, extract_completed_step_relay,
+    pack_context_within_budget, plan_task,
     protocol::{AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent},
     should_invoke_arbiter, synthesize_multi_agent_reply, ArbiterMode, BenchLmModelProfile,
     ClientOrigin, CompletedStepRelay, ContextFileInput, DispatchOutcome, EffortLevel, EngineId,
@@ -219,7 +220,8 @@ pub struct AppState {
     repeats: Arc<repeats::Repeats>,
     client_ws: auth::ConnectionCounter,
     agent_ws: auth::ConnectionCounter,
-    allowed_roots: Arc<Vec<PathBuf>>,
+    /// Where chats may work on this computer.
+    places: paths::Places,
     shutdown_tx: Arc<watch::Sender<bool>>,
     /// Last fetched real usage per company (cached; the Claude endpoint rate-limits hard).
     usage_cache: Arc<Mutex<UsageCache>>,
@@ -352,7 +354,7 @@ impl AppState {
             repeats: Arc::default(),
             client_ws: auth::ConnectionCounter::new(MAX_CLIENT_WS_CONNECTIONS),
             agent_ws: auth::ConnectionCounter::new(MAX_AGENT_WS_CONNECTIONS),
-            allowed_roots: Arc::new(paths::default_allowed_roots()),
+            places: paths::Places::usual(),
             shutdown_tx: Arc::new(shutdown_tx),
             usage_cache: Arc::new(Mutex::new(None)),
             exhausted_models: Arc::new(Mutex::new(HashMap::new())),
@@ -396,6 +398,7 @@ impl AppState {
         self.devsly = hub;
         self.discovery.known.use_file();
         let mirk_home = self.discovery.home().join(".mirk");
+        self.places = self.places.kept_in(auth::chosen_folders_path());
         mirk_bridge::keep_claude_limits(mirk_home.join("claude-limits.json"));
         self.enable_tool_setup();
         self
@@ -452,7 +455,7 @@ impl AppState {
                 })?,
         };
         let input = paths::stored_dir_input(&dir);
-        paths::validate_user_dir(&input, &self.allowed_roots).map_err(|why| {
+        self.places.check(&input).map_err(|why| {
             anyhow::anyhow!(
                 "Cannot use the project directory '{dir}': {why}. Choose its current location."
             )
@@ -463,11 +466,7 @@ impl AppState {
     /// may point into.
     #[must_use]
     pub fn with_allowed_root(mut self, root: impl AsRef<Path>) -> Self {
-        if let Ok(canon) = paths::canonical(root.as_ref()) {
-            let mut roots = (*self.allowed_roots).clone();
-            roots.push(canon);
-            self.allowed_roots = Arc::new(roots);
-        }
+        self.places = self.places.with(root);
         self
     }
 
@@ -1683,8 +1682,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/fs/discover-projects",
-            get(discover_local_projects_handler),
+            get(local_folders::projects_handler),
         )
+        .route("/api/v1/fs/folder", get(local_folders::folder_handler))
         .route(
             "/api/v1/connections",
             get(get_connections_handler).put(put_connection_handler),
@@ -3048,7 +3048,7 @@ async fn create_folder_handler(
     }
 
     let resolved_dir = match working_dir {
-        Some(ref wd) => match paths::validate_user_dir(wd, &state.allowed_roots) {
+        Some(ref wd) => match state.places.check(wd) {
             Ok(canon) => canon,
             Err(why) => {
                 return json_error(
@@ -3070,6 +3070,16 @@ async fn create_folder_handler(
                 );
             }
             let ws_dir = home.join(".mirk").join("workspaces").join(&clean_name);
+            // Otherwise the folder is made, and then no chat can work in it.
+            let is_refused = clean_name.contains(['<', '>', ':', '"', '|', '?', '*'])
+                || paths::check_path_lexically(&ws_dir.to_string_lossy()).is_err();
+            if cfg!(windows) && is_refused {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Windows does not allow this name for a folder. Leave out < > : \" | ? * and a \
+                     dot at the end. Names such as CON are taken by Windows itself.",
+                );
+            }
             if let Err(err) = std::fs::create_dir_all(&ws_dir) {
                 return internal_error("Creating the project directory", &err);
             }
@@ -3123,92 +3133,6 @@ fn name_for_project(name: &str, dir: &str, projects: &[mirk_store::ProjectFolder
     names
         .find(|name| !is_taken(name))
         .unwrap_or_else(|| name.to_string())
-}
-
-async fn discover_local_projects_handler() -> impl IntoResponse {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    // OneDrive moves Desktop and Documents into its own folder on many Windows computers.
-    let mut bases = vec![home.clone()];
-    for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-        if let Some(dir) = std::env::var_os(var).map(PathBuf::from) {
-            if !bases.contains(&dir) {
-                bases.push(dir);
-            }
-        }
-    }
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for base in &bases {
-        roots.push(base.join("Desktop"));
-        roots.push(base.join("Documents"));
-        roots.push(base.join("Documents").join("GitHub"));
-    }
-    for name in ["Projects", "code", "dev", "workspace", "repos", "GitHub"] {
-        roots.push(home.join(name));
-    }
-    roots.push(home.join("source").join("repos"));
-    /// Folders looked at / projects listed per place, so a huge folder cannot stall the dialog.
-    const MAX_LOOKED_AT: usize = 1_000;
-    const MAX_LISTED: usize = 40;
-
-    let mut projects = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join(".git").exists() {
-            if let Some(name) = cwd.file_name().and_then(|s| s.to_str()) {
-                let path_str = cwd.to_string_lossy().to_string();
-                seen.insert(path_str.clone());
-                projects.push(serde_json::json!({
-                    "name": name,
-                    "path": path_str,
-                }));
-            }
-        }
-    }
-
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        let mut listed = 0;
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.filter_map(|e| e.ok()).take(MAX_LOOKED_AT) {
-                if listed >= MAX_LISTED {
-                    break;
-                }
-                let p = entry.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let is_project = p.join(".git").exists()
-                    || p.join("Cargo.toml").exists()
-                    || p.join("package.json").exists()
-                    || p.join("pyproject.toml").exists()
-                    || p.join("go.mod").exists();
-                if is_project {
-                    let path_str = p.to_string_lossy().to_string();
-                    if seen.insert(path_str.clone()) {
-                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                            listed += 1;
-                            projects.push(serde_json::json!({
-                                "name": name,
-                                "path": path_str,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "projects": projects })),
-    )
 }
 
 async fn get_connections_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -3381,10 +3305,10 @@ async fn route_preview_handler(
             .ok()
             .map(|r| {
                 let decomp = if !is_pinned_override && kept.is_none() {
-                    decompose_and_plan(
+                    plan_task(
                         &r,
                         &session_id,
-                        &body.prompt,
+                        &profile,
                         context_tokens,
                         mode,
                         budget,
@@ -3900,7 +3824,7 @@ async fn create_thread_handler(
                 }
             }
         }
-        Some(wd) => match paths::validate_user_dir(&wd, &state.allowed_roots) {
+        Some(wd) => match state.places.check(&wd) {
             Ok(canon) => Some(paths::stored_dir_input(&canon.to_string_lossy()).into_owned()),
             Err(why) => {
                 return json_error(
@@ -3973,13 +3897,27 @@ async fn change_thread_handler(
                 Err(refused) => return refused,
             }
         } else {
-            match paths::validate_user_dir(dir, &state.allowed_roots) {
+            match state.places.check(dir) {
                 Ok(dir) => paths::stored_dir_input(&dir.to_string_lossy()).into_owned(),
                 Err(why) => return json_error(StatusCode::BAD_REQUEST, &why),
             }
         };
         if let Err(err) = state.store.set_thread_working_dir(&thread_id, &dir) {
             return internal_error("Reconnecting the chat directory", &err);
+        }
+        // The project was moved, not only this chat: its other and its new chats go along.
+        let projects = state.store.list_project_folders().unwrap_or_default();
+        let is_moved = thread.computer.is_none()
+            && projects.iter().any(|project| {
+                let old = project.working_dir.as_deref().map(Path::new);
+                project.folder_name == thread.folder
+                    && project.computer.is_none()
+                    && old.is_some_and(|old| !old.is_dir())
+            });
+        if is_moved {
+            if let Err(err) = state.store.attach_project_folder(&thread.folder, &dir) {
+                return internal_error("Moving the project", &err);
+            }
         }
     }
     if let Some(title) = title {
@@ -4186,7 +4124,7 @@ async fn exec_thread_terminal_handler(
         thread_id,
         thread.session_id,
         working_dir,
-        Arc::clone(&state.allowed_roots),
+        state.places.clone(),
         body.command,
         body.shell,
         state.events_tx.clone(),
@@ -4602,10 +4540,17 @@ async fn submit_chat_message(
         )
             .into_response();
     };
-    if body.prompt.trim().is_empty() || body.prompt.chars().count() > MAX_PROMPT_CHARS {
+    if body.prompt.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "The message is empty");
+    }
+    let length = body.prompt.chars().count();
+    if length > MAX_PROMPT_CHARS {
         return json_error(
             StatusCode::BAD_REQUEST,
-            &format!("prompt must be 1-{MAX_PROMPT_CHARS} characters"),
+            &format!(
+                "This message has {length} characters, and {MAX_PROMPT_CHARS} is the most. Save the \
+                 text as a file and write its path here."
+            ),
         );
     }
     if let Some(why) = cloud::read_only(&state, &thread).filter(|_| !body.handoff) {
@@ -5317,10 +5262,10 @@ async fn run_chat_message(
         .ok()
         .map(|r| {
             let decomp = if !is_pinned_active && !body.handoff && kept.is_none() {
-                decompose_and_plan(
+                plan_task(
                     &r,
                     &thread.session_id,
-                    &body.prompt,
+                    &profile,
                     context_tokens,
                     mode,
                     CHAT_TURN_BUDGET_USD,
@@ -5433,7 +5378,11 @@ async fn run_chat_message(
             .unwrap_or_else(|| format!("Selected via {} SDK", chosen_provider.company_name))
     };
     if has_kept_model || kept_effort.is_some() {
+        let did_not_pass = kept.as_ref().is_some_and(|kept| kept.did_not_pass);
         let same = match (has_kept_model, kept_effort.is_some()) {
+            (_, true) if did_not_pass => {
+                &format!("Goes on at {chosen_effort}, because the last try did not pass")
+            }
             (true, true) => "Goes on with the same model and effort",
             (true, false) => "Goes on with the same model",
             _ => "Goes on with the same effort",
@@ -6488,9 +6437,9 @@ Write in the exact same human language as the Overarching User Request.\n",
                     if !is_pinned_active && !body.handoff && !timed_out && !stays {
                         let fresh_limits = state.model_limit_status(&providers);
                         let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
-                            fresh_limits.get(slug).map(|s| s.exhausted).unwrap_or(false)
+                            slug == chosen_spec.slug
+                                || fresh_limits.get(slug).is_some_and(|s| s.exhausted)
                         });
-                        rem.remove(&chosen_spec.slug);
                         if ask_during_turn {
                             rem.retain(|slug| allowed_slugs.contains(slug));
                         }
@@ -7869,7 +7818,7 @@ async fn scan_external_sessions_handler(
 ) -> impl IntoResponse {
     let store = state.store.clone();
     let tally = if let Some(ref custom_path) = body.path {
-        let canon = match paths::validate_user_dir(custom_path, &state.allowed_roots) {
+        let canon = match state.places.check(custom_path) {
             Ok(c) => c,
             Err(why) => {
                 return json_error(

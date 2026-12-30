@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::benchlm::{
     compute_benchlm_capability_score, embedded_benchlm_catalog, infer_lineage_capability_prior,
     parse_model_lineage, BenchLmModelProfile, CapabilityScores, EvidenceConfidence,
-    RankedModelCandidate,
+    RankedModelCandidate, MATH_AXIS_KEYWORDS,
 };
 
 /// Candidate AI execution engine families $M$.
@@ -58,6 +58,12 @@ impl EffortLevel {
         Self::ALL
             .into_iter()
             .find(|level| level.label().eq_ignore_ascii_case(label.trim()))
+    }
+
+    /// The next higher level, for work that did not succeed with this one.
+    pub fn one_up(self) -> Self {
+        let higher = Self::ALL.into_iter().find(|level| *level > self);
+        higher.unwrap_or(self)
     }
 
     /// Output/thinking token multiplier $\rho(e)$.
@@ -271,6 +277,15 @@ pub struct TaskProfile {
     pub estimated_cached_input_tokens: usize,
     pub estimated_output_tokens: usize,
     pub decomposed_steps: Vec<SubTaskStep>,
+    /// The work was done before, and a check or the person says that it is not right.
+    #[serde(default)]
+    pub is_second_try: bool,
+    /// Known of the text, because it is asked for every model: whether it has letters of a language
+    /// other than English, and whether it is about maths.
+    #[serde(default)]
+    pub is_multilingual: bool,
+    #[serde(default)]
+    pub has_maths: bool,
 }
 
 /// Serde adapter for maps with non-string (tuple) keys: JSON object keys must be strings, so such
@@ -405,38 +420,48 @@ pub(crate) fn tokenize_words(lower: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `word` must already be folded; `kw` is folded here.
-fn word_matches_keyword(word: &str, kw: &str) -> bool {
-    let prefix_mode = !kw.is_ascii() || PREFIX_MATCH_STEMS.contains(&kw);
-    let folded = if kw.is_ascii() {
-        Cow::Borrowed(kw)
-    } else {
-        Cow::Owned(fold_text(kw))
-    };
-    if word == folded {
-        return true;
+/// One word to look for. Made once for a whole text, which can have tens of thousands of words.
+struct Keyword<'a> {
+    folded: Cow<'a, str>,
+    /// Whatever follows it belongs to the same word.
+    is_stem: bool,
+}
+
+impl<'a> Keyword<'a> {
+    fn new(kw: &'a str) -> Self {
+        Self {
+            is_stem: !kw.is_ascii() || PREFIX_MATCH_STEMS.contains(&kw),
+            folded: if kw.is_ascii() {
+                Cow::Borrowed(kw)
+            } else {
+                Cow::Owned(fold_text(kw))
+            },
+        }
     }
-    match word.strip_prefix(folded.as_ref()) {
-        Some(rest) if prefix_mode => !rest.is_empty(),
-        // A bare `d` suffix only inflects words ending in `e` (`migrate` -> `migrated`, never `ui` -> `uid`).
-        Some("d") => kw.ends_with('e'),
-        Some(rest) => ENGLISH_SUFFIXES.contains(&rest),
-        None => false,
+
+    /// `word` must already be folded.
+    fn fits(&self, word: &str) -> bool {
+        match word.strip_prefix(self.folded.as_ref()) {
+            Some("") => true,
+            Some(_) if self.is_stem => true,
+            // A bare `d` suffix only inflects words ending in `e` (`migrate` -> `migrated`, never `ui` -> `uid`).
+            Some("d") => self.folded.ends_with('e'),
+            Some(rest) => ENGLISH_SUFFIXES.contains(&rest),
+            None => false,
+        }
     }
 }
 
 /// Word-boundary keyword / phrase matcher (`"git push"` matches `git   push` but `"ui"` never
 /// matches inside `build`). A phrase matches when its parts match consecutive words.
 pub(crate) fn has_keyword(words: &[&str], kw: &str) -> bool {
-    let parts: Vec<&str> = kw.split_whitespace().collect();
-    if parts.is_empty() || words.len() < parts.len() {
+    let parts: Vec<Keyword> = kw.split_whitespace().map(Keyword::new).collect();
+    if parts.is_empty() {
         return false;
     }
-    words.windows(parts.len()).any(|win| {
-        win.iter()
-            .zip(parts.iter())
-            .all(|(w, p)| word_matches_keyword(w, p))
-    })
+    words
+        .windows(parts.len())
+        .any(|win| win.iter().zip(&parts).all(|(word, part)| part.fits(word)))
 }
 
 fn count_keywords(words: &[&str], kws: &[&str]) -> usize {
@@ -920,7 +945,7 @@ fn category_scores(prompt: &str, words: &[&str]) -> Vec<(TaskCategory, usize)> {
 /// `true` for maths written in symbols instead of words: `∫ x² dx`, `√2`, `x^2 - 5x + 6 = 0`.
 /// A power counts only in a text with an operator, and never when it is a unit of area or volume:
 /// `120 m², 3+1`, `500 TL/m²` and a `^1.2.3` version range are not maths.
-pub(crate) fn has_math_expression(text: &str) -> bool {
+fn has_math_expression(text: &str) -> bool {
     if text.contains(['∫', '∑', '√', '∂', '∏', '∇', '∞']) {
         return true;
     }
@@ -1091,6 +1116,12 @@ pub(crate) fn describes_a_fault(prompt: &str) -> bool {
     category_scores(prompt, &words).is_empty() && fault_category(prompt, &words).is_some()
 }
 
+/// Whether the message tells of something that does not work, whatever it is about.
+pub(crate) fn tells_of_a_fault(prompt: &str) -> bool {
+    let lower = fold_text(prompt);
+    fault_category(prompt, &tokenize_words(&lower)).is_some()
+}
+
 /// Zero-LLM-token deterministic lexical & structural task analyzer.
 ///
 /// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
@@ -1128,15 +1159,7 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         TaskCategory::ComplexCode
     };
 
-    let base_cat_weight = match category {
-        TaskCategory::Architecture | TaskCategory::SecurityAudit | TaskCategory::Algorithms => 0.58,
-        TaskCategory::ComplexCode | TaskCategory::Debugging => 0.46,
-        TaskCategory::GraphicsVisual => 0.40,
-        TaskCategory::FrontendUi | TaskCategory::DevOpsNetwork => 0.36,
-        TaskCategory::LogAnalysis => 0.30,
-        TaskCategory::FastEdit | TaskCategory::Boilerplate => 0.12,
-    };
-    let complexity = ((word_count as f64 / 75.0) + base_cat_weight).clamp(0.10, 1.0);
+    let complexity = ((word_count as f64 / 75.0) + category_weight(category)).clamp(0.10, 1.0);
 
     let clauses: Vec<&str> = prompt
         .split([';', '\n'])
@@ -1202,6 +1225,24 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
         estimated_cached_input_tokens,
         estimated_output_tokens,
         decomposed_steps,
+        is_second_try: false,
+        // Symbols, emoji and Greek letters in a formula are not a language.
+        is_multilingual: prompt
+            .chars()
+            .any(|c| !c.is_ascii() && c.is_alphabetic() && !('\u{370}'..='\u{3ff}').contains(&c)),
+        has_maths: count_keywords(&words, MATH_AXIS_KEYWORDS) > 0 || has_math_expression(prompt),
+    }
+}
+
+/// How hard work of this kind is before anything is known about its size.
+fn category_weight(category: TaskCategory) -> f64 {
+    match category {
+        TaskCategory::Architecture | TaskCategory::SecurityAudit | TaskCategory::Algorithms => 0.58,
+        TaskCategory::ComplexCode | TaskCategory::Debugging => 0.46,
+        TaskCategory::GraphicsVisual => 0.40,
+        TaskCategory::FrontendUi | TaskCategory::DevOpsNetwork => 0.36,
+        TaskCategory::LogAnalysis => 0.30,
+        TaskCategory::FastEdit | TaskCategory::Boilerplate => 0.12,
     }
 }
 
@@ -2098,15 +2139,26 @@ impl SmartRouter {
             RoutingMode::Custom { w1, w3, w4, .. } => (w1 - w3 - w4) * 0.15,
         };
 
-        let demand = (task.complexity + model_gap_boost + mode_bias).clamp(0.05, 1.0);
-        if demand < 0.28 {
+        // Many words say more about the person than about the work: they used to take nearly every
+        // message to the highest level. They still count a little, for a long brief is often a large
+        // task.
+        let weight = category_weight(task.category);
+        let size = ((task.complexity - weight).max(0.0) * 0.12).min(0.06);
+        let demand = (weight + size + model_gap_boost + mode_bias).clamp(0.05, 1.0);
+        let level = if demand < 0.28 {
             EffortLevel::Low
         } else if demand < 0.54 {
             EffortLevel::Medium
-        } else if demand < 0.78 {
+        } else if demand < 0.78 || !matches!(mode, RoutingMode::CriticalCode) {
             EffortLevel::High
         } else {
             EffortLevel::Max
+        };
+        // The highest level is for the person to choose, and for work that did not succeed below it.
+        if task.is_second_try {
+            level.one_up()
+        } else {
+            level
         }
     }
 
@@ -2841,6 +2893,39 @@ mod tests {
             d_hard.selected_effort,
             EffortLevel::High | EffortLevel::Max
         ));
+    }
+
+    #[test]
+    fn a_long_message_alone_does_not_get_the_highest_effort() {
+        let models = embedded_benchlm_catalog();
+        let effort = |slug: &str, task: &TaskProfile, mode| {
+            let model = models.iter().find(|m| m.slug == slug).expect(slug);
+            SmartRouter::optimal_effort_for_model(model, task, mode, None)
+        };
+        let balanced = RoutingMode::Balanced;
+        let opus = "claude-opus-5-5";
+        let short = "Refactor the parser in src/main.rs and add a test";
+        let long = format!(
+            "{short}. {}",
+            "Keep the names as they are, please. ".repeat(40)
+        );
+        for text in [short, &long] {
+            let task = classify_task(text, 4_000);
+            assert_eq!(task.category, TaskCategory::ComplexCode);
+            assert_eq!(effort(opus, &task, balanced), EffortLevel::Medium, "{text}");
+            for model in &models {
+                let level = effort(&model.slug, &task, balanced);
+                assert!(level < EffortLevel::Max, "{}: {text}", model.slug);
+            }
+        }
+        let large = "Design the architecture of a distributed queue";
+        let mut task = classify_task(large, 4_000);
+        assert_eq!(effort(opus, &task, balanced), EffortLevel::High);
+        // It was tried with that.
+        task.is_second_try = true;
+        assert_eq!(effort(opus, &task, balanced), EffortLevel::Max);
+        let quick = classify_task("rename this variable", 0);
+        assert_eq!(effort(opus, &quick, balanced), EffortLevel::Low);
     }
 
     #[test]

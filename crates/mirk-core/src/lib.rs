@@ -28,7 +28,7 @@ pub use benchlm::{
 };
 pub use circuit_breaker::{BreakerDecision, CircuitBreaker};
 pub use decomposition::{
-    compile_relay_baton, decompose_and_plan, extract_completed_step_relay,
+    compile_relay_baton, decompose_and_plan, extract_completed_step_relay, plan_task,
     synthesize_multi_agent_reply, CompiledRelayBaton, CompletedStepRelay, DecomposedSubTask,
     DecompositionPlan, PlannedAgentStep, MAX_PIPELINE_STEPS, MIN_NET_SPLIT_GAIN,
     RELAY_HANDOFF_PENALTY,

@@ -7,6 +7,8 @@ mod child_programs;
 #[cfg(target_os = "windows")]
 mod desktop_tray;
 #[cfg(target_os = "windows")]
+mod folder_choice;
+#[cfg(target_os = "windows")]
 mod remote_pages;
 #[cfg(target_os = "windows")]
 mod remote_rules;
@@ -14,6 +16,8 @@ mod remote_rules;
 mod single_instance;
 
 use anyhow::Result;
+#[cfg(target_os = "windows")]
+use mirk_server::paths::Places;
 use mirk_server::{
     default_token_path, default_user_db_path, load_or_create_token, spawn_server_with_shutdown,
     AppState, DaemonMode, DesktopHook,
@@ -331,6 +335,18 @@ enum DesktopCmd {
     PageBroken(u32),
     /// The Mirk page got (`true`) or lost the keyboard.
     PageFocus(bool),
+    /// The person wants to choose a project folder.
+    AskForFolder,
+    /// The folder window is closed.
+    FolderAsked,
+    /// The folder that was dropped on the window is to be opened, not only named in a message.
+    OpenDropped,
+    /// Runs this in the Mirk page.
+    TellPage(String),
+    /// An answer is there or a chat asks something, and the person is in another window.
+    AskAttention,
+    /// How large the Mirk page is drawn, 1 is normal.
+    Zoom(f64),
     /// The Mirk page asks for something about the page of a session.
     RemoteRequest(remote_rules::RemoteRequest),
     /// Something happened in the page of a session or in a sign-in window.
@@ -351,6 +367,10 @@ fn parse_page_message(raw: &str, from: &str) -> Option<DesktopCmd> {
     if raw.starts_with("remote:") {
         return remote_rules::parse_request(raw).map(DesktopCmd::RemoteRequest);
     }
+    if let Some(percent) = raw.strip_prefix("win:zoom:") {
+        let percent: u32 = percent.parse().ok()?;
+        return Some(DesktopCmd::Zoom(f64::from(percent.clamp(50, 200)) / 100.0));
+    }
     match raw {
         "win:drag" => Some(DesktopCmd::Drag),
         "win:minimize" => Some(DesktopCmd::Minimize),
@@ -360,6 +380,9 @@ fn parse_page_message(raw: &str, from: &str) -> Option<DesktopCmd> {
         "win:broken" => Some(DesktopCmd::PageBroken(load_of(from))),
         "win:focus" => Some(DesktopCmd::PageFocus(true)),
         "win:blur" => Some(DesktopCmd::PageFocus(false)),
+        "win:choose_folder" => Some(DesktopCmd::AskForFolder),
+        "win:open_dropped" => Some(DesktopCmd::OpenDropped),
+        "win:attention" => Some(DesktopCmd::AskAttention),
         "win:resize:n" => Some(DesktopCmd::Resize(ResizeDirection::North)),
         "win:resize:s" => Some(DesktopCmd::Resize(ResizeDirection::South)),
         "win:resize:e" => Some(DesktopCmd::Resize(ResizeDirection::East)),
@@ -781,6 +804,9 @@ fn run_native_frameless_window(
     let popup_origin = app_origin.clone();
     let last_popup = std::sync::Mutex::new(None::<std::time::Instant>);
     let page_proxy = proxy.clone();
+    let places = Places::usual().kept_in(mirk_server::auth::chosen_folders_path());
+    let drops = folder_choice::Drops::new(places.clone(), proxy.clone());
+    let window_drops = drops.clone();
     let title_proxy = event_loop.create_proxy();
     let webview_res = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&url)
@@ -809,6 +835,12 @@ fn run_native_frameless_window(
             wry::NewWindowResponse::Deny
         })
         .with_download_started_handler(|_, _| false)
+        // WebView2 does not tell a page where a dropped file is, only the window learns that. The
+        // price: nothing else can be dropped on the page, for example text of another window.
+        .with_drag_drop_handler(move |event| {
+            window_drops.dragged(event);
+            true
+        })
         .with_devtools(cfg!(debug_assertions))
         .with_browser_accelerator_keys(cfg!(debug_assertions))
         .with_document_title_changed_handler(move |title| {
@@ -861,6 +893,7 @@ fn run_native_frameless_window(
     let mut in_tray = false;
     let mut page_in_sight = true;
     let mut first_load = FirstLoad::begin(std::time::Instant::now());
+    let mut asks_for_folder = false;
     let link = link.clone();
     *link.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
 
@@ -928,6 +961,29 @@ fn run_native_frameless_window(
                     first_load.page_is_broken(load, std::time::Instant::now());
                 }
                 DesktopCmd::PageFocus(focused) => remote.mirk_page_focused(focused),
+                DesktopCmd::AskForFolder if asks_for_folder => {}
+                DesktopCmd::AskForFolder => {
+                    asks_for_folder = true;
+                    folder_choice::ask(places.clone(), proxy.clone());
+                }
+                DesktopCmd::FolderAsked => asks_for_folder = false,
+                DesktopCmd::OpenDropped => drops.open(),
+                DesktopCmd::AskAttention => {
+                    if !window.is_focused() {
+                        let kind = tao::window::UserAttentionType::Informational;
+                        window.request_user_attention(Some(kind));
+                    }
+                }
+                DesktopCmd::Zoom(scale) => {
+                    if let Some(page) = &webview {
+                        let _ = page.zoom(scale);
+                    }
+                }
+                DesktopCmd::TellPage(script) => {
+                    if let Some(page) = &webview {
+                        let _ = page.evaluate_script(&script);
+                    }
+                }
                 DesktopCmd::RemoteRequest(request) => remote.request(request),
                 DesktopCmd::Remote(event) => remote.handle(event),
                 DesktopCmd::Close if keep_running && tray.is_some() => {
@@ -1287,12 +1343,26 @@ mod desktop_tests {
             Some(DesktopCmd::PageFocus(false))
         ));
         assert!(matches!(
+            parse_page_message("win:choose_folder", ""),
+            Some(DesktopCmd::AskForFolder)
+        ));
+        assert!(matches!(
+            parse_page_message("win:open_dropped", ""),
+            Some(DesktopCmd::OpenDropped)
+        ));
+        assert!(matches!(
             parse_page_message(r#"remote:{"action":"hide"}"#, ""),
             Some(DesktopCmd::RemoteRequest(
                 remote_rules::RemoteRequest::Hide {}
             ))
         ));
-        for unknown in ["", "win:", "win:quit", "quit", "remote:hide"] {
+        for (message, expected) in [("win:zoom:110", 1.1), ("win:zoom:9999", 2.0)] {
+            let Some(DesktopCmd::Zoom(scale)) = parse_page_message(message, "") else {
+                panic!("{message}");
+            };
+            assert!((scale - expected).abs() < 0.001);
+        }
+        for unknown in ["", "win:", "win:quit", "quit", "remote:hide", "win:zoom:x"] {
             assert!(parse_page_message(unknown, "").is_none(), "{unknown}");
         }
     }

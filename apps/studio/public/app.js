@@ -15,7 +15,7 @@ const state = {
   activeThread: null,
   activeThreadId: null,
   activeFolder: null,
-  collapsedFolders: new Set(),
+  collapsedFolders: new Set(JSON.parse(localStorage.getItem("mirk-collapsed-projects") || "[]")),
   messages: [],
   tasks: [],
   /** The task list the agent keeps for itself: { steps, model_name }. */
@@ -283,6 +283,31 @@ function sendDesktopIpc(cmd) {
   } catch (_) {}
 }
 
+/** An answer is there, or a chat asks something: the button in the taskbar lights up. */
+function askAttention() {
+  if (!isInFront()) sendDesktopIpc("win:attention");
+}
+
+const ZOOM_STEPS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+/** Ctrl with + and - as in a browser. The window of Mirk has no such keys of its own. */
+function initDesktopZoom() {
+  let zoom = Number(localStorage.getItem("mirk-zoom")) || 100;
+  if (zoom !== 100) sendDesktopIpc(`win:zoom:${zoom}`);
+  document.addEventListener("keydown", (ev) => {
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+    if (!["+", "=", "-", "_", "0"].includes(ev.key)) return;
+    ev.preventDefault();
+    const isLarger = ev.key === "+" || ev.key === "=";
+    zoom = ev.key === "0" ? 100
+      : isLarger ? ZOOM_STEPS.find((step) => step > zoom) || 200
+      : ZOOM_STEPS.findLast((step) => step < zoom) || 50;
+    localStorage.setItem("mirk-zoom", zoom);
+    sendDesktopIpc(`win:zoom:${zoom}`);
+    announce(`Zoom ${zoom} percent`);
+  });
+}
+
 function initDesktopWindowChrome() {
   const isDesktop = Boolean(window.__MIRK_DESKTOP__ || window.ipc);
   if (!isDesktop) return;
@@ -290,6 +315,7 @@ function initDesktopWindowChrome() {
   document.body.classList.add("is-desktop-app");
   const winCtrls = document.getElementById("desktop-win-controls");
   if (winCtrls) winCtrls.style.display = "inline-flex";
+  initDesktopZoom();
 
   // The desktop shell injects its own chrome handler (drag, resize, — □ ✕).
   // Binding here too would send every command twice.
@@ -369,8 +395,10 @@ function closeModal(backdrop) {
 }
 
 function trapModalTab(ev) {
+  // Asked first: the search goes through the whole page, and this runs with every key.
+  if (ev.key !== "Tab") return false;
   const open = document.querySelector(".modal-backdrop.is-open .modal-sheet");
-  if (!open || ev.key !== "Tab") return false;
+  if (!open) return false;
   const items = visibleFocusables(open);
   if (items.length === 0) {
     ev.preventDefault();
@@ -418,7 +446,7 @@ function initAriaSync() {
         ?.setAttribute("aria-expanded", sidebarIsOpen() ? "true" : "false");
       document
         .getElementById("toggle-right-btn")
-        ?.setAttribute("aria-expanded", root.classList.contains("right-collapsed") ? "false" : "true");
+        ?.setAttribute("aria-expanded", drawerIsOpen() ? "true" : "false");
     }
   };
   const obs = new MutationObserver(sync);
@@ -556,12 +584,18 @@ function syncStageStationStatuses() {
       sub.textContent = "Turned off";
     } else if (rep?.installed) {
       el.classList.add("is-offline-node");
-      sub.textContent = "Sign-in required";
+      sub.textContent = notReadyLabel(rep);
     } else {
       el.classList.add("is-offline-node");
       sub.textContent = setupLabel(rep?.provider_id) || "Not connected";
     }
   });
+}
+
+/** What an installed provider needs before it can answer. */
+function notReadyLabel({ provider_id: id }) {
+  if (id === "ollama_local") return "Not running";
+  return id === "morse_api" ? "API key missing" : "Sign-in required";
 }
 
 /** HUD line while nothing has run yet; the provider list may still be loading on a cold start. */
@@ -965,7 +999,8 @@ function stageOnTasks(tasks) {
  * that result says nothing about the answer, so it is not shown as a score.)
  */
 function stageOnJudge(verdict) {
-  if (!verdict) return;
+  const isOwnCheck = verdict?.judge_model_slug === "mirk-internal-arbiter";
+  if (!verdict || (isOwnCheck && verdict.verdict !== "needs_changes")) return;
   const turn = (stageLive.turn && !stageLive.turn.endedAt ? stageLive.turn : null) || stageRecentlyEndedTurn();
   if (!turn) return;
   if (turn.judged) return;
@@ -975,8 +1010,8 @@ function stageOnJudge(verdict) {
   turn.passed = verdict.verdict !== "needs_changes";
   stageRecord(
     "verify",
-    `Judge ${turn.score === null ? "gave no score" : `${turn.score.toFixed(0)}/100`} · ${
-      { approved: "passed", advisory: "accepted, with remarks" }[verdict.verdict] || "asked for changes"
+    `${isOwnCheck ? "Run checks" : "Judge"} ${turn.score === null ? "gave no score" : `${turn.score.toFixed(0)}/100`} · ${
+      { approved: "passed", advisory: "accepted, with remarks", unverified: "not reviewed" }[verdict.verdict] || "asked for changes"
     }`,
     {
       packets: [["sat-verify", "core", turn.passed ? STAGE_COLORS.verify : STAGE_COLORS.warn, 600]],
@@ -1090,7 +1125,7 @@ function describeStageStation(nodeId) {
   } else if (rep?.installed && rep.authenticated && !rep.enabled) {
     text = `${name}: turned off (open Provider connections)`;
   } else if (rep?.installed) {
-    text = `${name}: installed, sign-in required (open Provider connections)`;
+    text = `${name}: ${notReadyLabel(rep)} (open Provider connections)`;
   } else {
     text = `${name}: ${setupLabel(rep?.provider_id) || "not connected (open Provider connections to set it up)"}`;
   }
@@ -1457,6 +1492,38 @@ function toggleSidebar() {
   else applyLeftRailState(!state.leftCollapsed);
 }
 
+/* The tasks panel has a column of its own only in a wide window. In others it lies over the chat, and
+   is closed at first. */
+const smallWindow = window.matchMedia("(max-width: 1080px)");
+
+function drawerIsOpen() {
+  const root = document.getElementById("ide-root");
+  return smallWindow.matches ? root.classList.contains("drawer-over") : !root.classList.contains("right-collapsed");
+}
+
+function setDrawerOpen(open) {
+  const root = document.getElementById("ide-root");
+  if (smallWindow.matches) root.classList.toggle("drawer-over", open);
+  else root.classList.toggle("right-collapsed", !open);
+}
+
+/** The button and its key. */
+function toggleDrawer() {
+  if (state.stageTakeover) toggleImmersiveStage(false);
+  setDrawerOpen(!drawerIsOpen());
+  if (!smallWindow.matches) localStorage.setItem("mirk-drawer", drawerIsOpen() ? "open" : "closed");
+  paintPreview();
+}
+
+/** An open preview stays open when the window becomes wider or smaller. */
+function moveDrawer() {
+  const root = document.getElementById("ide-root");
+  const isShown = root.classList.contains("is-previewing");
+  root.classList.remove("drawer-over");
+  if (isShown) setDrawerOpen(true);
+  paintPreview();
+}
+
 function withBootTimeout(promise, ms = 4500) {
   return Promise.race([
     Promise.resolve(promise).catch(() => null),
@@ -1808,6 +1875,7 @@ function applyProvidersPayload(data) {
   // The very first check still runs: an empty list then does not mean that nothing is installed.
   if (data.checking) return;
   const before = routingInputs();
+  const readyBefore = readyProviders();
   let toolsChanged = false;
   if (Array.isArray(data.providers)) {
     state.providers = data.providers;
@@ -1844,10 +1912,14 @@ function applyProvidersPayload(data) {
   renderComposerPills();
   syncStageStationStatuses();
   refreshStageIdleChrome();
+  // The start page says which ones are connected.
+  if (readyBefore !== readyProviders() && !state.messages.length) renderMessages();
   // The routing preview was computed against the previous model list (on a cold start that is
   // the cached subset): ask again so the composer names the model that would really run.
   if (!state.livePreviewRouting || routingInputs() !== before) scheduleLivePreview();
 }
+
+const readyProviders = () => state.providers.flatMap((p) => (p.ready ? [p.provider_id] : [])).join();
 
 /** What of the providers and models decides who answers. */
 function routingInputs() {
@@ -3616,6 +3688,13 @@ function keepChats(list, answer, { more = false } = {}) {
   if (!isShort) list.next = next;
 }
 
+/** Hides or shows the chats of a project, also after the next start. */
+function foldProject(name, isFolded) {
+  if (isFolded) state.collapsedFolders.add(name);
+  else state.collapsedFolders.delete(name);
+  localStorage.setItem("mirk-collapsed-projects", JSON.stringify([...state.collapsedFolders]));
+}
+
 /** All loaded chats, each once and in its newest form. */
 function gatherChats() {
   const all = new Map();
@@ -3625,11 +3704,15 @@ function gatherChats() {
       if (!known || (t.updated_at || "") > (known.updated_at || "")) all.set(t.thread_id, t);
     }
   }
-  // The open chat has its row, also when it is older than what is loaded.
-  const open = state.activeThread;
-  if (open?.folder && !all.has(open.thread_id)) all.set(open.thread_id, open);
   state.threads = [...all.values()];
+  listOpenChat();
   matchWorkingThreads();
+}
+
+/** The open chat has its row, also when it is older than what is loaded. */
+function listOpenChat() {
+  const open = state.activeThread;
+  if (open?.folder && !state.threads.some((t) => t.thread_id === open.thread_id)) state.threads.push(open);
 }
 
 /** The chats of `state.workingSessions`. */
@@ -3651,6 +3734,7 @@ function noteWorkingSessions(ids) {
   matchWorkingThreads();
   paintAttention();
   if (!ended.length) return;
+  askAttention();
   refreshChatListSoon();
   // The limits may have changed.
   state.usageFetchedAt = 0;
@@ -3756,6 +3840,8 @@ async function loadFoldersAndThreads(selectFirst = false, again = 0) {
     }
     isMissing ||= opened === null;
     if (navigation === openThreadSeq) wantsChat ||= isMissing;
+    // It can be far down in the list.
+    if (opened) document.querySelector("#folder-tree-container .thread-row.is-active")?.scrollIntoView({ block: "center" });
   }
   if (state.activeThreadId) wantsChat = false;
   const isOver = () => turn !== chatListTurn.asked && !wantsChat;
@@ -4624,7 +4710,11 @@ function paintAttention(remote) {
         ? `Needs you: ${stageClip(waiting[0].title, 60)} – Mirk`
         : `${waiting.length} chats need you – Mirk`;
   if (document.title !== title) document.title = title;
+  if (waiting.some((t) => !toldWaiting.has(t.thread_id))) askAttention();
+  toldWaiting = new Set(waiting.map((t) => t.thread_id));
 }
+/** The chats that asked something the last time. */
+let toldWaiting = new Set();
 
 /** What the Remote tab lists of a tool, and how its card in Providers explains that. */
 const REMOTE_TOOLS = [
@@ -6646,6 +6736,7 @@ function applyThreadPayload(data) {
 
   subscribeWebSocketSession(state.activeSessionId);
   updateSessionPill(state.sessionState);
+  listOpenChat();
   renderFolderTree();
   renderMiniRail();
   if (prevThreadId === data.thread.thread_id && prevMsgFp === nextFp && isSessionWorking()) {
@@ -6747,7 +6838,7 @@ async function makeNewThread(made) {
     loadFoldersAndThreads(false);
     return created.thread_id;
   }
-  state.collapsedFolders.delete(targetFolder);
+  foldProject(targetFolder, false);
   clearSearch();
   setHistoryTab("local");
   loadFoldersAndThreads(false);
@@ -7096,10 +7187,462 @@ function prettyToolName(name) {
   return (mcp ? mcp[1] : n).replace(/_/g, " ");
 }
 
+/** The tools of an imported step that only ran tools and has no words yet. */
+function onlyToolsOf(m) {
+  if (!/^Tools run: [^\n]+$/.test(m.content || "") || m.code_diff || m.arbiter) return null;
+  const names = m.content.slice("Tools run: ".length).split(",");
+  return [...new Set(names.map((name) => prettyToolName(name.trim())).filter(Boolean))].join(", ");
+}
+
+/** `idx` is the place of the message in the whole chat. */
+function messageHtml(m, idx) {
+  if (m.role === "user") {
+    return `
+      <div class="msg-user-wrap">
+        <div class="msg-user-bubble">${escapeHtml(m.content)}</div>
+        <div class="msg-actions is-user">
+          <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
+        </div>
+      </div>`;
+  }
+
+  // It reads as a quiet one-line note.
+  const tools = onlyToolsOf(m);
+  if (tools !== null) {
+    return `
+      <div class="msg-tools-line" title="${escapeHtml(m.content)}">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+        <span>Ran ${escapeHtml(tools)}</span>
+      </div>`;
+  }
+
+  // Consecutive replies from the same model read as one turn: name the model once.
+  const prevMsg = state.messages[idx - 1];
+  const continued =
+    prevMsg &&
+    prevMsg.role !== "user" &&
+    (prevMsg.model_name || "") === (m.model_name || "") &&
+    !m.effort;
+
+  const brand = providerBrand(m.model_slug || m.model_name || (isRemoteCopy(state.activeThread) ? "claude" : ""));
+  const formattedText = cachedMessageMarkdown(m.content);
+  const needSdkBtn =
+    m.model_name === "Mirk SDK Manager"
+      ? `<div style="margin-top:6px;">
+          <button type="button" class="selector-pill" data-msg-open-sdk="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">
+            Connect a provider
+          </button>
+         </div>`
+      : "";
+
+  // The card gets the first lines of a large change.
+  const diffLines = m.code_diff?.lines || [];
+  const unseen = (Number(m.code_diff?.additions) || 0) + (Number(m.code_diff?.deletions) || 0) - diffLines.filter((ln) => /^[+-]/.test(ln)).length;
+  const diffHtml = m.code_diff
+    ? `
+      <div class="diff-card">
+        <div class="diff-header">
+          <span class="diff-path">${escapeHtml(m.code_diff.file_path)}</span>
+          <span class="diff-head-right">
+            <span><strong style="color:var(--diff-add-fg)">+${Number(m.code_diff.additions) || 0}</strong> <strong style="color:var(--diff-del-fg)">-${Number(m.code_diff.deletions) || 0}</strong></span>
+            <button type="button" class="code-act" data-diff-copy="1" title="Copy diff">${ICON_COPY}<span>Copy</span></button>
+          </span>
+        </div>
+        <div class="diff-body">
+          ${diffLines
+            .map((ln) => {
+              const cls = ln.startsWith("+")
+                ? "is-add"
+                : ln.startsWith("-")
+                ? "is-del"
+                : "";
+              return `<div class="diff-line ${cls}">${escapeHtml(ln)}</div>`;
+            })
+            .join("")}
+        </div>${unseen > 0 ? `
+        <div class="diff-more">${unseen} more changed ${unseen === 1 ? "line" : "lines"}</div>` : ""}
+      </div>`
+    : "";
+
+  const pipelineBarHtml = renderPipelineRelayBar(m.arbiter?.pipeline_steps);
+  const arbiterHtml = renderArbiterVerdictCard(m.arbiter, idx);
+
+  const approvalHtml =
+    m.needs_approval && idx >= chatPart.base && state.sessionState === "WAITING_APPROVAL"
+      ? `
+      <div class="inline-approval-card">
+        <div style="font-size:13px;">
+          <strong>Approval required</strong> · <span style="color:var(--text-secondary);">Approve once or switch to Full Auto so Mirk never pauses for confirmation.</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="selector-pill" data-approve-inline="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">Approve</button>
+          <button type="button" class="selector-pill" data-approve-inline="full_auto" title="Approve this action and enable Full Auto permissions">⚡ Approve &amp; Full Auto</button>
+          <button type="button" class="selector-pill" data-reject-inline="1">Cancel</button>
+        </div>
+      </div>`
+      : "";
+
+  return `
+    <div class="msg-ai-wrap${continued ? " is-continued" : ""}">
+      ${
+        continued
+          ? ""
+          : `<div class="ai-meta-row">
+        <span class="ai-provider-chip" title="${escapeHtml(m.selection_reason || "")}">
+          ${brand.svg}
+          <span>${escapeHtml(m.model_name || brand.company)}</span>
+        </span>
+        ${
+          m.effort
+            ? `<span class="subtle-meta-pill">Effort: ${escapeHtml(m.effort)}</span>`
+            : ""
+        }
+      </div>`
+      }
+      ${pipelineBarHtml}
+      <div class="ai-prose">${formattedText}</div>
+      ${needSdkBtn}
+      ${m.model_name === "Mirk" && m.selection_reason === "Project directory unavailable"
+        ? '<button type="button" class="selector-pill inline-action" data-reconnect-chat>Choose project directory</button>'
+        : ""}
+      ${diffHtml}
+      ${arbiterHtml}
+      ${approvalHtml}
+      <div class="msg-actions">
+        <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}<span>Copy</span></button>
+        ${m.effort ? `<span class="msg-tokens" data-tokens-of="${escapeHtml(m.message_id || "")}"></span>` : ""}
+      </div>
+    </div>`;
+}
+
+/* ---------- The part of a long chat that is drawn ---------- */
+/* With thousands of messages in the page every frame, key and piece of an answer was slow. So a chat opens
+   with its last messages, in the column that is patched. Earlier ones stand in blocks above it, and are
+   drawn when somebody goes there. */
+const SHOWN_AT_FIRST = 150;
+const OLDER_AT_ONCE = 100;
+const NEAR_TOP_PX = 1500;
+
+/** The column begins with message `base` of the chat. `from` is the first message that is drawn at all,
+    `messages` what the chat had the last time. */
+const chatPart = { chat: null, base: 0, from: 0, messages: [], blocks: [] };
+
+const isSameMessage = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+
+/** Keeps to what is drawn of the open chat. Returns whether it begins anew. */
+function fitChatPart() {
+  const { messages } = state;
+  const chat = state.activeThreadId || "";
+  // An import can bring a lot at once.
+  const goesOn = chatPart.chat === chat && chatPart.base <= messages.length && messages.length - chatPart.messages.length <= SHOWN_AT_FIRST;
+  if (goesOn) {
+    chatPart.blocks.forEach(renewBlock);
+  } else {
+    chatPart.blocks.forEach(({ block }) => block.remove());
+    const base = Math.max(0, messages.length - SHOWN_AT_FIRST);
+    Object.assign(chatPart, { base, from: base, blocks: [] });
+  }
+  // An empty chat is one that waits for its messages.
+  Object.assign(chatPart, { chat: messages.length ? chat : null, messages });
+  showEarlierButton();
+  return !goesOn;
+}
+
+/** Draws the messages of an earlier part again that are not the same any more. */
+function renewBlock(part) {
+  const { from, block } = part;
+  const next = state.messages.slice(from, from + part.drawn.length);
+  const isOther = next.map((m, i) => !isSameMessage(m, part.drawn[i]));
+  // The name above an answer depends on the message before it.
+  const isBehind = (i) => (i ? isOther[i - 1] : from > 0 && !isSameMessage(state.messages[from - 1], chatPart.messages[from - 1]));
+  const old = [...block.children];
+  next.forEach((m, i) => (isOther[i] || isBehind(i)) && old[i].replaceWith(...elementsFromHtml(messageHtml(m, from + i))));
+  part.drawn = next;
+}
+
+/** The message at the top of what somebody reads further up, if messages before it come or go. Everything
+    would move then, and the browser only holds a place whose element stays. */
+function placeOfReader() {
+  const { messages, from, chat } = chatPart;
+  if (chatEnd.isFollowed || chat !== (state.activeThreadId || "")) return null;
+  const isMoved = messages.some((m, i) => i >= from && m.message_id !== state.messages[i]?.message_id);
+  const isRewritten = () => chatPart.blocks.some(({ from: first, drawn }) => drawn.some((m, i) => !isSameMessage(m, state.messages[first + i])));
+  if (!isMoved && !isRewritten()) return null;
+  const top = document.getElementById("chat-scroller").getBoundingClientRect().top;
+  for (let i = from; i < messages.length; i++) {
+    const box = messageElement(i)?.getBoundingClientRect();
+    if (box && box.bottom > top) return { id: messages[i].message_id, top: box.top };
+  }
+  return null;
+}
+
+function goBackToPlace({ id, top }) {
+  const index = id ? state.messages.findIndex((m) => m.message_id === id) : -1;
+  const el = index < 0 ? null : messageElement(index);
+  if (el) scrollInSteps(() => el.getBoundingClientRect().top - top);
+}
+
+/** Scrolls by what `way` says. Messages get their real size only when they come near, so it asks again in
+    the next frames. */
+function scrollInSteps(way, left = 4) {
+  document.getElementById("chat-scroller").scrollTop += way();
+  if (left > 1) requestAnimationFrame(() => scrollInSteps(way, left - 1));
+}
+
+function showEarlierButton() {
+  const btn = document.getElementById("chat-earlier");
+  btn.hidden = !chatPart.from;
+  btn.textContent = `Show earlier messages (${chatPart.from.toLocaleString("en-US")})`;
+}
+
+/** Draws the messages from `upTo` on. Whoever reads stays where they are. */
+function drawOlder(upTo = chatPart.from - OLDER_AT_ONCE) {
+  const goal = Math.max(0, upTo);
+  if (chatPart.from <= goal) return;
+  const scroller = document.getElementById("chat-scroller");
+  const below = chatPart.blocks[0]?.block || document.getElementById("chat-messages-column");
+  const place = below.getBoundingClientRect().top;
+  while (chatPart.from > goal) {
+    const from = Math.max(goal, chatPart.from - OLDER_AT_ONCE);
+    const drawn = state.messages.slice(from, chatPart.from);
+    const block = document.createElement("div");
+    block.className = "chat-column chat-block";
+    block.append(...elementsFromHtml(drawn.map((m, i) => messageHtml(m, from + i)).join("")));
+    document.getElementById("chat-earlier").after(block);
+    chatPart.blocks.unshift({ from, drawn, block });
+    chatPart.from = from;
+  }
+  // The browser holds the place by itself, but not for somebody at the very top.
+  const moved = below.getBoundingClientRect().top - place;
+  if (Math.abs(moved) >= 1) scroller.scrollTop += moved;
+  restBlocks();
+  showEarlierButton();
+  showChatTokens();
+  markPreviewNames();
+}
+
+/** A block that is far from the new ones costs nothing until somebody comes back. Its size must be the
+    real one: with a guess the chat would jump. */
+function restBlocks() {
+  const far = chatPart.blocks.slice(2).filter(({ block }) => !block.classList.contains("is-resting"));
+  const heights = far.map(({ block }) => block.offsetHeight);
+  far.forEach(({ block }, i) => {
+    block.style.containIntrinsicSize = `auto ${heights[i]}px`;
+    block.classList.add("is-resting");
+  });
+}
+
+/** The element of a message, which is drawn for that if need be. */
+function messageElement(index) {
+  if (index < chatPart.from) drawOlder(index - 20);
+  const block = chatPart.blocks.find(({ from, drawn }) => index >= from && index < from + drawn.length);
+  if (block) return block.block.children[index - block.from];
+  return document.getElementById("chat-messages-column").children[index - chatPart.base];
+}
+
+function watchChatStart() {
+  const scroller = document.getElementById("chat-scroller");
+  let frame = 0;
+  scroller.addEventListener(
+    "scroll",
+    () => {
+      if (!chatPart.from || frame || scroller.scrollTop > NEAR_TOP_PX) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        drawOlder();
+      });
+    },
+    { passive: true }
+  );
+  document.getElementById("chat-earlier").addEventListener("click", () => {
+    drawOlder();
+    // It stays the way up for the keyboard, unless there is nothing more.
+    if (!chatPart.from) scroller.focus();
+  });
+}
+
+/* ---------- Find in the open chat ---------- */
+/** `hits`: the messages with the text, `at`: the one that is shown, `messages`: where they were found. */
+const chatFind = { hits: [], at: -1, messages: null };
+
+const isFindOpen = () => !document.getElementById("chat-find").hidden;
+/** Upper and lower case are the same, and so are the four letters i of Turkish. */
+const foldCase = (text) => String(text || "").toLowerCase().replaceAll("i\u0307", "i").replaceAll("ı", "i");
+const wantedInChat = () => foldCase(document.getElementById("chat-find-input").value.trim());
+
+function openFind() {
+  if (!state.messages.length) return false;
+  const input = document.getElementById("chat-find-input");
+  const wasOpen = isFindOpen();
+  document.getElementById("chat-find").hidden = false;
+  input.focus();
+  input.select();
+  if (!wasOpen && wantedInChat()) findInChat();
+  return true;
+}
+
+function closeFind() {
+  const bar = document.getElementById("chat-find");
+  if (bar.hidden) return;
+  const isInside = bar.contains(document.activeElement);
+  bar.hidden = true;
+  Object.assign(chatFind, { hits: [], at: -1, messages: null });
+  markFound(null);
+  if (isInside) document.getElementById("composer-input").focus();
+}
+
+/** What is searched, by message: its text as it is drawn, without the marks for bold or code. */
+const searchedTexts = new WeakMap();
+/** The same parts in the page. */
+const SEARCHED_PARTS = ".msg-user-bubble, .msg-tools-line, .ai-prose, .diff-path, .diff-line";
+const LINE_NAMES = "p li ul ol h1 h2 h3 h4 h5 h6 pre div table th td tr blockquote details summary".split(" ");
+const LINE_PARTS = [...LINE_NAMES, ".code-ln"].join();
+const LINE_TAGS = new RegExp(`</?(?:${LINE_NAMES.join("|")}|br)\\b[^>]*>|(?=<span class="code-ln)`, "g");
+const WRITTEN_SIGNS = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" };
+
+function searchedText(m) {
+  let text = searchedTexts.get(m);
+  if (text === undefined) {
+    const { file_path: path, lines } = m.code_diff || {};
+    text = foldCase([readableText(m), path, ...(lines || [])].join("\n"));
+    searchedTexts.set(m, text);
+  }
+  return text;
+}
+
+function readableText(m) {
+  if (m.role === "user") return m.content;
+  const tools = onlyToolsOf(m);
+  if (tools !== null) return `Ran ${tools}`;
+  const html = markdownCache.get(m.content) ?? formatMarkdownLite(m.content);
+  return html
+    .replace(/<(button|svg)\b[^]*?<\/\1>/g, "")
+    .replace(LINE_TAGS, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(?:amp|lt|gt|quot|#39);/g, (sign) => WRITTEN_SIGNS[sign]);
+}
+
+function hitsInChat() {
+  const wanted = wantedInChat();
+  chatFind.messages = state.messages;
+  chatFind.hits = wanted ? state.messages.flatMap((m, i) => (searchedText(m).includes(wanted) ? [i] : [])) : [];
+}
+
+/** The newest message with the text comes first: most often that is the one. */
+function findInChat() {
+  hitsInChat();
+  goToHit(chatFind.hits.length - 1);
+}
+
+/** The chat has other messages now. Whoever reads stays where they are. */
+function lookAgain() {
+  const shown = chatFind.messages?.[chatFind.hits[chatFind.at]]?.message_id;
+  hitsInChat();
+  chatFind.at = shown ? chatFind.hits.findIndex((i) => state.messages[i].message_id === shown) : -1;
+  showFindCount();
+}
+
+function showFindCount() {
+  const { hits, at } = chatFind;
+  const some = at < 0 ? `${hits.length} found` : `${at + 1} of ${hits.length}`;
+  document.getElementById("chat-find-count").textContent = hits.length ? some : wantedInChat() ? "Not found" : "";
+}
+
+function stepToHit(step) {
+  goToHit(chatFind.at < 0 ? chatFind.hits.length - 1 : chatFind.at + step);
+}
+
+function goToHit(at) {
+  const { hits } = chatFind;
+  chatFind.at = hits.length ? (at + hits.length) % hits.length : -1;
+  showFindCount();
+  const el = hits.length ? messageElement(hits[chatFind.at]) : null;
+  const [first] = markFound(el, wantedInChat());
+  if (!el) return;
+  // Thoughts are folded, and what is in there has no place until they open.
+  first?.startContainer.parentElement.closest("details")?.setAttribute("open", "");
+  chatEnd.isFollowed = false;
+  scrollInSteps(() => {
+    const box = (first || el).getBoundingClientRect();
+    const view = document.getElementById("chat-scroller").getBoundingClientRect();
+    return box.top - view.top - Math.max(60, (view.height - box.height) / 3);
+  });
+}
+
+/** Marks the text in a message, and returns where it is. */
+function markFound(el, wanted) {
+  document.querySelectorAll(".is-found").forEach((old) => old.classList.remove("is-found"));
+  window.CSS?.highlights?.delete("chat-find");
+  if (!el) return [];
+  el.classList.add("is-found");
+  const parts = el.matches(SEARCHED_PARTS) ? [el] : [...el.querySelectorAll(SEARCHED_PARTS)];
+  const places = parts.flatMap((part) => placesOf(wanted, part));
+  if (window.Highlight && places.length) CSS.highlights.set("chat-find", new Highlight(...places));
+  return places;
+}
+
+/** Where the text is in a part of a message. It can begin in one element and end in another. */
+function placesOf(wanted, part) {
+  const nodes = [];
+  let text = "";
+  let line = null;
+  const texts = document.createTreeWalker(part, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const node = texts.currentNode;
+    if (node.parentElement.closest("button")) continue;
+    const own = node.parentElement.closest(LINE_PARTS);
+    if (nodes.length && (own !== line || node.previousSibling?.nodeName === "BR")) text += "\n";
+    line = own;
+    nodes.push({ node, start: text.length });
+    text += node.data;
+  }
+  const folded = foldCase(text);
+  // A few signs of other languages have another length in lower case.
+  if (folded.length !== text.length) return [];
+  const spot = (at) => {
+    const { node, start } = nodes.findLast(({ start: first }) => first <= at);
+    return [node, at - start];
+  };
+  const places = [];
+  for (let at = folded.indexOf(wanted); at >= 0; at = folded.indexOf(wanted, at + wanted.length)) {
+    const place = document.createRange();
+    const [last, end] = spot(at + wanted.length - 1);
+    place.setStart(...spot(at));
+    place.setEnd(last, end + 1);
+    places.push(place);
+  }
+  return places;
+}
+
+function initFind() {
+  const input = document.getElementById("chat-find-input");
+  input.addEventListener("input", findInChat);
+  document.getElementById("chat-find").addEventListener("click", (ev) => {
+    const step = ev.target.closest("[data-find-step]")?.dataset.findStep;
+    if (step) stepToHit(Number(step));
+    if (ev.target.closest("[data-find-close]")) closeFind();
+  });
+  document.getElementById("chat-find").addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.stopPropagation();
+      closeFind();
+    } else if (ev.key === "Enter" && ev.target === input) {
+      ev.preventDefault();
+      stepToHit(ev.shiftKey ? 1 : -1);
+    }
+  });
+}
+
 function renderMessages() {
   const col = document.getElementById("chat-messages-column");
   if (!col) return;
   renderQueue();
+  const place = placeOfReader();
+  const isAnew = fitChatPart();
+  if (isFindOpen()) {
+    if (isAnew) closeFind();
+    else if (chatFind.messages !== state.messages) lookAgain();
+  }
 
   if (state.messages.length === 0 && state.pendingQueue.length === 0) {
     renderMessages._prev = { key: `${state.activeThreadId || ""}`, count: 0 };
@@ -7149,7 +7692,7 @@ function renderMessages() {
             ready.length > 0
           )}
           ${card("sync", synced ? "History synced" : "Sync chat history", "Chats from the agents on this computer", synced)}
-          ${card("folder", "Add a project folder", "Work in a real folder on this computer", false)}
+          ${card("folder", "Open a project", "Work in a real folder on this computer", false)}
           ${card("computer", "Connect a computer", "Work on another computer through your ssh", false)}
         </div>
       </div>`;
@@ -7175,130 +7718,12 @@ function renderMessages() {
   // re-render must not replay the entrance animation on the whole conversation.
   const renderKey = `${state.activeThreadId || ""}`;
   const before = renderMessages._prev || { key: null, count: 0 };
-  const freshFrom = before.key === renderKey ? before.count : state.messages.length;
+  const freshFrom = before.key === renderKey && !isAnew ? before.count : state.messages.length;
   const scroller = document.getElementById("chat-scroller");
 
-  const messageHtml = state.messages.map((m, idx) => {
-      if (m.role === "user") {
-        return `
-          <div class="msg-user-wrap">
-            <div class="msg-user-bubble">${escapeHtml(m.content)}</div>
-            <div class="msg-actions is-user">
-              <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
-            </div>
-          </div>`;
-      }
-
-      // An imported step that only ran tools (no words yet) reads as a quiet one-line note.
-      const toolsOnly = /^Tools run: [^\n]+$/.test(m.content || "") && !m.code_diff && !m.arbiter;
-      if (toolsOnly) {
-        const names = m.content
-          .slice("Tools run: ".length)
-          .split(",")
-          .map((s) => prettyToolName(s.trim()))
-          .filter(Boolean);
-        return `
-          <div class="msg-tools-line" title="${escapeHtml(m.content)}">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-            <span>Ran ${escapeHtml([...new Set(names)].join(", "))}</span>
-          </div>`;
-      }
-
-      // Consecutive replies from the same model read as one turn: name the model once.
-      const prevMsg = state.messages[idx - 1];
-      const continued =
-        prevMsg &&
-        prevMsg.role !== "user" &&
-        (prevMsg.model_name || "") === (m.model_name || "") &&
-        !m.effort;
-
-      const brand = providerBrand(m.model_slug || m.model_name || (isRemoteCopy(state.activeThread) ? "claude" : ""));
-      const formattedText = cachedMessageMarkdown(m.content);
-      const needSdkBtn =
-        m.model_name === "Mirk SDK Manager"
-          ? `<div style="margin-top:6px;">
-              <button type="button" class="selector-pill" data-msg-open-sdk="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">
-                Connect a provider
-              </button>
-             </div>`
-          : "";
-
-      const diffHtml = m.code_diff
-        ? `
-          <div class="diff-card">
-            <div class="diff-header">
-              <span class="diff-path">${escapeHtml(m.code_diff.file_path)}</span>
-              <span class="diff-head-right">
-                <span><strong style="color:var(--diff-add-fg)">+${Number(m.code_diff.additions) || 0}</strong> <strong style="color:var(--diff-del-fg)">-${Number(m.code_diff.deletions) || 0}</strong></span>
-                <button type="button" class="code-act" data-diff-copy="1" title="Copy diff">${ICON_COPY}<span>Copy</span></button>
-              </span>
-            </div>
-            <div class="diff-body">
-              ${(m.code_diff.lines || [])
-                .map((ln) => {
-                  const cls = ln.startsWith("+")
-                    ? "is-add"
-                    : ln.startsWith("-")
-                    ? "is-del"
-                    : "";
-                  return `<div class="diff-line ${cls}">${escapeHtml(ln)}</div>`;
-                })
-                .join("")}
-            </div>
-          </div>`
-        : "";
-
-      const pipelineBarHtml = renderPipelineRelayBar(m.arbiter?.pipeline_steps);
-      const arbiterHtml = renderArbiterVerdictCard(m.arbiter, idx);
-
-      const approvalHtml =
-        m.needs_approval && state.sessionState === "WAITING_APPROVAL"
-          ? `
-          <div class="inline-approval-card">
-            <div style="font-size:13px;">
-              <strong>Approval required</strong> · <span style="color:var(--text-secondary);">Approve once or switch to Full Auto so Mirk never pauses for confirmation.</span>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="selector-pill" data-approve-inline="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">Approve</button>
-              <button type="button" class="selector-pill" data-approve-inline="full_auto" title="Approve this action and enable Full Auto permissions">⚡ Approve &amp; Full Auto</button>
-              <button type="button" class="selector-pill" data-reject-inline="1">Cancel</button>
-            </div>
-          </div>`
-          : "";
-
-      return `
-        <div class="msg-ai-wrap${continued ? " is-continued" : ""}">
-          ${
-            continued
-              ? ""
-              : `<div class="ai-meta-row">
-            <span class="ai-provider-chip" title="${escapeHtml(m.selection_reason || "")}">
-              ${brand.svg}
-              <span>${escapeHtml(m.model_name || brand.company)}</span>
-            </span>
-            ${
-              m.effort
-                ? `<span class="subtle-meta-pill">Effort: ${escapeHtml(m.effort)}</span>`
-                : ""
-            }
-          </div>`
-          }
-          ${pipelineBarHtml}
-          <div class="ai-prose">${formattedText}</div>
-          ${needSdkBtn}
-          ${m.model_name === "Mirk" && m.selection_reason === "Project directory unavailable"
-            ? '<button type="button" class="selector-pill inline-action" data-reconnect-chat>Choose project directory</button>'
-            : ""}
-          ${diffHtml}
-          ${arbiterHtml}
-          ${approvalHtml}
-          <div class="msg-actions">
-            <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}<span>Copy</span></button>
-            ${m.effort ? `<span class="msg-tokens" data-tokens-of="${escapeHtml(m.message_id || "")}"></span>` : ""}
-          </div>
-        </div>`;
-  });
-  const rebuilt = patchMessageColumn(col, renderKey, messageHtml, pendingReplyHtml(), freshFrom);
+  const { base } = chatPart;
+  const html = state.messages.slice(base).map((m, i) => messageHtml(m, base + i));
+  const rebuilt = patchMessageColumn(col, renderKey, html, pendingReplyHtml(), freshFrom - base);
   showChatTokens();
   // Kept messages still have their listeners from the render that created them.
   const unbound = (selector) =>
@@ -7317,13 +7742,6 @@ function renderMessages() {
     announce(`${lastMsg.model_name || "Assistant"} replied: ${String(lastMsg.content || "").slice(0, 200)}`);
   }
   renderMessages._prev = { key: announceKey, count: state.messages.length };
-
-  unbound("[data-msg-open-sdk]").forEach((btn) => {
-    btn.addEventListener("click", () => openBrainModal("companies"));
-  });
-  unbound("[data-reconnect-chat]").forEach((btn) => {
-    btn.addEventListener("click", () => openFolderModal(state.activeThreadId));
-  });
 
   unbound("[data-approve-inline]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -7392,6 +7810,7 @@ function renderMessages() {
   // One that was written here has no id yet; one from a terminal has.
   const ownNewMessage = state.messages.length > freshFrom && lastMsg?.role === "user" && !lastMsg.message_id;
   if (scroller && (rebuilt || chatEnd.isFollowed || ownNewMessage)) scrollChatToEnd(scroller);
+  else if (place) goBackToPlace(place);
   markPreviewNames();
 }
 
@@ -7516,10 +7935,12 @@ function patchMessageColumn(col, key, html, tailHtml, freshFrom) {
   renderMessages._dom = { key, html };
   if (!canPatch) {
     col.innerHTML = html.join("") + tailHtml;
-    for (let i = freshFrom; i < html.length; i++) col.children[i]?.classList.add("is-new");
+    for (let i = Math.max(0, freshFrom); i < html.length; i++) col.children[i]?.classList.add("is-new");
     return true;
   }
   const keep = Math.min(old.html.length, html.length);
+  const written = document.getElementById("live-pending-prose");
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = document.getSelection?.() || {};
   while (col.children.length > keep) col.lastElementChild.remove();
   for (let i = 0; i < keep; i++) {
     // An approval card's buttons change while they are used: always start it afresh.
@@ -7531,8 +7952,31 @@ function patchMessageColumn(col, key, html, tailHtml, freshFrom) {
   added.forEach((node, i) => {
     if (keep + i >= freshFrom) node.classList.add("is-new");
   });
+  if (written) keepWrittenAnswer(written, added.findLast((node) => node.matches(".msg-ai-wrap"))?.querySelector(".ai-prose"));
   col.append(...added, ...elementsFromHtml(tailHtml));
+  // What was selected in the answer while it was written stays so.
+  if (anchorNode !== focusNode || anchorOffset !== focusOffset) {
+    const isThere = [anchorNode, focusNode].every((node) => added.some((el) => el.contains(node)));
+    if (isThere) document.getSelection().setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+  }
   return false;
+}
+
+/** The finished answer goes on with the elements it was written with, so that what the person did in them (a
+    selection, wrapped lines) is not lost. */
+function keepWrittenAnswer(written, finished) {
+  if (!finished) return;
+  // Before the text the finished one has its thoughts.
+  const from = finished.firstElementChild?.matches(".ai-thought-box") ? 1 : 0;
+  // What was drawn for each block, without what happened to it since.
+  const drawn = written._blocks || [];
+  for (const [i, el] of [...written.children].entries()) {
+    const same = finished.children[from + i];
+    const [asDrawn] = drawn[i] === undefined ? [] : elementsFromHtml(drawn[i]);
+    // A link can go to another address under the same words.
+    if (!same || !(asDrawn || el).isEqualNode(same)) return;
+    same.replaceWith(el);
+  }
 }
 
 /* ---------- Live route preview (model + effort + multi-agent DAG + judge) ---------- */
@@ -7572,7 +8016,9 @@ async function updateLivePreview() {
   // Skill suggestions come from the local catalog in milliseconds; they must not wait for the
   // routing preview, which waits for provider discovery on a cold start.
   if (rawVal) {
-    api(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(rawVal)}`, { signal }, { patient: true })
+    // An address cannot hold a pasted log. What is wanted stands before or after it.
+    const wanted = rawVal.length > 6000 ? `${rawVal.slice(0, 4000)} ${rawVal.slice(-2000)}`.toWellFormed() : rawVal;
+    api(`/api/v1/devsly/skills?limit=4&q=${encodeURIComponent(wanted)}`, { signal }, { patient: true })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d || seq !== livePreviewSeq) return;
@@ -7852,7 +8298,9 @@ function renderBackgroundSkillSuggestions() {
         </span>`;
     })
     .join("");
+  const restoreFocus = keepFocus(chips);
   chips.innerHTML = lookupChips + skillChips;
+  restoreFocus();
 
   chips.querySelectorAll("[data-skill-name]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -8063,7 +8511,9 @@ function renderSkillInstall() {
   el.body.querySelector("[data-skill-pick-all]")?.addEventListener("click", () => {
     const every = (skillInstall.picked?.size || 0) === skills.length;
     skillInstall.picked = new Set(every ? [] : skills.map((s) => s.folder));
+    const restoreFocus = keepFocus(el.body);
     renderSkillInstall();
+    restoreFocus();
   });
 
   document.querySelectorAll("[data-skill-scope]").forEach((b) => {
@@ -8556,18 +9006,21 @@ function pendingReplyHtml() {
 }
 
 /* Each piece of a streaming answer carries the whole answer so far and formats all of it again.
-   Draw it a few times a second instead of once per piece, and less often the longer it takes. */
-const livePaint = { timer: null, cost: 0 };
+   Draw it a few times a second instead of once per piece, and less often the longer it takes. The
+   first piece after a pause is drawn at once. */
+const livePaint = { timer: null, cost: 0, at: -Infinity };
 function scheduleLivePendingDom() {
   if (livePaint.timer) return;
+  const pause = Math.min(700, Math.max(70, livePaint.cost * 6));
   livePaint.timer = setTimeout(() => {
     livePaint.timer = null;
     // A turn that is over by now stays as it is until the finished message is loaded.
     if (document.hidden || !isSessionWorking()) return;
     const started = performance.now();
     updateLivePendingDom();
-    livePaint.cost = performance.now() - started;
-  }, Math.min(700, Math.max(70, livePaint.cost * 6)));
+    livePaint.at = performance.now();
+    livePaint.cost = livePaint.at - started;
+  }, Math.max(0, livePaint.at + pause - performance.now()));
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -9224,15 +9677,19 @@ function pathsOf(data) {
 }
 
 /** A message is text only, but the tools can open a file by its path. */
-function takeFiles(data, isPasted = false) {
+function takePaths(paths) {
   if (openComputer() || cloudAgentOf(state.activeThread)) {
     const where = openComputer() || "another computer";
     showToast(`This chat works on ${where}, so it cannot open files of this computer.`, true);
     return;
   }
+  writeAtCursor(paths.map((path) => (/\s/.test(path) ? `"${path}"` : path)).join(" "));
+}
+
+function takeFiles(data, isPasted = false) {
   const paths = pathsOf(data);
-  if (paths.length) {
-    writeAtCursor(paths.map((path) => (/\s/.test(path) ? `"${path}"` : path)).join(" "));
+  if (paths.length || openComputer() || cloudAgentOf(state.activeThread)) {
+    takePaths(paths);
     return;
   }
   const isPicture = [...data.files].some((file) => file.type.startsWith("image/"));
@@ -9469,7 +9926,7 @@ async function sendPrompt(opts = {}) {
         if (isCompacted) state.messages = data.messages || [];
         if (isNew && data.status !== "queued") state.liveStreamDraft = null;
         if (isNew) applyThreadPayload(data);
-        else refreshActiveChat(state.activeSessionId);
+        else loadChatNews(state.activeSessionId);
         if (isCompacted) tellCompacted(data);
         if (data.status === "queued") {
           ensureSessionWatchdog();
@@ -9512,7 +9969,10 @@ async function sendPrompt(opts = {}) {
     if (key && !state.inFlight.has(key)) {
       // The answer can be "queued", or the next message has begun: only the daemon knows what is open.
       await loadApprovals(key);
-      if (turnOver && !approvalsOf(key).length && !state.inFlight.has(key)) noteToolState(key, "idle");
+      if (turnOver && !approvalsOf(key).length && !state.inFlight.has(key)) {
+        noteToolState(key, "idle");
+        askAttention();
+      }
       paintAttention();
     }
     // Another chat may be open by now; its turn is none of this request's business.
@@ -9751,8 +10211,7 @@ function previewListHtml() {
 }
 
 /** Whether somebody can see the tab. What nobody sees is not kept running. */
-const isPreviewSeen = () =>
-  preview.isOn && !document.getElementById("ide-root").classList.contains("right-collapsed");
+const isPreviewSeen = () => preview.isOn && drawerIsOpen();
 
 function paintPreview() {
   const seen = isPreviewSeen();
@@ -9823,9 +10282,8 @@ async function showPreviewText(address, view) {
 
 /** Shows a file or a server in the drawer, wherever the click was. */
 function openPreview(what) {
-  const root = document.getElementById("ide-root");
   if (state.stageTakeover) toggleImmersiveStage(false);
-  root.classList.remove("right-collapsed");
+  setDrawerOpen(true);
   preview.open = what;
   showDrawerTab.chosen = true;
   if (preview.isOn) paintPreview();
@@ -10156,6 +10614,8 @@ function openBrainModal(tab = "companies", provider = null) {
   const modal = document.getElementById("brain-modal-backdrop");
   if (!modal) return;
   pointedProvider = provider;
+  // What it said the last time is old.
+  if (!modal.classList.contains("is-open")) document.getElementById("sdk-action-banner").style.display = "none";
   openModal(modal);
   loadDevslyStatus();
   if (tab === "companies") {
@@ -10181,58 +10641,345 @@ function openProviderCard(id) {
   card?.focus({ preventScroll: true });
 }
 
+/* ---------- Opening a project: search, the folder window of the system, a list for browsers ---------- */
+const newFolderChoice = (threadId = null) => ({ threadId, problem: "", busy: "", here: null });
+
+/** `threadId`: the chat that needs a folder. `here`: the folder that a browser looks into. */
+let folderChoice = newFolderChoice();
+/** What was found last. It is shown at once the next time, while Mirk looks again. */
+let foundProjects = { list: null, home: "", problem: "" };
+
+const isFolderDialogOpen = () => document.getElementById("folder-modal-backdrop").classList.contains("is-open");
+const hasFolderWindow = () => typeof window.ipc?.postMessage === "function";
+const looksLikePath = (text) => /[\\/]|^[a-z]:/i.test(text);
+/** "Copy as path" in Windows puts quotes around it. */
+const typedFolder = () => document.getElementById("folder-search").value.trim().replace(/^"(.*)"$/, "$1").trim();
+
+const FOLDER_MARK = '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>';
+const UP_MARK = '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>';
+const NEW_FOLDER_MARK = `${FOLDER_MARK}<path d="M12 11v6"/><path d="M9 14h6"/>`;
+const COMPUTER_MARK = '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/>';
+const lineIcon = (mark) =>
+  `<svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${mark}</svg>`;
+
+/** A folder of this or of another computer: the way up, then the folders in it. */
+function folderListHtml(folder) {
+  const row = (target, name, mark, first) => `
+    <button type="button" class="connect-item" data-connect-folder="${escapeHtml(target)}"${first ? " data-connect-first" : ""}>
+      ${lineIcon(mark)}
+      <span class="connect-item-title">${escapeHtml(name)}</span>
+    </button>`;
+  const edge = /^([a-z]:|\\\\)/i.test(folder.path) ? "\\" : "/";
+  const inside = (name) => `${folder.path.replace(/[\\/]$/, "")}${edge}${name}`;
+  return `
+    <div class="connect-list" role="group" aria-label="Folders in ${escapeHtml(folder.path)}">
+      ${folder.parent ? row(folder.parent, "Up one folder", UP_MARK, true) : ""}
+      ${folder.folders.map((name, i) => row(inside(name), name, FOLDER_MARK, !folder.parent && i === 0)).join("")}
+      ${folder.folders.length ? "" : '<p class="remote-hint">There are no folders in here.</p>'}
+    </div>
+    ${folder.folders.length >= FOLDERS_AT_MOST ? '<p class="remote-hint">Not all folders are listed. Type the path of another one.</p>' : ""}`;
+}
+
+/** The home folder is the same for all of them, so it is left out. */
+function shortFolder(path) {
+  const { home } = foundProjects;
+  const rest = home && path.toLowerCase().startsWith(home.toLowerCase()) ? path.slice(home.length) : null;
+  return rest !== null && /^([\\/]|$)/.test(rest) ? `~${rest}` : path;
+}
+
+const parentOf = (path) => path.replace(/[\\/]+$/, "").replace(/[\\/][^\\/]*$/, "");
+const nameOfFolder = (path) => splitPathParts(String(path || "").replace(/[\\/]+$/, "")).base.toLowerCase();
+
+/** A project is known by the name that it has in the list of chats, and by that of its folder. Two folders
+    with the same name have different ones there: `shop` and `shop (old)`. */
+const namesOfProject = ({ name, folder_name: known }) => [known || name, name];
+
+/** Whether this is exactly the name of the project: 0 for the first of its names, -1 for none. */
+const isNamed = (project, name) => namesOfProject(project).findIndex((one) => one.toLowerCase() === name);
+
+/** The projects that fit what is typed, the folder that a chat looks for first. */
+function fittingProjects(typed) {
+  const words = typed.toLowerCase().split(/\s+/).filter(Boolean);
+  const list = (foundProjects.list || []).filter((project) => {
+    // Only what can be seen: the way to the home folder has letters too.
+    const text = [...namesOfProject(project), shortFolder(project.path)].join(" ").toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  const { threadId } = folderChoice;
+  const lost = threadId && nameOfFolder(state.threads.find((t) => t.thread_id === threadId)?.working_dir);
+  const whole = typed.toLowerCase();
+  const rank = (project) => {
+    const place = isNamed(project, whole || lost);
+    if (place >= 0) return place;
+    return whole && namesOfProject(project).some((name) => name.toLowerCase().startsWith(whole)) ? 2 : 3;
+  };
+  return list.sort((a, b) => rank(a) - rank(b));
+}
+
+function folderRows() {
+  const { threadId } = folderChoice;
+  const typed = typedFolder();
+  const isPath = looksLikePath(typed);
+  const projects = fittingProjects(typed);
+  const act = (name, mark, title, sub = "") => ({ act: name, mark, title, sub });
+  const acts = [act("choose", FOLDER_MARK, "Choose a folder…", hasFolderWindow() ? "or drop it on this window" : "")];
+  if (!threadId) acts.push(act("elsewhere", COMPUTER_MARK, "On another computer…"));
+  const first = [];
+  if (isPath) first.push(act("path", FOLDER_MARK, "Open this folder", typed));
+  // It has exactly this name, so Enter means this one.
+  const meant = projects.find((project) => isNamed(project, typed.toLowerCase()) >= 0);
+  if (meant) first.push(meant);
+  // Before all are found, nobody knows whether there is one.
+  const isLooking = !foundProjects.list && !foundProjects.problem;
+  const create = typed && !isPath && !threadId && !meant && !isLooking ? [act("create", NEW_FOLDER_MARK, `Create “${typed}”`, "a new, empty project")] : [];
+  const others = projects.filter((p) => p !== meant);
+  const fresh = others.filter((p) => threadId || !p.folder_name);
+  const known = others.filter((p) => !threadId && p.folder_name);
+  const groups = [
+    { title: "On this computer", rows: fresh },
+    { title: "Already in Mirk", rows: known },
+  ];
+  // Who types looks for one of them. Who does not wants to see the ways first.
+  return typed ? [{ rows: first }, ...groups, { rows: [...create, ...acts] }] : [{ rows: acts }, ...groups];
+}
+
+function folderRowHtml(row, isNext) {
+  const what = row.act ? `data-folder-act="${row.act}"` : `data-folder-path="${escapeHtml(row.path)}"`;
+  const [title] = row.act ? [row.title] : namesOfProject(row);
+  // Under another name, the folder itself tells which one it is.
+  const sub = row.act ? row.sub : shortFolder(title === row.name ? parentOf(row.path) : row.path);
+  return `
+    <button type="button" class="connect-item is-line${isNext ? " is-next" : ""}" ${what}${row.path ? ` title="${escapeHtml(row.path)}"` : ""}>
+      ${lineIcon(row.mark || FOLDER_MARK)}
+      <span class="connect-item-title">${escapeHtml(title)}</span>
+      <span class="connect-item-sub">${escapeHtml(sub)}</span>
+      <span class="thread-time">${isNext ? '<kbd aria-hidden="true">↵</kbd>' : escapeHtml(relTime(row.used_at))}</span>
+    </button>`;
+}
+
+function folderChoicesHtml() {
+  // While Mirk still looks, the row that is meant may not be there yet.
+  let isNext = Boolean(typedFolder()) && Boolean(foundProjects.list || foundProjects.problem || looksLikePath(typedFolder()));
+  const groupHtml = ({ title, rows }) => {
+    if (!rows.length) return "";
+    const html = rows.map((row) => {
+      const shown = folderRowHtml(row, isNext);
+      isNext = false;
+      return shown;
+    });
+    return `${title ? `<p class="remote-label">${title}</p>` : ""}<div role="group"${title ? ` aria-label="${title}"` : ""}>${html.join("")}</div>`;
+  };
+  const { list, problem } = foundProjects;
+  const hint = problem || (list ? "" : "Looking for projects…");
+  return `
+    <div class="connect-list folder-list">${folderRows().map(groupHtml).join("")}</div>
+    ${hint ? `<p class="remote-hint">${escapeHtml(hint)}</p>` : ""}`;
+}
+
+function renderFolderDialog() {
+  const body = document.getElementById("folder-body");
+  const { here, problem, busy, threadId } = folderChoice;
+  document.getElementById("folder-modal-title").textContent = here
+    ? "Choose a folder"
+    : threadId
+      ? "Where is the folder of this chat?"
+      : "Open a project";
+  document.getElementById("folder-back").hidden = !here;
+  const take = `<div class="connect-foot"><button type="button" class="quiet-btn is-solid" data-folder-act="take">${
+    threadId ? "Use this folder" : "Open this folder"
+  }</button></div>`;
+  const restoreFocus = keepFocus(body);
+  body.setAttribute("aria-busy", busy ? "true" : "false");
+  body.innerHTML = `${problemHtml(problem)}${here ? folderListHtml(here) + take : folderChoicesHtml()}${
+    busy ? `<p class="remote-hint" role="status">${escapeHtml(busy)}</p>` : ""
+  }`;
+  restoreFocus();
+}
+
+function setFolderChoice(changes) {
+  Object.assign(folderChoice, changes);
+  if (isFolderDialogOpen()) renderFolderDialog();
+}
+
 async function openFolderModal(threadId = null) {
   if (threadId && openComputer()) {
     openConnectDialog({ host: openComputer(), step: "folder", threadId });
     return;
   }
-  const modal = document.getElementById("folder-modal-backdrop");
-  const list = document.getElementById("discovered-projects-list");
-  if (!modal || !list) return;
-  modal.dataset.threadId = threadId || "";
-  document.getElementById("folder-modal-title").textContent =
-    threadId ? "Reconnect this chat to its project directory" : "Add Project Folder";
-  modal.querySelector("button[type=submit]").textContent =
-    threadId ? "Use this directory" : "Add & open folder";
-  document.getElementById("folder-elsewhere-btn").hidden = Boolean(threadId);
-  openModal(modal);
-  list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Scanning projects on this computer...</div>`;
+  folderChoice = newFolderChoice(threadId);
+  const search = document.getElementById("folder-search");
+  search.value = "";
+  openModal(document.getElementById("folder-modal-backdrop"));
+  search.focus();
+  renderFolderDialog();
+  await findProjects();
+}
 
-  let projects;
+async function findProjects() {
   try {
     const res = await api("/api/v1/fs/discover-projects", {}, { patient: true });
-    if (!res.ok) throw new Error(await responseErrorText(res, "The scan failed"));
-    projects = (await res.json()).projects || [];
+    if (!res.ok) throw new Error();
+    const { projects, home } = await res.json();
+    foundProjects = { list: projects || [], home: home || "", problem: "" };
   } catch (_) {
-    list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">Could not scan for projects. Paste a full folder path in the box above.</div>`;
+    foundProjects.problem = "Mirk could not look for projects.";
+  }
+  if (isFolderDialogOpen() && !folderChoice.here) renderFolderDialog();
+}
+
+/** Opens a project, or gives the chat its folder. The dialog stays when that fails. */
+async function takeFolder(name, path) {
+  if (folderChoice.busy) return;
+  const choice = folderChoice;
+  setFolderChoice({ busy: "Opening…", problem: "" });
+  const isDone = await attachRealProjectFolder(name, path, choice.threadId);
+  if (choice !== folderChoice) return;
+  setFolderChoice({ busy: "" });
+  if (!isDone) return;
+  closeModal(document.getElementById("folder-modal-backdrop"));
+  // The next thing to do there is to write.
+  document.getElementById("composer-input").focus();
+}
+
+/** The folder window of Windows, or a list where Mirk runs in a browser. */
+function chooseFolder() {
+  if (folderChoice.busy) return;
+  if (!hasFolderWindow()) {
+    lookInto("");
     return;
   }
-  if (projects.length === 0) {
-    list.innerHTML = `<div style="font-size:12px;color:var(--text-muted);">No git projects found in the usual folders; paste a full folder path in the box above.</div>`;
-    return;
+  setFolderChoice({ busy: "Choose a folder in the window that opened.", problem: "" });
+  sendDesktopIpc("win:choose_folder");
+}
+
+/** What the person chose in the folder window or dropped. Nothing: the window was closed. */
+function onFolderChosen({ path, problem }) {
+  setFolderChoice({ busy: "", problem: problem || "" });
+  if (path) takeFolder(null, path);
+  else if (problem && !isFolderDialogOpen()) showToast(problem, true);
+}
+
+async function lookInto(path) {
+  if (folderChoice.busy) return;
+  const choice = folderChoice;
+  setFolderChoice({ busy: "Opening the folder…", problem: "" });
+  const answer = await askMirk(`/api/v1/fs/folder${path ? `?path=${encodeURIComponent(path)}` : ""}`);
+  if (choice !== folderChoice) return;
+  setFolderChoice({ busy: "", problem: answer.problem || "", here: answer.data || choice.here });
+  if (!answer.data) return;
+  const search = document.getElementById("folder-search");
+  search.value = answer.data.path;
+  // The end of a long path says more than its beginning.
+  search.scrollLeft = search.scrollWidth;
+  document.getElementById("folder-body").querySelector("[data-connect-first]")?.focus();
+}
+
+function leaveFolderList() {
+  const search = document.getElementById("folder-search");
+  search.value = "";
+  setFolderChoice({ here: null, problem: "" });
+  search.focus();
+}
+
+function onFolderAction(btn) {
+  const { folderAct: act, folderPath: path, connectFolder } = btn.dataset;
+  if (connectFolder) return lookInto(connectFolder);
+  if (path) {
+    const project = foundProjects.list.find((p) => p.path === path);
+    // It is outside the home folder: only a choice in the folder window allows it.
+    if (project.needs_choice && hasFolderWindow()) return chooseFolder();
+    return takeFolder(project.folder_name || project.name, path);
   }
+  // A path that was typed since counts, not the folder whose list is still there.
+  if (act === "take") return takeFolder(null, typedFolder() || folderChoice.here.path);
+  if (act === "path") return takeFolder(null, typedFolder());
+  if (act === "create") return takeFolder(typedFolder(), null);
+  if (act === "choose") return chooseFolder();
+  openConnectDialog();
+}
 
-  list.innerHTML = projects
-    .map(
-      (p) => `
-      <button type="button" class="company-sdk-card" style="text-align:left;cursor:pointer;padding:9px 12px;" data-pick-project-path="${escapeHtml(
-        p.path
-      )}" data-pick-project-name="${escapeHtml(p.name)}">
-        <div style="font-size:13px;font-weight:600;">${escapeHtml(p.name)}</div>
-        <div style="font-size:11px;font-family:var(--font-mono);color:var(--text-muted);">${escapeHtml(
-          p.path
-        )}</div>
-      </button>`
-    )
-    .join("");
+/** Arrow keys go through the rows. Typing always goes on in the field. */
+function onFolderKey(ev) {
+  const search = document.getElementById("folder-search");
+  const step = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+  if (step) {
+    const stops = [search, ...document.getElementById("folder-body").querySelectorAll("button")];
+    ev.preventDefault();
+    stops[Math.min(Math.max(stops.indexOf(document.activeElement) + step, 0), stops.length - 1)].focus();
+  } else if (ev.key.length === 1 && ev.key !== " " && !ev.ctrlKey && !ev.metaKey && !ev.altKey && document.activeElement !== search) {
+    if (folderChoice.here) goToFolderWith(ev);
+    else search.focus();
+  }
+}
 
-  list.querySelectorAll("[data-pick-project-path]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const path = btn.getAttribute("data-pick-project-path");
-      const name = btn.getAttribute("data-pick-project-name");
-      if (await attachRealProjectFolder(name, path, modal.dataset.threadId)) closeModal(modal);
-    });
+/** In a list of folders a letter goes to the next folder that begins with it, as in Explorer. */
+function goToFolderWith(ev) {
+  const rows = [...document.getElementById("folder-body").querySelectorAll("[data-connect-folder]")];
+  const at = rows.indexOf(document.activeElement);
+  const begins = (row) => row.textContent.trim().toLowerCase().startsWith(ev.key.toLowerCase());
+  ev.preventDefault();
+  [...rows.slice(at + 1), ...rows.slice(0, at + 1)].find(begins)?.focus();
+}
+
+/** Shows what happens to what is dragged over the window. `null`: nothing is. */
+function showDropHint(isFolder) {
+  const hint = document.getElementById("drop-hint");
+  const isInDialog = isFolderDialogOpen();
+  hint.hidden = isFolder === null || (!isInDialog && isDialogOpen());
+  if (hint.hidden) return;
+  const opens = isInDialog && folderChoice.threadId ? "Drop to use this folder" : "Drop to open it as a project";
+  const names = isInDialog ? "Drop one folder" : "Drop to put the path into the message";
+  hint.querySelector("strong").textContent = isFolder ? opens : names;
+  hint.querySelector("span").textContent = isFolder && !isInDialog ? "Over the message box, its path goes into the message." : "";
+}
+
+function isDialogOpen() {
+  return Boolean(document.querySelector(".modal-backdrop.is-open"));
+}
+
+/** The window tells where dropped files are; a page never learns that from the browser itself. */
+function onDropped({ folders, files, x, y }) {
+  showDropHint(null);
+  const isInDialog = isFolderDialogOpen();
+  if (!isInDialog && isDialogOpen()) return;
+  const at = document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio);
+  if (folders.length === 1 && !files.length && (isInDialog || !at?.closest(".composer-zone"))) {
+    if (!isInDialog) folderChoice = newFolderChoice();
+    if (folderChoice.busy) return;
+    setFolderChoice({ busy: "Opening…", problem: "" });
+    // The window has the folder. Only when it is opened may Mirk use it.
+    sendDesktopIpc("win:open_dropped");
+  } else if (isInDialog) {
+    showToast("Drop one folder.", true);
+  } else {
+    takePaths([...folders, ...files]);
+  }
+}
+
+function initFolderDialog() {
+  const on = (id, event, does) => document.getElementById(id).addEventListener(event, does);
+  const close = () => closeModal(document.getElementById("folder-modal-backdrop"));
+  on("new-folder-btn", "click", () => openFolderModal());
+  on("close-folder-modal-btn", "click", close);
+  on("folder-back", "click", leaveFolderList);
+  on("folder-modal-backdrop", "click", (ev) => ev.target === ev.currentTarget && close());
+  on("folder-modal-backdrop", "keydown", onFolderKey);
+  on("folder-search", "input", () => folderChoice.here || setFolderChoice({ problem: "" }));
+  on("folder-form", "submit", (ev) => {
+    ev.preventDefault();
+    if (folderChoice.here) lookInto(typedFolder());
+    else {
+      const next = document.getElementById("folder-body").querySelector(".is-next");
+      if (next) onFolderAction(next);
+    }
   });
+  on("folder-body", "click", (ev) => {
+    const btn = ev.target.closest("button");
+    if (btn) onFolderAction(btn);
+  });
+  window.__mirkFolderChosen = onFolderChosen;
+  window.__mirkDragged = showDropHint;
+  window.__mirkDropped = onDropped;
 }
 
 async function attachRealProjectFolder(folderName, workingDir, threadId) {
@@ -10261,8 +11008,7 @@ async function attachRealProjectFolder(folderName, workingDir, threadId) {
   const rec = await res.json();
   state.activeFolder = rec.folder_name;
   await loadFoldersAndThreads(false);
-  await createNewThread(rec.folder_name);
-  return true;
+  return Boolean(await createNewThread(rec.folder_name));
 }
 
 /* ---------- Other computers, connected through the person's own ssh ---------- */
@@ -10813,27 +11559,13 @@ const FOLDERS_AT_MOST = 500;
 
 function folderStepHtml() {
   const { folder, path, problem, threadId } = connect;
-  const row = (target, name, mark = "", first = false) => `
-    <button type="button" class="connect-item" data-connect-folder="${escapeHtml(target)}"${first ? " data-connect-first" : ""}>
-      <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${mark || '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>'}</svg>
-      <span class="connect-item-title">${escapeHtml(name)}</span>
-    </button>`;
-  const inside = (name) => `${folder.path.replace(/\/$/, "")}/${name}`;
-  const list = folder
-    ? `<div class="connect-list" role="group" aria-label="Folders in ${escapeHtml(folder.path)}">
-        ${folder.parent ? row(folder.parent, "Up one folder", '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>', true) : ""}
-        ${folder.folders.map((name, i) => row(inside(name), name, "", !folder.parent && i === 0)).join("")}
-        ${folder.folders.length ? "" : '<p class="remote-hint">There are no folders in here.</p>'}
-      </div>
-      ${folder.folders.length >= FOLDERS_AT_MOST ? '<p class="remote-hint">Not all folders are listed. Type the path of another one.</p>' : ""}`
-    : "";
   return `
     <form class="remote-row connect-row" data-connect-path-form autocomplete="off" novalidate>
       <input id="connect-path" class="remote-input is-path" data-connect-path type="text" spellcheck="false" aria-label="Folder on ${escapeHtml(connect.host)}" value="${escapeHtml(path)}" />
       <button type="submit" class="quiet-btn">Open</button>
     </form>
     ${problemHtml(problem)}
-    ${list}
+    ${folder ? folderListHtml(folder) : ""}
     <div class="connect-foot">
       <button type="button" class="quiet-btn is-solid" data-connect-act="take-folder"${folder ? "" : ' aria-disabled="true"'}>${
         threadId ? "Use this folder" : "Use this folder and start a chat"
@@ -11015,11 +11747,10 @@ function initConnect() {
     if (takeOver) onTakeOver(takeOver);
     else openConnectDialog({ host: openComputer() });
   });
-  on("folder-elsewhere-btn", "click", () => openConnectDialog());
   on("computers-add", "click", () => openConnectDialog());
   onButton("computers-list", "[data-computer-act]", onComputerAction);
-  onButton("chat-messages-column", "[data-take-over]", (btn) => onTakeOver(btn.dataset.takeOver));
-  onButton("chat-messages-column", "[data-claude-page]", showClaudePage);
+  onButton("chat-scroller", "[data-take-over]", (btn) => onTakeOver(btn.dataset.takeOver));
+  onButton("chat-scroller", "[data-claude-page]", showClaudePage);
 }
 
 /* ---------- WebSocket Live Sync ---------- */
@@ -11160,7 +11891,7 @@ function sessionStamp(session) {
   return `${session.state}:${session.transition_seq}:${queue}`;
 }
 
-/** Asks only for the session's state; the whole chat is loaded again when that moved on. */
+/** Asks only for the session's state; the last messages are loaded again when that moved on. */
 async function pollActiveSession() {
   const sessionId = state.activeSessionId;
   if (pollActiveSession.running || !sessionId) return;
@@ -11175,7 +11906,7 @@ async function pollActiveSession() {
     }
     if (changed && sessionId === state.activeSessionId) {
       lastFullSessionRefreshAt = Date.now();
-      await refreshActiveChat(sessionId);
+      await loadChatNews(sessionId);
     }
   } catch (_) {
     /* the next poll tries again */
@@ -11464,7 +12195,7 @@ function connectWebSocket() {
           } else if (msg.state === "EXECUTING" && isSessionWorking()) {
             updateLivePendingDom();
           } else {
-            refreshActiveChat(msg.session_id);
+            loadChatNews(msg.session_id);
           }
         }
         ensureSessionWatchdog();
@@ -11981,10 +12712,19 @@ function flashCopied(btn, ok) {
 
 // One delegated handler for every copy / wrap control inside the chat column.
 function bindChatCopyControls() {
-  const col = document.getElementById("chat-messages-column");
-  if (!col || col.dataset.copyBound) return;
-  col.dataset.copyBound = "1";
-  col.addEventListener("click", async (ev) => {
+  // Not the column: earlier messages stand in blocks above it.
+  const scroller = document.getElementById("chat-scroller");
+  if (!scroller || scroller.dataset.copyBound) return;
+  scroller.dataset.copyBound = "1";
+  scroller.addEventListener("click", async (ev) => {
+    if (ev.target.closest("[data-msg-open-sdk]")) {
+      openBrainModal("companies");
+      return;
+    }
+    if (ev.target.closest("[data-reconnect-chat]")) {
+      openFolderModal(state.activeThreadId);
+      return;
+    }
     const copyBtn = ev.target.closest("[data-code-copy]");
     if (copyBtn) {
       const lines = [...(copyBtn.closest(".code-card")?.querySelectorAll(".code-ln") || [])].map((el) => el.textContent);
@@ -12288,19 +13028,10 @@ function bindEvents() {
     }
   });
 
-  const saveDrawerState = () => {
-    try {
-      localStorage.setItem("mirk-drawer", ideRoot.classList.contains("right-collapsed") ? "closed" : "open");
-    } catch (_) {}
-  };
   const savedDrawer = localStorage.getItem("mirk-drawer");
   if (savedDrawer) ideRoot.classList.toggle("right-collapsed", savedDrawer === "closed");
-  document.getElementById("toggle-right-btn")?.addEventListener("click", () => {
-    if (state.stageTakeover) toggleImmersiveStage(false);
-    ideRoot.classList.toggle("right-collapsed");
-    saveDrawerState();
-    paintPreview();
-  });
+  document.getElementById("toggle-right-btn")?.addEventListener("click", toggleDrawer);
+  smallWindow.addEventListener("change", moveDrawer);
   initPreview();
 
   window.addEventListener("keydown", (ev) => {
@@ -12352,7 +13083,15 @@ function bindEvents() {
       }
       if (state.stageTakeover) {
         toggleImmersiveStage(false);
+      } else if (smallWindow.matches && drawerIsOpen()) {
+        toggleDrawer();
+        document.getElementById("toggle-right-btn")?.focus();
       }
+      return;
+    }
+    // Nothing happens unseen behind a dialog.
+    if (isDialogOpen()) {
+      if ((ev.metaKey || ev.ctrlKey) && ["b", "j", "k", "n", "`"].includes(ev.key.toLowerCase())) ev.preventDefault();
       return;
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "b") {
@@ -12362,13 +13101,11 @@ function bindEvents() {
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
-      if (state.stageTakeover) toggleImmersiveStage(false);
-      ideRoot.classList.toggle("right-collapsed");
-      saveDrawerState();
-      paintPreview();
+      toggleDrawer();
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "n") {
       ev.preventDefault();
+      if (state.stageTakeover) toggleImmersiveStage(false);
       if (!ev.repeat) createNewThread(state.activeFolder);
     }
     if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key.toLowerCase() === "k") {
@@ -12378,6 +13115,12 @@ function bindEvents() {
       const search = document.getElementById("thread-search-input");
       search?.focus();
       search?.select();
+    }
+    if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "f") {
+      const isBusy = state.stageTakeover || document.getElementById("chat-scroller").inert;
+      // Pressed there once more, it is the search of the browser.
+      const isAgain = isFindOpen() && document.activeElement?.id === "chat-find-input";
+      if (!isBusy && !isAgain && openFind()) ev.preventDefault();
     }
     if ((ev.metaKey || ev.ctrlKey) && (ev.key === "`" || ev.code === "Backquote")) {
       ev.preventDefault();
@@ -12397,25 +13140,7 @@ function bindEvents() {
     );
   });
 
-  // Real Project Folder Modal
-  document.getElementById("new-folder-btn")?.addEventListener("click", () => openFolderModal());
-  document.getElementById("close-folder-modal-btn")?.addEventListener("click", () => {
-    closeModal(folderModal);
-  });
-  folderModal?.addEventListener("click", (ev) => {
-    if (ev.target === folderModal) closeModal(folderModal);
-  });
-  document.getElementById("attach-folder-form")?.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const inp = document.getElementById("folder-path-input");
-    const raw = inp?.value.trim();
-    if (!raw) return;
-    const looksLikePath = raw.includes("/") || raw.includes("\\") || raw.includes(":");
-    if (await attachRealProjectFolder(looksLikePath ? null : raw, looksLikePath ? raw : null, folderModal.dataset.threadId)) {
-      inp.value = "";
-      closeModal(folderModal);
-    }
-  });
+  initFolderDialog();
 
   // Sync: scheduleFirstSync does the first scan. The quiet ones after it run without spinning icons or
   // re-rendering unchanged trees.
@@ -12483,6 +13208,7 @@ function bindEvents() {
       ev.stopPropagation();
       if (!armDestructive(removeFolderBtn, "Remove")) return;
       const name = removeFolderBtn.getAttribute("data-remove-folder");
+      const givePlace = keepPlaceInList(removeFolderBtn);
       const res = await api(`/api/v1/folders/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
       if (!res?.ok && res?.status !== 404) {
         showToast(await responseErrorText(res, "Could not remove the project"), true);
@@ -12493,6 +13219,7 @@ function bindEvents() {
       state.folders = state.folders.filter((f) => f.folder_name !== name);
       if (state.activeFolder === name) state.activeFolder = state.folders[0]?.folder_name || null;
       await loadFoldersAndThreads(true);
+      givePlace();
       return;
     }
 
@@ -12580,8 +13307,11 @@ function bindEvents() {
       return;
     }
 
-    if (ev.target.closest("[data-load-more-threads]")) {
-      loadMoreThreads();
+    const loadMore = ev.target.closest("[data-load-more-threads]");
+    if (loadMore) {
+      const givePlace = keepPlaceInList(loadMore, { isNew: true });
+      await loadMoreThreads();
+      givePlace();
       return;
     }
 
@@ -12631,8 +13361,7 @@ function bindEvents() {
     if (folderHdr) {
       const f = folderHdr.getAttribute("data-toggle-folder");
       state.activeFolder = f;
-      if (state.collapsedFolders.has(f)) state.collapsedFolders.delete(f);
-      else state.collapsedFolders.add(f);
+      foldProject(f, !state.collapsedFolders.has(f));
       renderFolderTree();
     }
   });
@@ -13172,14 +13901,10 @@ function shellPromptSigil(shell) {
   return "$";
 }
 
+/** The last command that is over, if it failed. One before it does not matter any more. */
 function latestFailedTerminalEntry() {
-  for (let i = termState.entries.length - 1; i >= 0; i--) {
-    const e = termState.entries[i];
-    if (!e.running && typeof e.exit_code === "number" && e.exit_code !== 0 && e.exit_code !== 130) {
-      return e;
-    }
-  }
-  return null;
+  const last = termState.entries.findLast((e) => !e.running && typeof e.exit_code === "number");
+  return last && last.exit_code !== 0 && last.exit_code !== 130 ? last : null;
 }
 
 const noTerminalNote = (host) => `The terminal works on this computer only, and this chat works on ${host}.`;
@@ -13518,6 +14243,13 @@ async function execUserTerminalCommand() {
   if (!input || !tid) return;
   const cmd = input.value.trim();
   if (!cmd) return;
+  // Its end can have been missed while the connection was gone.
+  if (termState.runningCmdId) await syncTerminalForActiveThread();
+  if (tid !== state.activeThreadId) return;
+  if (termState.runningCmdId) {
+    showToast("The command before still runs. Wait for it, or stop it with Ctrl+C.");
+    return;
+  }
   if (termState.cmdHistory[termState.cmdHistory.length - 1] !== cmd) {
     termState.cmdHistory.push(cmd);
     if (termState.cmdHistory.length > 60) termState.cmdHistory.shift();
@@ -13647,6 +14379,9 @@ function bindTerminalDockEvents() {
         termState.histIdx = -1;
         cmdInput.value = "";
       }
+    } else if (ev.key === "Enter" && termState.runningCmdId) {
+      ev.preventDefault();
+      execUserTerminalCommand();
     } else if (ev.ctrlKey && ev.key.toLowerCase() === "c") {
       const hasSel = cmdInput.selectionStart !== cmdInput.selectionEnd;
       if (!hasSel && termState.runningCmdId) {
@@ -13704,6 +14439,8 @@ async function bootstrapStudioBeforeReveal() {
     bindTerminalDockEvents();
     bindChatCopyControls();
     watchChatEnd();
+    watchChatStart();
+    initFind();
     initRemotePanel();
     initSessionPage();
     initConnect();
