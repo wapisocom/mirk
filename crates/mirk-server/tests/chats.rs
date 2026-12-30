@@ -171,14 +171,17 @@ async fn a_message_can_be_sent_without_waiting_for_the_reply() {
     let mut told = Vec::new();
     until("the end of the work", || {
         while let Ok(event) = app.events.try_recv() {
-            if let ServerWsEvent::ChatsWorking { session_ids } = event {
-                told.push(session_ids);
+            if let ServerWsEvent::ChatsWorking { session_ids, ended } = event {
+                told.push((session_ids, ended));
             }
         }
-        told.last().is_some_and(Vec::is_empty)
+        told.last().is_some_and(|(working, _)| working.is_empty())
     })
     .await;
-    assert!(told.contains(&vec![session]), "{told:?}");
+    assert!(told.contains(&(vec![session.clone()], None)), "{told:?}");
+    let ended = told.pop().unwrap().1.unwrap();
+    assert_eq!(ended.session_id, session);
+    assert_eq!(ended.state, mirk_core::SessionState::Completed);
     assert_eq!(app.get("/threads").await["working_sessions"], json!([]));
     let messages = app.messages(&chat).await;
     assert_eq!(messages.last().unwrap().1, "Painted.");

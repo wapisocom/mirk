@@ -288,6 +288,14 @@ function askAttention() {
   if (!isInFront()) sendDesktopIpc("win:attention");
 }
 
+/** Windows shows what happened in a chat while the person is in another window. A click opens it. */
+function tellNews(thread, text) {
+  if (!thread || isInFront()) return;
+  const news = { chat: thread.thread_id, title: stageClip(thread.title || "Chat", 80), text };
+  sendDesktopIpc(`win:news:${JSON.stringify(news)}`);
+}
+window.__mirkOpenChat = (threadId) => void openThread(threadId);
+
 const ZOOM_STEPS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 
 /** Ctrl with + and - as in a browser. The window of Mirk has no such keys of its own. */
@@ -3725,8 +3733,9 @@ function matchWorkingThreads() {
 /** Counts what the daemon told about its work: an answer that was asked for before that is older. */
 let workingTold = 0;
 
-/** The daemon says in which sessions it works. One that is over has a reply, and a title perhaps. */
-function noteWorkingSessions(ids) {
+/** The daemon says in which sessions it works. One that is over has a reply, and a title perhaps.
+    `last`: the one that ended just now, and how. */
+function noteWorkingSessions(ids, last) {
   const before = state.workingSessions;
   state.workingSessions = new Set(ids);
   const ended = [...before].filter((id) => !state.workingSessions.has(id));
@@ -3735,6 +3744,10 @@ function noteWorkingSessions(ids) {
   paintAttention();
   if (!ended.length) return;
   askAttention();
+  const endOf = (t) => (t.session_id === last?.session_id ? last.state : "");
+  // A chat that waits for an answer has told so, or does it as soon as its question is loaded.
+  const isOver = (t) => ended.includes(t.session_id) && endOf(t) !== "WAITING_APPROVAL" && chatState(t.thread_id) !== "needs";
+  state.threads.filter(isOver).forEach((t) => tellNews(t, endOf(t) === "FAILED" ? "Ended with an error" : "Finished"));
   refreshChatListSoon();
   // The limits may have changed.
   state.usageFetchedAt = 0;
@@ -4710,7 +4723,9 @@ function paintAttention(remote) {
         ? `Needs you: ${stageClip(waiting[0].title, 60)} – Mirk`
         : `${waiting.length} chats need you – Mirk`;
   if (document.title !== title) document.title = title;
-  if (waiting.some((t) => !toldWaiting.has(t.thread_id))) askAttention();
+  const news = waiting.filter((t) => !toldWaiting.has(t.thread_id));
+  if (news.length) askAttention();
+  news.forEach((t) => tellNews(t, "Needs your answer"));
   toldWaiting = new Set(waiting.map((t) => t.thread_id));
 }
 /** The chats that asked something the last time. */
@@ -6598,6 +6613,15 @@ function noteOpenedThread(thread) {
 /** Counts up when a message is sent, when its answer is there and when an event tells how far the chat is.
     What was asked for before does not know that yet, so it says nothing about it. */
 let toldOfTurn = 0;
+/** Goes up with every event that brings the waiting messages of the open chat. */
+let toldOfQueue = 0;
+
+/** An answer that was asked for before the last event does not know yet that the tool has its message. */
+function withoutOldQueue(data, told, taskId) {
+  const isKnown = state.pendingQueue.some((q) => q.task_id === taskId);
+  if (told === toldOfQueue || !data?.session || !isKnown) return data;
+  return { ...data, session: { ...data.session, pending_queue: state.pendingQueue } };
+}
 
 function withoutOldState(data, told) {
   if (told === toldOfTurn || !data?.session) return data;
@@ -6705,6 +6729,9 @@ function applyThreadPayload(data) {
   if ("outside_work" in data || prevThreadId !== data.thread.thread_id) {
     state.outsideWork = data.outside_work || null;
   }
+  if ("background_work" in data || prevThreadId !== data.thread.thread_id) {
+    state.backgroundWork = data.background_work || [];
+  }
   state.pendingQueue = nextQueue;
   appliedSessionStamp = sessionStamp(data.session);
 
@@ -6761,6 +6788,7 @@ function applyThreadPayload(data) {
   }
   renderTasksDrawer();
   renderOutsideWork();
+  renderBackgroundWork();
   showPlanInWork();
   // Another chat, or something new was said or made in this one.
   if (prevThreadId !== data.thread.thread_id || prevMsgFp !== nextFp) previewsSoon();
@@ -6914,6 +6942,8 @@ function closeOpenChat() {
   state.tasks = [];
   state.plan = null;
   state.outsideWork = null;
+  state.backgroundWork = [];
+  renderBackgroundWork();
   state.pendingQueue = [];
   state.liveStreamDraft = null;
   loadPreviews();
@@ -7194,12 +7224,17 @@ function onlyToolsOf(m) {
   return [...new Set(names.map((name) => prettyToolName(name.trim())).filter(Boolean))].join(", ");
 }
 
+/** The mark of a message that the tool read while it worked on the one before it. */
+const READ_DURING_ANSWER = "Read during the answer";
+
 /** `idx` is the place of the message in the whole chat. */
 function messageHtml(m, idx) {
   if (m.role === "user") {
     return `
       <div class="msg-user-wrap">
+        ${picturesHtml(m.pictures)}
         <div class="msg-user-bubble">${escapeHtml(m.content)}</div>
+        ${m.selection_reason === READ_DURING_ANSWER ? '<div class="msg-user-note">Read during the answer</div>' : ""}
         <div class="msg-actions is-user">
           <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
         </div>
@@ -7267,16 +7302,23 @@ function messageHtml(m, idx) {
   const pipelineBarHtml = renderPipelineRelayBar(m.arbiter?.pipeline_steps);
   const arbiterHtml = renderArbiterVerdictCard(m.arbiter, idx);
 
+  const asksFirst = state.permissionMode === "ask";
   const approvalHtml =
     m.needs_approval && idx >= chatPart.base && state.sessionState === "WAITING_APPROVAL"
       ? `
       <div class="inline-approval-card">
         <div style="font-size:13px;">
-          <strong>Approval required</strong> · <span style="color:var(--text-secondary);">Approve once or switch to Full Auto so Mirk never pauses for confirmation.</span>
+          <strong>Approval required</strong> · <span style="color:var(--text-secondary);">${
+            asksFirst ? "Approve it once, or switch to Auto and be asked less often." : "Mirk asks before work like this, because it can hardly be undone."
+          }</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="selector-pill" data-approve-inline="1" style="background:var(--btn-solid-bg);color:var(--btn-solid-fg);border:none;">Approve</button>
-          <button type="button" class="selector-pill" data-approve-inline="full_auto" title="Approve this action and enable Full Auto permissions">⚡ Approve &amp; Full Auto</button>
+          ${
+            asksFirst
+              ? '<button type="button" class="selector-pill" data-approve-inline="auto" title="The tool then checks risky commands itself">Approve and use Auto</button>'
+              : ""
+          }
           <button type="button" class="selector-pill" data-reject-inline="1">Cancel</button>
         </div>
       </div>`
@@ -7724,6 +7766,7 @@ function renderMessages() {
   const { base } = chatPart;
   const html = state.messages.slice(base).map((m, i) => messageHtml(m, base + i));
   const rebuilt = patchMessageColumn(col, renderKey, html, pendingReplyHtml(), freshFrom - base);
+  showPictures(col);
   showChatTokens();
   // Kept messages still have their listeners from the render that created them.
   const unbound = (selector) =>
@@ -7766,13 +7809,7 @@ function renderMessages() {
           const errJson = await evRes.json().catch(() => ({}));
           showToast(errJson.error || "Could not approve action.", true);
         } else {
-          if (modeAttr === "full_auto") {
-            state.permissionMode = "full_auto";
-            try {
-              localStorage.setItem("mirk-permission-mode", "full_auto");
-            } catch (_) {}
-            renderComposerPills();
-          }
+          if (modeAttr === "auto") chooseAccess("auto");
           updateSessionPill("EXECUTING");
         }
       } catch (_) {
@@ -8203,23 +8240,32 @@ function renderComposerPills() {
 
   if (permPillBtn && permLabelEl) {
     const pm = state.permissionMode || "auto_edit";
-    permPillBtn.classList.toggle("is-perm-auto", pm === "auto_edit");
+    const [name, what] = accessOf(pm);
+    permPillBtn.classList.toggle("is-perm-auto", pm === "auto_edit" || pm === "auto");
     permPillBtn.classList.toggle("is-perm-full", pm === "full_auto");
-    if (pm === "full_auto") {
-      permLabelEl.textContent = "Full Auto";
-      permPillBtn.title = "Full Auto Permissions: zero approval prompts for all file, git, and terminal actions";
-    } else if (pm === "ask") {
-      permLabelEl.textContent = "Ask First";
-      permPillBtn.title = "Ask First Permissions: pause for confirmation before destructive actions";
-    } else {
-      permLabelEl.textContent = "Auto-Edit";
-      permPillBtn.title =
-        "Auto-Edit: file changes in the project run without a question. The tools may still ask before they run a command.";
-    }
+    permLabelEl.textContent = pm === "auto" ? "Access: Auto" : name;
+    permPillBtn.title = `${name}: ${what}`;
     document.querySelectorAll("#permissions-popover [data-perm]").forEach((button) => {
       button.classList.toggle("is-selected", button.dataset.perm === pm);
     });
   }
+}
+
+/** What the tools may do without a question: the name of each level, and what it means. */
+const ACCESS = {
+  auto_edit: ["Auto-Edit", "file changes in the project run without a question. The tools may still ask before they run a command."],
+  auto: ["Auto", "Claude and Codex check each command themselves and stop risky ones. Other tools work as with Auto-Edit."],
+  full_auto: ["Full Auto", "nothing is checked and nobody is asked, not even for commands that delete files. Only for a computer that may break."],
+  ask: ["Ask First", "Mirk asks before anything is changed."],
+};
+const accessOf = (mode) => ACCESS[mode] || ACCESS.auto_edit;
+
+function chooseAccess(mode) {
+  state.permissionMode = mode;
+  try {
+    localStorage.setItem("mirk-permission-mode", mode);
+  } catch (_) {}
+  renderComposerPills();
 }
 
 function renderBackgroundSkillSuggestions() {
@@ -8708,7 +8754,8 @@ function syncWorkingChrome() {
   if (!busyOrGate && isStopping()) endStopping(state.activeThreadId || "");
   // All chats share this box, so it follows the one that is shown.
   document.getElementById("chat-approvals").inert = isStopping();
-  const hasDraft = Boolean(document.getElementById("composer-input")?.value.trim());
+  const hasDraft =
+    Boolean(document.getElementById("composer-input")?.value.trim()) || boxPictures.get(state.activeThreadId || "")?.length > 0;
   document.getElementById("ide-root")?.classList.toggle("is-working", busy);
   document.getElementById("header-stage-dot")?.classList.toggle("is-busy", busy);
   document.getElementById("rail-agent-pulse")?.classList.toggle("is-busy", busy);
@@ -8724,12 +8771,15 @@ function syncWorkingChrome() {
     stopBtn.title = stopping ? "Stopping…" : "Stop current turn";
     stopBtn.setAttribute("aria-label", stopping ? "Stopping" : "Stop active turn");
   }
+  const tool = busyOrGate ? toolThatListens() : "";
   const sendBtn = document.getElementById("send-message-btn");
   if (sendBtn) {
     sendBtn.style.display = busyOrGate && !hasDraft ? "none" : "inline-flex";
     sendBtn.classList.toggle("is-empty", !hasDraft);
-    sendBtn.title = busyOrGate ? "Queue follow-up message (Enter)" : "Send (Enter)";
+    sendBtn.title = tool ? `Send to ${tool} while it works (Enter)` : busyOrGate ? "Send after this answer (Enter)" : "Send (Enter)";
   }
+  const laterBtn = document.getElementById("send-later-btn");
+  if (laterBtn) laterBtn.hidden = !tool || !hasDraft;
   // A summary made now would stand before the answer, and the tool would go on without it.
   const compactBtn = document.getElementById("compact-context-btn");
   if (compactBtn) {
@@ -8784,18 +8834,30 @@ const TOOL_NAMES = {
   antigravity: "Antigravity",
 };
 
+/** Where the running turn is at work, as far as the page knows. */
+function sourceOfTurn() {
+  const slug = state.modelOverride !== "auto" ? state.modelOverride : state.livePreviewRouting?.selected_model_slug;
+  return (
+    state.liveStageSource ||
+    (cloudAgentOf(state.activeThread) ? state.activeThread.source_agent : null) ||
+    activeModels().find((m) => m.slug === slug)?.provider_id
+  );
+}
+
+/** The name of the tool that works here and can read a message in the middle of it, or "". */
+function toolThatListens() {
+  if (cloudAgentOf(state.activeThread)) return "";
+  const source = providerKey(sourceOfTurn());
+  return ["claude_code", "openai_codex"].includes(source) ? TOOL_NAMES[source] : "";
+}
+
 /** The name of the tool that is starting for this turn, "" once it has reported anything. */
 function startingTool() {
   const detail = state.liveStageDetail || "";
   if (state.liveStreamDraft || (detail && !/^working with /i.test(detail))) return "";
   // An older tool says nothing until it is done: after a while it is working, not starting.
   if (!state.turnBeganAt || Date.now() - state.turnBeganAt > 45000) return "";
-  const slug = state.modelOverride !== "auto" ? state.modelOverride : state.livePreviewRouting?.selected_model_slug;
-  const source =
-    state.liveStageSource ||
-    (cloudAgentOf(state.activeThread) ? state.activeThread.source_agent : null) ||
-    activeModels().find((m) => m.slug === slug)?.provider_id;
-  return TOOL_NAMES[providerKey(source)] || "";
+  return TOOL_NAMES[providerKey(sourceOfTurn())] || "";
 }
 
 /** What the running turn does right now, for the line under its answer. */
@@ -9135,38 +9197,58 @@ function renderQueue() {
   if (!box || box._lastHtml === html) return;
   box._lastHtml = html;
   box.innerHTML = html;
+  showPictures(box);
 }
 
 function pendingQueueHtml() {
   if (!Array.isArray(state.pendingQueue) || state.pendingQueue.length === 0) return "";
-  const waitHint =
-    state.sessionState === "WAITING_APPROVAL" || approvalsOf(state.activeThreadId).length
-      ? "Waits for your answer above"
-      : "Runs next automatically";
+  const asks = state.sessionState === "WAITING_APPROVAL" || approvalsOf(state.activeThreadId).length > 0;
+  const tool = toolThatListens();
+  const handed = state.pendingQueue.filter((q) => q.handed).length;
   return state.pendingQueue
-    .map(
-      (q, i) => `
-      <div class="msg-queued-card" role="status" aria-live="polite">
-        <div class="msg-queued-head">
-          <span><strong>Queued #${i + 1}</strong> · ${escapeHtml(waitHint)}</span>
+    .map((q, i) => {
+      const id = escapeHtml(q.queue_id || "");
+      const button = (what, text, title) =>
+        `<button type="button" class="msg-queued-btn" data-queue-${what}="${id}" title="${title}">${text}</button>`;
+      // Enter gave it to the tool already, unless one before it has to run on its own.
+      const canGoNow = tool && (!q.chat?.request?.now || i > handed);
+      const when = asks ? "Waits for your answer above" : i === handed ? "Runs after this answer" : "Runs after the one above";
+      const head = q.handed
+        ? `<span><strong>With ${escapeHtml(tool || "the agent")}</strong> · Read after its present step</span>`
+        : `<span><strong>Queued #${i + 1 - handed}</strong> · ${when}</span>
           <span class="msg-queued-actions">
-            ${
-              i === 0
-                ? '<button type="button" class="msg-queued-btn" data-queue-run-now="1" title="Stop current blocker and run this queued message immediately">Run now</button>'
-                : ""
-            }
-            <button type="button" class="msg-queued-btn" data-queue-edit="${escapeHtml(
-              q.queue_id || ""
-            )}" title="Take it out of the queue and back into the message box">Edit</button>
-            <button type="button" class="msg-queued-btn" data-queue-remove="${escapeHtml(
-              q.queue_id || ""
-            )}" title="Remove from queue">Remove</button>
-          </span>
-        </div>
+            ${canGoNow ? button("send-now", "Send now", `${tool} reads it while it works`) : ""}
+            ${i === 0 ? button("run-now", "Stop and run", "Stop the running answer and run this message") : ""}
+            ${button("edit", "Edit", "Take it out of the queue and back into the message box")}
+            ${button("remove", "Remove", "Remove from queue")}
+          </span>`;
+      return `
+      <div class="msg-queued-card${q.handed ? " is-handed" : ""}" role="status" aria-live="polite">
+        <div class="msg-queued-head">${head}</div>
         <div class="msg-queued-text">${escapeHtml(q.prompt || "")}</div>
-      </div>`
-    )
+        ${picturesHtml(q.chat?.request?.pictures)}
+      </div>`;
+    })
     .join("");
+}
+
+/** The working tool gets a waiting message at once. */
+async function sendWaitingNow(queueId) {
+  const threadId = state.activeThreadId;
+  const [turn, queue] = [toldOfTurn, toldOfQueue];
+  const path = `/api/v1/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(queueId)}/now`;
+  const res = await api(path, { method: "POST" }).catch(() => null);
+  if (!res?.ok) {
+    showToast(res ? await responseErrorText(res, "The message was not sent") : "Could not reach the Mirk service.", true);
+    if (threadId === state.activeThreadId) refreshActiveChat(state.activeSessionId);
+    return;
+  }
+  const { session } = await res.json();
+  // An event since then knows more than this answer.
+  if (threadId !== state.activeThreadId || turn !== toldOfTurn || queue !== toldOfQueue) return;
+  state.pendingQueue = session?.pending_queue || [];
+  renderQueue();
+  renderTasksDrawer();
 }
 
 /** Whether a message that waited is gone from its chat: neither in the queue, nor at work, nor said. The
@@ -9193,8 +9275,9 @@ async function editQueued(queueId) {
   inEdit.delete(queueId);
   if (!isOut) return;
   const { prompt } = waiting;
-  const skills = waiting.chat?.request?.attached_skills || [];
-  giveBack(threadId, { prompt, skills }, { isBelow: true });
+  const { attached_skills, pictures } = waiting.chat?.request || {};
+  const kept = (pictures || []).map((name) => ({ key: name, name, in: threadId }));
+  giveBack(threadId, { prompt, skills: attached_skills || [], pictures: kept }, { isBelow: true });
   if (state.activeThreadId === threadId) document.getElementById("composer-input")?.focus();
 }
 
@@ -9450,6 +9533,7 @@ function fillComposer(draft) {
   state.attachedSkills = new Set(draft?.skills);
   state.attachedSkillMeta = new Map(draft?.skillMeta);
   boxAsKept = boxNow();
+  drawBoxPictures();
   // This is no text that somebody writes for the chat that is about to open.
   if (leaving) leaving.prompt = input?.value || "";
   growComposer();
@@ -9501,6 +9585,9 @@ function giveBack(threadId, message, { mayHaveArrived = false, isBelow = false }
     input.value = next.prompt + ahead;
   };
   if (isOpen) keepDraft(threadId);
+  const pictures = message.pictures || [];
+  if (mayHaveArrived) pictures.forEach((one) => (one.of = message.id));
+  putBoxPictures(threadId, pictures);
   const written = drafts.get(threadId);
   if (message.isFromButton && written?.prompt.trim()) return goOn();
   const { prompt, id, to, isHandOver } = message;
@@ -9532,6 +9619,8 @@ function noteArrival(threadId, { messages = [], session }, isOpen) {
   // The same text can have been sent twice, and is in the box once.
   const arrived = unsent.filter((one) => isThere(one) && missing.every(({ prompt }) => prompt !== one.prompt));
   const prompt = arrived.reduce((text, one) => withoutPart(text, one.prompt), rest.prompt);
+  const left = (boxPictures.get(threadId) || []).filter(({ of }) => arrived.every(({ id }) => id !== of));
+  setBoxPictures(threadId, left);
   if (prompt) drafts.set(threadId, { ...rest, prompt, ...withUnsent(missing) });
   else drafts.delete(threadId);
   storeDraft(threadId);
@@ -9543,6 +9632,7 @@ function moveDraft(from, to) {
   const open = state.activeThreadId || "";
   if (open === from || open === to) keepDraft(open);
   if (from === to) return;
+  movePictures(from, to);
   const moved = drafts.get(from);
   if (!moved) return;
   drafts.set(to, drafts.has(to) ? joinedDraft(moved, drafts.get(to)) : moved);
@@ -9558,7 +9648,7 @@ const unlistedDrafts = new Set();
     out of reach. */
 async function moveDraftsOfCopies() {
   const listed = new Set(state.threads.map((t) => t.thread_id));
-  for (const id of [...drafts.keys()]) {
+  for (const id of new Set([...drafts.keys(), ...boxPictures.keys()])) {
     if (listed.has(id)) unlistedDrafts.delete(id);
     if (!id || listed.has(id) || unlistedDrafts.has(id) || id === state.activeThreadId) continue;
     unlistedDrafts.add(id);
@@ -9605,6 +9695,7 @@ function changeDraft(from, to, isNew) {
   const written = takeWrittenSince(from);
   keepDraft(from);
   // What was written without a chat goes to the next one that is new.
+  if (isNew) movePictures("", to);
   if (isNew && drafts.has("")) {
     drafts.set(to, drafts.has(to) ? joinedDraft(drafts.get(""), drafts.get(to)) : drafts.get(""));
     storeDraft(to);
@@ -9624,6 +9715,328 @@ function dropDraft(threadId) {
   cameBack.delete(threadId);
   storeDraft(threadId);
   if (threadId === (state.activeThreadId || "")) fillComposer();
+}
+
+/* ---------- The pictures of messages ---------- */
+/** The service takes a little more, and no tool sees more in a larger one. */
+const PICTURES = { count: 10, side: 2000, bytes: 4 * 1024 * 1024 };
+const PICTURE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+const PICTURES_KEY = "mirk-box-pictures";
+/** Chat id, "" while there is no chat -> what is in its message box: { key, blob }, and once the service has
+    it `name`, which is its key then, and `in`, the chat it is in. `of`: the message that Mirk may have got
+    with it. */
+const boxPictures = new Map(storedPictures().map(([id, all]) => [id, all.map((one) => knownPicture(id, one))]));
+/** Key or name of a picture -> its address in this page, or the promise of one. */
+const pictureUrls = new Map();
+
+/** Those that the service has: [chat id, [{ name, of, in }]]. They are there again after a restart. */
+function storedPictures() {
+  try {
+    return readPictures(localStorage.getItem(PICTURES_KEY));
+  } catch (_) {
+    return [];
+  }
+}
+
+function readPictures(text) {
+  try {
+    return JSON.parse(text || "[]").filter(([id, list]) => typeof id === "string" && Array.isArray(list));
+  } catch (_) {
+    return [];
+  }
+}
+
+function knownPicture(threadId, { name, of, in: chat }) {
+  return { key: name, name, in: chat || threadId, ...(of && { of }) };
+}
+
+/** Another window has put pictures into a message box, or has sent them. */
+function followPictures(before, after) {
+  const [was, is] = [before, after].map((text) => new Map(readPictures(text)));
+  new Set([...was.keys(), ...is.keys()]).forEach((id) => {
+    // Old ones go when there is no room for them: that says nothing about the message.
+    if (!is.has(id) && is.size >= DRAFTS_KEPT.count) return;
+    const [old, now] = [was, is].map((all) => all.get(id) || []);
+    const isIn = (all, { name }) => all.some((one) => one.name === name);
+    const mine = boxPictures.get(id) || [];
+    const left = mine.filter((one) => !isIn(old, one) || isIn(now, one));
+    const added = now.filter((one) => !isIn(old, one) && !isIn(mine, one)).map((one) => knownPicture(id, one));
+    if (left.length + added.length) boxPictures.set(id, [...left, ...added]);
+    else boxPictures.delete(id);
+  });
+  drawBoxPictures();
+  syncWorkingChrome();
+}
+
+function setBoxPictures(threadId, pictures) {
+  if (pictures.length) boxPictures.set(threadId, pictures);
+  else boxPictures.delete(threadId);
+  if (!threadId) return;
+  const known = pictures.filter(({ name }) => name);
+  const kept = known.map(({ name, of, in: chat }) => ({ name, of, in: chat === threadId ? undefined : chat }));
+  // Another window may have written others since.
+  const others = storedPictures().filter(([id]) => id !== threadId);
+  const all = kept.length ? [...others, [threadId, kept]] : others;
+  try {
+    localStorage.setItem(PICTURES_KEY, JSON.stringify(all.slice(-DRAFTS_KEPT.count)));
+  } catch (_) {}
+}
+/** Ends when all pictures that were added are in the box. */
+let picturesComing = null;
+
+/** Why this chat takes no pictures, or "". */
+function noPicturesHere() {
+  const where = openComputer() || (cloudAgentOf(state.activeThread) ? "another computer" : "");
+  return where ? `This chat works on ${where}, and pictures cannot be sent there yet.` : "";
+}
+
+/** The picture as it is sent, or null when the browser cannot read it. */
+async function readyPicture(file) {
+  const image = await createImageBitmap(file).catch(() => null);
+  if (!image) return null;
+  const scale = Math.min(1, PICTURES.side / Math.max(image.width, image.height));
+  let blob = file;
+  if (scale < 1 || file.size > PICTURES.bytes || !PICTURE_TYPES.includes(file.type)) {
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+    const as = (type, quality) => new Promise((done) => canvas.toBlob(done, type, quality));
+    blob = await as("image/png");
+    // A photo is far smaller so.
+    if (!blob || blob.size > PICTURES.bytes) blob = await as("image/jpeg", 0.9);
+  }
+  image.close();
+  if (!blob) return null;
+  const key = `new-${newRequestId()}`;
+  pictureUrls.set(key, URL.createObjectURL(blob));
+  return { key, blob };
+}
+
+async function addPictures(files) {
+  const why = noPicturesHere();
+  if (why) return showToast(why, true);
+  const from = state.activeThreadId || "";
+  const goal = chatThatOpens(from);
+  const before = picturesComing;
+  let threadId = from;
+  const coming = Promise.all(files.map(readyPicture)).then(async (all) => {
+    await before;
+    threadId = await goal;
+    const had = boxPictures.get(threadId) || [];
+    const ready = all.filter(Boolean);
+    const taken = ready.slice(0, Math.max(0, PICTURES.count - had.length));
+    ready.slice(taken.length).forEach(({ key }) => forgetPicture(key));
+    if (taken.length) setBoxPictures(threadId, [...had, ...taken]);
+    if (ready.length < all.length) showToast("This picture cannot be read. Use PNG, JPEG, WebP or GIF.", true);
+    else if (taken.length < ready.length) showToast(`A message can have up to ${PICTURES.count} pictures.`, true);
+    drawBoxPictures();
+    syncWorkingChrome();
+  });
+  picturesComing = coming;
+  await coming;
+  if (picturesComing === coming) picturesComing = null;
+  document.getElementById("composer-input")?.focus();
+  if (threadId) await handBoxPictures(threadId);
+}
+
+/** Where a picture goes that is added now: like the text, into the chat that is about to open, if one does. */
+async function chatThatOpens(from) {
+  let [opening, threadId] = [null, from];
+  // Meanwhile the person can click yet another one.
+  while (leaving?.from === from && leaving.opening !== opening) {
+    opening = leaving.opening;
+    threadId = (await opening.catch(() => null)) || from;
+  }
+  return threadId;
+}
+
+/** Gives the service what is in the box of a chat. Then the message need not wait for it later. What fails
+    here is tried again with the message. */
+async function handBoxPictures(threadId) {
+  for (const picture of boxPictures.get(threadId) || []) {
+    const refusal = await handPicture(threadId, picture).catch(() => null);
+    // The service would say the same with the message.
+    const isFinal = [409, 415].includes(refusal?.status) && boxPictures.get(threadId)?.includes(picture);
+    if (isFinal) return showToast(await responseErrorText(refusal, "This picture cannot be sent"), true);
+  }
+}
+
+function forgetPicture(key) {
+  const url = pictureUrls.get(key);
+  if (typeof url === "string") URL.revokeObjectURL(url);
+  pictureUrls.delete(key);
+}
+
+/** The pictures of a chat go with the message that is sent now. */
+function takeBoxPictures(...threadIds) {
+  const taken = threadIds.flatMap((id) => boxPictures.get(id) || []);
+  threadIds.forEach((id) => setBoxPictures(id, []));
+  drawBoxPictures();
+  return taken;
+}
+
+/** Those of a message that came back lie before the others again. All stay, also when they are too many for
+    one message. */
+function putBoxPictures(threadId, pictures) {
+  if (!pictures.length) return;
+  const others = (boxPictures.get(threadId) || []).filter(({ key }) => pictures.every((one) => one.key !== key));
+  setBoxPictures(threadId, [...pictures, ...others]);
+}
+
+function movePictures(from, to) {
+  const moved = from === to ? [] : boxPictures.get(from) || [];
+  if (!moved.length) return;
+  setBoxPictures(from, []);
+  putBoxPictures(to, moved);
+  drawBoxPictures();
+  if (to) handBoxPictures(to);
+}
+
+const pictureAt = (threadId, name) =>
+  `/api/v1/threads/${encodeURIComponent(threadId)}/pictures/${encodeURIComponent(name)}`;
+
+/** Gives the service what it does not have yet. Returns its answer if it takes one of them not. */
+async function sendPictures(threadId, pictures) {
+  for (const picture of pictures) {
+    const refusal = await handPicture(threadId, picture);
+    if (refusal) return refusal;
+  }
+  return null;
+}
+
+/** Gives the service one picture for a chat, once. Returns its answer if it does not take it. */
+async function handPicture(threadId, picture) {
+  if (picture.in === threadId) return null;
+  if (picture.goes?.to !== threadId) {
+    const goes = { to: threadId, answer: sendPicture(threadId, picture) };
+    picture.goes = goes;
+    const isOver = () => picture.goes === goes && delete picture.goes;
+    goes.answer.then(isOver, isOver);
+  }
+  return picture.goes.answer;
+}
+
+async function sendPicture(threadId, picture) {
+  // One that came back after a restart is only in the chat that had it.
+  const old = picture.blob ? null : await api(pictureAt(picture.in, picture.name));
+  if (old && !old.ok) return Response.json({ error: "A picture of this message is gone. Add it again." }, { status: 410 });
+  const body = picture.blob || (await old.blob());
+  const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/pictures`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body,
+  });
+  if (!res.ok) return res;
+  const { name } = await res.json();
+  // The message in the chat has it under this name from now on.
+  keepPictureUrl(name, pictureUrls.get(picture.key));
+  if (picture.key !== name) pictureUrls.delete(picture.key);
+  Object.assign(picture, { key: name, name, in: threadId });
+  const inBox = boxPictures.get(threadId);
+  if (inBox?.includes(picture)) setBoxPictures(threadId, inBox);
+  drawBoxPictures();
+  return null;
+}
+
+/** Remembers the address of a picture in the chat. Old ones can be loaded again. */
+function keepPictureUrl(name, url) {
+  pictureUrls.delete(name);
+  pictureUrls.set(name, url);
+  const old = [...pictureUrls.keys()].filter((key) => !key.startsWith("new-")).slice(0, -100);
+  if (!old.length) return;
+  const onScreen = new Set([...document.querySelectorAll(".picture img, #picture-full")].map((img) => img.src));
+  old.forEach((key) => {
+    const address = pictureUrls.get(key);
+    // One that is still loading stays for the next time.
+    if (typeof address !== "string" || onScreen.has(address)) return;
+    pictureUrls.delete(key);
+    URL.revokeObjectURL(address);
+  });
+}
+
+function loadPicture(name) {
+  const loading = api(pictureAt(state.activeThreadId, name))
+    .then(async (res) => (res.ok ? URL.createObjectURL(await res.blob()) : ""))
+    .catch(() => "")
+    .then((url) => {
+      if (url) keepPictureUrl(name, url);
+      else pictureUrls.delete(name);
+      return url;
+    });
+  pictureUrls.set(name, loading);
+  return loading;
+}
+
+const pictureHtml = (key, i, isInBox) => `
+  <span class="picture">
+    <button type="button" class="picture-open" data-picture="${escapeHtml(key)}" title="Show" aria-label="Show picture ${i + 1}"><img alt="" /></button>
+    ${isInBox ? `<button type="button" class="picture-remove" data-picture-remove="${escapeHtml(key)}" title="Remove" aria-label="Remove picture ${i + 1}">✕</button>` : ""}
+  </span>`;
+
+const picturesHtml = (names) =>
+  names?.length ? `<div class="pictures">${names.map((name, i) => pictureHtml(name, i, false)).join("")}</div>` : "";
+
+/** Fills in the pictures. Their places have their size already, so nothing moves. */
+function showPictures(root) {
+  root?.querySelectorAll("[data-picture] img:not([src])").forEach(async (img) => {
+    const place = img.parentElement;
+    const known = pictureUrls.get(place.dataset.picture);
+    // One that is here already is shown at once.
+    const url = typeof known === "string" ? known : await (known || loadPicture(place.dataset.picture));
+    if (url) img.src = url;
+    place.classList.toggle("is-gone", !url);
+    if (!url) place.title = "This picture is gone";
+  });
+}
+
+function drawBoxPictures() {
+  const row = document.getElementById("composer-pictures");
+  if (!row) return;
+  const pictures = boxPictures.get(state.activeThreadId || "") || [];
+  const html = pictures.map(({ key }, i) => pictureHtml(key, i, true)).join("");
+  row.hidden = !html;
+  if (row._html === html) return;
+  row._html = html;
+  row.innerHTML = html;
+  showPictures(row);
+}
+
+async function openPicture(key) {
+  const known = pictureUrls.get(key);
+  const url = await (known || loadPicture(key));
+  if (!url) return;
+  document.getElementById("picture-full").src = url;
+  openModal(document.getElementById("picture-backdrop"));
+}
+
+function initPictures() {
+  const input = document.getElementById("picture-input");
+  document.getElementById("add-picture-btn")?.addEventListener("click", () => {
+    const why = noPicturesHere();
+    if (why) showToast(why, true);
+    else input.click();
+  });
+  input?.addEventListener("change", () => {
+    const files = [...input.files];
+    // The same file can be chosen again.
+    input.value = "";
+    if (files.length) addPictures(files);
+  });
+  document.addEventListener("click", (ev) => {
+    const at = ev.target.closest?.("[data-picture], [data-picture-remove], #picture-backdrop");
+    if (!at) return;
+    if (at.id) return closeModal(at);
+    if (at.dataset.picture) return openPicture(at.dataset.picture);
+    const id = state.activeThreadId || "";
+    const key = at.dataset.pictureRemove;
+    setBoxPictures(id, (boxPictures.get(id) || []).filter((one) => one.key !== key));
+    if (key.startsWith("new-")) forgetPicture(key);
+    drawBoxPictures();
+    syncWorkingChrome();
+    document.getElementById("composer-input")?.focus();
+  });
 }
 
 /** For browsers that do not fit the box to its text by themselves. */
@@ -9686,19 +10099,26 @@ function takePaths(paths) {
   writeAtCursor(paths.map((path) => (/\s/.test(path) ? `"${path}"` : path)).join(" "));
 }
 
-function takeFiles(data, isPasted = false) {
+function takeFiles(data) {
   const paths = pathsOf(data);
   if (paths.length || openComputer() || cloudAgentOf(state.activeThread)) {
     takePaths(paths);
     return;
   }
-  const isPicture = [...data.files].some((file) => file.type.startsWith("image/"));
-  showToast(
-    `${isPicture ? "Pictures" : "Files"} cannot be sent yet. ${
-      isPicture && isPasted ? "Save it as a file and write" : "Write"
-    } the path in the message, then the tool can open it.`,
-    true
-  );
+  const files = [...data.files];
+  const pictures = files.filter((file) => file.type.startsWith("image/"));
+  if (pictures.length) addPictures(pictures);
+  if (pictures.length < files.length || !files.length) {
+    showToast("Only pictures can be sent. Write the path of other files in the message, then the tool can open them.", true);
+  }
+}
+
+/** Whether the chosen model can look at pictures. If not, the person learns which can. */
+function canSeePictures() {
+  const model = activeModels().find((one) => one.slug === state.modelOverride);
+  if (!model || ["claude_code", "openai_codex", "antigravity"].includes(providerKey(model.provider_id))) return true;
+  showToast(`${model.name} cannot look at pictures here. Choose Auto or a model of Claude, Codex or Antigravity.`, true);
+  return false;
 }
 
 /* ---------- Send Message ---------- */
@@ -9726,9 +10146,25 @@ function isWrittenOnItsPage() {
 async function sendPrompt(opts = {}) {
   const input = document.getElementById("composer-input");
   const fromBox = !opts.prompt;
-  const prompt = (opts.prompt || input?.value || "").trim();
+  if (fromBox && picturesComing) {
+    // A picture that was added a moment ago belongs to this message.
+    const here = state.activeThreadId || "";
+    await picturesComing;
+    if (here !== (state.activeThreadId || "")) {
+      return showToast("Another chat opened first, so nothing was sent. Your message waits in the box of its chat.", true);
+    }
+  }
+  const text = (opts.prompt || input?.value || "").trim();
+  // That one is for Mirk, so the pictures wait for the next message.
+  const takesPictures = fromBox && text.toLowerCase() !== "/compact";
+  const inBox = takesPictures ? boxPictures.get(state.activeThreadId || "") || [] : [];
+  const prompt = text || (inBox.length > 1 ? "Look at the pictures." : inBox.length ? "Look at the picture." : "");
   if (!prompt) return;
+  if (inBox.length > PICTURES.count) {
+    return showToast(`A message can have up to ${PICTURES.count} pictures. Remove ${inBox.length - PICTURES.count} first.`, true);
+  }
   if (isWrittenOnItsPage()) return;
+  if (inBox.length && !canSeePictures()) return;
   writesWithoutChat();
 
   const alreadyBusy = isSessionWorking();
@@ -9788,9 +10224,15 @@ async function sendPrompt(opts = {}) {
     prompt,
     skills: fromBox ? Array.from(state.attachedSkills) : [],
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
+    pictures: [],
     isFromButton: !fromBox,
     at: ++messagesSent,
   };
+  const shownNow = () => ({
+    role: "user",
+    content: prompt,
+    ...(unsent.pictures.length && { pictures: unsent.pictures.map(({ name, key }) => name || key) }),
+  });
   let requestOk = false;
   /** The daemon said that nothing runs or waits in this chat any more. */
   let turnOver = false;
@@ -9823,6 +10265,7 @@ async function sendPrompt(opts = {}) {
 
     underWay.add(way);
     if (fromBox) {
+      if (takesPictures) unsent.pictures = takeBoxPictures(...new Set([isFirst ? "" : targetThreadId, targetThreadId]));
       // Somebody went on writing while the chat was made.
       if (state.activeThreadId === targetThreadId) keepDraft();
       const text = drafts.get(targetThreadId)?.prompt.trim() || "";
@@ -9840,7 +10283,7 @@ async function sendPrompt(opts = {}) {
       state.sessionState !== "WAITING_APPROVAL"
     ) {
       updateSessionPill("EXECUTING");
-      state.messages = [...state.messages, { role: "user", content: prompt }];
+      state.messages = [...state.messages, shownNow()];
       toldOfTurn += 1;
       renderMessages();
       // Stop is about this message from now on. One that only waits behind another is not meant by it.
@@ -9878,8 +10321,12 @@ async function sendPrompt(opts = {}) {
       attached_skills: unsent.skills.length > 0 ? unsent.skills : null,
     };
     // A model of this computer takes over a chat of an old cloud connection.
-    const handOver = () => post("handoff", { continuation_prompt: prompt, target_model_slug: model, ...settings });
-    const send = () => post("messages", { prompt, model_override: model, ...settings });
+    const withPictures = (body) =>
+      unsent.pictures.length ? { ...body, pictures: unsent.pictures.map(({ name }) => name) } : body;
+    const handOver = () =>
+      post("handoff", withPictures({ continuation_prompt: prompt, target_model_slug: model, ...settings }));
+    const send = () =>
+      post("messages", withPictures({ prompt, model_override: model, now: !opts.isLater, ...settings }));
     unsent.isHandOver ||= handedOver.has(targetThreadId) && !thread?.handoff_from;
     const ahead = lastSent.get(targetThreadId);
     lastSent.set(targetThreadId, new Promise((done) => (unsent.isAnswered = done)));
@@ -9889,8 +10336,8 @@ async function sendPrompt(opts = {}) {
       if (!underWay.has(way)) return; // It is in the box again.
       way.waits = false;
     }
-    const told = toldOfTurn;
-    let res = await (unsent.isHandOver ? handOver() : send());
+    const [told, toldQueue] = [toldOfTurn, toldOfQueue];
+    let res = (await sendPictures(targetThreadId, unsent.pictures)) || (await (unsent.isHandOver ? handOver() : send()));
     const refused = res.status === 409 ? await res.clone().json().catch(() => null) : null;
     if (refused?.code === "cloud_chat_read_only" && thread?.handoff_from && !unsent.isHandOver) {
       unsent.isHandOver = true;
@@ -9917,7 +10364,7 @@ async function sendPrompt(opts = {}) {
       if (isStarted) {
         // The page took the chat for busy, so it has not shown the message yet.
         if (alreadyBusy && state.activeThreadId === targetThreadId) {
-          if (!messageArrived(unsent.id)) state.messages = [...state.messages, { role: "user", content: prompt }];
+          if (!messageArrived(unsent.id)) state.messages = [...state.messages, shownNow()];
           refreshActiveChat(state.activeSessionId);
         }
       } else if (state.activeThreadId === targetThreadId) {
@@ -9925,7 +10372,9 @@ async function sendPrompt(opts = {}) {
         // The command is no message: its bubble goes.
         if (isCompacted) state.messages = data.messages || [];
         if (isNew && data.status !== "queued") state.liveStreamDraft = null;
-        if (isNew) applyThreadPayload(data);
+        // An answer that came late: the tool has read the message since, so it does not wait any more.
+        const isRead = toldQueue !== toldOfQueue && messageArrived(unsent.id, state.messages, []);
+        if (isNew && !isRead) applyThreadPayload(withoutOldQueue(data, toldQueue, `t-${unsent.id}`));
         else loadChatNews(state.activeSessionId);
         if (isCompacted) tellCompacted(data);
         if (data.status === "queued") {
@@ -10540,16 +10989,21 @@ function renderTasksDrawer() {
           <button type="button" class="msg-queued-btn" data-drawer-queue-run="1">Run next</button>
           <button type="button" class="msg-queued-btn" data-drawer-queue-clear="1">Clear all</button>
         </div>`;
+      const handed = state.pendingQueue.filter((q) => q.handed).length;
       qBox.innerHTML =
         headerActions +
         state.pendingQueue
           .map(
             (q, i) =>
-              `<div class="task-row" style="align-items:center;"><span class="subtle-meta-pill">#${i + 1}</span><span class="task-title" style="flex:1;">${escapeHtml(
-                q.prompt
-              )}</span><button type="button" class="msg-queued-btn" data-drawer-queue-rm="${escapeHtml(
-                q.queue_id || ""
-              )}" title="Remove">✕</button></div>`
+              `<div class="task-row" style="align-items:center;"><span class="subtle-meta-pill">${
+                q.handed ? "Sent" : `#${i + 1 - handed}`
+              }</span><span class="task-title" style="flex:1;">${escapeHtml(q.prompt)}</span>${
+                q.handed
+                  ? ""
+                  : `<button type="button" class="msg-queued-btn" data-drawer-queue-rm="${escapeHtml(
+                      q.queue_id || ""
+                    )}" title="Remove" aria-label="Remove">✕</button>`
+              }</div>`
           )
           .join("");
       qBox.querySelector("[data-drawer-queue-run]")?.addEventListener("click", () => {
@@ -10928,7 +11382,7 @@ function showDropHint(isFolder) {
   hint.hidden = isFolder === null || (!isInDialog && isDialogOpen());
   if (hint.hidden) return;
   const opens = isInDialog && folderChoice.threadId ? "Drop to use this folder" : "Drop to open it as a project";
-  const names = isInDialog ? "Drop one folder" : "Drop to put the path into the message";
+  const names = isInDialog ? "Drop one folder" : "Drop to add it to the message";
   hint.querySelector("strong").textContent = isFolder ? opens : names;
   hint.querySelector("span").textContent = isFolder && !isInDialog ? "Over the message box, its path goes into the message." : "";
 }
@@ -10938,7 +11392,7 @@ function isDialogOpen() {
 }
 
 /** The window tells where dropped files are; a page never learns that from the browser itself. */
-function onDropped({ folders, files, x, y }) {
+function onDropped({ folders, files, pictures = [], x, y }) {
   showDropHint(null);
   const isInDialog = isFolderDialogOpen();
   if (!isInDialog && isDialogOpen()) return;
@@ -10952,7 +11406,11 @@ function onDropped({ folders, files, x, y }) {
   } else if (isInDialog) {
     showToast("Drop one folder.", true);
   } else {
-    takePaths([...folders, ...files]);
+    if (pictures.length) {
+      const bytes = ({ data }) => Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+      addPictures(pictures.map((one) => new Blob([bytes(one)], { type: one.kind })));
+    }
+    if (folders.length || files.length) takePaths([...folders, ...files]);
   }
 }
 
@@ -11770,12 +12228,14 @@ function withLastMessages(messages, last, count) {
   return at >= 0 && at + last.length === count ? [...messages.slice(0, at), ...last] : null;
 }
 
-/** Goes up with every event about the task list or the work outside. */
+/** Goes up with every event about the task list, the work outside or the work in the background. */
 let toldOfWork = 0;
 
 /** An answer that was asked for before the last event may not take its news back. */
-function withoutOldNews({ plan, outside_work: work, ...data }, told) {
-  return told === toldOfWork ? { ...data, ...(plan !== undefined && { plan }), ...(work !== undefined && { outside_work: work }) } : data;
+function withoutOldNews(data, told) {
+  if (told === toldOfWork) return data;
+  const { plan, outside_work, background_work, ...rest } = data;
+  return rest;
 }
 
 /** The chat got messages from outside. A long one is not loaded again for each of them. */
@@ -11842,6 +12302,114 @@ function renderOutsideWork() {
       <span class="outside-doing">${escapeHtml(text)}</span>`;
   }
   if (wasHidden && chatEnd.isFollowed) scrollChatToEnd(document.getElementById("chat-scroller"));
+}
+
+/** The commands that were asked to stop and have not ended yet. */
+const endingInBackground = new Set();
+
+/** How long something has been running, in words. */
+function runningFor(sinceMs, now = Date.now()) {
+  const minutes = Math.max(0, Math.floor((now - sinceMs) / 60000));
+  if (minutes < 1) return "just started";
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+const HOW_ENDED = { completed: "Finished", failed: "Failed", stopped: "Stopped" };
+
+/** What a tool has left running in this chat beside its answers, such as a dev server. */
+function renderBackgroundWork() {
+  const box = document.getElementById("background-work");
+  if (!box) return;
+  const tasks = state.backgroundWork || [];
+  const html = tasks
+    .map(({ id, title, command, since_ms: since, ended }) => {
+      const key = escapeHtml(id);
+      const name = escapeHtml(title || command || "A command");
+      const what = `<span class="background-title" title="${escapeHtml(command || title || "")}">${name}</span>`;
+      if (!ended) {
+        const isEnding = endingInBackground.has(id);
+        return `<div class="background-row" title="It goes on for up to an hour after the last answer">
+          <span class="outside-dot" aria-hidden="true"></span>${what}
+          <span class="background-note" data-since="${Number(since) || 0}"></span>
+          <button type="button" class="quiet-btn" data-background-stop="${key}"${isEnding ? " disabled" : ""}
+            aria-label="Stop ${name}">${isEnding ? "Stopping…" : "Stop"}</button></div>`;
+      }
+      return `<div class="background-row is-${escapeHtml(ended.how)}" title="${escapeHtml(ended.words || "")}">
+          <span class="background-mark" aria-hidden="true"></span>${what}
+          <span class="background-note">${HOW_ENDED[ended.how] || "Ended"}</span>
+          <button type="button" class="quiet-btn" data-background-tell="${key}"
+            title="Asks the agent to look at the result and go on">Go on</button>
+          <button type="button" class="tb-icon-btn" data-background-stop="${key}" title="Hide" aria-label="Hide ${name}"><span aria-hidden="true">✕</span></button></div>`;
+    })
+    .join("");
+  box.hidden = !html;
+  if (box._html !== html) {
+    box._html = html;
+    box.innerHTML = html;
+  }
+  paintRunningTimes();
+}
+
+function paintRunningTimes() {
+  document.querySelectorAll("#background-work [data-since]").forEach((el) => {
+    const time = runningFor(Number(el.dataset.since));
+    if (el.textContent !== time) el.textContent = time;
+  });
+}
+
+function showBackgroundWork(tasks) {
+  const ran = new Set((state.backgroundWork || []).filter((task) => !task.ended).map((task) => task.id));
+  const over = tasks.filter(({ id, ended }) => ran.has(id) && ended && ended.how !== "stopped");
+  if (over.length) askAttention();
+  over.forEach(({ title, ended }) => tellNews(state.activeThread, `${HOW_ENDED[ended.how]}: ${title}`));
+  state.backgroundWork = tasks;
+  for (const id of endingInBackground) {
+    if (!tasks.some((task) => task.id === id && !task.ended)) endingInBackground.delete(id);
+  }
+  renderBackgroundWork();
+}
+
+/** A tool that does not know how to stop a command says nothing, so the button comes back. */
+const BACKGROUND_STOP_MS = 10000;
+
+/** Stops what runs, or hides the note about what has ended. */
+async function stopInBackground(taskId) {
+  const threadId = state.activeThreadId;
+  const task = state.backgroundWork?.find((one) => one.id === taskId);
+  if (!task || !threadId) return;
+  if (!task.ended) {
+    endingInBackground.add(taskId);
+    renderBackgroundWork();
+  }
+  const path = `/api/v1/threads/${encodeURIComponent(threadId)}/background/${encodeURIComponent(taskId)}/stop`;
+  const told = toldOfWork;
+  const res = await api(path, { method: "POST" }).catch(() => null);
+  if (!res?.ok) {
+    endingInBackground.delete(taskId);
+    showToast(res ? await responseErrorText(res, "It could not be stopped") : "Could not reach the Mirk service.", true);
+    if (threadId === state.activeThreadId) renderBackgroundWork();
+    return;
+  }
+  const { tasks } = await res.json();
+  // An event since then knows more than this answer.
+  if (threadId === state.activeThreadId && told === toldOfWork) showBackgroundWork(tasks);
+  if (task.ended) return;
+  setTimeout(() => {
+    if (!endingInBackground.delete(taskId) || threadId !== state.activeThreadId) return;
+    renderBackgroundWork();
+    // The page did not hear of it while another chat was open.
+    if (!state.backgroundWork?.some((one) => one.id === taskId && !one.ended)) return;
+    showToast(`"${task.title}" did not stop. Try again, or ask the agent to end it.`, true);
+  }, BACKGROUND_STOP_MS);
+}
+
+/** The agent looks at a command that has ended. It does not do so by itself: that uses the plan. */
+async function goOnAfterBackground(taskId) {
+  const task = state.backgroundWork?.find((one) => one.id === taskId);
+  if (!task?.ended) return;
+  const how = { completed: "has finished", failed: "has failed" }[task.ended.how] || "was stopped";
+  const said = task.ended.words ? `\nThe tool said: ${task.ended.words}` : "";
+  await sendPrompt({ prompt: `This background command ${how}: ${task.command || task.title}${said}\nLook at its result and go on.` });
 }
 
 const isConnected = () => state.ws?.readyState === WebSocket.OPEN;
@@ -12069,7 +12637,7 @@ function connectWebSocket() {
       }
       if (msg.event === "chats_working") {
         workingTold += 1;
-        noteWorkingSessions(msg.session_ids);
+        noteWorkingSessions(msg.session_ids, msg.ended);
         return;
       }
       if (msg.event === "chats_changed") {
@@ -12134,6 +12702,10 @@ function connectWebSocket() {
         renderPlan();
         showPlanInWork();
       }
+      if (msg.event === "background_work" && msg.thread_id === state.activeThreadId) {
+        toldOfWork += 1;
+        showBackgroundWork(msg.tasks || []);
+      }
       if (msg.event === "plan_updated" && msg.thread_id === state.activeThreadId) {
         toldOfWork += 1;
         state.plan = msg.plan;
@@ -12155,6 +12727,7 @@ function connectWebSocket() {
           const nextQ = JSON.stringify(msg.pending_queue);
           queueChanged = prevQ !== nextQ;
           state.pendingQueue = msg.pending_queue;
+          toldOfQueue += 1;
         }
         const over = ["COMPLETED", "NEEDS_CHANGES", "FAILED", "ROLLED_BACK", "IDLE"].includes(msg.state);
         if (over && approvalsOf(state.activeThreadId).length) setApprovals(state.activeThreadId, []);
@@ -13042,6 +13615,11 @@ function bindEvents() {
       return;
     }
     if (ev.key === "Escape") {
+      const picture = document.getElementById("picture-backdrop");
+      if (picture?.classList.contains("is-open")) {
+        closeModal(picture);
+        return;
+      }
       if (modal?.classList.contains("is-open")) {
         closeModal(modal);
         return;
@@ -13243,6 +13821,7 @@ function bindEvents() {
       (Array.isArray(deleted) ? deleted : [id]).forEach((gone) => {
         // First the text: a chat that only closes hands it on.
         dropDraft(gone);
+        setBoxPictures(gone, []);
         if (state.activeThreadId === gone) closeOpenChat();
         stageLive.byChat.delete(gone);
         openApprovals.delete(gone);
@@ -13378,7 +13957,9 @@ function bindEvents() {
     startRename(row);
   });
   setInterval(() => {
-    if (!document.hidden) paintTimes();
+    if (document.hidden) return;
+    paintTimes();
+    paintRunningTimes();
   }, 30000);
 
   const threadSearch = document.getElementById("thread-search-input");
@@ -13426,13 +14007,15 @@ function bindEvents() {
   window.addEventListener("pageshow", (ev) => ev.persisted && underWay.size && window.location.reload());
   window.addEventListener("storage", (ev) => {
     if (ev.key === DRAFTS_KEY) followDrafts(ev.oldValue, ev.newValue);
+    if (ev.key === PICTURES_KEY) followPictures(ev.oldValue, ev.newValue);
   });
   keepChatAtEnd();
+  initPictures();
   composer?.addEventListener("paste", (ev) => {
     // Copied text can come with a picture of itself: then the text is meant.
     if (!hasFiles(ev.clipboardData) || ev.clipboardData.getData("text/plain")) return;
     ev.preventDefault();
-    takeFiles(ev.clipboardData, true);
+    takeFiles(ev.clipboardData);
   });
   // Without these two a browser opens the dropped file in place of Mirk.
   window.addEventListener("dragover", (ev) => {
@@ -13448,24 +14031,35 @@ function bindEvents() {
     if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
-      sendPrompt();
+      sendPrompt({ isLater: ev.altKey });
     }
   });
 
   document.getElementById("send-message-btn")?.addEventListener("click", () => sendPrompt());
+  document.getElementById("send-later-btn")?.addEventListener("click", () => sendPrompt({ isLater: true }));
   document.getElementById("stop-turn-btn")?.addEventListener("click", () => {
     cancelActiveTurn({ clearQueue: false });
   });
   document.getElementById("chat-queue")?.addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("[data-queue-run-now], [data-queue-edit], [data-queue-remove]");
+    const btn = ev.target.closest("[data-queue-send-now], [data-queue-run-now], [data-queue-edit], [data-queue-remove]");
     if (!btn || btn.disabled) return;
     const edited = btn.getAttribute("data-queue-edit");
     const queueId = btn.getAttribute("data-queue-remove");
+    const sentNow = btn.getAttribute("data-queue-send-now");
     if (queueId && !armDestructive(btn, "Remove")) return;
     btn.disabled = true;
     if (edited) await editQueued(edited);
+    else if (sentNow) await sendWaitingNow(sentNow);
     else await cancelActiveTurn(queueId ? { queueId } : { clearQueue: false });
     disarmDestructive(btn);
+    btn.disabled = false;
+  });
+  document.getElementById("background-work")?.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-background-stop], [data-background-tell]");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    if (btn.dataset.backgroundTell) await goOnAfterBackground(btn.dataset.backgroundTell);
+    else await stopInBackground(btn.dataset.backgroundStop);
     btn.disabled = false;
   });
   document.getElementById("readonly-banner")?.addEventListener("click", (ev) => {
@@ -13607,21 +14201,11 @@ function bindEvents() {
   permPop?.querySelectorAll("[data-perm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.getAttribute("data-perm") || "auto_edit";
-      state.permissionMode = next;
-      try {
-        localStorage.setItem("mirk-permission-mode", next);
-      } catch (_) {}
+      chooseAccess(next);
       permPop.classList.remove("is-open");
-      renderComposerPills();
       updateLivePreview();
       composer?.focus({ preventScroll: true });
-      showToast(
-        next === "full_auto"
-          ? "Permissions: Full Auto · Zero prompts for all file, git, and terminal actions."
-          : next === "auto_edit"
-          ? "Auto-Edit: file changes in the project run without a question. The tools may still ask before they run a command."
-          : "Permissions: Ask First · Mirk will ask before destructive actions."
-      );
+      showToast(`${accessOf(next)[0]}: ${accessOf(next)[1]}`);
     });
   });
 

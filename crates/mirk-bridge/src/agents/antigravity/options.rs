@@ -61,7 +61,7 @@ impl SessionOptions {
         let wanted = match access {
             // Mirk itself answers what agy asks in these modes.
             Access::ReadOnly | Access::Ask => "default",
-            Access::AutoEdit | Access::FullAuto => "accept-edits",
+            Access::AutoEdit | Access::Auto | Access::FullAuto => "accept-edits",
         };
         let Some(mode) = self.find("mode") else {
             let params = json!({"sessionId": &self.session, "modeId": wanted});

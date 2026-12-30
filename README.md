@@ -93,6 +93,10 @@ imported from a small sample Claude Code transcript.
 - **One row per conversation.** The tools keep several files for one conversation: older copies, forks, parts from
   before a new session. Mirk shows the conversation once, with its forks and earlier parts below it. Names and
   the archive come from the Claude app; chats can be renamed (double-click) and archived in Mirk too.
+- **Talk to the agent while it works.** Enter hands a message to Claude or Codex during the answer; Alt+Enter sends it
+  afterwards. Pictures can go with a message.
+- **Work in the background.** A dev server that Claude starts goes on for up to an hour after its answer, with a *Stop*
+  button above the message box.
 - **Preview.** Pages, pictures, PDFs and documents that a chat made, and dev servers that run on this computer,
   open beside the chat and follow every change.
 - **Open in Claude / resume.** Jump back into the original tool with the right session id.
@@ -128,7 +132,9 @@ imported from a small sample Claude Code transcript.
   `MIRK_AUTO_INSTALL=0` to switch this off; *Connect* then sets up a tool when you press it.
 - **Questions in the chat.** When Claude, Codex or Antigravity asks for permission or has a question during a
   turn, a card in the chat shows the exact command or change and its folder, with *Allow*, *Allow for this
-  chat* and *Deny*. The sidebar and the window title show which chats wait for you.
+  chat* and *Deny*. The sidebar and the window title show which chats wait for you. With the access *Auto*, Claude and
+  Codex check commands themselves and ask only when they are not sure.
+- **Notices.** On Windows, a notice says which chat is done or needs you while you are in another window.
 - **Sessions that run elsewhere.** The *Local* tab marks chats that are working, need you, or are open in
   another program on this computer, and lists running sessions that are not in Mirk yet.
 - **Remote.** The *Remote* tab lists the sessions of your account that you can use from another device, in the

@@ -9,6 +9,8 @@ mod desktop_tray;
 #[cfg(target_os = "windows")]
 mod folder_choice;
 #[cfg(target_os = "windows")]
+mod notices;
+#[cfg(target_os = "windows")]
 mod remote_pages;
 #[cfg(target_os = "windows")]
 mod remote_rules;
@@ -345,6 +347,8 @@ enum DesktopCmd {
     TellPage(String),
     /// An answer is there or a chat asks something, and the person is in another window.
     AskAttention,
+    /// The same with words: Windows shows which chat it is.
+    News(notices::News),
     /// How large the Mirk page is drawn, 1 is normal.
     Zoom(f64),
     /// The Mirk page asks for something about the page of a session.
@@ -353,7 +357,10 @@ enum DesktopCmd {
     Remote(remote_pages::RemoteEvent),
     Open,
     NewChat,
-    KeepRunningChanged,
+    /// The person has clicked on the news about this chat.
+    OpenChat(String),
+    /// Something was switched in the menu of the icon next to the clock.
+    ChoicesChanged,
     Quit,
     ExitNow,
     /// Only to look at the timers again.
@@ -370,6 +377,9 @@ fn parse_page_message(raw: &str, from: &str) -> Option<DesktopCmd> {
     if let Some(percent) = raw.strip_prefix("win:zoom:") {
         let percent: u32 = percent.parse().ok()?;
         return Some(DesktopCmd::Zoom(f64::from(percent.clamp(50, 200)) / 100.0));
+    }
+    if let Some(news) = raw.strip_prefix("win:news:") {
+        return notices::parse(news).map(DesktopCmd::News);
     }
     match raw {
         "win:drag" => Some(DesktopCmd::Drag),
@@ -887,7 +897,15 @@ fn run_native_frameless_window(
     );
     let mut webview = Some(webview);
     let mut tray: Option<desktop_tray::Tray> = None;
-    let mut keep_running = desktop_tray::load_keep_running(&data_dir);
+    let mut chosen = desktop_tray::load_choices(&data_dir);
+    let sender = notices::Sender {
+        app_id: APP_USER_MODEL_ID,
+        is_packaged: std::env::current_exe().is_ok_and(|exe| is_packaged(&exe)),
+        picture: webview_profile_dir("Notices").join("mirk.png"),
+    };
+    let old = sender.clone();
+    std::thread::spawn(move || old.take_away());
+    let mut notices = notices::Notices::new(sender, proxy.clone());
     let mut own_service = service.own;
     let mut quitting = false;
     let mut in_tray = false;
@@ -902,7 +920,7 @@ fn run_native_frameless_window(
             Event::NewEvents(StartCause::Init) => {
                 // Explorer asks for the icons once more now that the button exists.
                 set_window_icons(&window);
-                match desktop_tray::Tray::new(&proxy, keep_running) {
+                match desktop_tray::Tray::new(&proxy, chosen) {
                     Ok(created) => tray = Some(created),
                     // Without the icon a hidden Mirk could not be reached, so closing quits.
                     Err(err) => {
@@ -920,6 +938,7 @@ fn run_native_frameless_window(
                 WindowEvent::Resized(_) => remote.window_resized(),
                 WindowEvent::Moved(_) => remote.window_moved(),
                 WindowEvent::Focused(true) => {
+                    notices.clear();
                     if in_tray && window.is_visible() {
                         // Another program showed the window, see `single_instance`.
                         let _ = proxy.send_event(DesktopCmd::Open);
@@ -974,6 +993,13 @@ fn run_native_frameless_window(
                         window.request_user_attention(Some(kind));
                     }
                 }
+                DesktopCmd::News(news) => {
+                    if chosen.notices && (in_tray || !window.is_focused()) {
+                        if let Err(err) = notices.show(&news) {
+                            let _ = write_studio_log(&format!("Windows shows no notice: {err}"));
+                        }
+                    }
+                }
                 DesktopCmd::Zoom(scale) => {
                     if let Some(page) = &webview {
                         let _ = page.zoom(scale);
@@ -986,12 +1012,12 @@ fn run_native_frameless_window(
                 }
                 DesktopCmd::RemoteRequest(request) => remote.request(request),
                 DesktopCmd::Remote(event) => remote.handle(event),
-                DesktopCmd::Close if keep_running && tray.is_some() => {
+                DesktopCmd::Close if chosen.keep_running && tray.is_some() => {
                     in_tray = true;
                     window.set_visible(false);
                     remote.set_window_hidden(true);
                 }
-                DesktopCmd::Open | DesktopCmd::NewChat => {
+                DesktopCmd::Open | DesktopCmd::NewChat | DesktopCmd::OpenChat(_) => {
                     if in_tray {
                         in_tray = false;
                         window.set_visible(true);
@@ -1002,15 +1028,27 @@ fn run_native_frameless_window(
                         window.set_minimized(false);
                     }
                     window.set_focus();
-                    if matches!(cmd, DesktopCmd::NewChat) {
-                        if let Some(page) = &webview {
-                            let _ = page.evaluate_script(NEW_CHAT_SCRIPT);
-                        }
+                    notices.clear();
+                    let script = match cmd {
+                        DesktopCmd::NewChat => Some(NEW_CHAT_SCRIPT.to_string()),
+                        DesktopCmd::OpenChat(chat) => Some(format!(
+                            "window.__mirkOpenChat?.({})",
+                            serde_json::json!(chat)
+                        )),
+                        _ => None,
+                    };
+                    if let (Some(page), Some(script)) = (&webview, script) {
+                        let _ = page.evaluate_script(&script);
                     }
                 }
-                DesktopCmd::KeepRunningChanged => {
-                    keep_running = tray.as_ref().is_some_and(desktop_tray::Tray::keep_running);
-                    if let Err(err) = desktop_tray::save_keep_running(&data_dir, keep_running) {
+                DesktopCmd::ChoicesChanged => {
+                    if let Some(tray) = &tray {
+                        chosen = tray.choices();
+                    }
+                    if !chosen.notices {
+                        notices.clear();
+                    }
+                    if let Err(err) = desktop_tray::save_choices(&data_dir, chosen) {
                         let _ = write_studio_log(&format!("could not save a setting: {err}"));
                     }
                 }
@@ -1021,6 +1059,7 @@ fn run_native_frameless_window(
                         instance.withdraw();
                     }
                     remote.close_all();
+                    notices.clear();
                     window.set_visible(false);
                     tray = None;
                     let (own, proxy) = (own_service.take(), proxy.clone());

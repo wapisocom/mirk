@@ -221,7 +221,8 @@ function openPage(answer, { desktop = false, stored = new Map(), clock = false }
   });
   const requests = [];
   const fetch = async (address, options = {}) => {
-    const body = options.body ? JSON.parse(options.body) : undefined;
+    // Only a picture is sent as it is.
+    const body = typeof options.body === "string" ? JSON.parse(options.body) : options.body;
     const path = address.replace("?wait=false", "");
     const request = { path, body, ...(path !== address && { isFollowed: true }) };
     // No part of what is compared.
@@ -254,7 +255,13 @@ function openPage(answer, { desktop = false, stored = new Map(), clock = false }
     Response,
     AbortController,
     crypto: globalThis.crypto,
-    URL,
+    URL: Object.assign(class extends URL {}, { createObjectURL: ({ name = "picture" }) => `blob:${name}`, revokeObjectURL() {} }),
+    Blob,
+    atob,
+    createImageBitmap: async (file) => {
+      if (file.isBroken) throw new Error("The source image could not be decoded.");
+      return { width: 100, height: 50, close() {} };
+    },
     URLSearchParams,
     queueMicrotask,
     location: { protocol: "http:", host: "localhost" },
@@ -339,6 +346,98 @@ test("a queued message leaves the question of the running turn on screen", async
   await page.run('sendPrompt({ prompt: "and then the docs" })');
   assert.equal(page.element("chat-approvals").children.length, 1);
   assert.match(page.document.title, /^Needs you/);
+});
+
+test("Enter gives a message to the working tool at once, Alt+Enter after its answer", async () => {
+  const page = openComposer((_, path) => isAbout(path, "messages") && [202, chat("a", "EXECUTING", "queued")], { clock: true });
+  page.run(`applyThreadPayload(${JSON.stringify(chat("a", "EXECUTING"))})`);
+  for (const [text, altKey] of [["In English, please", false], ["Then the docs", true]]) {
+    await page.write(text);
+    page.box.fire("keydown", page.box, { key: "Enter", altKey, preventDefault() {} });
+    await page.pass(100);
+  }
+  const bodies = page.requests.filter(({ path }) => /\/messages/.test(path)).map(({ body }) => [body.prompt, body.now]);
+  assert.deepEqual(bodies, [["In English, please", true], ["Then the docs", false]]);
+});
+
+test("a message that the tool has already cannot be taken back", async () => {
+  const waiting = [
+    { queue_id: "q1", task_id: "t1", prompt: "One", handed: true },
+    { queue_id: "q2", task_id: "t2", prompt: "Two", chat: { request: { now: true } } },
+    { queue_id: "q3", task_id: "t3", prompt: "Three", chat: { request: { now: false } } },
+  ];
+  const page = openPage((_, path) => path.endsWith("/queue/q3/now") && { session: { pending_queue: waiting.slice(0, 1) } });
+  page.run(`state.sessionState = "EXECUTING"; state.liveStageSource = "claude_code"; state.pendingQueue = ${JSON.stringify(waiting)}`);
+  const cards = () => page.run("pendingQueueHtml()").split('<div class="msg-queued-card').slice(1);
+  const [one, two, three] = cards();
+  assert.match(one, /With Claude/);
+  assert.doesNotMatch(one, /<button/);
+  assert.match(two, /Queued #1/);
+  assert.doesNotMatch(two, /Stop and run/, "Stop would run the one that Claude has first");
+  assert.doesNotMatch(two, /Send now/);
+  assert.match(three, /Queued #2/);
+  assert.match(three, /Send now/);
+  // One that cannot join this answer holds up those behind it, until the person says otherwise.
+  page.run(`state.pendingQueue = ${JSON.stringify([waiting[1], { ...waiting[1], queue_id: "q4" }])}`);
+  assert.deepEqual(cards().map((card) => /Send now/.test(card)), [false, true]);
+  assert.deepEqual(cards().map((card) => /Stop and run/.test(card)), [true, false]);
+  page.run(`state.pendingQueue = ${JSON.stringify(waiting)}`);
+  // Gemini reads nothing while it works.
+  page.run('state.liveStageSource = "gemini_cli"');
+  assert.doesNotMatch(cards()[2], /Send now/);
+  await page.run('sendWaitingNow("q3")');
+  assert.equal(page.run("state.pendingQueue.length"), 1);
+});
+
+test("the answer to a message does not take back what the tool has got meanwhile", async () => {
+  const page = openListening((_, path) => {
+    if (!/\/(messages|now)$/.test(path)) return;
+    const task_id = path.endsWith("now") ? "t1" : `t-${page.requests.at(-1).id}`;
+    const waiting = { queue_id: "q1", task_id, prompt: "One" };
+    // The event is faster than the answer.
+    const pending_queue = [{ ...waiting, handed: true }];
+    page.hear({ event: "session_snapshot", session_id: "s-a", state: "EXECUTING", pending_queue });
+    const answer = chat("a", "EXECUTING", "queued");
+    return [202, { ...answer, session: { ...answer.session, pending_queue: [waiting] } }];
+  });
+  page.run(`applyThreadPayload(${JSON.stringify(chat("a", "EXECUTING"))})`);
+  const handed = () => page.run("state.pendingQueue.map((q) => !!q.handed).join()");
+  await page.run('sendPrompt({ prompt: "One" })');
+  assert.equal(handed(), "true");
+  await page.run('sendWaitingNow("q1")');
+  assert.equal(handed(), "true");
+});
+
+test("an answer that comes late does not bring back a message that was read since", async () => {
+  let id;
+  const read = () => {
+    const now = chat("a", "EXECUTING");
+    return { ...now, messages: [...(now.messages || []), { message_id: `user-t-${id}`, role: "user", content: "One" }] };
+  };
+  const page = openListening((_, path) => {
+    if (path.startsWith("/api/v1/threads/a?") || path === "/api/v1/threads/a") return id ? read() : chat("a", "EXECUTING");
+    if (!path.includes("/messages")) return;
+    id = page.requests.at(-1).id;
+    const waiting = { queue_id: "q1", task_id: `t-${id}`, prompt: "One" };
+    const tell = (pending_queue) => page.hear({ event: "session_snapshot", session_id: "s-a", state: "EXECUTING", pending_queue });
+    tell([{ ...waiting, handed: true }]);
+    tell([]);
+    page.run(`applyThreadPayload(${JSON.stringify(read())})`);
+    const answer = chat("a", "EXECUTING", "queued");
+    return [202, { ...answer, session: { ...answer.session, pending_queue: [waiting] } }];
+  });
+  page.run(`applyThreadPayload(${JSON.stringify(chat("a", "EXECUTING"))})`);
+  await page.run('sendPrompt({ prompt: "One" })');
+  await settled();
+  assert.equal(page.run("state.pendingQueue.length"), 0, "it does not wait any more");
+  assert.equal(page.run('state.messages.filter((m) => m.content === "One").length'), 1);
+});
+
+test("a message that was read during an answer says so", () => {
+  const page = openPage();
+  const html = (reason) => page.run(`messageHtml({ role: "user", content: "One", selection_reason: ${JSON.stringify(reason)} }, 0)`);
+  assert.match(html("Read during the answer"), /msg-user-note/);
+  assert.doesNotMatch(html(null), /msg-user-note/);
 });
 
 test("a finished turn takes its question along, also when the event was lost", async () => {
@@ -1953,6 +2052,81 @@ test("the focus stays on Add while a cloud chat is added, also when that fails",
   assert.match(cards.innerHTML, /role="alert">No such chat</);
 });
 
+test("what a tool has left running is shown and can be stopped", async () => {
+  const since_ms = Date.now() - 65 * 60000;
+  const server = { id: "t1", title: "Start the <shop>", command: "npm run dev", since_ms };
+  const words = "Exit code 1";
+  const tests = { id: "t2", title: "npm test", command: "npm test", since_ms, ended: { how: "failed", words } };
+  let answer = { found: true, tasks: [server, tests] };
+  const page = openComposer((_, path) => {
+    if (path.endsWith("/stop")) return answer;
+    if (isAbout(path, "messages")) return [202, chat("a", "EXECUTING")];
+  });
+  page.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", "IDLE"), background_work: [server] })})`);
+  const box = page.element("background-work");
+  assert.equal(box.hidden, false);
+  assert.match(box.innerHTML, /title="npm run dev">Start the &lt;shop&gt;</);
+  assert.match(box.innerHTML, /data-background-stop="t1"\s+aria-label="Stop Start the &lt;shop&gt;">Stop</);
+  assert.equal(page.run(`runningFor(${since_ms}, ${since_ms + 65 * 60000})`), "1 h 5 min");
+  assert.equal(page.run("runningFor(5, 59000)"), "just started");
+  assert.equal(page.run("runningFor(0, 119999)"), "1 min");
+
+  const press = async (data) => {
+    const btn = { dataset: data, disabled: false };
+    await box.fire("click", { closest: () => btn });
+    assert.equal(btn.disabled, false);
+    await settled();
+  };
+  await press({ backgroundStop: "t1" });
+  assert.equal(page.requests.at(-1).path, "/api/v1/threads/a/background/t1/stop");
+  assert.match(box.innerHTML, /data-background-stop="t1" disabled\s+[^>]*>Stopping…</, "Claude has not answered yet");
+  assert.match(box.innerHTML, /is-failed" title="Exit code 1"/);
+
+  // The event says that it is over.
+  page.run(`showBackgroundWork(${JSON.stringify([tests])})`);
+  assert.doesNotMatch(box.innerHTML, /t1/);
+  assert.equal(page.run("endingInBackground.size"), 0);
+
+  // The message tells the agent what it needs, also one that did not start the command.
+  page.requests.length = 0;
+  await press({ backgroundTell: "t2" });
+  const sent = page.requests.find(({ path }) => /\/messages/.test(path));
+  assert.match(JSON.stringify(sent.body), /This background command has failed: npm test\\+nThe tool said: Exit code 1/);
+
+  answer = { found: true, tasks: [] };
+  await press({ backgroundStop: "t2" });
+  assert.equal(box.hidden, true);
+
+  // An event belongs to its chat, and another chat starts without the list.
+  page.run(`showBackgroundWork(${JSON.stringify([server])})`);
+  page.run(`applyThreadPayload(${JSON.stringify(chat("b", "IDLE"))})`);
+  assert.equal(box.hidden, true);
+});
+
+test("a command that does not stop gets its button back", async () => {
+  const server = { id: "t1", title: "Shop", command: "npm run dev", since_ms: 1 };
+  let answer = { found: true, tasks: [server] };
+  const page = openPage((_, path) => path.endsWith("/stop") && answer, { clock: true });
+  page.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", "IDLE"), background_work: [server] })})`);
+  const box = page.element("background-work");
+  await page.run('stopInBackground("t1")');
+  assert.match(box.innerHTML, /Stopping…/);
+  await page.pass(11000);
+  assert.match(box.innerHTML, />Stop</);
+  assert.match(page.element("mirk-toast").textContent, /"Shop" did not stop/);
+  // It has ended, but this chat was not open then.
+  await page.run('stopInBackground("t1")');
+  page.element("mirk-toast").textContent = "";
+  page.run("state.backgroundWork = []");
+  await page.pass(11000);
+  assert.equal(page.element("mirk-toast").textContent, "");
+  page.run(`showBackgroundWork(${JSON.stringify([server])})`);
+  answer = [404, { error: "Thread not found" }];
+  await page.run('stopInBackground("t1")');
+  assert.match(box.innerHTML, />Stop</);
+  assert.equal(page.element("mirk-toast").textContent, "Thread not found");
+});
+
 test("what is written in a terminal shows in the open chat", async () => {
   const old = { message_id: "m0", role: "user", content: "Before" };
   const news = { message_id: "m1", role: "user", content: "From the terminal" };
@@ -3358,13 +3532,19 @@ test("a pasted picture or a dropped file is never lost without a word", async ()
   const paste = (data) => page.box.fire("paste", page.box, more(data)).then(() => taken);
   const drop = (data) => (page.window.fire("dragover", more(data)), taken && page.window.fire("drop", more(data)), taken);
 
+  const inBox = () => page.run("(boxPictures.get(state.activeThreadId) || []).length");
   assert.ok(await paste(given([picture])));
-  assert.match(page.toast(), /^Pictures cannot be sent yet\. Save it as a file and write the path/);
+  await page.run("picturesComing");
+  assert.equal(inBox(), 1);
   assert.equal(await paste(given([picture], { "text/plain": "1\t2" })), false, "cells of a table come with a picture");
   assert.equal(await paste(given([])), false);
+  assert.ok(await paste(given([{ ...picture, isBroken: true }])));
+  await page.run("picturesComing");
+  assert.match(page.toast(), /^This picture cannot be read/);
+  assert.equal(inBox(), 1);
 
   assert.ok(drop(given([{ name: "error.log", type: "" }])));
-  assert.match(page.toast(), /^Files cannot be sent yet\. Write the path/);
+  assert.match(page.toast(), /^Only pictures can be sent\. Write the path/);
   assert.equal(drop(given([], { "text/plain": "a word" })), false);
 
   page.box.value = "See";
@@ -3377,6 +3557,253 @@ test("a pasted picture or a dropped file is never lost without a word", async ()
   assert.ok(drop(given([picture], { "text/uri-list": list })));
   assert.equal(page.box.value, "");
   assert.match(page.toast(), /^This chat works on me@dev:box%1, so it cannot open files of this computer\./);
+});
+
+test("pictures go with their message, and come back with it", async () => {
+  let refuses = null;
+  let names = 0;
+  const page = openComposer((method, path, body) => {
+    if (isAbout(path, "pictures")) return refuses === "picture" ? [415, { error: "This is no picture." }] : [201, { name: `${++names}.png` }];
+    if (isAbout(path, "messages") && refuses === "message") return [500, { error: "No room on the disk." }];
+    if (isAbout(path, "messages")) return [202, { status: "started" }];
+    if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+  });
+  const add = (...files) => page.run("addPictures")(files.map((name) => ({ name, type: "image/png", size: 10 })));
+  const inBox = () => page.run("(boxPictures.get(state.activeThreadId || '') || []).map(({ key }) => pictureUrls.get(key)).join()");
+  const messages = () => page.requests.filter(({ path }) => isAbout(path, "messages")).map(({ body }) => body);
+
+  await add("one", "two");
+  assert.equal(inBox(), "blob:one,blob:two");
+  // Another chat has its own.
+  page.show("b");
+  assert.equal(inBox(), "");
+  page.show("a");
+
+  // The service has them as soon as they are in the box.
+  assert.deepEqual([names, page.run('boxPictures.get("a").map(({ key }) => key).join()')], [2, "1.png,2.png"]);
+  refuses = "picture";
+  await page.run('takeBoxPictures("a")');
+  await add("one", "two");
+  await page.write("What is wrong here?");
+  await page.run("sendPrompt()");
+  assert.equal(messages().length, 0, "a message without its picture would be another one");
+  assert.match(page.toast(), /no picture/);
+  assert.deepEqual([page.box.value, inBox()], ["What is wrong here?", "blob:one,blob:two"]);
+
+  refuses = "message";
+  await page.run("sendPrompt()");
+  assert.deepEqual([page.box.value, inBox()], ["What is wrong here?", "blob:one,blob:two"]);
+
+  refuses = null;
+  await page.run("sendPrompt()");
+  const [first, second] = messages();
+  assert.deepEqual([first.pictures, second.pictures], [["3.png", "4.png"], ["3.png", "4.png"]], "each is sent once");
+  assert.deepEqual([page.box.value, inBox()], ["", ""]);
+
+  // Without a text, the picture is the message. The next message has none.
+  await add("three");
+  await page.run("sendPrompt()");
+  assert.deepEqual([messages().at(-1).prompt, messages().at(-1).pictures], ["Look at the picture.", ["5.png"]]);
+  await page.write("Thanks");
+  await page.run("sendPrompt()");
+  assert.equal("pictures" in messages().at(-1), false);
+});
+
+test("a picture that is still read goes with the message that is sent meanwhile", async () => {
+  const page = openComposer((_, path) => (isAbout(path, "pictures") ? [201, { name: "1.png" }] : [202, { status: "started" }]));
+  let ready;
+  page.window.createImageBitmap = () => new Promise((done) => (ready = () => done({ width: 9, height: 9, close() {} })));
+  const added = page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  await page.write("See");
+  const sent = page.run("sendPrompt()");
+  ready();
+  await Promise.all([added, sent]);
+  assert.deepEqual(page.requests.filter(({ path }) => isAbout(path, "messages")).map(({ body }) => body.pictures), [["1.png"]]);
+});
+
+test("a message that waited for its picture does not go to another chat", async () => {
+  const page = openComposer((_, path) => (isAbout(path, "pictures") ? [201, { name: "1.png" }] : [202, { status: "started" }]));
+  let ready;
+  page.window.createImageBitmap = () => new Promise((done) => (ready = () => done({ width: 9, height: 9, close() {} })));
+  const added = page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  await page.write("See");
+  const sent = page.run("sendPrompt()");
+  page.show("b");
+  await page.write("Not this one");
+  ready();
+  await Promise.all([added, sent]);
+  assert.equal(page.requests.some(({ path }) => /messages$/.test(path)), false);
+  assert.match(page.toast(), /^Another chat opened first, so nothing was sent/);
+  assert.equal(page.box.value, "Not this one");
+  page.show("a");
+  assert.deepEqual([page.box.value, page.run("boxPictures.get('a').length")], ["See", 1]);
+});
+
+test("a picture that is added while a chat opens belongs to that chat", async () => {
+  let opens;
+  const page = openComposer((_, path) => path === "/api/v1/threads/b" && new Promise((done) => (opens = () => done(chat("b", "IDLE")))));
+  const opening = page.run('showThread("b")');
+  await settled();
+  const added = page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  opens();
+  await Promise.all([opening, added]);
+  assert.deepEqual([page.run("boxPictures.has('a')"), page.run("boxPictures.get('b').length")], [false, 1]);
+});
+
+test("a picture follows the text into the chat that opens in the end", async () => {
+  const opens = {};
+  const page = openComposer((_, path) => {
+    const id = /^\/api\/v1\/threads\/([bc])$/.exec(path)?.[1];
+    return id && new Promise((done) => (opens[id] = () => done(chat(id, "IDLE"))));
+  });
+  const first = page.run('showThread("b")');
+  await settled();
+  const added = page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  page.box.value = "What is this?";
+  const second = page.run('showThread("c")');
+  await settled();
+  opens.b();
+  await settled();
+  opens.c();
+  await Promise.all([first, second, added]);
+  assert.equal(page.run("[...boxPictures.keys()].join()"), "c");
+  assert.equal(page.box.value, "What is this?");
+});
+
+test("a picture that the service does not take is told at once", async () => {
+  const page = openComposer((_, path) => isAbout(path, "pictures") && [409, { error: "This chat works on **another** computer." }]);
+  await page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  assert.match(page.toast(), /another.* computer/);
+  assert.equal(page.run("boxPictures.get('a').length"), 1, "the person decides what becomes of it");
+});
+
+test("two windows do not send the same picture twice", async () => {
+  const stored = new Map();
+  let names = 0;
+  const answer = (_, path) => {
+    if (isAbout(path, "pictures")) return [201, { name: `${++names}.png` }];
+    if (isAbout(path, "messages")) return [202, { status: "started" }];
+  };
+  const [one, two] = [openComposer(answer, { stored }), openComposer(answer, { stored })];
+  const key = "mirk-box-pictures";
+  const inTwo = (id) => two.run(`(boxPictures.get("${id}") || []).map((one) => one.name || one.key).join()`);
+  /** The browser tells the other window what was written. */
+  const told = async (change) => {
+    const oldValue = stored.get(key) ?? null;
+    await change();
+    two.window.fire("storage", { key, oldValue, newValue: stored.get(key) });
+  };
+  const add = (page) => page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  await told(() => add(one));
+  assert.equal(inTwo("a"), "1.png");
+  two.run('boxPictures.set("a", [...boxPictures.get("a"), { key: "new-1", blob: {} }])');
+  await one.write("See");
+  await told(() => one.run("sendPrompt()"));
+  assert.equal(inTwo("a"), "new-1", "only what was sent is gone");
+  // The other window had no room for it any more.
+  const full = JSON.stringify(Array.from({ length: 100 }, (_, i) => [`c${i}`, [{ name: "9.png" }]]));
+  two.run('boxPictures.set("b", [{ key: "3.png", name: "3.png", in: "b" }])');
+  two.window.fire("storage", { key, oldValue: '[["b",[{"name":"3.png"}]]]', newValue: full });
+  assert.equal(inTwo("b"), "3.png");
+});
+
+test("a picture that moves to another chat is given to the service there", async () => {
+  const stored = new Map();
+  let names = 0;
+  const answer = (method, path) => {
+    if (method === "POST" && isAbout(path, "pictures")) return [201, { name: `${++names}.png` }];
+    if (path.startsWith("/api/v1/threads/b/pictures/")) return [404, { error: "This picture is gone." }];
+    if (path === "/api/v1/threads/a") return chat("a", "IDLE");
+    if (path === "/api/v1/threads/copy?last=1") return { thread: { thread_id: "copy", part: "same", main_id: "a" } };
+  };
+  const page = openComposer(answer, { stored });
+  const kept = () => JSON.parse(stored.get("mirk-box-pictures"));
+  // The box of a copy has no text, only a picture.
+  page.run('setBoxPictures("copy", [{ key: "1.png", name: "1.png", in: "copy", blob: {} }])');
+  names = 1;
+  const moving = page.run("moveDraftsOfCopies()");
+  await moving;
+  await settled();
+  assert.deepEqual(kept(), [["a", [{ name: "2.png" }]]]);
+  assert.match(page.run('document.getElementById("composer-pictures").innerHTML'), /2\.png/);
+
+  // Its old chat is gone, and the picture with it.
+  page.run('setBoxPictures("a", []); setBoxPictures("b", [{ key: "7.png", name: "7.png", in: "b" }]); moveDraft("b", "a")');
+  assert.deepEqual(kept(), [["a", [{ name: "7.png", in: "b" }]]], "a restart still finds it");
+  await settled();
+  await page.write("See");
+  await page.run("sendPrompt()");
+  assert.match(page.toast(), /picture of this message is gone/);
+  assert.equal(page.box.value, "See");
+});
+
+test("more pictures than a message can have are kept, but not sent", async () => {
+  const page = openComposer((_, path) => (isAbout(path, "pictures") ? [201, { name: "1.png" }] : [202, { status: "started" }]));
+  const some = (from, n) => Array.from({ length: n }, (_, i) => ({ key: `${from + i}.png`, name: `${from + i}.png`, in: "a" }));
+  page.window.some = some;
+  page.run('setBoxPictures("a", some(1, 4)); giveBack("a", { prompt: "See", pictures: some(20, 8) })');
+  assert.equal(page.run('boxPictures.get("a").length'), 12);
+  await page.run("sendPrompt()");
+  assert.match(page.toast(), /up to 10 pictures\. Remove 2 first/);
+  assert.equal(page.asked("/api/v1/threads/a/messages").length, 0);
+  assert.equal(page.box.value, "See");
+});
+
+test("the command that shortens the chat leaves the pictures in the box", async () => {
+  const page = openComposer((_, path) => {
+    if (isAbout(path, "pictures")) return [201, { name: "1.png" }];
+    if (isAbout(path, "messages")) return { status: "compacted", ...chat("a", "IDLE") };
+  });
+  await page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+  await page.write("/Compact");
+  await page.run("sendPrompt()");
+  const { body } = page.requests.find(({ path }) => isAbout(path, "messages"));
+  assert.equal("pictures" in body, false);
+  assert.equal(page.run('boxPictures.get("a").length'), 1);
+});
+
+test("the pictures in the box are there again after a restart", async () => {
+  const stored = new Map();
+  const answer = (method, path) => {
+    if (isAbout(path, "pictures")) return [201, { name: "1.png" }];
+    if (isAbout(path, "messages")) return [202, { status: "started" }];
+  };
+  const page = openComposer(answer, { stored });
+  await page.run("addPictures")([{ name: "one", type: "image/png", size: 10 }]);
+
+  const next = openComposer(answer, { stored });
+  assert.equal(next.run("JSON.stringify(boxPictures.get('a'))"), '[{"key":"1.png","name":"1.png","in":"a"}]');
+  await next.write("See");
+  await next.run("sendPrompt()");
+  assert.deepEqual(next.requests.find(({ path }) => isAbout(path, "messages")).body.pictures, ["1.png"]);
+  assert.equal(next.asked("/api/v1/threads/a/pictures").length, 0, "the service has it already");
+  assert.equal(openComposer(answer, { stored }).run("boxPictures.has('a')"), false);
+});
+
+test("only a model that can see gets pictures, and only so many", async () => {
+  const page = openComposer((_, path) => isAbout(path, "pictures") && [201, { name: "1.png" }]);
+  const add = (n) => page.run("addPictures")(Array.from({ length: n }, (_, i) => ({ name: `p${i}`, type: "image/png", size: 10 })));
+  await add(12);
+  assert.equal(page.run("boxPictures.get('a').length"), 10);
+  assert.match(page.toast(), /up to 10 pictures/);
+  page.run('state.activeModels = [{ slug: "m", name: "Local", provider_id: "ollama_local" }, { slug: "c", name: "Opus", provider_id: "claude_code" }]; pinModel("", "m")');
+  await page.write("See");
+  await page.run("sendPrompt()");
+  assert.match(page.toast(), /^Local cannot look at pictures here/);
+  assert.deepEqual([page.box.value, page.run("boxPictures.get('a').length")], ["See", 10]);
+  page.run('pinModel("", "c")');
+  await page.run("sendPrompt()");
+  assert.equal(page.box.value, "");
+});
+
+test("a waiting message is edited together with its pictures", async () => {
+  const page = openComposer((_, path) => path === "/api/v1/threads/a" && chat("a", "EXECUTING"));
+  const waiting = { queue_id: "q1", task_id: "t1", prompt: "One", chat: { request: { pictures: ["1.png"] } } };
+  page.run(`state.sessionState = "EXECUTING"; state.pendingQueue = [${JSON.stringify(waiting)}]`);
+  assert.match(page.run("pendingQueueHtml()"), /data-picture="1\.png"/);
+  await page.run('editQueued("q1")');
+  assert.equal(page.box.value, "One");
+  assert.equal(page.run("JSON.stringify(boxPictures.get('a'))"), '[{"key":"1.png","name":"1.png","in":"a"}]');
 });
 
 test("the message box grows with its text, and the end of the chat stays in view", async () => {
@@ -6269,6 +6696,43 @@ test("the taskbar button lights up when a chat asks or has answered, unless Mirk
   page.run('approvalsOf("a").length = 0; paintAttention()');
   assert.equal(page.run("toldWaiting.size"), 1);
   assert.equal(lit(), 0);
+});
+
+test("Windows is told which chat is done or asks, unless Mirk is in front", async () => {
+  const page = openPage(null, { desktop: true });
+  const told = () =>
+    page.told.splice(0).filter((message) => message.startsWith("win:news:")).map((message) => JSON.parse(message.slice(9)));
+  page.run('state.threads.forEach((t) => (t.session_id = `s-${t.thread_id}`))');
+  page.run('noteWorkingSessions(["s-a", "s-b"]); noteWorkingSessions([])');
+  assert.deepEqual(told(), [], "the person sees it");
+  page.window.focused = false;
+  page.run('noteWorkingSessions(["s-a", "s-b"]); noteWorkingSessions(["s-b"])');
+  assert.deepEqual(told(), [{ chat: "a", title: "Chat a", text: "Finished" }]);
+  // It waits for an answer, or something went wrong.
+  const ends = (state) =>
+    page.run(`noteWorkingSessions(["s-a", "s-b"]); noteWorkingSessions(["s-b"], { session_id: "s-a", state: "${state}" })`);
+  ends("WAITING_APPROVAL");
+  assert.deepEqual(told(), []);
+  ends("FAILED");
+  assert.deepEqual(told(), [{ chat: "a", title: "Chat a", text: "Ended with an error" }]);
+  ends("COMPLETED");
+  assert.equal(told()[0].text, "Finished");
+  page.run(`addApproval("b", ${JSON.stringify(question("q1", "b"))}); paintAttention(); paintAttention()`);
+  assert.deepEqual(told(), [{ chat: "b", title: "Chat b", text: "Needs your answer" }]);
+
+  // A command that went on beside the answers has ended by itself.
+  const task = (id, how) => ({ id, title: `npm run ${id}`, since_ms: 1, ...(how && { ended: { how, words: "" } }) });
+  const show = (...tasks) => page.run(`showBackgroundWork(${JSON.stringify(tasks)})`);
+  show(task("dev"), task("test"));
+  show(task("dev", "stopped"), task("test", "failed"));
+  show(task("test", "failed"));
+  assert.deepEqual(told().map(({ chat: id, text }) => [id, text]), [["a", "Failed: npm run test"]]);
+
+  // A click on the news.
+  page.requests.length = 0;
+  page.window.__mirkOpenChat("b");
+  await settled();
+  assert.equal(page.asked("/api/v1/threads/b").length, 1);
 });
 
 test("a very long text asks for skills only with its beginning and its end", async () => {

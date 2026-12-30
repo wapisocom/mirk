@@ -200,6 +200,246 @@ async fn a_chat_goes_on_in_the_same_program() {
     );
 }
 
+fn fate(message: &str, state: &str) -> Value {
+    json!({"send": {"type": "command_lifecycle", "command_uuid": format!("${message}/uuid"),
+        "state": state}})
+}
+
+/// Waits for a message during the turn; it is `$more` from then on.
+fn one_more() -> Value {
+    json!({"expect": {"type": "user"}, "as": "more"})
+}
+
+fn result_of(text: &str, messages: &[&str]) -> Value {
+    let mut result = result(text);
+    let ids = messages.iter().map(|message| format!("${message}/uuid"));
+    result["send"]["user_message_uuids"] = ids.collect();
+    result
+}
+
+fn a_message(id: &str) -> Said {
+    Said {
+        id: id.to_string(),
+        text: "and the tests".to_string(),
+        images: Vec::new(),
+    }
+}
+
+/// Says one thing during a turn. Returns whether Claude got it, what happened, and the end.
+async fn say_during(req: TurnRequest) -> (bool, Vec<AgentEvent>, TurnResult) {
+    let (handle, mut events, turn) = start_turn(req).await.unwrap();
+    let has_it = tokio::spawn(async move { handle.say(a_message("t-2")).await });
+    let all = all_events(&mut events).await;
+    (has_it.await.unwrap(), all, turn.await.unwrap())
+}
+
+fn read() -> AgentEvent {
+    AgentEvent::Read("t-2".to_string())
+}
+
+#[tokio::test]
+async fn claude_reads_a_message_in_the_running_turn() {
+    let id = new_id();
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            fate("message", "queued"),
+            fate("message", "started"),
+            said("First."),
+            one_more(),
+            fate("more", "queued"),
+            fate("more", "started"),
+            said("Second."),
+            fate("more", "completed"),
+            result_of("Second.", &["message", "more"]),
+            fate("message", "completed"),
+        ],
+        begin(&id),
+        vec![said("Next."), result("Next.")],
+    ]);
+    let (has_it, events, outcome) = say_during(request(&fake)).await;
+    assert!(has_it);
+    let at = events.iter().position(|event| *event == read()).unwrap();
+    assert_eq!(events[at - 1], AgentEvent::Text("First.".to_string()));
+    assert_eq!(events.iter().filter(|event| **event == read()).count(), 1);
+    assert_eq!(outcome.unwrap().reply, "First.\n\nSecond.");
+    // The program is ready for the next message.
+    let (_, outcome) = play(continued(&fake, &id)).await;
+    assert_eq!(outcome.unwrap().reply, "Next.");
+    end_idle(&id).await;
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    assert_eq!(fake.starts().len(), 1);
+    let more = &received(&fake, "user")[1];
+    assert_eq!(more["message"]["content"], "and the tests");
+}
+
+#[tokio::test]
+async fn a_message_that_comes_too_late_gets_its_own_answer_in_the_same_turn() {
+    let id = new_id();
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            fate("message", "started"),
+            said("First."),
+            one_more(),
+            result("First."),
+            fate("message", "completed"),
+            fate("more", "queued"),
+            // Another turn, which Claude began by itself.
+            json!({"send": {"type": "result", "subtype": "success", "result": "other",
+                "user_message_uuids": ["someone-else"]}}),
+            fate("more", "started"),
+            json!({"send": {"type": "system", "subtype": "init", "session_id": id}}),
+            said("Second."),
+            result_of("Second.", &["more"]),
+            fate("more", "completed"),
+        ],
+    ]);
+    let (has_it, events, outcome) = say_during(request(&fake)).await;
+    assert!(has_it);
+    assert!(events.contains(&read()));
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.reply, "First.\n\nSecond.");
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.prompt_tokens, usage.requests), (226, 4));
+    end_idle(&id).await;
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_message_that_claude_never_begins_with_does_not_hold_the_answer() {
+    let id = new_id();
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            fate("message", "started"),
+            said("First."),
+            one_more(),
+            result("First."),
+        ],
+    ]);
+    let (has_it, events, outcome) = say_during(request(&fake)).await;
+    assert!(has_it);
+    assert!(!events.contains(&read()));
+    assert_eq!(outcome.unwrap().reply, "First.");
+    // It must not begin with it later, when the message has been sent again.
+    let ends = async {
+        while pool::is_held(&id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ends)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_later_answer_that_fails_leaves_the_first_one() {
+    let id = new_id();
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            fate("message", "started"),
+            said("First."),
+            one_more(),
+            result("First."),
+            fate("more", "started"),
+            json!({"send": {"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "errors": ["It broke."],
+                "user_message_uuids": ["$more/uuid"]}}),
+        ],
+    ]);
+    let (_, events, outcome) = say_during(request(&fake)).await;
+    assert!(events.contains(&read()));
+    let reply = outcome.unwrap().reply;
+    assert!(reply.starts_with("First.\n\n> "), "{reply}");
+    assert!(reply.contains("It broke."), "{reply}");
+}
+
+#[tokio::test]
+async fn an_older_claude_gets_no_message_during_a_turn() {
+    let id = new_id();
+    let pause = json!({"wait_ms": 4000});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![said("Yes."), pause, result("Yes.")],
+    ]);
+    let (handle, mut events, turn) = start_turn(request(&fake)).await.unwrap();
+    let has_it = handle.say(a_message("t-2")).await;
+    assert!(!has_it);
+    assert!(!turn.is_finished(), "whoever has the message hears it soon");
+    assert!(!all_events(&mut events).await.contains(&read()));
+    assert_eq!(turn.await.unwrap().unwrap().reply, "Yes.");
+    end_idle(&id).await;
+    assert_eq!(received(&fake, "user").len(), 1);
+}
+
+#[tokio::test]
+async fn stop_takes_back_what_was_not_read() {
+    let id = new_id();
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            fate("message", "started"),
+            one_more(),
+            fate("more", "queued"),
+            json!({"expect": {"type": "control_request",
+                "request": {"subtype": "interrupt", "cancel_queued": true}}}),
+            fate("more", "cancelled"),
+            json!({"send": {"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "errors": ["aborted"], "terminal_reason": "aborted_tools",
+                "user_message_uuids": ["$message/uuid"]}}),
+        ],
+    ]);
+    let (handle, mut events, turn) = start_turn(request(&fake)).await.unwrap();
+    assert!(handle.say(a_message("t-2")).await);
+    assert!(handle.say(a_message("t-2")).await, "not sent twice");
+    handle.stop().await;
+    assert!(!handle.say(a_message("t-3")).await);
+    assert!(!all_events(&mut events).await.contains(&read()));
+    assert_eq!(turn.await.unwrap().unwrap().status, TurnStatus::Stopped);
+    end_idle(&id).await;
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    assert_eq!(received(&fake, "user").len(), 2);
+}
+
+/// Claude waits for a helper, so it does nothing that could end with a result.
+#[tokio::test]
+async fn stop_ends_at_once_when_claude_has_not_begun_with_a_message() {
+    let id = new_id();
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            fate("message", "started"),
+            background(&id, helper),
+            result("A helper looks at it."),
+            one_more(),
+        ],
+        does(json!({"subtype": "stop_task", "task_id": "a"}), Value::Null),
+        vec![
+            json!({"expect": {"type": "control_request", "request": {"subtype": "interrupt"}}}),
+            fate("more", "cancelled"),
+        ],
+    ]);
+    let (handle, mut events, turn) = start_turn(request(&fake)).await.unwrap();
+    assert!(handle.say(a_message("t-2")).await);
+    handle.stop().await;
+    let began = Instant::now();
+    all_events(&mut events).await;
+    assert_eq!(turn.await.unwrap().unwrap().status, TurnStatus::Stopped);
+    assert!(began.elapsed() < STOP_GRACE / 2, "Claude did react");
+    end_idle(&id).await;
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn claude_tells_its_limits_during_a_chat() {
     let end = chrono::Utc::now().timestamp() + 3600;
@@ -243,6 +483,557 @@ async fn other_settings_start_the_program_again_in_the_same_session() {
         .join(" ")
         .contains("--permission-mode acceptEdits"));
     assert!(starts[1].args.ends_with(&["--resume".to_string(), id]));
+}
+
+/// Answers a request of Mirk that has these fields.
+fn does(request: Value, response: Value) -> Vec<Value> {
+    vec![
+        json!({"expect": {"type": "control_request", "request": request}}),
+        json!({"send": {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$last/request_id", "response": response}}}),
+    ]
+}
+
+fn applied(model: &str, effort: &str) -> Vec<Value> {
+    let settings = json!({"applied": {"model": model, "effort": effort}});
+    does(json!({"subtype": "get_settings"}), settings)
+}
+
+#[tokio::test]
+async fn a_waiting_program_takes_another_model_effort_and_access() {
+    let id = new_id();
+    let mode = json!({"subtype": "set_permission_mode", "mode": "acceptEdits"});
+    let effort = json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}});
+    let model = json!({"subtype": "set_model", "model": "sonnet"});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![result("One.")],
+        does(mode, json!({"mode": "acceptEdits"})),
+        does(model, json!({"model": "claude-sonnet-5-5"})),
+        does(effort, Value::Null),
+        applied("claude-sonnet-5-5", "low"),
+        begin(&id),
+        vec![result("Two.")],
+        // The same again needs no change.
+        begin(&id),
+        vec![result("Three.")],
+    ]);
+    assert_eq!(play(request(&fake)).await.1.unwrap().reply, "One.");
+    let other = TurnRequest {
+        model: Some("sonnet".to_string()),
+        effort: Some("low".to_string()),
+        access: Access::AutoEdit,
+        ..continued(&fake, &id)
+    };
+    for text in ["Two.", "Three."] {
+        assert_eq!(play(other.clone()).await.1.unwrap().reply, text);
+    }
+    assert_eq!(fake.starts().len(), 1);
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    end_idle(&id).await;
+}
+
+/// Claude refuses its own check while a model works that does not have it.
+#[tokio::test]
+async fn a_newer_model_comes_before_the_mode_that_it_needs() {
+    let id = new_id();
+    let model = json!({"subtype": "set_model", "model": "claude-opus-5-5"});
+    let mode = json!({"subtype": "set_permission_mode", "mode": "auto"});
+    let effort = json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": null}});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![result("One.")],
+        does(model, json!({"model": "claude-opus-5-5"})),
+        does(mode, json!({"mode": "auto"})),
+        does(effort, Value::Null),
+        applied("claude-opus-5-5", "medium"),
+        begin(&id),
+        vec![result("Two.")],
+    ]);
+    let first = TurnRequest {
+        model: Some("claude-haiku-4-5".to_string()),
+        access: Access::Auto,
+        ..request(&fake)
+    };
+    assert_eq!(play(first).await.1.unwrap().reply, "One.");
+    let second = TurnRequest {
+        model: Some("claude-opus-5-5".to_string()),
+        effort: None,
+        access: Access::Auto,
+        ..continued(&fake, &id)
+    };
+    assert_eq!(play(second).await.1.unwrap().reply, "Two.");
+    assert_eq!(fake.starts().len(), 1);
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    end_idle(&id).await;
+}
+
+/// Nothing is sent to a program that may have more rights than it should.
+#[tokio::test]
+async fn a_program_that_does_not_change_is_started_anew() {
+    let refused = json!({"send": {"type": "control_response", "response": {
+        "subtype": "error", "request_id": "$last/request_id", "error": "No."}}});
+    let asked = json!({"expect": {"type": "control_request"}});
+    for answers in [
+        vec![asked.clone(), refused],
+        // It says yes and does something else.
+        [
+            does(json!({"subtype": "apply_flag_settings"}), Value::Null),
+            applied("claude-opus-5-5", "high"),
+        ]
+        .concat(),
+        // It says nothing.
+        vec![asked.clone(), asked],
+    ] {
+        let id = new_id();
+        let first = [
+            vec![json!({"args": ["--effort", "high"]})],
+            greeting(),
+            begin(&id),
+            vec![result("One.")],
+            answers,
+        ];
+        let second = [
+            vec![json!({"args": ["--effort", "low", "--resume", id]})],
+            greeting(),
+            begin(&id),
+            vec![result("Two.")],
+        ];
+        let fake = script(&[first.concat(), second.concat()]);
+        assert_eq!(play(request(&fake)).await.1.unwrap().reply, "One.");
+        let other = TurnRequest {
+            effort: Some("low".to_string()),
+            ..continued(&fake, &id)
+        };
+        assert_eq!(play(other).await.1.unwrap().reply, "Two.");
+        end_idle(&id).await;
+    }
+}
+
+fn background(session: &str, tasks: Value) -> Value {
+    json!({"send": {"type": "system", "subtype": "background_tasks_changed",
+        "session_id": session, "tasks": tasks}})
+}
+
+fn news(session: &str, task: &str, status: &str) -> Value {
+    json!({"send": {"type": "system", "subtype": "task_notification", "session_id": session,
+        "task_id": task, "status": status, "summary": format!("{task} is over"),
+        "output_file": ""}})
+}
+
+/// Claude goes on by itself.
+fn alone(session: &str, text: &str) -> Vec<Value> {
+    let mut result = result(text);
+    let fields = result["send"].as_object_mut().unwrap();
+    fields.remove("user_message_uuids");
+    fields.insert("origin".to_string(), json!({"kind": "task-notification"}));
+    vec![
+        json!({"send": {"type": "system", "subtype": "init", "session_id": session}}),
+        stream(json!({"type": "message_start", "message": {}})),
+        said(text),
+        result,
+    ]
+}
+
+#[tokio::test]
+async fn an_answer_waits_for_the_helpers_of_claude() {
+    let id = new_id();
+    let helper =
+        |task: &str| json!({"task_id": task, "task_type": "local_agent", "description": "Look"});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            background(&id, json!([helper("a"), helper("b")])),
+            said("Two helpers look at it."),
+            result("Two helpers look at it."),
+            json!({"wait_ms": 300}),
+            json!({"send": {"type": "system", "subtype": "task_progress", "task_id": "a",
+                "session_id": id, "description": "Look at the tests"}}),
+            news(&id, "a", "completed"),
+            background(&id, json!([helper("b")])),
+        ],
+        alone(&id, "The first one found nothing."),
+        vec![
+            json!({"wait_ms": 300}),
+            news(&id, "b", "completed"),
+            background(&id, json!([])),
+        ],
+        alone(&id, "The second one found a bug."),
+        begin(&id),
+        vec![result("Yes.")],
+    ]);
+    let (events, outcome) = play(request(&fake)).await;
+    let outcome = outcome.unwrap();
+    assert_eq!(
+        outcome.reply,
+        "Two helpers look at it.\n\nThe first one found nothing.\n\nThe second one found a bug."
+    );
+    assert_eq!(outcome.usage.unwrap().requests, 6);
+    let line = AgentEvent::Activity("Helper: Look at the tests".to_string());
+    assert!(events.contains(&line), "{events:?}");
+    let next = play(continued(&fake, &id)).await.1.unwrap();
+    assert_eq!(next.reply, "Yes.");
+    assert_eq!(fake.starts().len(), 1);
+    end_idle(&id).await;
+}
+
+/// The helper is done while the model already thinks about the last request of the turn.
+#[tokio::test]
+async fn news_that_came_after_the_request_are_waited_for() {
+    let id = new_id();
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let asks = json!({"send": {"type": "system", "subtype": "status", "status": "requesting"}});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            asks.clone(),
+            stream(json!({"type": "message_start", "message": {}})),
+            background(&id, helper),
+            asks.clone(),
+            news(&id, "a", "completed"),
+            background(&id, json!([])),
+            stream(json!({"type": "message_start", "message": {}})),
+            said("A helper looks at it."),
+            result("A helper looks at it."),
+            json!({"wait_ms": 300}),
+            json!({"send": {"type": "system", "subtype": "init", "session_id": id}}),
+            asks,
+        ],
+        alone(&id, "It found a bug.")[1..].to_vec(),
+    ]);
+    let began = Instant::now();
+    let outcome = play(request(&fake)).await.1.unwrap();
+    assert_eq!(outcome.reply, "A helper looks at it.\n\nIt found a bug.");
+    assert!(began.elapsed() < NEXT_TURN_LIMIT, "nothing more is to come");
+    end_idle(&id).await;
+}
+
+/// The answer was complete; only what the helper would have added is missing.
+#[tokio::test]
+async fn an_answer_stays_when_its_helper_is_lost() {
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let id = new_id();
+    let init = json!({"send": {"type": "system", "subtype": "init", "session_id": id}});
+    for (end, why) in [
+        (vec![json!({"exit": 1})], "stopped unexpectedly"),
+        // Claude had begun to write about its news.
+        (vec![init, json!({"exit": 1})], "stopped unexpectedly"),
+        (vec![json!({"wait_ms": 60_000})], "has not reported"),
+    ] {
+        let work = vec![
+            background(&id, helper.clone()),
+            said("A helper looks at it."),
+            result("A helper looks at it."),
+        ];
+        let fake = script(&[greeting(), begin(&id), work, end]);
+        let outcome = play(request(&fake)).await.1.unwrap();
+        assert_eq!(outcome.status, TurnStatus::Completed);
+        assert!(outcome.usage.is_some());
+        let note = outcome.reply.strip_prefix("A helper looks at it.\n\n> ");
+        assert!(note.is_some_and(|note| note.contains(why)), "{outcome:?}");
+        end_idle(&id).await;
+    }
+}
+
+/// The next answer would wait for it all over again.
+#[tokio::test]
+async fn a_silent_helper_is_stopped_and_holds_no_later_answer() {
+    let id = new_id();
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let first = vec![
+        background(&id, helper.clone()),
+        result("A helper looks at it."),
+    ];
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        first,
+        does(json!({"subtype": "stop_task", "task_id": "a"}), Value::Null),
+        begin(&id),
+        // It is still there.
+        vec![background(&id, helper), result("Yes.")],
+    ]);
+    let outcome = play(request(&fake)).await.1.unwrap();
+    assert!(outcome.reply.contains("has not reported"), "{outcome:?}");
+    let next = TurnRequest {
+        session_id: Some(id.clone()),
+        ..request(&fake)
+    };
+    let began = Instant::now();
+    assert_eq!(play(next).await.1.unwrap().reply, "Yes.");
+    assert!(began.elapsed() < HELPER_SILENCE / 2, "nobody waits for it");
+    end_idle(&id).await;
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+}
+
+/// While a question of a helper is open, it cannot report.
+#[tokio::test]
+async fn a_late_answer_to_a_helper_does_not_end_the_wait_for_it() {
+    let id = new_id();
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            background(&id, helper),
+            result("A helper looks at it."),
+            may_i(
+                "ask",
+                json!({"tool_name": "Bash", "input": {"command": "npm test"}}),
+            ),
+            json!({"expect": {"type": "control_response"}}),
+            json!({"wait_ms": 1_000}),
+            news(&id, "a", "completed"),
+            background(&id, json!([])),
+        ],
+        alone(&id, "The helper is done."),
+    ]);
+    let (handle, mut events, turn) = start_turn(request(&fake)).await.unwrap();
+    let approval = next_approval(&mut events).await;
+    tokio::time::sleep(HELPER_SILENCE + Duration::from_millis(500)).await;
+    let answer = handle.decide(&approval.id, Decision::Allow).await;
+    answer.unwrap();
+    all_events(&mut events).await;
+    let outcome = turn.await.unwrap().unwrap();
+    assert!(
+        outcome.reply.ends_with("The helper is done."),
+        "{outcome:?}"
+    );
+    end_idle(&id).await;
+}
+
+/// A helper can have helpers too, and their news are for it.
+#[tokio::test]
+async fn news_for_a_helper_do_not_end_the_wait_for_it() {
+    let id = new_id();
+    let task =
+        |task: &str| json!({"task_id": task, "task_type": "local_agent", "description": task});
+    let mut work = vec![
+        background(&id, json!([task("a"), task("of-a")])),
+        json!({"send": {"type": "system", "subtype": "status", "status": "requesting"}}),
+        news(&id, "of-a", "completed"),
+        background(&id, json!([task("a")])),
+        result("A helper looks at it."),
+        json!({"wait_ms": 3_000}),
+        news(&id, "a", "completed"),
+        background(&id, json!([])),
+    ];
+    work.extend(alone(&id, "The helper is done."));
+    let fake = script(&[greeting(), begin(&id), work]);
+    let outcome = play(request(&fake)).await.1.unwrap();
+    assert!(
+        outcome.reply.ends_with("The helper is done."),
+        "{outcome:?}"
+    );
+    end_idle(&id).await;
+}
+
+/// A helper whose news Claude does not take up must not hold the answer for ever.
+#[tokio::test]
+async fn a_helper_that_ends_without_news_does_not_hold_the_answer() {
+    let id = new_id();
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            background(&id, helper),
+            result("A helper looks at it."),
+            background(&id, json!([])),
+        ],
+    ]);
+    let outcome = play(request(&fake)).await.1.unwrap();
+    assert_eq!(outcome.reply, "A helper looks at it.");
+    end_idle(&id).await;
+}
+
+#[tokio::test]
+async fn stop_also_stops_the_helpers() {
+    let id = new_id();
+    let helper = json!([{"task_id": "a", "task_type": "local_agent", "description": "Look"}]);
+    let step = json!({"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}});
+    let of_the_helper = json!({"send": {"type": "assistant", "parent_tool_use_id": "toolu_9",
+        "message": {"content": [step]}}});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            background(&id, helper),
+            result("A helper looks at it."),
+            of_the_helper,
+        ],
+        does(json!({"subtype": "stop_task", "task_id": "a"}), Value::Null),
+    ]);
+    let (handle, mut events, turn) = start_turn(request(&fake)).await.unwrap();
+    // The helper works, but Claude itself does not.
+    let step = AgentEvent::Activity("Running: npm test".to_string());
+    while events.recv().await.expect("a step of the helper") != step {}
+    handle.stop().await;
+    let began = Instant::now();
+    let outcome = turn.await.unwrap().unwrap();
+    assert!(
+        began.elapsed() < STOP_GRACE / 2,
+        "nothing is left to wait for"
+    );
+    assert_eq!(outcome.status, TurnStatus::Stopped);
+    assert_eq!(outcome.reply, "A helper looks at it.");
+    end_idle(&id).await;
+    let stops = received(&fake, "control_request");
+    assert_eq!(stops.last().unwrap()["request"]["task_id"], "a");
+}
+
+/// Waits until the list for this session fits.
+async fn tasks_until(
+    session: &str,
+    fits: impl Fn(&[BackgroundTask]) -> bool,
+) -> Vec<BackgroundTask> {
+    for _ in 0..200 {
+        let tasks = super::super::background_tasks(session);
+        if fits(&tasks) {
+            return tasks;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{:?}", super::super::background_tasks(session));
+}
+
+use super::super::{BackgroundTask, HowEnded};
+
+#[tokio::test]
+async fn what_runs_in_the_background_goes_on_and_can_be_stopped() {
+    let id = new_id();
+    let run = |step: &str, command: &str| {
+        let input = json!({"command": command, "run_in_background": true});
+        assistant(json!({"type": "tool_use", "id": step, "name": "Bash", "input": input}))
+    };
+    let started = |step: &str, task: &str| {
+        json!({"send": {"type": "system", "subtype": "task_started", "task_id": task,
+            "tool_use_id": step, "session_id": id, "description": "x", "task_type": "local_bash"}})
+    };
+    let one = |task: &str, title: &str| json!({"task_id": task, "task_type": "local_bash", "description": title});
+    let own =
+        json!({"task_id": "z", "task_type": "local_bash", "description": "z", "ambient": true});
+    let stop =
+        |task: &str| json!({"expect": {"request": {"subtype": "stop_task", "task_id": task}}});
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![
+            run("s1", "npm run dev"),
+            started("s1", "server"),
+            background(&id, json!([own, one("server", "Start the shop")])),
+            run("s2", "npm test"),
+            started("s2", "tests"),
+            background(
+                &id,
+                json!([own, one("server", "Start the shop"), one("tests", "")]),
+            ),
+            result("Both run."),
+            json!({"wait_ms": 400}),
+            news(&id, "tests", "failed"),
+            background(&id, json!([one("server", "Start the shop")])),
+        ],
+        // Claude would go on by itself, but nobody has asked for that.
+        alone(&id, "Let me fix the tests."),
+        vec![
+            json!({"expect": {"request": {"subtype": "interrupt"}}}),
+            stop("server"),
+            news(&id, "server", "stopped"),
+            background(&id, json!([])),
+        ],
+        begin(&id),
+        vec![result("Fixed.")],
+    ]);
+    let mut changes = super::super::background_changes();
+    assert_eq!(play(request(&fake)).await.1.unwrap().reply, "Both run.");
+    let titles = |tasks: &[BackgroundTask]| -> Vec<String> {
+        tasks.iter().map(|task| task.title.clone()).collect()
+    };
+    let tasks = tasks_until(&id, |tasks| tasks.len() == 2).await;
+    assert_eq!(titles(&tasks), ["Start the shop", "npm test"]);
+    assert_eq!(tasks[0].command.as_deref(), Some("npm run dev"));
+
+    let tasks = tasks_until(&id, |tasks| tasks.iter().any(|task| task.ended.is_some())).await;
+    let ended = tasks.iter().find_map(|task| task.ended.as_ref()).unwrap();
+    assert_eq!(
+        (ended.how, ended.words.as_str()),
+        (HowEnded::Failed, "tests is over")
+    );
+    assert_eq!(tasks.len(), 2);
+    assert!(!super::super::stop_background_task(&id, "other"));
+    assert!(super::super::stop_background_task(&id, "server"));
+    // What the person has stopped is no news.
+    let tasks = tasks_until(&id, |tasks| tasks.len() == 1).await;
+    assert_eq!(titles(&tasks), ["npm test"]);
+    assert!(pool::is_held(&id), "the program waits for the next message");
+
+    // The next message makes room for new ones.
+    assert_eq!(play(continued(&fake, &id)).await.1.unwrap().reply, "Fixed.");
+    assert_eq!(super::super::background_tasks(&id), []);
+    assert_eq!(fake.starts().len(), 1);
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    let mut heard = false;
+    while let Ok(session) = changes.try_recv() {
+        heard |= session == id;
+    }
+    assert!(heard);
+    end_idle(&id).await;
+}
+
+#[tokio::test]
+async fn what_ends_with_the_program_says_so() {
+    let running = |id: &str| {
+        let task = json!([{"task_id": "server", "task_type": "local_bash", "description": "Shop"}]);
+        script(&[
+            greeting(),
+            begin(id),
+            vec![background(id, task), result("It runs.")],
+        ])
+    };
+    // A sign-out or an update.
+    let id = new_id();
+    let fake = running(&id);
+    assert_eq!(play(request(&fake)).await.1.unwrap().reply, "It runs.");
+    super::super::restart(AgentKind::Claude, &fake.program()).await;
+    let tasks = super::super::background_tasks(&id);
+    let ended = tasks[0].ended.as_ref().unwrap();
+    assert_eq!(ended.how, HowEnded::Stopped);
+    assert_eq!(ended.words, "Claude Code had to start afresh.");
+    // Seen.
+    assert!(super::super::stop_background_task(&id, "server"));
+    assert_eq!(super::super::background_tasks(&id), []);
+
+    // Claude does not take full access while it runs. The next answer does not hide the news.
+    let id = new_id();
+    let fake = running(&id);
+    assert_eq!(play(request(&fake)).await.1.unwrap().reply, "It runs.");
+    let free = TurnRequest {
+        access: Access::FullAuto,
+        ..continued(&fake, &id)
+    };
+    play(free).await.1.unwrap();
+    let tasks = super::super::background_tasks(&id);
+    let ended = tasks.iter().find_map(|task| task.ended.as_ref());
+    assert_eq!(ended.unwrap().words, "Claude Code had to start afresh.");
+    end_idle(&id).await;
+
+    // The chat was deleted.
+    let id = new_id();
+    let fake = running(&id);
+    assert_eq!(play(request(&fake)).await.1.unwrap().reply, "It runs.");
+    super::super::let_go(&id);
+    tasks_until(&id, |tasks| tasks.is_empty()).await;
+    for _ in 0..200 {
+        if !pool::is_held(&id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the program goes on");
 }
 
 #[tokio::test]
@@ -628,6 +1419,92 @@ async fn problems_at_the_start_are_told_apart() {
     end_idle(&id).await;
 }
 
+#[test]
+fn only_newer_models_check_commands_themselves() {
+    let fake = FakeAgent::new(&[]);
+    let mode = |model: Option<&str>| {
+        let args = arguments(&TurnRequest {
+            access: Access::Auto,
+            model: model.map(str::to_string),
+            ..request(&fake)
+        });
+        args.unwrap().1.mode
+    };
+    for model in [
+        "claude-opus-5-6",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-haiku-5-5-20260801",
+        "claude-fable-5-2",
+    ] {
+        assert_eq!(mode(Some(model)), "auto", "{model}");
+    }
+    for model in [
+        "claude-opus-4-5-20251101",
+        "claude-sonnet-4-20250514",
+        "claude-haiku-4-5",
+        "claude-3-5-sonnet-20241022",
+        "other",
+    ] {
+        assert_eq!(mode(Some(model)), "acceptEdits", "{model}");
+    }
+    assert_eq!(mode(None), "acceptEdits");
+}
+
+#[tokio::test]
+async fn auto_becomes_auto_edit_where_claude_does_not_offer_it() {
+    let auto = |fake: &FakeAgent| TurnRequest {
+        access: Access::Auto,
+        model: Some("claude-opus-5-6".to_string()),
+        ..request(fake)
+    };
+    // The organization has turned it off: Claude starts all the same, but asks before each change.
+    let id = new_id();
+    let init = |mode: &str| json!({"send": {"type": "system", "subtype": "init", "session_id": id, "permissionMode": mode}});
+    let fake = script(&[
+        greeting(),
+        vec![
+            json!({"expect": {"type": "user"}, "as": "message"}),
+            init("default"),
+            json!({"expect": {"request":
+                {"subtype": "set_permission_mode", "mode": "acceptEdits"}}}),
+            result("Ok."),
+        ],
+    ]);
+    assert_eq!(play(auto(&fake)).await.1.unwrap().reply, "Ok.");
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    end_idle(&id).await;
+
+    // Where it is offered, nothing is changed.
+    let fake = script(&[
+        greeting(),
+        vec![
+            json!({"expect": {"type": "user"}, "as": "message"}),
+            init("auto"),
+            result("Ok."),
+        ],
+    ]);
+    assert_eq!(play(auto(&fake)).await.1.unwrap().reply, "Ok.");
+    assert!(received(&fake, "control_request").len() < 2);
+    end_idle(&id).await;
+
+    // A version from before that.
+    let refused = "error: option '--permission-mode <mode>' argument 'auto' is invalid.";
+    let fake = script(&[
+        vec![
+            json!({"args": ["auto"]}),
+            json!({"stderr": format!("{refused}\n")}),
+            json!({"exit": 1}),
+            json!({"args": ["acceptEdits"]}),
+        ],
+        greeting(),
+        begin(&id),
+        vec![result("Ok.")],
+    ]);
+    assert_eq!(play(auto(&fake)).await.1.unwrap().reply, "Ok.");
+    end_idle(&id).await;
+}
+
 #[tokio::test]
 async fn a_crash_tells_whether_the_message_may_have_arrived() {
     let fake = script(&[
@@ -682,6 +1559,50 @@ async fn a_waiting_program_is_not_used_after_the_session_went_on_elsewhere() {
     assert_eq!(starts.len(), 3);
     assert_eq!(starts[1].args, ["agents", "--json"], "the list comes first");
     assert!(starts[2].args.contains(&"--resume".to_string()));
+}
+
+/// What the waiting program says about its commands does not hide that.
+#[tokio::test]
+async fn a_program_with_commands_notices_that_the_session_went_on_elsewhere() {
+    let id = new_id();
+    let one = |task: &str| json!({"task_id": task, "task_type": "local_bash", "description": task});
+    let commands = vec![
+        background(&id, json!([one("server"), one("tests")])),
+        result("Both run."),
+        json!({"wait_ms": 5_000}),
+        news(&id, "tests", "completed"),
+        background(&id, json!([one("server")])),
+        json!({"wait_ms": 60_000}),
+    ];
+    let first = [
+        vec![json!({"args": ["-p"]})],
+        greeting(),
+        begin(&id),
+        commands,
+    ];
+    let second = [
+        vec![json!({"args": ["--resume"]})],
+        greeting(),
+        begin(&id),
+        vec![result("Yes.")],
+    ];
+    let fake = script(&[list_of(json!([])), second.concat(), first.concat()]);
+    write_transcript(&fake, &id, "one");
+    play(request(&fake)).await.1.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    write_transcript(&fake, &id, "one, and two in a terminal");
+    tasks_until(&id, |tasks| tasks.iter().any(|task| task.ended.is_some())).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        play(continued(&fake, &id)).await.1.unwrap().reply,
+        "Yes.",
+        "the old program does not know what was said in the terminal"
+    );
+    let tasks = super::super::background_tasks(&id);
+    let ended = tasks.iter().find(|task| task.id == "server").unwrap();
+    let words = &ended.ended.as_ref().unwrap().words;
+    assert_eq!(words, "The chat went on in another window.");
+    end_idle(&id).await;
 }
 
 #[tokio::test]
@@ -804,6 +1725,27 @@ async fn another_sign_in_starts_the_program_again() {
     play(continued(&fake, &id)).await.1.unwrap();
     end_idle(&id).await;
     assert_eq!(fake.starts().len(), 2);
+}
+
+/// Claude writes the same file when it renews its sign-in.
+#[tokio::test]
+async fn a_renewed_sign_in_does_not_end_what_runs() {
+    let id = new_id();
+    let server = json!([{"task_id": "server", "task_type": "local_bash", "description": "Shop"}]);
+    let fake = script(&[
+        greeting(),
+        begin(&id),
+        vec![background(&id, server), result("It runs.")],
+        begin(&id),
+        vec![result("Yes.")],
+    ]);
+    let sign_in = fake.dir().join(".credentials.json");
+    std::fs::write(&sign_in, "first").unwrap();
+    play(request(&fake)).await.1.unwrap();
+    std::fs::write(&sign_in, "the renewed one").unwrap();
+    assert_eq!(play(continued(&fake, &id)).await.1.unwrap().reply, "Yes.");
+    assert_eq!(fake.starts().len(), 1);
+    end_idle(&id).await;
 }
 
 #[tokio::test]
@@ -1176,7 +2118,7 @@ async fn pictures_go_with_the_message() {
         images: vec![path.to_path_buf()],
         ..request(&fake)
     };
-    let content = message_content(&with(&picture)).await.unwrap();
+    let content = message_content("hello", &[picture]).await.unwrap();
     let expected = json!([
         {"type": "image", "source":
             {"type": "base64", "media_type": "image/png", "data": "iVBORw0K"}},
@@ -1205,8 +2147,10 @@ fn unsafe_arguments_are_refused() {
         access: Access::ReadOnly,
         ..request(&fake)
     };
-    let args = arguments(&read_only).unwrap().join(" ");
-    assert!(args.contains("dontAsk --disallowedTools Bash,PowerShell,Edit,Write"));
+    let (args, choice) = arguments(&read_only).unwrap();
+    let args = args.join(" ");
+    assert!(args.contains("--disallowedTools Bash,PowerShell,Edit,Write"));
+    assert_eq!(choice.mode, "dontAsk");
 }
 
 #[test]

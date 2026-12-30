@@ -1,11 +1,12 @@
 //! Project folders that the person gives to the window: chosen in the folder window of Windows, or
 //! dropped on Mirk. Both are clicks of the person, so Mirk may use such a folder from then on, also
-//! outside the home folder.
+//! outside the home folder. Dropped pictures are given to the page, which cannot open files itself.
 
 use super::DesktopCmd;
+use base64::Engine;
 use mirk_server::paths::Places;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tao::event_loop::EventLoopProxy;
 use winsafe::prelude::*;
@@ -22,10 +23,37 @@ struct Choice {
 #[derive(Debug, PartialEq, Serialize)]
 struct Dropped {
     folders: Vec<String>,
+    pictures: Vec<Picture>,
     files: Vec<String>,
     /// In pixels of the screen, from the top left corner of the page.
     x: i32,
     y: i32,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Picture {
+    kind: &'static str,
+    /// Its bytes in Base64.
+    data: String,
+}
+
+/// All pictures that are dropped at once. Of larger ones the page gets the path.
+const MAX_PICTURE_BYTES: u64 = 24 * 1024 * 1024;
+
+/// The picture in this file, if it is one and there is still `room` for it.
+fn picture(path: &Path, room: &mut u64) -> Option<Picture> {
+    let ending = path.extension()?.to_str()?.to_ascii_lowercase();
+    let kind = match ending.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return None,
+    };
+    *room = room.checked_sub(std::fs::metadata(path).ok()?.len())?;
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).ok()?);
+    Some(Picture { kind, data })
 }
 
 /// Runs in the page. It gets data only, never anything that is read as a script.
@@ -145,13 +173,22 @@ impl Drops {
 
 /// What the page is told, and the folder if it is only one.
 fn sorted(paths: Vec<PathBuf>, (x, y): (i32, i32)) -> (Dropped, Option<PathBuf>) {
-    let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
+    let (folders, mut files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
+    let (mut pictures, mut room) = (Vec::new(), MAX_PICTURE_BYTES);
+    files.retain(|path| match picture(path, &mut room) {
+        Some(picture) => {
+            pictures.push(picture);
+            false
+        }
+        None => true,
+    });
     let names = |paths: &[PathBuf]| {
         let names = paths.iter().map(|path| path.to_string_lossy().into_owned());
         names.collect()
     };
     let dropped = Dropped {
         folders: names(&folders),
+        pictures,
         files: names(&files),
         x,
         y,
@@ -176,6 +213,19 @@ mod tests {
         assert_eq!(dropped.files, [file.to_string_lossy()]);
         assert_eq!((dropped.x, dropped.y), (3, 4));
         assert_eq!(only.as_ref(), Some(&folder));
+        let shot = root.join("Shot 1.PNG");
+        std::fs::write(&shot, b"\x89PNG").unwrap();
+        let gone = root.join("gone.png");
+        let (dropped, _) = sorted(vec![shot, gone.clone(), file.clone()], (0, 0));
+        let picture = Picture {
+            kind: "image/png",
+            data: "iVBORw==".into(),
+        };
+        assert_eq!(dropped.pictures, [picture]);
+        assert_eq!(
+            dropped.files,
+            [gone.to_string_lossy(), file.to_string_lossy()]
+        );
         let (two, only) = sorted(vec![folder.clone(), root.clone()], (0, 0));
         assert_eq!((two.folders.len(), only), (2, None));
 

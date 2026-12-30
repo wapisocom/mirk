@@ -321,6 +321,7 @@ pub(crate) fn earlier_messages_note(thread_id: &str, kind: AgentKind) -> ChatMes
         code_diff: None,
         handoff: None,
         arbiter: None,
+        pictures: Vec::new(),
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }

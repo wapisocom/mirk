@@ -225,6 +225,7 @@ impl Draft {
             handoff: None,
             arbiter: (self.reworked || !steps.is_empty())
                 .then(|| stopped_verdict(steps, self.reworked)),
+            pictures: Vec::new(),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         })

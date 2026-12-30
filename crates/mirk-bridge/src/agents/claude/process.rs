@@ -6,6 +6,7 @@
 use super::super::child::{AgentChild, ErrorTail};
 use super::super::rpc::{write_json_line, JsonLines};
 use super::super::{AgentError, AgentKind};
+use super::background::Watch;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -24,6 +25,7 @@ pub(super) struct Process {
     lines: JsonLines<ChildStdout>,
     input: mpsc::UnboundedSender<Value>,
     requests: u64,
+    pub(super) watch: Watch,
 }
 
 impl Process {
@@ -51,6 +53,7 @@ impl Process {
         Ok(Self {
             child,
             lines: JsonLines::new(stdout),
+            watch: Watch::new(input.downgrade()),
             input,
             requests: 0,
         })
@@ -58,7 +61,9 @@ impl Process {
 
     /// `None` when the program ends. Safe in `select!`.
     pub(super) async fn next(&mut self) -> Option<Value> {
-        self.lines.next().await
+        let message = self.lines.next().await?;
+        self.watch.note(&message);
+        Some(message)
     }
 
     /// Fails only when the program is ending, which [`Process::next`] tells.
@@ -110,6 +115,8 @@ impl Process {
             child,
             mut lines,
             input,
+            // What still runs ends with the program.
+            watch: _watch,
             ..
         } = self;
         drop(input);

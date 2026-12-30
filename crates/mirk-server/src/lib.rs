@@ -1,6 +1,7 @@
 mod agent_sessions;
 mod agent_turns;
 pub mod auth;
+mod background_work;
 mod cloud;
 mod computers;
 mod discovery;
@@ -12,6 +13,7 @@ mod local_folders;
 pub mod measure;
 mod ongoing_task;
 pub mod paths;
+mod pictures;
 mod preview;
 mod provider_jobs;
 mod remote_sessions;
@@ -764,7 +766,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
         if ran.is_some() {
-            self.tell_chats_working();
+            self.tell_chats_working(None);
         }
         if let Some((_, abort_handle)) = self
             .chat_abort_handles
@@ -947,6 +949,13 @@ impl AppState {
             skills: skill_report.map(Box::new),
         };
         let _ = self.events_tx.send(resp.clone());
+        if let ServerWsEvent::DispatchResult {
+            outcome: DispatchOutcome::Queued { .. },
+            ..
+        } = &resp
+        {
+            self.agent_turns.queue_changed.notify_waiters();
+        }
         Ok(resp)
     }
 
@@ -1735,6 +1744,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/threads/:thread_id/approvals/:approval_id",
             post(agent_turns::decide_approval_handler),
         )
+        .route(
+            "/api/v1/threads/:thread_id/background/:task_id/stop",
+            post(background_work::stop_handler),
+        )
         .route("/api/v1/agent-sessions", get(agent_sessions::list_handler))
         .route(
             "/api/v1/agent-sessions/open",
@@ -1805,6 +1818,10 @@ pub fn build_router(state: AppState) -> Router {
             post(cancel_thread_turn_handler),
         )
         .route(
+            "/api/v1/threads/:thread_id/queue/:queue_id/now",
+            post(send_waiting_now_handler),
+        )
+        .route(
             "/api/v1/threads/:thread_id/compact",
             post(compact_thread_handler),
         )
@@ -1831,6 +1848,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/threads/:thread_id/handoff",
             post(handoff_thread_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/pictures",
+            post(pictures::add).layer(axum::extract::DefaultBodyLimit::max(pictures::MAX_BYTES)),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/pictures/:name",
+            get(pictures::show),
         )
         .route(
             "/api/v1/threads/:thread_id/tasks",
@@ -2198,7 +2223,14 @@ where
         info!("mirkd boot recovery unlocked {recovered} interrupted session(s)");
     }
     state.settle_cloud_runs();
+    state.follow_background_work();
     state.import_history_without_a_page();
+    let tidied = state.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(err) = tidied.tidy_pictures() {
+            warn!("tidying the pictures failed: {err:#}");
+        }
+    }));
     let mut watcher = state.shutdown_tx.subscribe();
     let mut watcher_graceful = state.shutdown_tx.subscribe();
     let trigger = state.clone();
@@ -2747,10 +2779,11 @@ async fn delete_provider_history_handler(
         return json_error(StatusCode::BAD_REQUEST, "Unknown provider id");
     };
     // A turn still running in one of these chats would keep working for a chat that is gone.
-    if let Ok(sessions) = state.store.session_ids_by_sources(pid.history_sources()) {
-        for session_id in sessions {
-            state.stop_running_turn(&session_id, true);
-        }
+    let chats = state.store.chats_by_sources(pid.history_sources());
+    let chats = chats.unwrap_or_default();
+    for (thread_id, session_id) in &chats {
+        state.stop_running_turn(session_id, true);
+        state.end_background_work(thread_id);
     }
     // Their transcripts were copied from other computers.
     let sources = pid.history_sources();
@@ -2769,6 +2802,9 @@ async fn delete_provider_history_handler(
     match deleted {
         Ok(n) => {
             state.forget_copies(copies);
+            for (thread_id, _) in &chats {
+                state.forget_pictures(thread_id);
+            }
             let reader = state.clone();
             let _ = tokio::task::spawn_blocking(move || reader.save_known()).await;
             info!(
@@ -4004,6 +4040,7 @@ async fn get_thread_detail_handler(
             "messages": messages,
             "message_count": message_count,
             "outside_work": state.live_chats.work_in(&thread_id),
+            "background_work": state.background_work(&thread_id),
             "tasks": tasks,
             "plan": state.store.agent_plan(&thread_id).ok().flatten(),
             "session": session,
@@ -4032,6 +4069,7 @@ async fn delete_thread_handler(
     for thread in &threads {
         // A turn that is still running would keep changing files for a chat that no longer exists.
         state.stop_running_turn(&thread.session_id, true);
+        state.end_background_work(&thread.thread_id);
         copies.extend(state.copies_of(thread));
     }
     if let Err(err) = state.store.delete_chats(&ids) {
@@ -4044,6 +4082,7 @@ async fn delete_thread_handler(
     }
     for id in &ids {
         state.terminals.remove_thread(id);
+        state.forget_pictures(id);
         delete_morse_session_jsonl(&state.discovery.home(), id);
     }
     state.tell_chats_changed();
@@ -4183,6 +4222,41 @@ struct PostThreadMessageBody {
     permission_mode: Option<mirk_core::PermissionMode>,
     #[serde(default)]
     handoff: bool,
+    /// When the chat is busy, the tool that works there gets the message at once if it can. Without
+    /// this the message waits for the end of the answer.
+    #[serde(default)]
+    now: bool,
+    /// The names of its pictures, see [`pictures`].
+    #[serde(default)]
+    pictures: Vec<String>,
+}
+
+/// Whether the person has to approve a message before it runs. "Ask First", chosen in the app, also
+/// covers ordinary changes: without an approval the agents may only read, so asking them for an edit
+/// would end in a refusal.
+fn needs_approval(prompt: &str, body: &PostThreadMessageBody) -> bool {
+    let mode = body
+        .permission_mode
+        .unwrap_or(mirk_core::PermissionMode::Ask);
+    mirk_core::requires_approval_for_mode(prompt, mode)
+        || (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+            && mirk_core::asks_for_changes(prompt))
+}
+
+/// What the tool may do. Read-only is for a person who chose "Ask First" and has not approved. A
+/// request without a mode (handoff, `mirk session send`) works like the app's default, behind the
+/// strict gate of [`needs_approval`].
+fn exec_permission(
+    mode: Option<mirk_core::PermissionMode>,
+    approval: ExecutionApproval,
+) -> mirk_core::PermissionMode {
+    match mode {
+        None => mirk_core::PermissionMode::AutoEdit,
+        Some(mirk_core::PermissionMode::Ask) if approval == ExecutionApproval::Granted => {
+            mirk_core::PermissionMode::AutoEdit
+        }
+        Some(mode) => mode,
+    }
 }
 
 /// Whether the answer to a message waits for the end of the turn. A page that waits for six turns has
@@ -4221,6 +4295,27 @@ struct CancelThreadBody {
     /// The id of the message that is meant, when the page has no answer to it yet (see [`repeats`]).
     #[serde(default)]
     message_request: Option<String>,
+}
+
+/// "Send now" on a waiting message: the working tool gets it before all others that wait. When it
+/// cannot take it, the message runs next.
+async fn send_waiting_now_handler(
+    AxumPath((thread_id, queue_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    let Ok(Some(thread)) = state.store.get_thread(&thread_id) else {
+        return json_error(StatusCode::NOT_FOUND, "Thread not found");
+    };
+    match state.store.send_waiting_now(&thread.session_id, &queue_id) {
+        Ok(Some(machine)) => {
+            state.broadcast_session_snapshot(&machine);
+            state.agent_turns.queue_changed.notify_waiters();
+            Json(serde_json::json!({ "status": "queue_updated", "session": machine }))
+                .into_response()
+        }
+        Ok(None) => json_error(StatusCode::CONFLICT, "This message is no longer waiting."),
+        Err(err) => internal_error("Sending the waiting message", &err),
+    }
 }
 
 async fn cancel_thread_turn_handler(
@@ -4396,7 +4491,7 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
                 && !m.message_id.starts_with("error-")
                 && (m.role == "user" || m.role == "assistant")
         })
-        .map(|m| (m.role.clone(), m.content.clone()))
+        .map(|m| (m.role.clone(), m.as_text()))
         .collect();
 
     if pairs.len() <= 2 {
@@ -4493,6 +4588,7 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
         code_diff: None,
         handoff: None,
         arbiter: None,
+        pictures: Vec::new(),
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -4555,6 +4651,9 @@ async fn submit_chat_message(
     }
     if let Some(why) = cloud::read_only(&state, &thread).filter(|_| !body.handoff) {
         return cloud::refuse_read_only(&why);
+    }
+    if let Err(why) = state.picture_files(&thread_id, &body.pictures) {
+        return json_error(StatusCode::BAD_REQUEST, why);
     }
     if body.prompt.trim().eq_ignore_ascii_case("/compact") {
         if cloud::is_codex(&thread) {
@@ -4711,7 +4810,14 @@ impl Drop for ChatTurnExecutionGuard {
             }
         }
         if !stopped {
-            self.state.tell_chats_working();
+            let session = self.state.store.get_or_create_session(&self.session_id);
+            let state = match self.finished_cleanly {
+                true => session.map_or(SessionState::Failed, |session| session.state),
+                false => SessionState::Failed,
+            };
+            let session_id = self.session_id.clone();
+            let ended = mirk_core::protocol::EndedWork { session_id, state };
+            self.state.tell_chats_working(Some(ended));
         }
         {
             let mut aborts = self
@@ -4807,10 +4913,13 @@ impl AppState {
         sessions
     }
 
-    fn tell_chats_working(&self) {
-        let _ = self.events_tx.send(ServerWsEvent::ChatsWorking {
-            session_ids: self.working_sessions(),
-        });
+    fn tell_chats_working(&self, ended: Option<mirk_core::protocol::EndedWork>) {
+        let session_ids = self.working_sessions();
+        // Its next message has begun already.
+        let ended = ended.filter(|ended| !session_ids.contains(&ended.session_id));
+        let _ = self
+            .events_tx
+            .send(ServerWsEvent::ChatsWorking { session_ids, ended });
     }
 
     fn broadcast_session_snapshot(&self, machine: &mirk_core::SessionMachine) {
@@ -4897,7 +5006,7 @@ impl AppState {
             .entry(session_id.clone())
             .or_default()
             .insert(task_id.clone());
-        self.tell_chats_working();
+        self.tell_chats_working(None);
         let lock = {
             let mut workers = self.chat_workers.lock().unwrap_or_else(|e| e.into_inner());
             workers.retain(|_, worker| worker.strong_count() != 0);
@@ -5017,6 +5126,7 @@ fn failed_turn_message(
         code_diff: None,
         handoff: None,
         arbiter: None,
+        pictures: Vec::new(),
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }
@@ -5107,6 +5217,7 @@ async fn run_chat_message(
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: body.pictures.clone(),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -5226,6 +5337,31 @@ async fn run_chat_message(
                         .to_string(),
                 );
             }
+        }
+    }
+
+    let pictures = match state.picture_files(&thread_id, &body.pictures) {
+        Ok(files) => files,
+        Err(why) => {
+            let gone = StatusCode::GONE;
+            return reject_chat_turn(&state, &thread, &task_id, &body.prompt, gone, why);
+        }
+    };
+    if !pictures.is_empty() {
+        let can_see = |model: &ProviderModelSpec| {
+            let report = providers
+                .iter()
+                .find(|p| p.provider_id == model.provider_id);
+            report.is_some_and(|report| state.agent_turns.can_ask(report))
+        };
+        let seeing = active_models.iter().filter(|m| can_see(m));
+        let seeing: HashSet<&str> = seeing.map(|m| m.slug.as_str()).collect();
+        allowed_slugs.retain(|slug| seeing.contains(slug.as_str()));
+        if allowed_slugs.is_empty() {
+            let why = "The chosen model cannot look at pictures here. Choose Auto or a model of \
+                       Claude, Codex or Antigravity, or send the message without pictures.";
+            let status = StatusCode::UNPROCESSABLE_ENTITY;
+            return reject_chat_turn(&state, &thread, &task_id, &body.prompt, status, why);
         }
     }
 
@@ -5394,7 +5530,7 @@ async fn run_chat_message(
     }
 
     let user_picked_skills: Vec<String> = body.attached_skills.clone().unwrap_or_default();
-    let rec_skills: Vec<String> = body.attached_skills.unwrap_or_else(|| {
+    let rec_skills: Vec<String> = body.attached_skills.clone().unwrap_or_else(|| {
         // Real DevSly catalog matches; the built-in list only when the catalog is not loaded.
         let live: Vec<String> = state
             .devsly
@@ -5436,23 +5572,8 @@ async fn run_chat_message(
         chosen_spec.name.clone()
     };
 
-    let perm_mode = body
-        .permission_mode
-        .unwrap_or(mirk_core::PermissionMode::Ask);
-    // "Ask First", chosen in the app, also covers ordinary changes: without an approval the agents
-    // may only read, so asking them for an edit would end in a refusal.
-    let requires_approval = mirk_core::requires_approval_for_mode(&body.prompt, perm_mode)
-        || (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
-            && mirk_core::asks_for_changes(&body.prompt));
-    // Read-only is for a person who chose "Ask First" and has not approved. A request without a mode
-    // (handoff, `mirk session send`) works like the app's default, behind the strict gate above.
-    let exec_perm = match body.permission_mode {
-        None => mirk_core::PermissionMode::AutoEdit,
-        Some(mirk_core::PermissionMode::Ask) if approval == ExecutionApproval::Granted => {
-            mirk_core::PermissionMode::AutoEdit
-        }
-        Some(mode) => mode,
-    };
+    let requires_approval = needs_approval(&body.prompt, &body);
+    let exec_perm = exec_permission(body.permission_mode, approval);
 
     // Claude Code, Codex and Antigravity ask during the turn, where the person sees what for.
     let can_ask = |provider: ProviderId| {
@@ -5511,6 +5632,7 @@ async fn run_chat_message(
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: Vec::new(),
             needs_approval: true,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -5590,7 +5712,7 @@ async fn run_chat_message(
                     m.content.clone()
                 }
             } else {
-                m.content.clone()
+                m.as_text()
             };
             (role, content)
         })
@@ -5683,7 +5805,7 @@ async fn run_chat_message(
         .collect();
     let mut extra_context = String::new();
     // The Judge sees the same live data, so it can check the answer against it.
-    let judge_request = if devsly_lookups.is_empty() {
+    let mut judge_request = if devsly_lookups.is_empty() {
         body.prompt.clone()
     } else {
         format!(
@@ -5692,6 +5814,12 @@ async fn run_chat_message(
             body.prompt
         )
     };
+    if !body.pictures.is_empty() {
+        judge_request.push_str(
+            "\n[Pictures came with this request. If you cannot see them, do not hold that against \
+             the answer.]",
+        );
+    }
     if !devsly_lookups.is_empty() {
         extra_context.push_str(&mirk_bridge::devsly::lookup_context_block(&devsly_lookups));
     }
@@ -5881,6 +6009,9 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         saver,
         note: Mutex::default(),
         checks: Mutex::default(),
+        said: Mutex::default(),
+        pictures,
+        pictures_in: Mutex::default(),
     };
     // The session this message's own answer ran in: what follows it goes on there.
     let mut pass_session: Option<String> = None;
@@ -6684,7 +6815,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                         progress_pct: (60 + ((pass_idx + 1) * 24 / max_passes)) as u8,
                     });
 
-                    rolling_history.push(("user".to_string(), pass_prompt.clone()));
+                    rolling_history.push(("user".to_string(), scope.with_said(&pass_prompt)));
                     rolling_history.push((
                         "assistant".to_string(),
                         compact_pass_output_for_history(&out.content),
@@ -6709,6 +6840,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                         context.map(|c| format!("{c}\n")).unwrap_or_default()
                     };
 
+                    let goal = scope.with_said(base_single_prompt);
                     let how_to_report = if chosen_provider.provider_id == ProviderId::MorseApi {
                         "call `update_task(step, \"completed\")` as each step finishes"
                     } else {
@@ -6717,7 +6849,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                     let go_on = if checklist_block.is_empty() {
                         format!(
                             "[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
-Original user goal:\n{base_single_prompt}\n\n\
+Original user goal:\n{goal}\n\n\
 Your previous pass reached the tool-call round limit before finishing. Continue immediately from where you stopped without repeating completed work, save all required changes on disk, and provide the final answer when complete.",
                             pass_idx + 2,
                             max_passes
@@ -6725,7 +6857,7 @@ Your previous pass reached the tool-call round limit before finishing. Continue 
                     } else {
                         format!(
                             "[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
-Original user goal:\n{base_single_prompt}\n\n\
+Original user goal:\n{goal}\n\n\
 Current project task checklist:\n{checklist_block}\n\
 Continue immediately with the `in_progress` and `pending` tasks above without repeating `completed` steps. \
 Apply and verify all required workspace edits/commands, {how_to_report}, and provide a concise final summary in the user's language once all steps are `completed`.",
@@ -6777,6 +6909,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                 chosen_spec.name.clone()
             };
 
+            let request = scope.with_said(&body.prompt);
+            let judge_request = scope.with_said(&judge_request);
             let mut external_judge_score: Option<f64> = None;
             let mut refinement_applied = false;
             let mut refined_in_session = false;
@@ -6936,7 +7070,7 @@ Original User Request:\n{}\n\n\
 Current Deliverable:\n{}\n\n\
 Judge ({}) Review ({} — target ≥ 95/100):\nSummary: {}\nSpecific Findings to Fix:\n{}\n\n\
 Produce the complete, corrected deliverable addressing every finding above while preserving the user's language and seamless structure. Do NOT mention the Judge in your reply.",
-                                            body.prompt,
+                                            request,
                                             current_content,
                                             judge_spec.name,
                                             score_text,
@@ -6972,7 +7106,7 @@ Do not mention the review.",
                                             state.keep_draft(sid, &task_id, |d| d.is_reworked());
                                         }
                                         let mut so_far = history_pairs.clone();
-                                        so_far.push(("user".to_string(), body.prompt.clone()));
+                                        so_far.push(("user".to_string(), request.clone()));
                                         so_far.push((
                                             "assistant".to_string(),
                                             current_content.clone(),
@@ -7439,6 +7573,7 @@ Do not mention the review.",
             touched_files: c.touched_files.clone(),
         }),
         arbiter: arbiter_verdict,
+        pictures: Vec::new(),
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -7696,7 +7831,7 @@ impl OwnReplies {
             }
             // Errors and approval cards are Mirk's own notes, not part of the conversation.
             if !m.message_id.starts_with("error-") && !m.message_id.starts_with("gate-") {
-                tail.push((m.role.clone(), m.content.clone()));
+                tail.push((m.role.clone(), m.as_text()));
             }
         }
         tail.reverse();
@@ -8058,6 +8193,8 @@ struct HandoffThreadBody {
     auto_finish: Option<bool>,
     permission_mode: Option<mirk_core::PermissionMode>,
     attached_skills: Option<Vec<String>>,
+    #[serde(default)]
+    pictures: Vec<String>,
 }
 
 const DEFAULT_HANDOFF_REQUEST: &str =
@@ -8087,6 +8224,8 @@ async fn handoff_thread_handler(
         attached_skills: body.attached_skills,
         mode: Some(RoutingMode::CriticalCode),
         handoff: true,
+        now: false,
+        pictures: body.pictures,
     };
     // A handoff is a chat turn. It uses the same FIFO, approval and provider execution
     // path, with a strict target and a compressed copy of the previous agent's context.
@@ -8108,7 +8247,10 @@ fn close_fixed_tasks(
         let question = format!("user-{task_id}");
         let mut later = earlier.iter().skip_while(|m| m.message_id != question);
         later.next();
-        let mut answers = later.take_while(|m| m.role != "user");
+        let during = |m: &ChatMessageRecord| {
+            m.selection_reason.as_deref() == Some(mirk_store::READ_DURING_ANSWER)
+        };
+        let mut answers = later.take_while(|m| m.role != "user" || during(m));
         let Some(verdict) = answers.find_map(|m| m.arbiter.as_ref()) else {
             return false;
         };
@@ -8681,6 +8823,8 @@ async fn post_command_handler(
                 .unwrap_or(false)
                 .then_some(mirk_core::PermissionMode::Ask),
             handoff: false,
+            now: false,
+            pictures: Vec::new(),
         };
         let id = repeats::id_of(&headers);
         return submit_chat_message(thread_id, state, message, false, id).await;
@@ -8861,6 +9005,7 @@ async fn handle_client_ws(
                                 | ServerWsEvent::TasksUpdated { .. }
                                 | ServerWsEvent::PlanUpdated { .. }
                                 | ServerWsEvent::OutsideWork { .. }
+                                | ServerWsEvent::BackgroundWork { .. }
                         ) && send_origin == ClientOrigin::Cli
                         {
                             continue;
@@ -8890,6 +9035,7 @@ async fn handle_client_ws(
                             | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. })
                             | (Some(sid), ServerWsEvent::PlanUpdated { session_id, .. })
                             | (Some(sid), ServerWsEvent::OutsideWork { session_id, .. })
+                            | (Some(sid), ServerWsEvent::BackgroundWork { session_id, .. })
                             | (Some(sid), ServerWsEvent::TasksUpdated { session_id, .. }) => {
                                 sid == session_id
                             }
@@ -9379,6 +9525,7 @@ mod own_reply_tests {
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: Vec::new(),
             needs_approval: false,
             created_at: "2026-12-20T10:00:00Z".to_string(),
         }

@@ -36,11 +36,15 @@ uuid.workspace = true
 winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+base64.workspace = true
 tao = "0.37"
 # The default feature is only the Linux backend.
 tray-icon = { version = "0.29", default-features = false }
 # Safe wrappers for the few Windows calls tao does not offer (the workspace forbids unsafe code).
 winsafe = { version = "0.0.29", features = ["shell"] }
+# The notices of Windows. These calls are safe.
+windows = { version = "0.62", default-features = false, features = ["Data_Xml_Dom", "UI_Notifications"] }
+winreg = "0.56"
 wry = "0.57"
 
 [lints]

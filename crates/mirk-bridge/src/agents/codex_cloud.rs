@@ -125,8 +125,8 @@ impl Run {
                         self.emit(AgentEvent::Activity(STOPPED_NOTE.to_string())).await;
                         return Ok(self.outcome(TurnStatus::Stopped));
                     }
-                    // There is never anything to decide, and dropping it says so.
-                    Some(TurnCommand::Decide { .. }) => {}
+                    // There is never anything to decide, and nobody listens; dropping it says so.
+                    Some(TurnCommand::Decide { .. } | TurnCommand::Say { .. }) => {}
                     None => has_handle = false,
                 },
             }

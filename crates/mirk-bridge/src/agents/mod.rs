@@ -75,6 +75,8 @@ pub enum Access {
     ReadOnly,
     Ask,
     AutoEdit,
+    /// The tool checks by itself which commands need no question.
+    Auto,
     FullAuto,
 }
 
@@ -83,6 +85,7 @@ impl From<mirk_core::PermissionMode> for Access {
         match mode {
             mirk_core::PermissionMode::Ask => Self::Ask,
             mirk_core::PermissionMode::AutoEdit => Self::AutoEdit,
+            mirk_core::PermissionMode::Auto => Self::Auto,
             mirk_core::PermissionMode::FullAuto => Self::FullAuto,
         }
     }
@@ -109,6 +112,15 @@ pub struct TurnRequest {
     pub context_window: Option<u64>,
 }
 
+/// What the person says while the tool works on a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// Mirk's id of this message.
+    pub id: String,
+    pub text: String,
+    pub images: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEvent {
     /// Sent as soon as the id is known, so that it can be saved before anything else happens.
@@ -129,6 +141,8 @@ pub enum AgentEvent {
     Approval(ApprovalRequest),
     /// This approval is no longer open.
     ApprovalGone(String),
+    /// The tool has read this message, which it got during the turn; see [`TurnHandle::say`].
+    Read(String),
 }
 
 /// A whole task list, as Codex and Antigravity send it. `title` is the field with the words.
@@ -298,6 +312,12 @@ pub(crate) enum TurnCommand {
         /// is gone.
         done: oneshot::Sender<Result<(), AgentError>>,
     },
+    /// Hand the message over as soon as the tool can take it, and answer whether it has it.
+    /// Dropping `done` means no. A message is handed over only once.
+    Say {
+        said: Said,
+        done: oneshot::Sender<bool>,
+    },
     /// Deny what is open, ask the tool to stop, and end its program if it does not.
     Stop,
 }
@@ -323,6 +343,15 @@ impl TurnHandle {
                 "This question is no longer open.".to_string(),
             ))
         })
+    }
+
+    /// Hands over a further message while the tool works. `true`: the tool has it and reads it after
+    /// what it does right now. Only [`AgentEvent::Read`] tells that it did. When the turn ends
+    /// without that, nobody has read the message and nobody will: it is still to be sent.
+    pub async fn say(&self, said: Said) -> bool {
+        let (done, answer) = oneshot::channel();
+        let _ = self.commands.send(TurnCommand::Say { said, done });
+        answer.await.unwrap_or(false)
     }
 
     /// Asks the turn to stop; it ends through its `JoinHandle` with [`TurnStatus::Stopped`]. Does
@@ -363,6 +392,61 @@ pub async fn live_sessions(
         AgentKind::Codex => codex::live_sessions(program).await,
         AgentKind::Antigravity => antigravity::live_sessions(program).await,
     }
+}
+
+/// Something that a tool has started and that goes on beside its answers, such as a dev server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    /// In the words of the tool.
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub since_ms: i64,
+    /// `None` while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<BackgroundEnd>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackgroundEnd {
+    pub how: HowEnded,
+    /// What the tool said about it, or why Mirk has ended it.
+    pub words: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HowEnded {
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// What goes on beside the answers in a session, and what has ended there since the last message.
+/// Only Claude Code tells.
+pub fn background_tasks(session_id: &str) -> Vec<BackgroundTask> {
+    claude::background::of(session_id)
+}
+
+/// The sessions for which there are [`background_tasks`].
+pub fn sessions_with_background_tasks() -> Vec<String> {
+    claude::background::known()
+}
+
+/// The id of a session comes when its [`background_tasks`] have changed.
+pub fn background_changes() -> tokio::sync::broadcast::Receiver<String> {
+    claude::background::changes()
+}
+
+/// Asks the tool to stop such a task, or forgets one that has ended. `false`: there is none.
+pub fn stop_background_task(session_id: &str, task_id: &str) -> bool {
+    claude::background::stop(session_id, task_id)
+}
+
+/// The chat of this session is gone, so nothing may go on in it. A turn has to be stopped first.
+pub fn let_go(session_id: &str) {
+    claude::let_go(session_id);
 }
 
 /// Call this after a sign-in or a sign-out, and before and after an update of `program`. What waits
@@ -495,7 +579,7 @@ mod tests {
                     TurnCommand::Decide {
                         approval_id, done, ..
                     } if approval_id == "open" => done.send(Ok(())).unwrap(),
-                    TurnCommand::Decide { .. } => {}
+                    TurnCommand::Decide { .. } | TurnCommand::Say { .. } => {}
                     TurnCommand::Stop => break,
                 }
             }

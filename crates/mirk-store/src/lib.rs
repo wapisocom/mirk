@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use mirk_core::{
-    embedded_benchlm_catalog, AgentPlan, ArbiterReport, ClientOrigin, DispatchOutcome,
+    embedded_benchlm_catalog, AgentPlan, ArbiterReport, ChatTurn, ClientOrigin, DispatchOutcome,
     PendingCommand, SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,7 +37,7 @@ const BUSY_LIMIT: Duration = Duration::from_secs(5);
 const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 13;
+pub const LATEST_SCHEMA_VERSION: i64 = 14;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -588,6 +588,10 @@ fn state_column(state: SessionState) -> &'static str {
     }
 }
 
+/// The `selection_reason` of a message that the tool read while it worked on the one before it. It has
+/// no answer of its own.
+pub const READ_DURING_ANSWER: &str = "Read during the answer";
+
 /// Status of a task whose answer is saved, but whose work was not accepted: it stays open.
 pub const NEEDS_CHANGES: &str = "needs_changes";
 
@@ -671,8 +675,28 @@ pub struct ChatMessageRecord {
     pub handoff: Option<HandoffCardData>,
     #[serde(default)]
     pub arbiter: Option<ArbiterVerdictData>,
+    /// The names of the pictures that go with the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
     pub needs_approval: bool,
     pub created_at: String,
+}
+
+impl ChatMessageRecord {
+    /// The message for a tool that only gets text.
+    pub fn as_text(&self) -> String {
+        match self.pictures.len() {
+            0 => self.content.clone(),
+            1 => format!(
+                "{}\n[With a picture, which is not shown here.]",
+                self.content
+            ),
+            n => format!(
+                "{}\n[With {n} pictures, which are not shown here.]",
+                self.content
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -925,6 +949,11 @@ fn apply_migration(tx: &Transaction<'_>, version: i64) -> Result<()> {
                     (SELECT updated_at FROM connected_models WHERE provider_id IS NULL)",
                 [],
             )?;
+        }
+        14 => {
+            if !column_exists(tx, "chat_messages", "pictures_json")? {
+                tx.execute_batch("ALTER TABLE chat_messages ADD COLUMN pictures_json TEXT NULL")?;
+            }
         }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
@@ -3446,17 +3475,14 @@ impl MirkStore {
         Ok(())
     }
 
-    /// Deletes every thread imported from the given source agents (e.g. `claude_code`),
-    /// including all derived session data (see [`Self::delete_thread`]).
-    /// Returns the number of threads removed.
-    /// Sessions of the chats [`Self::delete_threads_by_sources`] would remove.
-    pub fn session_ids_by_sources(&self, sources: &[&str]) -> Result<Vec<String>> {
+    /// The chats of these tools: each one's id and the id of its session.
+    pub fn chats_by_sources(&self, sources: &[&str]) -> Result<Vec<(String, String)>> {
         let guard = self.lock();
-        let mut stmt =
-            guard.prepare("SELECT session_id FROM chat_threads WHERE source_agent = ?1")?;
+        let mut stmt = guard
+            .prepare("SELECT thread_id, session_id FROM chat_threads WHERE source_agent = ?1")?;
         let mut out = Vec::new();
         for src in sources {
-            let rows = stmt.query_map(params![src], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![src], |r| Ok((r.get(0)?, r.get(1)?)))?;
             for row in rows {
                 out.push(row?);
             }
@@ -3483,6 +3509,9 @@ impl MirkStore {
         Ok(chats)
     }
 
+    /// Deletes every thread imported from the given source agents (e.g. `claude_code`),
+    /// including all derived session data (see [`Self::delete_thread`]).
+    /// Returns the number of threads removed.
     pub fn delete_threads_by_sources(&self, sources: &[&str]) -> Result<usize> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3630,6 +3659,10 @@ impl MirkStore {
             .map(serde_json::to_string)
             .transpose()
             .context("failed to serialize arbiter")?;
+        let pictures = (!msg.pictures.is_empty()).then(|| serde_json::to_string(&msg.pictures));
+        let pictures_json = pictures
+            .transpose()
+            .context("failed to serialize pictures")?;
 
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
@@ -3640,8 +3673,8 @@ impl MirkStore {
             "INSERT INTO chat_messages (
                 message_id, thread_id, seq, role, content, model_slug, model_name,
                 effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                arbiter_json, needs_approval, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                arbiter_json, needs_approval, created_at, pictures_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 msg.message_id,
                 msg.thread_id,
@@ -3658,6 +3691,7 @@ impl MirkStore {
                 arbiter_json,
                 i32::from(msg.needs_approval),
                 msg.created_at,
+                pictures_json,
             ],
         )?;
         tx.execute(
@@ -3674,6 +3708,31 @@ impl MirkStore {
 
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ChatMessageRecord>> {
         Self::messages_in(&self.lock(), thread_id, None)
+    }
+
+    /// The names of all pictures that a message of the chat names, sent or still waiting.
+    pub fn pictures_in(&self, thread_id: &str) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        // The waiting ones first: one that begins meanwhile is found among the sent ones.
+        if let Some(thread) = self.get_thread(thread_id)? {
+            let session = self.get_or_create_session(&thread.session_id)?;
+            let active = session.active_task.and_then(|task| task.chat);
+            let waiting = session
+                .pending_queue
+                .into_iter()
+                .filter_map(|next| next.chat);
+            names.extend(waiting.chain(active).flat_map(|chat| chat.pictures()));
+        }
+        let guard = self.lock();
+        let mut stmt = guard.prepare(
+            "SELECT pictures_json FROM chat_messages
+             WHERE thread_id = ?1 AND pictures_json IS NOT NULL",
+        )?;
+        let lists = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))?;
+        for list in lists {
+            names.extend(serde_json::from_str::<Vec<String>>(&list?)?);
+        }
+        Ok(names)
     }
 
     /// The last so many messages, and how many there are in all.
@@ -3702,7 +3761,7 @@ impl MirkStore {
             "SELECT * FROM (
                 SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
                     effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                    arbiter_json, needs_approval, created_at
+                    arbiter_json, needs_approval, created_at, pictures_json
                 FROM chat_messages
                 WHERE thread_id = ?1
                 ORDER BY seq DESC LIMIT ?2
@@ -3726,6 +3785,8 @@ impl MirkStore {
                 .map(|s| serde_json::from_str(&s))
                 .transpose()
                 .map_err(|e| json_column_error(12, e))?;
+            let pictures = row.get::<_, Option<String>>(15)?;
+            let pictures = pictures.map(|s| serde_json::from_str(&s)).transpose();
             Ok(ChatMessageRecord {
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -3740,6 +3801,9 @@ impl MirkStore {
                 code_diff,
                 handoff,
                 arbiter,
+                pictures: pictures
+                    .map_err(|e| json_column_error(15, e))?
+                    .unwrap_or_default(),
                 needs_approval: row.get::<_, i32>(13)? != 0,
                 created_at: row.get(14)?,
             })
@@ -3999,14 +4063,16 @@ impl MirkStore {
     /// Writes into the chat what a restart interrupted: a running turn is never replayed (it may
     /// have changed files already), and queued messages would otherwise vanish with their text.
     fn note_lost_chat_work(tx: &Transaction<'_>, machine: &SessionMachine) -> Result<()> {
-        let note = |thread_id: &str, id: String, role: &str, content: String| {
+        let note = |mut note: ChatMessageRecord| {
+            let id = note.message_id;
             // A message can be sent again under its old id and be interrupted once more.
             let (mut free, mut place) = (id.clone(), 1);
             while Self::is_taken(tx, &free)? {
                 place += 1;
                 free = format!("{id}-{place}");
             }
-            Self::insert_note(tx, thread_id, free, role, content)
+            note.message_id = free;
+            Self::insert_message(tx, &note)
         };
         let thread_exists = |thread_id: &str| Self::has_thread(tx, thread_id);
         if let Some((task, chat)) = machine
@@ -4019,12 +4085,8 @@ impl MirkStore {
                 let never_started = machine.state == SessionState::Planning && !chat.claimed;
                 // A turn that had begun may not have come to saving the message either.
                 if !Self::has_prompt_of(tx, &task.task_id)? {
-                    note(
-                        &chat.thread_id,
-                        format!("restart-{}", task.task_id),
-                        "user",
-                        task.prompt.clone(),
-                    )?;
+                    let id = format!("restart-{}", task.task_id);
+                    note(Self::prompt_of(chat, id, &task.prompt))?;
                 }
                 let unsaved = task.unsaved_answer.clone();
                 let unsaved: Option<ChatMessageRecord> = unsaved
@@ -4060,12 +4122,12 @@ impl MirkStore {
                 match unsaved {
                     // It says itself that Mirk was closed.
                     Some(answer) => Self::insert_message(tx, &answer)?,
-                    None => note(
+                    None => note(Self::note_of(
                         &chat.thread_id,
                         format!("error-restart-{}", task.task_id),
                         "assistant",
                         text.to_string(),
-                    )?,
+                    ))?,
                 }
             }
         }
@@ -4076,51 +4138,55 @@ impl MirkStore {
             if !thread_exists(&chat.thread_id)? {
                 continue;
             }
-            note(
-                &chat.thread_id,
-                format!("restart-{}", queued.task_id),
-                "user",
-                queued.prompt.clone(),
-            )?;
-            note(
+            let id = format!("restart-{}", queued.task_id);
+            note(Self::prompt_of(chat, id, &queued.prompt))?;
+            note(Self::note_of(
                 &chat.thread_id,
                 format!("error-restart-{}", queued.task_id),
                 "assistant",
-                "This message was still in the queue when Mirk was closed, so it did not run. Send it again to run it."
-                    .to_string(),
-            )?;
+                match queued.handed {
+                    true => "Mirk was closed when the agent already had this message but had not read it yet. Look at the answer above before you send it again.",
+                    false => "This message was still in the queue when Mirk was closed, so it did not run. Send it again to run it.",
+                }
+                .to_string(),
+            ))?;
         }
         Ok(())
     }
 
+    /// What the person wrote, with its pictures.
+    fn prompt_of(chat: &ChatTurn, message_id: String, prompt: &str) -> ChatMessageRecord {
+        ChatMessageRecord {
+            pictures: chat.pictures(),
+            ..Self::note_of(&chat.thread_id, message_id, "user", prompt.to_string())
+        }
+    }
+
     /// A chat row without the details of a model's answer.
-    fn insert_note(
-        tx: &Transaction<'_>,
+    fn note_of(
         thread_id: &str,
         message_id: String,
         role: &str,
         content: String,
-    ) -> Result<()> {
-        Self::insert_message(
-            tx,
-            &ChatMessageRecord {
-                message_id,
-                thread_id: thread_id.to_string(),
-                seq: 0,
-                role: role.to_string(),
-                content,
-                model_slug: None,
-                model_name: (role == "assistant").then(|| "Mirk".to_string()),
-                effort: None,
-                selection_reason: None,
-                saved_tokens_pct: None,
-                code_diff: None,
-                handoff: None,
-                arbiter: None,
-                needs_approval: false,
-                created_at: Utc::now().to_rfc3339(),
-            },
-        )
+    ) -> ChatMessageRecord {
+        ChatMessageRecord {
+            message_id,
+            thread_id: thread_id.to_string(),
+            seq: 0,
+            role: role.to_string(),
+            content,
+            model_slug: None,
+            model_name: (role == "assistant").then(|| "Mirk".to_string()),
+            effort: None,
+            selection_reason: None,
+            saved_tokens_pct: None,
+            code_diff: None,
+            handoff: None,
+            arbiter: None,
+            pictures: Vec::new(),
+            needs_approval: false,
+            created_at: Utc::now().to_rfc3339(),
+        }
     }
 
     fn has_thread(tx: &Transaction<'_>, thread_id: &str) -> Result<bool> {
@@ -4179,7 +4245,7 @@ impl MirkStore {
                     && !Self::has_prompt_of(&tx, &task.task_id)?
                 {
                     let id = format!("user-{}", task.task_id);
-                    Self::insert_note(&tx, &chat.thread_id, id, "user", task.prompt.clone())?;
+                    Self::insert_message(&tx, &Self::prompt_of(chat, id, &task.prompt))?;
                 }
             }
         }
@@ -4268,7 +4334,108 @@ impl MirkStore {
         Ok(())
     }
 
-    /// Removes a single queued command (`queue_id`) from `session_id`'s `pending_queue`.
+    /// Changes the waiting messages of a session. `None`: `change` found nothing to do.
+    fn change_queue(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&Transaction<'_>, &mut VecDeque<PendingCommand>) -> Result<bool>,
+    ) -> Result<Option<SessionMachine>> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        if !change(&tx, &mut machine.pending_queue)? {
+            return Ok(None);
+        }
+        Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
+        tx.commit()?;
+        Ok(Some(machine))
+    }
+
+    /// Notes whether the working tool has a waiting message. Those that it has come before all
+    /// others. `None`: the message does not wait any more.
+    pub fn set_handed(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        handed: bool,
+    ) -> Result<Option<SessionMachine>> {
+        self.change_queue(session_id, |_, queue| {
+            let at = queue.iter().position(|next| next.task_id == task_id);
+            let Some(mut next) = at.and_then(|at| queue.remove(at)) else {
+                return Ok(false);
+            };
+            next.handed = handed;
+            let first = queue.iter().take_while(|next| next.handed).count();
+            queue.insert(first, next);
+            Ok(true)
+        })
+    }
+
+    /// The tool is done, so nobody has the messages any more that it did not read. `None`: there is
+    /// no such message.
+    pub fn take_back_handed(&self, session_id: &str) -> Result<Option<SessionMachine>> {
+        self.change_queue(session_id, |_, queue| {
+            let mut handed = queue.iter_mut().filter(|next| next.handed).peekable();
+            let is_any = handed.peek().is_some();
+            handed.for_each(|next| next.handed = false);
+            Ok(is_any)
+        })
+    }
+
+    /// The working tool has read a waiting message, so it belongs to the running answer: it leaves
+    /// the queue and stands in the chat, or neither. `None`: it does not wait any more, so it runs on
+    /// its own or was taken out.
+    pub fn waiting_message_was_read(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<Option<SessionMachine>> {
+        self.change_queue(session_id, |tx, queue| {
+            let Some(at) = queue.iter().position(|next| next.task_id == task_id) else {
+                return Ok(false);
+            };
+            let Some(next) = queue.remove(at) else {
+                return Ok(false);
+            };
+            let Some(chat) = &next.chat else {
+                return Ok(false);
+            };
+            let message_id = format!("user-{task_id}");
+            if !Self::is_taken(tx, &message_id)? {
+                let mut message = Self::prompt_of(chat, message_id, &next.prompt);
+                message.selection_reason = Some(READ_DURING_ANSWER.to_string());
+                Self::insert_message(tx, &message)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// The person wants the working tool to get this message at once, before all others that wait.
+    /// `None`: it does not wait any more, or the tool has it already.
+    pub fn send_waiting_now(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<Option<SessionMachine>> {
+        self.change_queue(session_id, |_, queue| {
+            let at = queue.iter().position(|next| next.queue_id == queue_id);
+            let Some(mut next) = at.and_then(|at| queue.remove(at)) else {
+                return Ok(false);
+            };
+            if next.handed {
+                return Ok(false);
+            }
+            if let Some(chat) = &mut next.chat {
+                chat.request["now"] = true.into();
+            }
+            let first = queue.iter().take_while(|next| next.handed).count();
+            queue.insert(first, next);
+            Ok(true)
+        })
+    }
+
+    /// Removes a single queued command (`queue_id`) from `session_id`'s `pending_queue`, unless a
+    /// tool has it already.
     pub fn remove_queued_command(
         &self,
         session_id: &str,
@@ -4278,7 +4445,9 @@ impl MirkStore {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let before = machine.pending_queue.len();
-        machine.pending_queue.retain(|cmd| cmd.queue_id != queue_id);
+        machine
+            .pending_queue
+            .retain(|cmd| cmd.queue_id != queue_id || cmd.handed);
         let removed = machine.pending_queue.len() != before;
         if removed {
             Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
@@ -5502,6 +5671,7 @@ mod tests {
                     code_diff: None,
                     handoff: None,
                     arbiter: None,
+                    pictures: Vec::new(),
                     needs_approval: false,
                     created_at: "2024-01-01T00:00:00+00:00".into(),
                 })
@@ -5548,6 +5718,7 @@ mod tests {
                 code_diff: None,
                 handoff: None,
                 arbiter: None,
+                pictures: Vec::new(),
                 needs_approval: false,
                 created_at: at.to_string(),
             };
@@ -6035,6 +6206,39 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_knows_the_pictures_of_its_messages() {
+        let path = std::env::temp_dir().join(format!("mirk-seen-{}.db", std::process::id()));
+        let store = MirkStore::open(&path).unwrap();
+        let input = imp_input("th", "s", &[("u1", "user", "x", None)]);
+        store.upsert_imported_session(&input).unwrap();
+        let mut message = MirkStore::note_of("th", "with".into(), "user", "See".into());
+        message.pictures = vec!["1.png".into(), "2.jpg".into()];
+        store.append_message(&message).unwrap();
+        assert_eq!(store.pictures_in("th").unwrap(), message.pictures);
+        assert!(store.pictures_in("other").unwrap().is_empty());
+        let kept = store.list_messages("th").unwrap();
+        assert_eq!(kept.last().unwrap().pictures, message.pictures);
+        assert!(kept[0].pictures.is_empty());
+        let told = kept.last().unwrap().as_text();
+        assert_eq!(told, "See\n[With 2 pictures, which are not shown here.]");
+        drop(store);
+
+        // A list from before pictures has none, and takes them after the update.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE chat_messages DROP COLUMN pictures_json")
+            .unwrap();
+        conn.pragma_update(None, "user_version", 13).unwrap();
+        drop(conn);
+        let store = MirkStore::open(&path).unwrap();
+        assert!(store.pictures_in("th").unwrap().is_empty());
+        message.message_id = "again".into();
+        store.append_message(&message).unwrap();
+        assert_eq!(store.pictures_in("th").unwrap(), message.pictures);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn list_threads_paginates_past_200() {
         let store = MirkStore::open_in_memory().unwrap();
         for i in 0..231 {
@@ -6108,6 +6312,7 @@ mod tests {
                 code_diff: None,
                 handoff: None,
                 arbiter: None,
+                pictures: Vec::new(),
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -6157,6 +6362,7 @@ mod tests {
                 code_diff: None,
                 handoff: None,
                 arbiter: None,
+                pictures: Vec::new(),
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -6212,6 +6418,7 @@ mod tests {
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: Vec::new(),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         }
@@ -6400,6 +6607,77 @@ mod tests {
         assert_eq!(store.list_messages("th-q").unwrap().len(), messages.len());
     }
 
+    fn waiting_chat(prompt: &str, pictures: &[&str]) -> Option<ChatTurn> {
+        Some(ChatTurn {
+            thread_id: "chat".to_string(),
+            request: serde_json::json!({ "prompt": prompt, "pictures": pictures }),
+            approval: Default::default(),
+            claimed: true,
+            needs_resubmission: false,
+        })
+    }
+
+    #[test]
+    fn messages_that_had_no_answer_keep_their_pictures() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let sid = store.create_thread("chat", "proj", "").unwrap().session_id;
+        let submit = |task: &str| {
+            let chat = waiting_chat(task, &["1.png"]);
+            let from = ClientOrigin::DesktopStudio;
+            store
+                .submit_with_chat(&sid, task, task, from, false, chat)
+                .unwrap();
+        };
+        submit("t-1");
+        submit("t-2");
+        assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
+        submit("t-3");
+        store
+            .force_reset_session(&sid, false, "Stop", None)
+            .unwrap();
+        let messages = store.list_messages("chat").unwrap();
+        let pictures = |prompt: &str| {
+            let message = messages.iter().find(|m| m.content == prompt);
+            message.map(|m| m.pictures.clone())
+        };
+        for prompt in ["t-1", "t-2", "t-3"] {
+            assert_eq!(
+                pictures(prompt),
+                Some(vec!["1.png".to_string()]),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_tool_has_comes_before_what_waits() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let sid = store.create_thread("chat", "proj", "").unwrap().session_id;
+        for task in ["running", "later", "now", "now too"] {
+            let from = ClientOrigin::DesktopStudio;
+            store
+                .submit_with_chat(&sid, task, task, from, false, waiting_chat(task, &[]))
+                .unwrap();
+        }
+        let queue = || -> Vec<(String, bool)> {
+            let queue = store.get_or_create_session(&sid).unwrap().pending_queue;
+            queue
+                .into_iter()
+                .map(|next| (next.prompt, next.handed))
+                .collect()
+        };
+        assert!(store.set_handed(&sid, "now", true).unwrap().is_some());
+        assert!(store.set_handed(&sid, "now too", true).unwrap().is_some());
+        let row = |prompt: &str, handed| (prompt.to_string(), handed);
+        let all = [row("now", true), row("now too", true), row("later", false)];
+        assert_eq!(queue(), all);
+        // The tool did not take the second one after all: it runs next.
+        store.set_handed(&sid, "now too", false).unwrap();
+        let all = [row("now", true), row("now too", false), row("later", false)];
+        assert_eq!(queue(), all);
+        assert!(store.set_handed(&sid, "gone", true).unwrap().is_none());
+    }
+
     /// The page sends a message that had no answer again under its old id.
     #[test]
     fn a_message_can_be_interrupted_twice() {
@@ -6519,6 +6797,7 @@ mod tests {
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: Vec::new(),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -7479,6 +7758,7 @@ mod tests {
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: Vec::new(),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };

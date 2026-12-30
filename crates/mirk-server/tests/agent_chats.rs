@@ -8,6 +8,7 @@ mod tools_app;
 use fake_agent::FakeAgent;
 use mirk_bridge::ProviderId;
 use mirk_core::protocol::ServerWsEvent;
+use mirk_store::MirkStore;
 use reqwest::Method;
 use serde_json::{json, Value};
 use tools_app::{claude, claude_with, codex, new_id, says, until, App};
@@ -627,6 +628,413 @@ async fn a_stopped_answer_stays_and_the_queue_goes_on() {
     let texts: Vec<_> = messages.iter().map(|(_, text)| text.as_str()).collect();
     assert_eq!(texts, ["Write it", &kept, "And then", "The next answer."]);
     assert_eq!(prompts(&app.claude)[1], "And then");
+}
+
+fn lifecycle(message: &str, state: &str) -> Value {
+    json!({"send": {"type": "command_lifecycle",
+        "command_uuid": format!("${message}/uuid"), "state": state}})
+}
+
+fn rows(app: &App, chat: &str) -> Vec<(String, Option<String>)> {
+    let messages = app.store.list_messages(chat).unwrap();
+    messages
+        .into_iter()
+        .map(|m| (m.content, m.selection_reason.filter(|_| m.role == "user")))
+        .collect()
+}
+
+fn waiting(app: &App, chat: &str) -> Vec<mirk_core::state_machine::PendingCommand> {
+    let thread = app.store.get_thread(chat).unwrap().unwrap();
+    let session = app.store.get_or_create_session(&thread.session_id);
+    session.unwrap().pending_queue.into()
+}
+
+/// The person thinks of something else while Claude works.
+#[tokio::test]
+async fn a_message_reaches_the_tool_while_it_works() {
+    let id = new_id();
+    let all = json!({"send": {
+        "type": "result", "subtype": "success", "is_error": false, "result": "All done.",
+        "terminal_reason": "completed", "num_turns": 3,
+        "user_message_uuids": ["$message/uuid", "$more/uuid", "$docs/uuid"],
+        "usage": {"input_tokens": 3, "output_tokens": 7},
+    }});
+    let mut judge = verdict(97, "low");
+    judge.insert(1, json!({"read_text": true}));
+    let parts = [
+        no_other_windows(),
+        only_once(chat_part(&[])),
+        greeting(),
+        begin(&id),
+        vec![
+            lifecycle("message", "started"),
+            said("Let me look."),
+            json!({"expect": {"type": "user"}, "as": "more"}),
+            json!({"expect": {"type": "user"}, "as": "docs"}),
+            json!({"wait_ms": 1500}),
+            lifecycle("more", "started"),
+            lifecycle("docs", "started"),
+            said("All done."),
+            json!({"wait_ms": 500}),
+            lifecycle("more", "completed"),
+            lifecycle("docs", "completed"),
+            all,
+        ],
+        begin(&id),
+        answer("The last one."),
+        judge,
+    ];
+    let app = App::start(claude_with(&TWO_MODELS, &parts), codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("/threads/{chat}/messages?wait=false");
+    let first = json!({"prompt": "Write it", "arbiter_mode": "always", "auto_finish": false,
+        "model_override": "claude-opus-4-8"});
+    assert_eq!(app.call(Method::POST, &path, first).await.0, 202);
+    // One that is to wait for the end of the answer.
+    let later = json!({"prompt": "Then the docs"});
+    let (_, body) = app.call(Method::POST, &path, later).await;
+    assert_eq!(body["status"], "queued", "{body}");
+    let docs = body["session"]["pending_queue"][0]["queue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until("Claude works", || prompts(&app.claude).len() == 1).await;
+    // The person looks for themself, and says something about it.
+    let terminal = format!("/threads/{chat}/terminal");
+    let look = json!({"command": "echo seen-by-the-person"});
+    app.call(Method::POST, &format!("{terminal}/exec"), look)
+        .await;
+    for _ in 0..200 {
+        let (_, body) = app.call(Method::GET, &terminal, Value::Null).await;
+        if body["running_cmd_id"].is_null() && body["entries"][0].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let now = json!({"prompt": "In English, please", "now": true});
+    app.call(Method::POST, &path, now).await;
+    let has = |prompt: &str| {
+        let queue = waiting(&app, &chat);
+        queue
+            .into_iter()
+            .find(|next| next.handed && next.prompt == prompt)
+    };
+    until("Claude has it before the one that waits", || {
+        has("In English, please").is_some()
+    })
+    .await;
+    // Nobody can take it back now.
+    let queue_id = has("In English, please").map(|next| next.queue_id);
+    let stop = format!("/threads/{chat}/cancel");
+    let (_, body) = app
+        .call(Method::POST, &stop, json!({"queue_id": queue_id}))
+        .await;
+    assert_eq!(body["removed"], false, "{body}");
+    // The other one is to go now too.
+    let send_now = format!("/threads/{chat}/queue/{docs}/now");
+    let (status, body) = app.call(Method::POST, &send_now, json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    until("Claude has both", || has("Then the docs").is_some()).await;
+    let last = json!({"prompt": "And at the end this", "arbiter_mode": "off",
+        "model_override": "claude-opus-4-8"});
+    app.call(Method::POST, &path, last).await;
+    until("everything is answered", || rows(&app, &chat).len() == 6).await;
+    let read = Some("Read during the answer".to_string());
+    let expected = [
+        ("Write it".to_string(), None),
+        ("In English, please".to_string(), read.clone()),
+        ("Then the docs".to_string(), read),
+        ("Let me look.\n\nAll done.".to_string(), None),
+        ("And at the end this".to_string(), None),
+        ("The last one.".to_string(), None),
+    ];
+    assert_eq!(rows(&app, &chat), expected);
+    let prompts = prompts(&app.claude);
+    let (news, prompt) = prompts[1].split_once("\n[USER REQUEST]\n").unwrap();
+    assert!(news.contains("seen-by-the-person"), "{news}");
+    assert_eq!(prompt, "In English, please");
+    // The same news come once.
+    let others = [&prompts[0], &prompts[2], &prompts[3]];
+    assert_eq!(others[..2], ["Write it", "Then the docs"]);
+    assert_eq!(prompts.len(), 4);
+    // The Judge goes by what the person said, not by what Mirk told the tool with it.
+    let judged = app.claude.texts();
+    assert_eq!(judged.len(), 1, "{}", app.what_happened());
+    let said = "[Added by the person while the answer was being written]\nIn English, please";
+    assert!(judged[0].contains(said), "{judged:?}");
+    assert!(!judged[0].contains("seen-by-the-person"), "{judged:?}");
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot more than its first bytes";
+const PNG_IN_BASE64: &str = "iVBORw0KGgpub3QgbW9yZSB0aGFuIGl0cyBmaXJzdCBieXRlcw==";
+
+/// The pictures that a message to Claude has, in Base64.
+fn pictures_to_claude(line: &Value) -> Vec<&str> {
+    let parts = line["message"]["content"].as_array().into_iter().flatten();
+    parts
+        .filter(|part| part["type"] == "image")
+        .map(|part| part["source"]["data"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_picture_goes_with_its_message() {
+    let id = new_id();
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        vec![
+            lifecycle("message", "started"),
+            said("I see a shop."),
+            json!({"expect": {"type": "user"}, "as": "more"}),
+            lifecycle("more", "started"),
+            lifecycle("more", "completed"),
+        ],
+        vec![json!({"send": {
+            "type": "result", "subtype": "success", "is_error": false, "result": "Both.",
+            "terminal_reason": "completed", "num_turns": 2,
+            "user_message_uuids": ["$message/uuid", "$more/uuid"],
+            "usage": {"input_tokens": 3, "output_tokens": 7},
+        }})],
+        begin(&id),
+        answer("Without one."),
+    ]);
+    // The pictures lie beside the database.
+    let data = std::env::temp_dir().join(format!("mirk-pictures-{}", new_id()));
+    std::fs::create_dir(&data).unwrap();
+    let store = MirkStore::open(data.join("m.db")).unwrap();
+    let app = App::start_with(store, tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let other = app.chat().await;
+
+    // What is no picture, or belongs to no chat, is refused.
+    assert_eq!(app.add_picture(&chat, b"<svg onload=x>").await.0, 415);
+    assert_eq!(app.add_picture("th-nowhere", PNG).await.0, 404);
+    assert_eq!(app.add_picture("..%2F..", PNG).await.0, 404);
+    // The service does not read all of it, so the answer can get lost with the connection.
+    let too_large = [PNG, &vec![0; 9 * 1024 * 1024]].concat();
+    let url = format!("{}/threads/{chat}/pictures", app.base);
+    let refused = app.http.post(url).body(too_large).send().await;
+    assert!(refused.map_or(true, |answer| answer.status() == 413));
+
+    // A session that was once opened on a phone still works on this computer.
+    let mark = mirk_store::RemoteMark {
+        tool: "claude".to_string(),
+        id: "on-a-phone".to_string(),
+        names: Vec::new(),
+    };
+    let store = &app.store;
+    let linked = store.link_agent_session(&chat, "claude", "on-a-phone", None, true);
+    linked.unwrap();
+    store.mark_remote_sessions(&[mark]).unwrap();
+    assert!(store.get_thread(&chat).unwrap().unwrap().remote);
+
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        let (status, body) = app.add_picture(&chat, PNG).await;
+        assert_eq!(status, 201, "{body}");
+        names.push(body["name"].as_str().unwrap().to_owned());
+    }
+    let shown = |chat: &str, name: &str| {
+        let url = format!("{}/threads/{chat}/pictures/{name}", app.base);
+        app.http.get(url).send()
+    };
+    let answer = shown(&chat, &names[0]).await.unwrap();
+    assert_eq!(answer.headers()["content-type"], "image/png");
+    assert_eq!(answer.bytes().await.unwrap(), PNG);
+    assert_eq!(shown(&other, &names[0]).await.unwrap().status(), 404);
+    for away in ["..%2F..%2Fm.db", "a.png", "%2E%2E"] {
+        let status = shown(&chat, away).await.unwrap().status();
+        assert_eq!(status, 404, "{away}");
+    }
+
+    // A message names pictures of its own chat, and not too many.
+    let path = format!("/threads/{chat}/messages?wait=false");
+    let with = |pictures: &[String]| json!({"prompt": "What is this?", "pictures": pictures});
+    let foreign = format!("/threads/{other}/messages?wait=false");
+    let (status, body) = app.call(Method::POST, &foreign, with(&names[..1])).await;
+    assert_eq!(status, 400, "{body}");
+    let many = vec![names[0].clone(); 11];
+    assert_eq!(app.call(Method::POST, &path, with(&many)).await.0, 400);
+
+    let (status, body) = app.call(Method::POST, &path, with(&names[..2])).await;
+    assert_eq!(status, 202, "{body}");
+    let more = json!({"prompt": "And this?", "pictures": names[2..], "now": true});
+    let (_, body) = app.call(Method::POST, &path, more).await;
+    assert_eq!(body["status"], "queued", "{body}");
+    until("the answer", || rows(&app, &chat).len() == 3).await;
+    until("the end", || waiting(&app, &chat).is_empty()).await;
+    assert_eq!(app.ask(&chat, "And now?").await, "Without one.");
+
+    let lines = app.claude.received();
+    let messages = lines.iter().filter(|line| line["type"] == "user");
+    let seen: Vec<_> = messages.map(pictures_to_claude).collect();
+    assert_eq!(seen, [&[PNG_IN_BASE64; 2][..], &[PNG_IN_BASE64], &[]]);
+    let detail = app.get(&format!("/threads/{chat}")).await;
+    let kept = detail["messages"].as_array().unwrap().iter();
+    let kept: Vec<_> = kept.map(|row| row["pictures"].clone()).collect();
+    let none = Value::Null;
+    assert_eq!(kept[..2], [json!(names[..2]), json!(names[2..])]);
+    assert_eq!(kept[2..], [none.clone(), none.clone(), none]);
+
+    // They go with the chat, and only its own.
+    let (_, body) = app.add_picture(&other, PNG).await;
+    let stays = body["name"].as_str().unwrap().to_owned();
+    let (status, body) = app
+        .call(Method::DELETE, &format!("/threads/{chat}"), json!({}))
+        .await;
+    assert!(status < 300, "{body}");
+    let folder = data.join("m.db.pictures");
+    until("the pictures are gone", || !folder.join(&chat).exists()).await;
+    let stays = folder.join(&other).join(stays);
+    assert!(stays.is_file());
+
+    // A Mirk with another database, here one without a file, does not know the chat.
+    drop(app);
+    let app = App::start(claude(&[]), codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    assert_eq!(app.add_picture(&chat, PNG).await.0, 409);
+    assert!(stays.is_file());
+    drop(app);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+/// Whatever moment a message arrives at: the tool gets it once, and the chat shows it once.
+#[tokio::test]
+async fn no_message_is_lost_or_doubled_at_the_end_of_an_answer() {
+    const ROUNDS: usize = 30;
+    let is_stopped = |round: usize| round % 10 == 9;
+    let id = new_id();
+    let listen = json!({"listen": {"session": id, "seed": 7}});
+    let tool = claude(&[no_other_windows(), chat_part(&[]), greeting(), vec![listen]]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("/threads/{chat}/messages?wait=false");
+    let mut sent = Vec::new();
+    for round in 0..ROUNDS {
+        for (part, wait) in [("a", 0), ("b", round * 7 % 90), ("c", round * 3 % 11)] {
+            tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+            let prompt = format!("Look at {part}{round}.");
+            let body = json!({"prompt": prompt, "now": true});
+            let (status, body) = app.call(Method::POST, &path, body).await;
+            assert_eq!(status, 202, "{body}");
+            sent.push((prompt, round));
+        }
+        // Now and then the person stops it.
+        if is_stopped(round) {
+            app.stop(&chat).await;
+        }
+        until("the answer", || {
+            let thread = app.store.get_thread(&chat).unwrap().unwrap();
+            let session = app.store.get_or_create_session(&thread.session_id);
+            let session = session.unwrap();
+            session.pending_queue.is_empty() && !session.state.is_locked()
+        })
+        .await;
+    }
+    let shown: Vec<String> = rows(&app, &chat).into_iter().map(|row| row.0).collect();
+    let worked_on = app.claude.answered();
+    let mut together = 0;
+    for (prompt, round) in &sent {
+        let count = |texts: &[String]| texts.iter().filter(|text| text.contains(prompt)).count();
+        assert_eq!(count(&shown), 1, "{prompt} in the chat");
+        let times: usize = worked_on.iter().map(|texts| count(texts)).sum();
+        // A stopped one has no answer, so it can run again.
+        let is_right = times == 1 || (is_stopped(*round) && times > 0);
+        assert!(is_right, "{prompt} reached the tool {times} times");
+    }
+    for texts in &worked_on {
+        together += usize::from(texts.len() > 1);
+    }
+    // Both kinds of ends have come up.
+    assert!(together > ROUNDS / 10, "{together}");
+    assert!(
+        worked_on.len() > ROUNDS + ROUNDS / 10,
+        "{}",
+        worked_on.len()
+    );
+}
+
+#[tokio::test]
+async fn a_server_of_the_agent_goes_on_after_the_answer_until_it_is_stopped() {
+    let id = new_id();
+    let secret = format!("sk-ant-{}", "a1B2".repeat(12));
+    let command = format!("KEY={secret} npm run dev");
+    let runs = |task: &str| {
+        let tasks = json!([{"task_id": task, "task_type": "local_bash", "description": "Shop"}]);
+        json!({"send": {"type": "system", "subtype": "background_tasks_changed",
+            "session_id": id, "tasks": tasks}})
+    };
+    let begun = |task: &str| {
+        vec![
+            json!({"send": {"type": "assistant", "uuid": new_id(), "parent_tool_use_id": null,
+                "message": {"content": [{"type": "tool_use", "id": "step", "name": "Bash",
+                    "input": {"command": command, "run_in_background": true}}]}}}),
+            json!({"send": {"type": "system", "subtype": "task_started", "session_id": id,
+                "task_id": task, "tool_use_id": "step", "task_type": "local_bash"}}),
+            runs(task),
+        ]
+    };
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&id),
+        begun("one"),
+        answer("It runs."),
+        vec![
+            json!({"expect": {"request": {"subtype": "stop_task", "task_id": "one"}}}),
+            json!({"send": {"type": "system", "subtype": "background_tasks_changed",
+                "session_id": id, "tasks": []}}),
+        ],
+        begin(&id),
+        begun("two"),
+        answer("It runs again."),
+    ]);
+    let mut app = App::start(tool, codex(&[]), CLAUDE).await;
+    let (chat, other) = (app.chat().await, app.chat().await);
+    assert_eq!(app.ask(&chat, "Start the shop").await, "It runs.");
+
+    let detail = app.get(&format!("/threads/{chat}")).await;
+    let work = &detail["background_work"][0];
+    assert_eq!(
+        (&work["id"], &work["title"]),
+        (&json!("one"), &json!("Shop"))
+    );
+    let shown = work["command"].as_str().unwrap();
+    assert!(shown.ends_with("npm run dev") && !shown.contains(&secret));
+    let told = async {
+        loop {
+            if let Ok(ServerWsEvent::BackgroundWork {
+                thread_id, tasks, ..
+            }) = app.events.recv().await
+            {
+                return (thread_id, tasks);
+            }
+        }
+    };
+    let (thread_id, tasks) = told.await;
+    assert_eq!((&thread_id, &tasks[0]), (&chat, work));
+
+    // Only its own chat can stop it.
+    let stop = |chat: &str| format!("/threads/{chat}/background/one/stop");
+    let (status, body) = app.call(Method::POST, &stop(&other), json!({})).await;
+    assert_eq!((status, &body["found"]), (200, &json!(false)));
+    let status = app.call(Method::POST, &stop("th-0"), json!({})).await.0;
+    assert_eq!(status, 404);
+    let (status, body) = app.call(Method::POST, &stop(&chat), json!({})).await;
+    assert_eq!((status, &body["found"]), (200, &json!(true)));
+    let running = || mirk_bridge::agents::background_tasks(&id).len();
+    until("the end of the server", || running() == 0).await;
+
+    // It ends with its chat.
+    assert_eq!(app.ask(&chat, "And again").await, "It runs again.");
+    assert_eq!((running(), app.claude.off_script().len()), (1, 0));
+    let path = format!("/threads/{chat}");
+    assert_eq!(app.call(Method::DELETE, &path, json!({})).await.0, 200);
+    until("the end of the program", || running() == 0).await;
 }
 
 /// The answer to a request can get lost on its way, and then the page or the browser asks again.

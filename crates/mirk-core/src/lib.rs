@@ -43,8 +43,8 @@ pub use router::{
 pub use saver::TokenSaver;
 pub use skills::{ScoredSkill, SkillEngine, SkillSelectionReport};
 pub use state_machine::{
-    ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionMachine, SessionState,
-    StateMachineError, TransitionRecord,
+    ChatTurn, ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionMachine,
+    SessionState, StateMachineError, TransitionRecord,
 };
 pub use test_runs::{TestReport, TestRunSummary, TestRuns, TestStatus};
 pub use token_engine::{

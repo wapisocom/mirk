@@ -6,16 +6,18 @@ use super::process::Process;
 use super::transcript::Transcript;
 use super::Launch;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::Instant;
 
-/// After its answer Claude still writes to the session's file for a moment. Nobody can have gone on
-/// with the session in another window that soon.
-const LAST_WRITES: Duration = Duration::from_secs(2);
+/// With a message or shortly after it Claude also writes to the session's file. Nobody can have gone
+/// on with the session in another window that soon.
+const LAST_WRITES: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2_000 });
+/// So long after the last answer goes on what Claude has left running, such as a dev server.
+const BACKGROUND_TIME: Duration = Duration::from_secs(60 * 60);
 
 type Taker = oneshot::Sender<Kept>;
 
@@ -37,7 +39,9 @@ static LEFT: Shared<Transcript> = LazyLock::new(Mutex::default);
 static FREE_SINCE: Shared<Instant> = LazyLock::new(Mutex::default);
 /// How often each program was told to start afresh.
 static RESTARTS: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
-/// Wakes the programs that wait after a change of [`RESTARTS`].
+/// Sessions whose chat is gone, until their program has ended.
+static LET_GO: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Wakes the programs that wait after a change of [`RESTARTS`] or [`LET_GO`].
 static RESTARTED: Notify = Notify::const_new();
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,6 +72,14 @@ pub(super) async fn restart(program: &Path) {
     RESTARTED.notify_waiters();
     for mut over in waiting {
         while over.changed().await.is_ok() {}
+    }
+}
+
+/// Ends the program of a session once it waits, with all that it has left running.
+pub(super) fn let_go(id: &str) {
+    if is_held(id) {
+        lock(&LET_GO).insert(id.to_string());
+        RESTARTED.notify_waiters();
     }
 }
 
@@ -112,6 +124,7 @@ impl Drop for Hold {
     fn drop(&mut self) {
         let mut held = held();
         lock(&FREE_SINCE).insert(self.0.clone(), Instant::now());
+        lock(&LET_GO).remove(&self.0);
         held.remove(&self.0);
     }
 }
@@ -125,7 +138,7 @@ pub(super) struct Kept {
     pub(super) process: Process,
     pub(super) launch: Launch,
     pub(super) hold: Hold,
-    /// The session's file after the last turn; `None` before [`LAST_WRITES`] is over.
+    /// The session's file as this program has left it; `None` before [`LAST_WRITES`] is over.
     pub(super) transcript: Option<Transcript>,
 }
 
@@ -187,8 +200,9 @@ pub(super) async fn take(id: &str) -> Taken {
     }
 }
 
-/// Keeps the program for `time`, then ends it. With no time it is ended right away, and whoever
-/// wants the session waits until that is done.
+/// Keeps the program for `time`, or longer while something that Claude has started still runs, then
+/// ends it. With no time it is ended right away, and whoever wants the session waits until that is
+/// done.
 pub(super) fn keep(kept: Kept, time: Duration) {
     let (taker, mut asked) = oneshot::channel::<Taker>();
     let (is_over, over) = watch::channel(());
@@ -202,15 +216,27 @@ pub(super) fn keep(kept: Kept, time: Duration) {
         let _is_over = is_over;
         let mut kept = kept;
         kept.transcript = None;
-        let written = Instant::now() + LAST_WRITES;
-        let until = Instant::now() + time;
-        let mut looked = false;
+        let last = Instant::now() + BACKGROUND_TIME;
+        let mut until = Instant::now() + time;
+        let mut look = Instant::now() + LAST_WRITES;
+        // The file has changed without a word of this program, once seen and then for sure.
+        let (mut seems_elsewhere, mut is_elsewhere) = (false, false);
+        let mut works_alone = false;
         loop {
             // Before the look at the number of restarts, so that none is missed in between.
             let restarted = RESTARTED.notified();
-            if time.is_zero() || kept.is_outdated() {
+            if time.is_zero() {
                 break;
             }
+            if lock(&LET_GO).contains(kept.hold.id()) {
+                kept.process.watch.forget();
+                break;
+            }
+            if kept.is_outdated() {
+                kept.process.watch.why_ended = "Claude Code had to start afresh.";
+                break;
+            }
+            let has_work = kept.process.watch.has_commands();
             tokio::select! {
                 () = restarted => {}
                 taker = &mut asked => {
@@ -222,23 +248,49 @@ pub(super) fn keep(kept: Kept, time: Duration) {
                     }
                     break;
                 }
-                message = kept.process.next() => match message {
-                    None => break,
+                message = kept.process.next() => {
+                    let Some(message) = message else { break };
+                    let begins = begins_turn(&message);
+                    if !is_elsewhere && (begins || has_work) {
+                        // It writes to its file now.
+                        kept.transcript = None;
+                        seems_elsewhere = false;
+                        look = Instant::now() + LAST_WRITES;
+                    }
                     // Claude may go on by itself, e.g. when a background command ends. Nobody would
                     // see that work, so it is stopped; the next message finds the news.
-                    Some(message) if begins_turn(&message) => {
-                        kept.process.request(super::interrupt());
-                        kept.transcript = None;
-                        break;
+                    if begins {
+                        if !std::mem::replace(&mut works_alone, true) {
+                            // The news of other commands stay, unless this is the end.
+                            kept.process.request(super::interrupt(!has_work));
+                        }
+                        if !has_work {
+                            break;
+                        }
+                    } else {
+                        works_alone &= message["type"] != "result";
+                        kept.process.refuse_request(&message);
                     }
-                    Some(message) => kept.process.refuse_request(&message),
-                },
-                () = tokio::time::sleep_until(written), if !looked => {
-                    looked = true;
-                    kept.transcript =
-                        Transcript::find(&kept.launch.config, kept.hold.id()).await;
+                    if has_work && !kept.process.watch.has_commands() {
+                        until = Instant::now() + time;
+                    }
                 }
-                () = tokio::time::sleep_until(until) => break,
+                () = tokio::time::sleep_until(look), if !is_elsewhere => {
+                    look = Instant::now() + LAST_WRITES;
+                    if kept.transcript.is_none() {
+                        kept.transcript =
+                            Transcript::find(&kept.launch.config, kept.hold.id()).await;
+                    } else if kept.went_on_elsewhere() {
+                        // Its own message about what it has written may come a moment later.
+                        is_elsewhere = std::mem::replace(&mut seems_elsewhere, true);
+                    }
+                }
+                () = tokio::time::sleep_until(until), if !has_work => break,
+                () = tokio::time::sleep_until(last), if has_work => {
+                    kept.process.watch.why_ended =
+                        "It ran for an hour after the last answer, so Mirk has ended it.";
+                    break;
+                }
             }
         }
         kept.end().await;
@@ -247,7 +299,11 @@ pub(super) fn keep(kept: Kept, time: Duration) {
     });
 }
 
-fn begins_turn(message: &Value) -> bool {
+/// Whether Claude itself works now. The messages of its helpers do not tell that.
+pub(super) fn begins_turn(message: &Value) -> bool {
+    if !message["parent_tool_use_id"].is_null() {
+        return false;
+    }
     match message["type"].as_str() {
         Some("system") => message["subtype"] == "init",
         kind => matches!(kind, Some("assistant" | "stream_event")),

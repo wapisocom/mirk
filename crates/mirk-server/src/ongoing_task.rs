@@ -48,6 +48,10 @@ fn last_answer(earlier: &[ChatMessageRecord]) -> Option<Kept> {
     let mut found: Option<Kept> = None;
     let mut tried: Option<Kept> = None;
     for message in earlier.iter().rev() {
+        if message.selection_reason.as_deref() == Some(mirk_store::READ_DURING_ANSWER) {
+            // Only a part of the message before it.
+            continue;
+        }
         if message.role == "user" {
             match message_kind(&message.content) {
                 MessageKind::SmallTalk | MessageKind::Aside => {}
@@ -109,6 +113,7 @@ mod tests {
             code_diff: None,
             handoff: None,
             arbiter: None,
+            pictures: Vec::new(),
             needs_approval: false,
             created_at: String::new(),
         }

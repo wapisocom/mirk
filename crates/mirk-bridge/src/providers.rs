@@ -1807,7 +1807,7 @@ async fn run_claude_print(
         mirk_core::PermissionMode::Ask => {
             run_claude_print_once(bin, dir, model_id, prompt, resume_id, effort, fork, None).await
         }
-        mirk_core::PermissionMode::AutoEdit => {
+        mirk_core::PermissionMode::AutoEdit | mirk_core::PermissionMode::Auto => {
             let res = run_claude_print_once(
                 bin,
                 dir,
@@ -1881,7 +1881,7 @@ async fn run_gemini_print(
     ensure_safe_model_id(model_id)?;
     let extra_args: &[&str] = match permission_mode {
         mirk_core::PermissionMode::Ask => &["--prompt= ", "-m", model_id],
-        mirk_core::PermissionMode::AutoEdit => {
+        mirk_core::PermissionMode::AutoEdit | mirk_core::PermissionMode::Auto => {
             &["--prompt= ", "--approval-mode", "auto_edit", "-m", model_id]
         }
         mirk_core::PermissionMode::FullAuto => &["--prompt= ", "-y", "-m", model_id],

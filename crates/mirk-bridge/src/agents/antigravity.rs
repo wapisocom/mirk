@@ -323,7 +323,8 @@ impl RunningTurn {
                         self.withdraw_all().await;
                         give_up.set(tokio::time::sleep(STOP_LIMIT));
                     }
-                    Some(TurnCommand::Stop) => {}
+                    // It takes one message at a time; dropping `done` says so.
+                    Some(TurnCommand::Stop | TurnCommand::Say { .. }) => {}
                     None => has_handles = false,
                 },
                 () = &mut give_up, if self.stopping => {
@@ -491,7 +492,7 @@ impl RunningTurn {
         let decided = match self.access {
             Access::FullAuto => Some(Decision::Allow),
             Access::ReadOnly => Some(Decision::Deny),
-            Access::Ask | Access::AutoEdit => None,
+            Access::Ask | Access::AutoEdit | Access::Auto => None,
         };
         if let Some(decision) = decided.filter(|_| open.is_permission()) {
             if let Ok(answer) = open.answer(&decision) {

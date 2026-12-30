@@ -1812,6 +1812,7 @@ name = "mirk-cli"
 version = "0.8.6"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "futures-util",
  "mirk-adapters",
@@ -1828,6 +1829,8 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "uuid",
+ "windows",
+ "winreg",
  "winresource",
  "winsafe",
  "wry",

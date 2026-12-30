@@ -186,20 +186,27 @@ pub struct Since {
     pub done: DateTime<Utc>,
 }
 
+/// When the last message that came with the terminal was written.
+pub(crate) fn last_of(
+    role: &str,
+    messages: &[mirk_store::ChatMessageRecord],
+) -> Option<DateTime<Utc>> {
+    let last = messages.iter().rev().find(|m| {
+        // What was typed in another program came without it. One that was read during an answer may
+        // have been on its way when the last command ended.
+        let reason = m.selection_reason.as_deref().unwrap_or_default();
+        let is_other =
+            reason.starts_with(crate::IMPORTED_FROM) || reason == mirk_store::READ_DURING_ANSWER;
+        m.role == role && !is_other
+    })?;
+    crate::utc_time(&last.created_at)
+}
+
 impl Since {
     pub(crate) fn last_message(messages: &[mirk_store::ChatMessageRecord]) -> Option<Self> {
-        let at = |role: &str| {
-            let last = messages.iter().rev().find(|m| {
-                // What was typed in another program came without the terminal.
-                let elsewhere = m.selection_reason.as_deref();
-                let elsewhere = elsewhere.is_some_and(|r| r.starts_with(crate::IMPORTED_FROM));
-                m.role == role && !elsewhere
-            })?;
-            crate::utc_time(&last.created_at)
-        };
         Some(Self {
-            shown: at("user")?,
-            done: at("assistant")?,
+            shown: last_of("user", messages)?,
+            done: last_of("assistant", messages)?,
         })
     }
 
@@ -707,13 +714,28 @@ impl WorkspaceTerminalHub {
     ) -> Option<String> {
         let map = self.lock_map();
         let st = map.get(thread_id)?;
-        let news = st.entries.iter().rev();
-        let news = news.filter(|entry| since.is_none_or(|since| since.is_news(entry)));
-        let recent: Vec<&TerminalHistoryEntry> = news.take(5).collect();
-        if recent.is_empty() && st.cwd == workspace_root {
-            return None;
-        }
+        let is_news = |entry: &&TerminalHistoryEntry| since.is_none_or(|s| s.is_news(entry));
+        let recent: Vec<_> = st.entries.iter().rev().filter(is_news).take(5).collect();
+        (!recent.is_empty() || st.cwd != workspace_root).then(|| Self::told(st, recent))
+    }
 
+    /// The same for an agent that works: only what the person did there. It knows its own commands.
+    pub(crate) fn news_of_the_person(
+        &self,
+        thread_id: &str,
+        shown: DateTime<Utc>,
+    ) -> Option<String> {
+        let map = self.lock_map();
+        let st = map.get(thread_id)?;
+        let since = Since { shown, done: shown };
+        let is_news =
+            |entry: &&TerminalHistoryEntry| entry.source == "user" && since.is_news(entry);
+        let recent: Vec<_> = st.entries.iter().rev().filter(is_news).take(5).collect();
+        (!recent.is_empty()).then(|| Self::told(st, recent))
+    }
+
+    /// `recent`: the newest first.
+    fn told(st: &ThreadTerminalState, recent: Vec<&TerminalHistoryEntry>) -> String {
         let mut out = format!(
             "[MIRK INTEGRATED WORKSPACE TERMINAL SNAPSHOT]\nActive shell: {} | Current terminal directory: `{}`\n",
             st.shell.as_str(),
@@ -756,7 +778,7 @@ impl WorkspaceTerminalHub {
                 out.push_str("\n  ```\n");
             }
         }
-        Some(out)
+        out
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -168,7 +168,7 @@ pub(super) fn allowed_by(
         (Access::FullAuto, Ask::FileChange | Ask::Permissions(_)) => true,
         // Without fields it is a yes-or-no question about a tool; a web page is not.
         (Access::FullAuto, Ask::Form(fields)) => fields.is_empty() && params["url"].is_null(),
-        (Access::AutoEdit, Ask::FileChange) => {
+        (Access::AutoEdit | Access::Auto, Ask::FileChange) => {
             let changes = changes.and_then(Value::as_array).filter(|c| !c.is_empty());
             params["grantRoot"].is_null()
                 && changes.is_some_and(|changes| {
@@ -701,6 +701,12 @@ mod tests {
         };
         let inside = change(&project.join("src").join("new.rs"));
         assert!(edit(Access::AutoEdit, &inside, json!({})));
+        assert!(edit(Access::Auto, &inside, json!({})));
+        assert!(!edit(
+            Access::Auto,
+            &change(&folder.join("other.rs")),
+            json!({})
+        ));
         assert!(!edit(Access::Ask, &inside, json!({})));
         assert!(!edit(Access::ReadOnly, &inside, json!({})));
         assert!(!edit(Access::AutoEdit, &inside, json!({"grantRoot": "/"})));
@@ -742,6 +748,7 @@ mod tests {
         assert!(command(Access::FullAuto, "command"));
         assert!(!command(Access::FullAuto, "humanCommand"));
         assert!(!command(Access::AutoEdit, "command"));
+        assert!(!command(Access::Auto, "command"));
         assert!(!allowed_by(
             Access::FullAuto,
             &Ask::Questions,

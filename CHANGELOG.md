@@ -6,6 +6,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Talk to the agent while it works.** Enter hands your message to Claude or Codex at once, and it takes it into
+  account at its next step. Alt+Enter, or the button with the clock, sends it after the answer as before. A message
+  that waits has *Send now*.
+- **Pictures in a message.** Paste a picture, drop it on the window or choose a file: Claude and Codex see it. Up to ten
+  for one message; Mirk makes large ones smaller.
+- **Servers and long commands go on after the answer.** What Claude starts in the background, for example a dev server,
+  used to end two minutes after its answer at the latest. Now it runs for up to an hour, and a line above the message
+  box shows it with a *Stop* button. When a command ends, *Go on* asks the agent to look at the result.
+  - This works for Claude on this computer. Claude Code itself may end a command earlier, usually after 30 minutes.
+- **Access "Auto".** Claude and Codex check each command themselves, and ask you only when they are not sure. Where the
+  tool or the model cannot do that, *Auto* works like *Auto-Edit*.
+- Mirk Studio on Windows: a notice of Windows says which chat is done or needs your answer while you are in another
+  window or Mirk runs next to the clock. A click opens the chat. The menu of the icon next to the clock turns it off.
+
+### Changed
+- Another model, effort or access for a chat with Claude takes milliseconds. Claude Code is not started again for it, so
+  what runs in the background goes on. Only a change to *Full Auto* still needs a new start.
+- *Full Auto* is no longer the recommended choice, *Auto* is: *Full Auto* runs everything without a check, and Anthropic
+  recommends that only for isolated computers.
+
+### Fixed
+- When Claude gives work to helpers, the answer waits until they are done. Mirk ended it too early, and what they had
+  found was lost.
+
 ## [0.8.6] - 2026-12-30
 
 ### Added

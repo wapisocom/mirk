@@ -243,6 +243,17 @@ impl Answer {
         self.live.set(text)
     }
 
+    /// Claude has answered, but it goes on: another message waits for it.
+    pub(super) fn goes_on(&mut self, result: &str) -> Option<AgentEvent> {
+        let result = result.trim();
+        if self.live.text().contains(result) {
+            return None;
+        }
+        self.done.push((String::new(), result.to_string()));
+        let text = self.complete();
+        self.live.set(text)
+    }
+
     /// The whole answer once the turn is over. `result` is what Claude itself calls the answer.
     pub(super) fn finish(&mut self, result: &str) -> String {
         let (written, result) = (self.live.text().trim(), result.trim());

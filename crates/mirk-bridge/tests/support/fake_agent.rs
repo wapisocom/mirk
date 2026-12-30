@@ -144,6 +144,12 @@ impl FakeAgent {
         self.strings("note")
     }
 
+    /// The texts that a tool which listens has answered, together as it did.
+    pub fn answered(&self) -> Vec<Vec<String>> {
+        let texts = |list: Value| -> Vec<String> { serde_json::from_value(list).unwrap() };
+        self.log("answered").into_iter().map(texts).collect()
+    }
+
     /// Where the conversation left the script; empty when all went as planned.
     pub fn off_script(&self) -> Vec<String> {
         self.strings("off_script")

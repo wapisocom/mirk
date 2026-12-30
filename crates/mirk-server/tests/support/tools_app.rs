@@ -183,6 +183,15 @@ impl App {
         (status, answer.json().await.unwrap_or_default())
     }
 
+    /// Adds a picture for a message that is still written.
+    pub async fn add_picture(&self, chat: &str, bytes: &[u8]) -> (u16, Value) {
+        let url = format!("{}/threads/{chat}/pictures", self.base);
+        let answer = self.http.post(url).body(bytes.to_vec()).send().await;
+        let answer = answer.unwrap();
+        let status = answer.status().as_u16();
+        (status, answer.json().await.unwrap_or_default())
+    }
+
     pub async fn get(&self, path: &str) -> Value {
         let (status, body) = self.call(Method::GET, path, json!({})).await;
         assert_eq!(status, 200, "{path}: {body}");

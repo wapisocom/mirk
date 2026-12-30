@@ -203,6 +203,9 @@ pub enum PermissionMode {
     /// and local build/test operations across SDKs & APIs; only gates external/catastrophic ops
     /// (`git push`, `DROP DATABASE`, production deploys, `sudo`, `mkfs`, pipe-to-shell).
     AutoEdit,
+    /// Like `AutoEdit`, and the tool itself checks each command that would need an approval: what it
+    /// takes for harmless runs without a question. A tool without such a check works as in `AutoEdit`.
+    Auto,
     /// Full unattended execution: bypasses all approval gates for both file and shell/git operations.
     FullAuto,
     /// Strict human gate: requires explicit approval on every `APPROVAL_KEYWORDS` match.
@@ -581,7 +584,7 @@ pub fn requires_approval_for_mode(prompt: &str, mode: PermissionMode) -> bool {
             let words = tokenize_words(&lower);
             needs_human_approval(&lower, &words)
         }
-        PermissionMode::AutoEdit => {
+        PermissionMode::AutoEdit | PermissionMode::Auto => {
             let lower = fold_text(prompt);
             let words = tokenize_words(&lower);
             count_keywords(&words, &CATASTROPHIC_APPROVAL_KEYWORDS) > 0
@@ -3041,10 +3044,9 @@ mod tests {
             assert!(requires_approval_for_mode(p, PermissionMode::Ask), "{p}");
         }
         for p in ["CANLIYA AL", "canliya al", "PRODÜKSİYON"] {
-            assert!(
-                requires_approval_for_mode(p, PermissionMode::AutoEdit),
-                "{p}"
-            );
+            for mode in [PermissionMode::AutoEdit, PermissionMode::Auto] {
+                assert!(requires_approval_for_mode(p, mode), "{p}");
+            }
         }
         for p in ["silver theme", "silent mode", "açıkla", "hello"] {
             assert!(!requires_approval_for_mode(p, PermissionMode::Ask), "{p}");

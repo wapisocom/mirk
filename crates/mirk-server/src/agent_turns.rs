@@ -8,13 +8,16 @@
 use super::*;
 use crate::session_sync::OwnTurns;
 use mirk_bridge::agents::{
-    self, Access, AgentError, AgentEvent, AgentKind, ApprovalRequest, Decision, EndedCommand, Turn,
-    TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
+    self, Access, AgentError, AgentEvent, AgentKind, ApprovalRequest, Decision, EndedCommand, Said,
+    Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use mirk_bridge::morse_agent::{MorseProgressCallback, MorseTaskStep};
 use mirk_bridge::providers::{self, ClaudeResume, WorkingTreeSnapshot};
 use mirk_bridge::{MorseLiveProgress, ProviderTurnOutput};
+use mirk_core::state_machine::PendingCommand;
 use mirk_core::{PlanNews, TestReport, TestRuns, TestStatus};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant as Clock;
@@ -32,6 +35,8 @@ pub(crate) struct AgentTurns {
     running: Mutex<Vec<Running>>,
     ended: Notify,
     open: Mutex<Vec<OpenApproval>>,
+    /// A message waits now in one of the chats, or it may be handed over now.
+    pub(crate) queue_changed: Notify,
     /// Programs without the protocol, by path and version: an update gets a new chance.
     too_old: Mutex<HashSet<String>>,
     last_number: std::sync::atomic::AtomicU64,
@@ -182,6 +187,12 @@ pub(crate) struct TurnScope<'a> {
     pub note: Mutex<Option<String>>,
     /// The tests that ran during the message, whoever started them.
     pub checks: Mutex<TestRuns>,
+    /// What the person wrote during the answer, as far as the tool has read it.
+    pub said: Mutex<Vec<String>>,
+    /// The pictures that go with the message.
+    pub pictures: Vec<PathBuf>,
+    /// The session that has them already.
+    pub pictures_in: Mutex<Option<String>>,
 }
 
 /// Keeps the agent's own task list of a chat and shows it.
@@ -362,6 +373,11 @@ impl TurnScope<'_> {
     }
 
     async fn run_once(&self, call: Call<'_>, tested: &AtomicBool) -> Result<ProviderTurnOutput> {
+        anyhow::ensure!(
+            self.pictures.is_empty() || call.purpose == Purpose::Review,
+            "{} cannot look at pictures here, so nothing was sent to it.",
+            call.spec.name
+        );
         // The programs that Mirk only starts tell nothing about their commands.
         let printed: Mutex<HashMap<String, String>> = Mutex::default();
         let watch = |news: MorseLiveProgress| {
@@ -493,6 +509,12 @@ impl TurnScope<'_> {
             );
             request.prompt = providers::build_contextual_prompt(known, &prompt);
             request.session_id = resume.map(|r| r.session_id.to_string());
+            let has_pictures =
+                request.session_id.is_some() && *locked(&self.pictures_in) == request.session_id;
+            request.images = match has_pictures {
+                true => Vec::new(),
+                false => self.pictures.clone(),
+            };
             match self.play(kind, call, request.clone(), tested).await {
                 // The session is new to the tool, so it gets the whole conversation.
                 Err(err) if resume.is_some() && is_gone(&err) => {
@@ -515,6 +537,9 @@ impl TurnScope<'_> {
                 done => break done?,
             }
         };
+        if matches!(call.place, Place::Chat(_)) {
+            locked(&self.pictures_in).clone_from(&outcome.session_id);
+        }
         let mut reply = redact_sensitive_text(&outcome.reply);
         if outcome.status == TurnStatus::Stopped {
             let stopped = format!(
@@ -558,6 +583,162 @@ impl TurnScope<'_> {
         })
     }
 
+    /// `request` with what the person added while the tool worked on it.
+    pub(crate) fn with_said(&self, request: &str) -> String {
+        let said = locked(&self.said);
+        let said = said.iter().map(|text| {
+            format!("\n\n[Added by the person while the answer was being written]\n{text}")
+        });
+        std::iter::once(request.to_string()).chain(said).collect()
+    }
+
+    /// Hands the messages that wait in this chat over to the running turn, one after the other, as
+    /// long as they may be part of it. Each stays in the queue until the tool has read it: if the
+    /// turn ends before that, it simply runs next.
+    async fn hand_over(
+        &self,
+        kind: AgentKind,
+        call: Call<'_>,
+        turn: TurnHandle,
+        handed: &Mutex<BTreeMap<String, String>>,
+    ) -> Infallible {
+        let takes_messages = matches!(kind, AgentKind::Claude | AgentKind::Codex)
+            && call.purpose == Purpose::Answer
+            && matches!(call.place, Place::Chat(_));
+        if !takes_messages {
+            return std::future::pending().await;
+        }
+        let mut told = None;
+        loop {
+            let changed = self.state.agent_turns.queue_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            while let Some(said) = self.next_to_hand_over(call, handed, &mut told) {
+                let id = said.id.clone();
+                if !self.note_handed(&id, true) {
+                    // Taken out just now.
+                    continue;
+                }
+                if !turn.say(said).await {
+                    // It takes none, or none any more.
+                    self.note_handed(&id, false);
+                    return std::future::pending().await;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    fn note_handed(&self, task_id: &str, handed: bool) -> bool {
+        let session_id = &self.thread.session_id;
+        match self.state.store.set_handed(session_id, task_id, handed) {
+            Ok(Some(machine)) => {
+                self.state.broadcast_session_snapshot(&machine);
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                warn!("noting that a message was handed over failed: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// The first message for the working tool that it does not have, if it may be part of this turn.
+    /// `told`: until when it knows the terminal from the messages before.
+    fn next_to_hand_over(
+        &self,
+        call: Call<'_>,
+        handed: &Mutex<BTreeMap<String, String>>,
+        told: &mut Option<chrono::DateTime<Utc>>,
+    ) -> Option<Said> {
+        let session = self
+            .state
+            .store
+            .get_or_create_session(&self.thread.session_id);
+        let queue = session.ok()?.pending_queue;
+        let next = queue.into_iter().find(|next| {
+            // The others wait for the end of the answer, and hold up nothing.
+            let chat = next.chat.as_ref();
+            let is_for_now = chat.is_some_and(|chat| chat.request["now"] == true);
+            is_for_now && !locked(handed).contains_key(&next.task_id)
+        })?;
+        let pictures = next.chat.as_ref().map(|chat| chat.pictures());
+        let pictures = pictures.unwrap_or_default();
+        // One without its pictures begins a turn of its own, which tells what is missing.
+        let images = self.state.picture_files(&self.thread.thread_id, &pictures);
+        let images = images.ok()?;
+        if !self.may_join(call, &next) {
+            return None;
+        }
+        locked(handed).insert(next.task_id.clone(), next.prompt.clone());
+        let now = Utc::now();
+        let text = match self.news_of_the_terminal(told.replace(now)) {
+            Some(news) => format!("{news}\n[USER REQUEST]\n{}", next.prompt),
+            None => next.prompt,
+        };
+        Some(Said {
+            id: next.task_id,
+            text,
+            images,
+        })
+    }
+
+    /// What the person ran in the terminal since then, or since the message that began the turn.
+    fn news_of_the_terminal(&self, since: Option<chrono::DateTime<Utc>>) -> Option<String> {
+        if self.thread.computer.is_some() {
+            return None;
+        }
+        let since = since.or_else(|| {
+            let messages = self.state.store.list_messages(&self.thread.thread_id);
+            crate::terminal::last_of("user", &messages.ok()?)
+        })?;
+        let terminals = &self.state.terminals;
+        terminals.news_of_the_person(&self.thread.thread_id, since)
+    }
+
+    /// Whether a waiting message wants nothing that this turn does not have.
+    fn may_join(&self, call: Call<'_>, next: &PendingCommand) -> bool {
+        let Some(chat) = next.chat.as_ref() else {
+            return false;
+        };
+        let body = serde_json::from_value::<PostThreadMessageBody>(chat.request.clone());
+        let Ok(body) = body else {
+            return false;
+        };
+        let same_model = match body.model_override.as_deref() {
+            None | Some("" | "auto") => true,
+            Some(slug) => slug == call.spec.slug,
+        };
+        let same_effort = body
+            .effort_override
+            .is_none_or(|effort| effort.label() == call.effort);
+        // In "Ask First" the tool asks during the turn. In the others a dangerous message waits for
+        // an approval before it begins.
+        let is_allowed = exec_permission(body.permission_mode, ExecutionApproval::NotRequested)
+            == self.permission
+            && (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+                || !next.requires_approval_on_commit && !needs_approval(&next.prompt, &body));
+        let has_skills = body
+            .attached_skills
+            .is_some_and(|skills| !skills.is_empty());
+        // What Mirk looks up for a message only goes with one that begins a turn.
+        let has_lookups = || {
+            let wanted = mirk_bridge::devsly::detect_network_lookups(&next.prompt);
+            !wanted.is_empty() && self.state.devsly.api_key().is_some()
+        };
+        body.now
+            && !body.handoff
+            && chat.thread_id == self.thread.thread_id
+            // A command of the tool cannot be read during a turn.
+            && !next.prompt.trim_start().starts_with('/')
+            && same_model
+            && same_effort
+            && is_allowed
+            && !has_skills
+            && !has_lookups()
+    }
+
     /// One attempt, from the start of the turn to its end.
     async fn play(
         &self,
@@ -598,6 +779,10 @@ impl TurnScope<'_> {
         let mut draft = Draft::default();
         let mut silent_until = Clock::now() + SILENCE_LIMIT;
         let mut worked = false;
+        // What the person wrote in each of them, without what Mirk adds for the tool.
+        let handed = Mutex::default();
+        let handing = self.hand_over(kind, call, live.handle(), &handed);
+        tokio::pin!(handing);
         loop {
             let event = tokio::select! {
                 event = live.events.recv() => match event {
@@ -608,6 +793,7 @@ impl TurnScope<'_> {
                     show_draft(call, &text);
                     continue;
                 }
+                never = &mut handing => match never {},
                 () = tokio::time::sleep_until(silent_until) => {
                     if live.asks() {
                         silent_until = Clock::now() + SILENCE_LIMIT;
@@ -631,6 +817,9 @@ impl TurnScope<'_> {
                     self.note_command(tested, &folder, &ended);
                 }
                 AgentEvent::Edited => locked(&self.checks).files_changed(),
+                AgentEvent::Read(id) => {
+                    locked(&self.said).extend(locked(&handed).get(&id).cloned());
+                }
                 AgentEvent::Plan(news) if !aside => {
                     let name = &call.spec.name;
                     note_plan(self.state, self.thread, self.task_id, name, &session, news);
@@ -652,6 +841,7 @@ impl TurnScope<'_> {
                         | AgentEvent::Text(_)
                         | AgentEvent::Command(_)
                         | AgentEvent::Edited
+                        | AgentEvent::Read(_)
                         | AgentEvent::Plan(_) => {}
                     }
                 }
@@ -686,6 +876,7 @@ fn shows_work(event: &AgentEvent) -> bool {
         AgentEvent::Approval(_)
         | AgentEvent::Command(_)
         | AgentEvent::Edited
+        | AgentEvent::Read(_)
         | AgentEvent::Plan(_) => true,
         AgentEvent::Session { .. } | AgentEvent::ApprovalGone(_) => false,
     }
@@ -842,6 +1033,11 @@ impl LiveTurn {
         }
     }
 
+    fn handle(&self) -> TurnHandle {
+        let rest = self.rest.as_ref().expect("the turn runs");
+        rest.handle.clone()
+    }
+
     /// Whether the person has a question to answer.
     fn asks(&self) -> bool {
         self.rest.as_ref().is_some_and(|rest| {
@@ -929,12 +1125,34 @@ impl Rest {
                 let _ = self.state.events_tx.send(event);
             }
             AgentEvent::ApprovalGone(id) => self.state.close_approvals(self.number, Some(id)),
+            AgentEvent::Read(id) => self.message_was_read(id),
             other => (self.save)(other),
+        }
+    }
+
+    /// Counts also when the turn is being stopped: the message must not run once more.
+    fn message_was_read(&self, task_id: &str) {
+        let store = &self.state.store;
+        match store.waiting_message_was_read(&self.session_id, task_id) {
+            // The page reads the chat and the queue together, so it stands in one of them.
+            Ok(Some(_)) => {
+                let _ = self.state.events_tx.send(ServerWsEvent::ChatChanged {
+                    session_id: self.session_id.clone(),
+                    thread_id: self.thread_id.clone(),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => warn!("saving a message that the tool has read failed: {err:#}"),
         }
     }
 
     fn end(&self) {
         self.state.close_approvals(self.number, None);
+        match self.state.store.take_back_handed(&self.session_id) {
+            Ok(Some(machine)) => self.state.broadcast_session_snapshot(&machine),
+            Ok(None) => {}
+            Err(err) => warn!("taking back messages that were not read failed: {err:#}"),
+        }
         let turns = &self.state.agent_turns;
         locked(&turns.running).retain(|r| r.number != self.number);
         turns.ended.notify_waiters();

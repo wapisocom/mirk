@@ -7,8 +7,8 @@ use super::last_list::{self, FolderStamp};
 use super::rpc::{Incoming, RpcError};
 use super::{child, LiveText, TurnCommand, EVENT_BUFFER};
 use super::{
-    Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, SessionInfo, SessionState,
-    Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
+    Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, Said, SessionInfo,
+    SessionState, Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use crate::morse_agent::MorseUsage;
 use crate::session_importer::{is_remote_codex_originator, redact_sensitive_text};
@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 /// Opening a session can start the person's MCP servers.
@@ -37,6 +38,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         place,
         incoming,
         setup,
+        reviewer,
     } = open_thread(&server, &req, summary_limit(&req, &program)).await?;
     let (handle, commands) = TurnHandle::new();
     let (events, receiver) = mpsc::channel(EVENT_BUFFER);
@@ -58,12 +60,16 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         open: Vec::new(),
         changes: HashMap::new(),
         helpers: HashMap::new(),
+        said: Vec::new(),
+        early: Vec::new(),
+        handing: JoinSet::new(),
         last_activity: String::new(),
         usage: MorseUsage::default(),
         stop_until: None,
         unconfirmed: false,
     };
-    let message = turn_params(&run.place.thread, &req, &setup);
+    let mut message = turn_params(&run.place.thread, &req, &setup);
+    message["approvalsReviewer"] = reviewer;
     let task = tokio::spawn(run.play(message, commands));
     Ok((handle, receiver, task))
 }
@@ -165,7 +171,20 @@ fn access_words(access: Access) -> (&'static str, &'static str, &'static str) {
         Access::ReadOnly => ("read-only", "readOnly", "never"),
         Access::Ask => ("read-only", "readOnly", "on-request"),
         // Codex keeps its sandbox. What it asks for beyond that, `approvals::allowed_by` decides.
-        Access::AutoEdit | Access::FullAuto => ("workspace-write", "workspaceWrite", "on-request"),
+        Access::AutoEdit | Access::Auto | Access::FullAuto => {
+            ("workspace-write", "workspaceWrite", "on-request")
+        }
+    }
+}
+
+const AUTO_REVIEW: &str = "auto_review";
+
+/// Who answers when Codex wants more than its sandbox allows. Only in `Auto` may another model of
+/// Codex do it: it lets harmless requests through and refuses the others.
+fn reviewer(access: Access) -> &'static str {
+    match access {
+        Access::Auto => AUTO_REVIEW,
+        _ => "user",
     }
 }
 
@@ -175,6 +194,8 @@ struct Opened {
     incoming: mpsc::UnboundedReceiver<Incoming>,
     /// Codex's whole answer.
     setup: Value,
+    /// See [`reviewer`].
+    reviewer: Value,
 }
 
 const SUMMARY_LIMIT: &str = "model_auto_compact_token_limit";
@@ -203,8 +224,7 @@ async fn open_thread(
         "cwd": req.cwd.to_string_lossy(),
         "sandbox": sandbox,
         "approvalPolicy": approval,
-        // Codex may otherwise let another model decide.
-        "approvalsReviewer": "user",
+        "approvalsReviewer": reviewer(req.access),
     });
     if let Some(limit) = summary_limit {
         params["config"] = json!({ SUMMARY_LIMIT: limit });
@@ -247,10 +267,20 @@ async fn open_thread(
 async fn open(
     server: Arc<Server>,
     method: &str,
-    params: Value,
+    mut params: Value,
     mut taken: Option<(Place, mpsc::UnboundedReceiver<Incoming>)>,
 ) -> Result<Opened, AgentError> {
-    let answer = server.rpc.request(method, params, Some(OPEN_LIMIT)).await;
+    let ask = |params: &Value| {
+        let params = params.clone();
+        server.rpc.request(method, params, Some(OPEN_LIMIT))
+    };
+    let mut answer = ask(&params).await;
+    let is_unknown = |error: &RpcError| matches!(error, RpcError::Remote { message, .. } if message.contains(AUTO_REVIEW));
+    // Some versions know only the person. `Auto` works like `AutoEdit` there.
+    if params["approvalsReviewer"] == AUTO_REVIEW && answer.as_ref().is_err_and(is_unknown) {
+        params["approvalsReviewer"] = reviewer(Access::AutoEdit).into();
+        answer = ask(&params).await;
+    }
     let setup = answer.map_err(|error| {
         if let (Some((place, _)), RpcError::Remote { .. }) = (&mut taken, &error) {
             place.not_opened();
@@ -272,6 +302,7 @@ async fn open(
         place,
         incoming,
         setup,
+        reviewer: params["approvalsReviewer"].take(),
     })
 }
 
@@ -305,20 +336,23 @@ fn still_working() -> AgentError {
     AgentError::Busy("Codex is still working on the last message of this chat.".to_string())
 }
 
+fn input_of(text: &str, images: &[PathBuf]) -> Vec<Value> {
+    let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
+    let picture = |path: &PathBuf| json!({"type": "localImage", "path": path.to_string_lossy()});
+    input.extend(images.iter().map(picture));
+    input
+}
+
 fn turn_params(thread: &str, req: &TurnRequest, setup: &Value) -> Value {
-    let mut input = vec![json!({"type": "text", "text": req.prompt, "text_elements": []})];
-    let images = req.images.iter();
-    input.extend(images.map(|path| json!({"type": "localImage", "path": path.to_string_lossy()})));
     let (_, sandbox, approval) = access_words(req.access);
     let mut params = json!({
         "threadId": thread,
         "clientUserMessageId": uuid::Uuid::new_v4().to_string(),
-        "input": input,
+        "input": input_of(&req.prompt, &req.images),
         "cwd": req.cwd.to_string_lossy(),
         "model": req.model,
         "effort": req.effort,
         "approvalPolicy": approval,
-        "approvalsReviewer": "user",
     });
     // A session that was used a moment ago is still open in Codex, which then ignores the access
     // asked for while opening it. The person's own settings, such as more folders, count only when
@@ -414,6 +448,27 @@ struct OpenAsk {
     can_allow_session: bool,
 }
 
+/// A message that Codex got during the turn.
+struct Handed {
+    /// Mirk's own id.
+    id: String,
+    /// Codex repeats this one.
+    client_id: String,
+    text: String,
+    state: Reading,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Waits,
+    /// It is part of the chat now. When nothing follows any more, no model has seen it.
+    Recorded,
+    Read,
+}
+
+/// The id of the message, what Codex says to it, and who wants to know.
+type HandedOver = (String, Result<Value, RpcError>, oneshot::Sender<bool>);
+
 struct Run {
     place: Place,
     incoming: mpsc::UnboundedReceiver<Incoming>,
@@ -430,6 +485,10 @@ struct Run {
     changes: HashMap<String, Value>,
     /// Running turns of helper agents by their thread.
     helpers: HashMap<String, String>,
+    said: Vec<Handed>,
+    /// Messages that came before Codex had begun the turn.
+    early: Vec<(Said, oneshot::Sender<bool>)>,
+    handing: JoinSet<HandedOver>,
     last_activity: String,
     usage: MorseUsage,
     /// Set once the person pressed Stop.
@@ -529,9 +588,13 @@ impl Run {
                             let _ = done.send(result);
                         }
                     }
+                    Some(TurnCommand::Say { said, done }) => self.say(said, done),
                     Some(TurnCommand::Stop) => self.stop().await,
                     None => has_handle = false,
                 },
+                Some(Ok((id, answer, done))) = self.handing.join_next() => {
+                    let _ = done.send(self.is_handed_over(&id, &answer));
+                }
                 () = tokio::time::sleep_until(self.stop_until.unwrap_or_else(Instant::now)),
                     if self.stop_until.is_some() =>
                 {
@@ -560,6 +623,77 @@ impl Run {
             if self.stop_until.is_some() {
                 self.interrupt(self.place.thread.clone(), turn.to_string());
             }
+            for (said, done) in std::mem::take(&mut self.early) {
+                self.say(said, done);
+            }
+        }
+    }
+
+    /// Adds a message to the running turn. Leaving without `done` says that Codex did not get it.
+    fn say(&mut self, said: Said, done: oneshot::Sender<bool>) {
+        if self.said.iter().any(|known| known.id == said.id) {
+            let _ = done.send(true);
+            return;
+        }
+        if self.stop_until.is_some() {
+            return;
+        }
+        let Some(turn) = &self.place.turn else {
+            self.early.push((said, done));
+            return;
+        };
+        let client_id = uuid::Uuid::new_v4().to_string();
+        let params = json!({
+            "threadId": self.place.thread,
+            "expectedTurnId": turn,
+            "clientUserMessageId": client_id,
+            "input": input_of(&said.text, &said.images),
+        });
+        let id = said.id.clone();
+        self.said.push(Handed {
+            id: said.id,
+            client_id,
+            text: said.text,
+            state: Reading::Waits,
+        });
+        let rpc = self.place.server.rpc.clone();
+        self.handing.spawn(async move {
+            let answer = rpc.request("turn/steer", params, Some(SEND_LIMIT)).await;
+            (id, answer, done)
+        });
+    }
+
+    fn is_handed_over(&mut self, id: &str, answer: &Result<Value, RpcError>) -> bool {
+        // Without an answer nobody knows, and the end of the turn will tell.
+        let is_refused = matches!(answer, Err(error) if !error.maybe_sent());
+        if is_refused {
+            // The turn is just ending, or it is of a kind that takes no messages.
+            self.said.retain(|known| known.id != id);
+        }
+        !is_refused
+    }
+
+    /// A message of the person is part of the chat now.
+    fn recorded(&mut self, item: &Value) {
+        let client_id = item["clientId"].as_str();
+        let parts = item["content"].as_array().into_iter().flatten();
+        let text: String = parts.filter_map(|part| part["text"].as_str()).collect();
+        let is_it = |said: &&mut Handed| {
+            said.state == Reading::Waits
+                && client_id.map_or(said.text == text, |id| id == said.client_id)
+        };
+        if let Some(said) = self.said.iter_mut().find(is_it) {
+            said.state = Reading::Recorded;
+        }
+    }
+
+    /// The model has begun something new, so it has seen all that was in the chat.
+    async fn goes_on(&mut self) {
+        let recorded = |said: &&mut Handed| said.state == Reading::Recorded;
+        while let Some(said) = self.said.iter_mut().find(recorded) {
+            said.state = Reading::Read;
+            let id = said.id.clone();
+            self.emit_after_text(AgentEvent::Read(id)).await;
         }
     }
 
@@ -620,13 +754,20 @@ impl Run {
         let own = thread == self.place.thread;
         let item = &params["item"];
         match method {
+            "item/started" | "item/completed" if own && item["type"] == "userMessage" => {
+                self.recorded(item);
+            }
             "item/agentMessage/delta" if own => {
+                self.goes_on().await;
                 let id = params["itemId"].as_str().unwrap_or_default();
                 self.add_text(id, params["delta"].as_str().unwrap_or_default())
                     .await;
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if own && !done {
+                    self.goes_on().await;
+                }
                 match item["type"].as_str() {
                     Some("agentMessage") if own && done => self.set_text(item).await,
                     Some("agentMessage") => {}
@@ -765,7 +906,7 @@ impl Run {
         } else {
             let access = match self.access {
                 // Only with a look at the files is it sure that a change stays in the project.
-                Access::AutoEdit if self.far => Access::Ask,
+                Access::AutoEdit | Access::Auto if self.far => Access::Ask,
                 access => access,
             };
             approvals::allowed_by(access, &ask, params, changes, &self.project)
@@ -810,6 +951,7 @@ impl Run {
             return;
         }
         self.stop_until = Some(Instant::now() + STOP_LIMIT);
+        self.early.clear();
         // Stopping a turn also denies what it asked for.
         for ask in std::mem::take(&mut self.open) {
             self.emit(AgentEvent::ApprovalGone(ask.id)).await;
@@ -1195,6 +1337,133 @@ mod tests {
             turns[1]["input"][1],
             json!({"type": "localImage", "path": "shot.png"})
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_codex_asks_the_person_instead_of_its_own_reviewer() {
+        let why = "unknown variant `auto_review`, expected `user` or `guardian_subagent`";
+        let refusal = json!({"code": -32600, "message": why});
+        let fake = fake(&[
+            hello(),
+            signed_in(),
+            vec![
+                json!({"expect": {"method": "thread/start"}}),
+                json!({"send": {"id": "$last/id", "error": refusal}}),
+            ],
+            open("thread/start", "workspaceWrite"),
+            end("completed"),
+        ]);
+        let mut auto = request(&fake);
+        auto.access = Access::Auto;
+        finish(start_turn(auto).await.unwrap()).await.1.unwrap();
+        let asked = fake.received().into_iter();
+        let reviewers: Vec<_> = asked
+            .map(|message| message["params"]["approvalsReviewer"].clone())
+            .filter(|reviewer| !reviewer.is_null())
+            .collect();
+        assert_eq!(reviewers, ["auto_review", "user", "user"]);
+    }
+
+    /// Codex takes a message during the turn; it is `$steer` from then on.
+    fn steer(answer: Value) -> Vec<Value> {
+        let params = json!({"threadId": "t1", "expectedTurnId": "u1"});
+        vec![
+            json!({"expect": {"method": "turn/steer", "params": params}, "as": "steer"}),
+            json!({"send": answer}),
+        ]
+    }
+
+    fn taken() -> Value {
+        json!({"id": "$steer/id", "result": {"turnId": "u1"}})
+    }
+
+    fn written_down(client_id: &str) -> Value {
+        let content = json!([{"type": "text", "text": "and the tests"}]);
+        let message = json!({"id": "i9", "type": "userMessage", "clientId": client_id,
+            "content": content});
+        item("completed", "t1", message)
+    }
+
+    fn answer(id: &str, text: &str) -> Vec<Value> {
+        let start = json!({"id": id, "type": "agentMessage", "text": ""});
+        let end = json!({"id": id, "type": "agentMessage", "text": text});
+        vec![item("started", "t1", start), item("completed", "t1", end)]
+    }
+
+    /// Says one thing during a turn. Returns whether Codex got it, what happened, and the end.
+    async fn say_during(steps: &[Vec<Value>]) -> (bool, Vec<AgentEvent>, TurnOutcome) {
+        let before = [hello(), signed_in(), open("thread/start", "readOnly")];
+        let fake = fake(&[before.concat(), steps.concat()]);
+        let (handle, receiver, task) = start_turn(request(&fake)).await.unwrap();
+        let says = handle.clone();
+        let has_it = tokio::spawn(async move {
+            let said = Said {
+                id: "t-2".into(),
+                text: "and the tests".into(),
+                images: vec!["shot.png".into()],
+            };
+            says.say(said).await
+        });
+        let (events, outcome) = finish((handle, receiver, task)).await;
+        assert_eq!(fake.off_script(), Vec::<String>::new());
+        (has_it.await.unwrap(), events, outcome.unwrap())
+    }
+
+    fn read() -> AgentEvent {
+        AgentEvent::Read("t-2".into())
+    }
+
+    #[tokio::test]
+    async fn codex_reads_a_message_in_the_running_turn() {
+        let (has_it, events, outcome) = say_during(&[
+            answer("m1", "First."),
+            steer(taken()),
+            vec![written_down("$steer/params/clientUserMessageId")],
+            answer("m2", "Second."),
+            end("completed"),
+        ])
+        .await;
+        assert!(has_it);
+        let at = events.iter().position(|event| *event == read()).unwrap();
+        assert_eq!(events[at - 1], AgentEvent::Text("First.".into()));
+        assert_eq!(outcome.reply, "First.\n\nSecond.");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_no_model_has_seen_is_not_read() {
+        // It is written down when the turn is already over, and nothing follows.
+        let (has_it, events, _) = say_during(&[
+            answer("m1", "First."),
+            steer(taken()),
+            vec![written_down("$steer/params/clientUserMessageId")],
+            end("completed"),
+        ])
+        .await;
+        assert!(has_it);
+        assert!(!events.contains(&read()));
+        // The message at the beginning of the turn is another one.
+        let (_, events, _) = say_during(&[
+            steer(taken()),
+            vec![written_down("another")],
+            answer("m1", "First."),
+            end("completed"),
+        ])
+        .await;
+        assert!(!events.contains(&read()));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_takes_no_message_says_so() {
+        let error = json!({"code": -32600, "message": "no active turn to steer"});
+        let (has_it, events, outcome) = say_during(&[
+            steer(json!({"id": "$steer/id", "error": error})),
+            answer("m1", "First."),
+            end("completed"),
+        ])
+        .await;
+        assert!(!has_it);
+        assert!(!events.contains(&read()));
+        assert_eq!(outcome.reply, "First.");
     }
 
     #[tokio::test]
@@ -1728,6 +1997,16 @@ mod tests {
             assert_eq!(policy(access, sandbox), Value::Null);
         }
         assert_eq!(policy(Access::Ask, "workspaceWrite"), "readOnly");
+        // Another model of Codex decides only when the person chose that.
+        for access in [
+            Access::ReadOnly,
+            Access::Ask,
+            Access::AutoEdit,
+            Access::FullAuto,
+        ] {
+            assert_eq!(reviewer(access), "user", "{access:?}");
+        }
+        assert_eq!(reviewer(Access::Auto), "auto_review");
         assert_eq!(policy(Access::ReadOnly, "dangerFullAccess"), "readOnly");
         // On Windows, less access is what Codex chose by itself.
         let more = policy(Access::AutoEdit, "readOnly");

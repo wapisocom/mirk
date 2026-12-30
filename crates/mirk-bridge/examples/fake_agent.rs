@@ -5,10 +5,11 @@
 //! The program reads `script.jsonl` from its own folder and writes `log.jsonl` next to it.
 
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// The exit code when the conversation does not follow the script.
@@ -117,6 +118,7 @@ impl Player {
                 let _ = std::io::stdin().read_to_string(&mut input);
                 self.log("text", input.into());
             }
+            "listen" => self.listen(value),
             "run_last" => run_last(value),
             _ => std::process::exit(value.as_i64().unwrap_or(1) as i32),
         }
@@ -139,6 +141,96 @@ impl Player {
             if step["skip_others"] != true {
                 self.off_script(&format!("expected {wanted}, got {line}"));
             }
+        }
+    }
+
+    /// Plays Claude Code that reads messages while it works, until the other side hangs up. How
+    /// long it works on what depends on `seed` alone. Notes the texts that it answers together.
+    fn listen(&self, how: &Value) -> ! {
+        let session = how["session"].as_str().expect("a session");
+        let mut state = how["seed"].as_u64().expect("a seed");
+        let mut roll = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                let line: Value = serde_json::from_str(&line).expect("JSON");
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let send = |message: Value| print(&format!("{message}\n"));
+        let tell = |message: &Value, state: &str| {
+            send(json!({"type": "command_lifecycle",
+                "command_uuid": message["uuid"], "state": state}));
+        };
+        let text = |message: &Value| message["message"]["content"].clone();
+        let mut waiting: VecDeque<Value> = VecDeque::new();
+        loop {
+            while waiting.is_empty() {
+                let Ok(line) = lines.recv() else {
+                    std::process::exit(0);
+                };
+                if line["type"] == "user" {
+                    tell(&line, "queued");
+                    waiting.push_back(line);
+                }
+            }
+            let mut read: Vec<Value> = waiting.pop_front().into_iter().collect();
+            send(json!({"type": "system", "subtype": "init", "session_id": session}));
+            tell(&read[0], "started");
+            let mut is_stopped = false;
+            for _ in 0..roll(4) {
+                std::thread::sleep(Duration::from_millis(roll(40)));
+                for line in lines.try_iter() {
+                    if line["type"] == "user" {
+                        tell(&line, "queued");
+                        waiting.push_back(line);
+                    } else if line["request"]["subtype"] == "interrupt" {
+                        is_stopped = true;
+                    }
+                }
+                if is_stopped {
+                    break;
+                }
+                for line in waiting.drain(..) {
+                    tell(&line, "started");
+                    read.push(line);
+                }
+                send(
+                    json!({"type": "assistant", "uuid": format!("a{}", roll(u64::MAX)),
+                    "parent_tool_use_id": null,
+                    "message": {"content": [{"type": "text", "text": "Working."}]}}),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(roll(12)));
+            let ids: Vec<&Value> = read.iter().map(|message| &message["uuid"]).collect();
+            self.log("answered", read.iter().map(text).collect());
+            if is_stopped {
+                for line in waiting.drain(..) {
+                    tell(&line, "cancelled");
+                }
+                send(
+                    json!({"type": "result", "subtype": "error_during_execution",
+                    "is_error": true, "terminal_reason": "aborted_streaming",
+                    "user_message_uuids": ids}),
+                );
+                continue;
+            }
+            for message in &read[1..] {
+                tell(message, "completed");
+            }
+            send(
+                json!({"type": "result", "subtype": "success", "is_error": false,
+                "result": "Done.", "terminal_reason": "completed", "num_turns": 1,
+                "user_message_uuids": ids, "usage": {"input_tokens": 3, "output_tokens": 7}}),
+            );
+            tell(&read[0], "completed");
         }
     }
 
@@ -191,7 +283,8 @@ fn run_last(how: &Value) -> ! {
     std::process::exit(ended.code().unwrap_or(255));
 }
 
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 10] = [
+    "listen",
     "expect",
     "send",
     "raw",

@@ -7,6 +7,7 @@
 //! The person's text always goes through stdin. `--bare` is never used: it ignores the sign-in.
 
 mod ask;
+pub(super) mod background;
 mod pool;
 mod process;
 #[cfg(test)]
@@ -16,7 +17,7 @@ pub(super) mod words;
 
 use super::child::find_program;
 use super::{
-    file_stamp, Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, FileStamp,
+    file_stamp, Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, FileStamp, Said,
     SessionInfo, SessionState, Turn, TurnCommand, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
     EVENT_BUFFER,
 };
@@ -53,29 +54,80 @@ const LIST_QUIET_BUSY: Duration = Duration::from_secs(110);
 /// So many times a page's question goes to Claude again after a change: a session that begins to
 /// wait writes nothing at that moment.
 const ASK_AGAIN: u8 = 2;
+/// How long a program that waits may take to change its model, effort or access. A new start takes
+/// longer than it should ever need.
+const CHANGE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
 /// How long the program waits for the next message.
 const IDLE_TIME: Duration = Duration::from_secs(120);
 /// After Stop, Claude gets this long to end its work properly.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// A message that came too late for a turn gets one of its own, and so does the news of a helper that
+/// is done. Claude begins it at once.
+const NEXT_TURN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// A finished answer waits so long without a word for the helpers. Mirk gives up a silent turn a
+/// little later, and that would look like a failure.
+const HELPER_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 55 * 60 });
+const SILENT_HELPER: &str =
+    "A helper of Claude has not reported for 55 minutes, so it was stopped.";
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// How a program was started. A program that waits is used again only for the same.
+/// How a program was started. A program that waits is used again only for the same, apart from its
+/// [`Choice`].
 #[derive(Debug, Clone, PartialEq)]
 struct Launch {
     program: PathBuf,
     cwd: PathBuf,
+    /// Without those for the choice.
     args: Vec<String>,
+    choice: Choice,
     /// Claude's own folder.
     config: PathBuf,
-    /// The sign-in, where it is a file. A running program keeps the one it has started with.
+    /// The sign-in, where it is a file.
     sign_in: FileStamp,
     /// See [`pool::restarts`].
     restarts: u64,
 }
 
+/// What a program can also change while it runs.
+#[derive(Debug, Clone, PartialEq)]
+struct Choice {
+    /// Claude's name for what it may do without a question.
+    mode: &'static str,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+impl Launch {
+    fn all_args(&self) -> Vec<String> {
+        let Choice {
+            mode,
+            model,
+            effort,
+        } = &self.choice;
+        let mut args = self.args.clone();
+        args.extend(["--permission-mode".to_string(), mode.to_string()]);
+        for (name, value) in [("--model", model), ("--effort", effort)] {
+            args.extend(value.iter().flat_map(|value| [name.into(), value.clone()]));
+        }
+        args
+    }
+
+    /// Whether the program that this one has started can go on for `next`.
+    fn differs_only_in_choice(&self, next: &Self, has_commands: bool) -> bool {
+        let mut own = self.clone();
+        own.choice = next.choice.clone();
+        // Claude also writes the file when it renews its sign-in, and reads it again after a change.
+        // That is no reason to end a dev server.
+        if has_commands {
+            own.sign_in = next.sign_in;
+        }
+        own == *next
+    }
+}
+
 pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
-    let content = message_content(&req).await?;
-    let mut args = arguments(&req)?;
+    let content = message_content(&req.prompt, &req.images).await?;
+    let (mut args, choice) = arguments(&req)?;
     let program = find_program(AgentKind::Claude, req.program.clone()).await?;
     let config = config_of(&program, &req.cwd);
     if let Some(window) = req.context_window {
@@ -85,6 +137,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     }
     let launch = Launch {
         args,
+        choice,
         cwd: req.cwd.clone(),
         sign_in: file_stamp(&config.join(".credentials.json")),
         config,
@@ -95,19 +148,20 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     if continued.is_some_and(|id| !is_safe_session_id(id)) {
         return Err(words::start_failure("resume_target_not_found", ""));
     }
-    let (process, hold) = match continued.filter(|_| !req.fork) {
-        Some(id) => continue_session(id, &launch, req.access).await?,
+    let (mut process, hold) = match continued.filter(|_| !req.fork) {
+        Some(id) => {
+            // What a new start of the program ends is news that the person has to see.
+            let before = background::of(id);
+            let going_on = continue_session(id, &launch, req.access).await?;
+            background::forget_ended(id, &before);
+            going_on
+        }
         None => (start(&launch, continued, req.fork, req.access).await?, None),
     };
+    process.watch.is_working = true;
 
     let message_id = uuid::Uuid::new_v4().to_string();
-    process.send(json!({
-        "type": "user",
-        "message": {"role": "user", "content": content},
-        "parent_tool_use_id": null,
-        "session_id": "",
-        "uuid": message_id,
-    }));
+    process.send(user_message(content, &message_id));
     let (handle, commands) = TurnHandle::new();
     let (events, receiver) = mpsc::channel(EVENT_BUFFER);
     let running = Running {
@@ -128,6 +182,16 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         arrived: false,
         stopping: None,
         context: 0,
+        said: Vec::new(),
+        early: Vec::new(),
+        tells_fates: None,
+        is_answered: false,
+        used: None,
+        next_turn_until: None,
+        heard: Instant::now(),
+        is_idle: false,
+        has_helper_news: false,
+        asks_with_news: None,
     };
     Ok((handle, receiver, tokio::spawn(running.run(commands))))
 }
@@ -142,8 +206,12 @@ fn config_of(program: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
+pub(super) fn let_go(session: &str) {
+    pool::let_go(session);
+}
+
 /// Everything except `--resume`, which depends on the state of the session.
-fn arguments(req: &TurnRequest) -> Result<Vec<String>, AgentError> {
+fn arguments(req: &TurnRequest) -> Result<(Vec<String>, Choice), AgentError> {
     let mut args = vec![
         "-p",
         "--input-format",
@@ -155,34 +223,63 @@ fn arguments(req: &TurnRequest) -> Result<Vec<String>, AgentError> {
         // Approvals come as `can_use_tool` requests, as in the Agent SDK.
         "--permission-prompt-tool",
         "stdio",
-        "--permission-mode",
     ];
-    match req.access {
+    let mode = match req.access {
         // Without a prompt, everything that is not allowed already is refused; the listed tools are
         // gone even when the person's own rules allow them.
-        Access::ReadOnly => args.extend([
-            "dontAsk",
-            "--disallowedTools",
-            "Bash,PowerShell,Edit,Write,NotebookEdit",
-        ]),
-        Access::Ask => args.push("default"),
-        Access::AutoEdit => args.push("acceptEdits"),
-        Access::FullAuto => args.push(FULL_ACCESS),
-    }
+        Access::ReadOnly => {
+            args.extend([
+                "--disallowedTools",
+                "Bash,PowerShell,Edit,Write,NotebookEdit",
+            ]);
+            "dontAsk"
+        }
+        Access::Ask => "default",
+        Access::Auto if checks_commands(req.model.as_deref()) => OWN_CHECK,
+        Access::AutoEdit | Access::Auto => EDITS_ONLY,
+        Access::FullAuto => FULL_ACCESS,
+    };
     if let Some(model) = &req.model {
         ensure_safe_model_id(model).map_err(|e| AgentError::Failed(e.to_string()))?;
-        args.extend(["--model", model]);
     }
     if let Some(effort) = &req.effort {
         if !effort.chars().all(|c| c.is_ascii_lowercase()) || effort.is_empty() {
             return Err(AgentError::Failed("Unknown effort level.".to_string()));
         }
-        args.extend(["--effort", effort]);
     }
-    Ok(args.into_iter().map(str::to_string).collect())
+    let choice = Choice {
+        mode,
+        model: req.model.clone(),
+        effort: req.effort.clone(),
+    };
+    Ok((args.into_iter().map(str::to_string).collect(), choice))
 }
 
+/// Claude's names for what it may do without a question.
 const FULL_ACCESS: &str = "bypassPermissions";
+const EDITS_ONLY: &str = "acceptEdits";
+/// Claude looks at each command first and stops the risky ones.
+const OWN_CHECK: &str = "auto";
+
+/// Whether Claude offers [`OWN_CHECK`] with this model: Opus and Sonnet from 4.6, Haiku from 5.5, and
+/// Fable.
+fn checks_commands(model: Option<&str>) -> bool {
+    let Some(name) = model.and_then(|model| model.strip_prefix("claude-")) else {
+        return false;
+    };
+    let mut parts = name.split('-');
+    let family = parts.next().unwrap_or_default();
+    // A date is no version.
+    let mut number = || parts.next().and_then(|part| part.parse::<u8>().ok());
+    let version = (number().unwrap_or(0), number().unwrap_or(0));
+    match family {
+        "opus" | "sonnet" => version >= (4, 6),
+        "haiku" => version >= (5, 5),
+        "fable" => true,
+        _ => false,
+    }
+}
+
 /// Claude sums up the chat by itself before it is larger than this.
 const SUMMARY_WINDOW: &str = "--autocompact";
 
@@ -228,18 +325,28 @@ fn has_own_window(config: &Path, cwd: &Path) -> bool {
 }
 
 /// The message as the Messages API has it: plain text, or text and pictures.
-async fn message_content(req: &TurnRequest) -> Result<Value, AgentError> {
-    if req.images.is_empty() {
-        return Ok(req.prompt.as_str().into());
+async fn message_content(text: &str, images: &[PathBuf]) -> Result<Value, AgentError> {
+    if images.is_empty() {
+        return Ok(text.into());
     }
     let mut content = Vec::new();
-    for path in &req.images {
+    for path in images {
         content.push(image_block(path).await?);
     }
-    if !req.prompt.trim().is_empty() {
-        content.push(json!({"type": "text", "text": req.prompt}));
+    if !text.trim().is_empty() {
+        content.push(json!({"type": "text", "text": text}));
     }
     Ok(content.into())
+}
+
+fn user_message(content: Value, id: &str) -> Value {
+    json!({
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "parent_tool_use_id": null,
+        "session_id": "",
+        "uuid": id,
+    })
 }
 
 async fn image_block(path: &Path) -> Result<Value, AgentError> {
@@ -276,11 +383,20 @@ async fn continue_session(
                 "Claude is still working on the last message in this chat.".to_string(),
             ))
         }
-        Taken::Idle(kept) => {
+        Taken::Idle(mut kept) => {
             let elsewhere = kept.went_on_elsewhere();
-            if !elsewhere && kept.launch == *launch {
+            let has_commands = kept.process.watch.has_commands();
+            if !elsewhere
+                && kept.launch.differs_only_in_choice(launch, has_commands)
+                && change(&mut kept.process, &kept.launch.choice, &launch.choice).await
+            {
                 return Ok((kept.process, Some(kept.hold)));
             }
+            kept.process.watch.why_ended = if elsewhere {
+                "The chat went on in another window."
+            } else {
+                "Claude Code had to start afresh."
+            };
             kept.process.close().await;
             if !elsewhere {
                 return Ok((
@@ -307,6 +423,70 @@ async fn continue_session(
         pool::remember(id, left);
     }
     Ok((process?, Some(hold)))
+}
+
+/// Has a program that waits go on with another model, effort or access. That is far faster than a new
+/// start, and what Claude has left running goes on. `false`: the program must not be used.
+async fn change(process: &mut Process, old: &Choice, new: &Choice) -> bool {
+    if old == new {
+        return true;
+    }
+    let mut open = BTreeSet::new();
+    let mode = json!({"subtype": "set_permission_mode", "mode": new.mode});
+    // The old model may not know this one, so the model comes first then.
+    let mode_last = new.mode == OWN_CHECK && old.model != new.model;
+    if old.mode != new.mode && !mode_last {
+        open.insert(process.request(mode.clone()));
+    }
+    let mut to_model = None;
+    if old.model != new.model {
+        let Some(model) = &new.model else {
+            return false;
+        };
+        let id = process.request(json!({"subtype": "set_model", "model": model}));
+        open.insert(id.clone());
+        to_model = Some((id, String::new()));
+    }
+    if old.mode != new.mode && mode_last {
+        open.insert(process.request(mode));
+    }
+    if old.effort != new.effort {
+        // `null` is the model's own.
+        let settings = json!({"effortLevel": new.effort});
+        let wish = json!({"subtype": "apply_flag_settings", "settings": settings});
+        open.insert(process.request(wish));
+    }
+    // Older versions do not know it, and then nobody knows what became of the rest.
+    let look = process.request(json!({"subtype": "get_settings"}));
+    let answers = async {
+        while let Some(message) = process.next().await {
+            let answer = &message["response"];
+            let id = answer["request_id"].as_str().unwrap_or_default();
+            if message["type"] != "control_response" {
+                process.refuse_request(&message);
+            } else if id == look {
+                let is = |name: &str, wanted: Option<&str>| {
+                    wanted.is_none() || answer["response"]["applied"][name].as_str() == wanted
+                };
+                let model = to_model.as_ref().map(|(_, name)| name.as_str());
+                return open.is_empty()
+                    && is("model", model)
+                    && is("effort", new.effort.as_deref());
+            } else if open.remove(id) {
+                if answer["subtype"] != "success" {
+                    return false;
+                }
+                if let Some((_, name)) = to_model.as_mut().filter(|(asked, _)| asked == id) {
+                    // Claude's own name for it, for example of "opus".
+                    let model = answer["response"]["model"].as_str();
+                    *name = model.unwrap_or_default().to_string();
+                }
+            }
+        }
+        false
+    };
+    let answers = tokio::time::timeout(CHANGE_LIMIT, answers).await;
+    answers.unwrap_or(false)
 }
 
 /// Starts the program for a session that another program may have open. A start already runs the
@@ -378,7 +558,7 @@ async fn start(
     fork: bool,
     access: Access,
 ) -> Result<Process, AgentError> {
-    let mut args = launch.args.clone();
+    let mut args = launch.all_args();
     if let Some(id) = session {
         args.extend(["--resume".to_string(), id.to_string()]);
         if fork {
@@ -396,19 +576,27 @@ async fn start(
             without.insert(launch.program.clone(), file_stamp(&launch.program));
         }
     }
-    match started {
-        // Claude Code refuses full access to the administrator of a Unix system. It then asks
-        // before commands instead.
-        Err(AgentError::Failed(why)) if access == Access::FullAuto && why.contains("with root") => {
-            for arg in &mut args {
-                if arg == FULL_ACCESS {
-                    *arg = "acceptEdits".to_string();
-                }
-            }
-            start_with(launch, &args).await
+    let refused = match &started {
+        // Claude Code refuses full access to the administrator of a Unix system.
+        Err(AgentError::Failed(why)) if access == Access::FullAuto => {
+            why.contains("with root").then_some(FULL_ACCESS)
         }
-        started => started,
+        // A version from before that.
+        Err(AgentError::Failed(why)) if access == Access::Auto => {
+            why.contains("permission-mode").then_some(OWN_CHECK)
+        }
+        _ => None,
+    };
+    let Some(refused) = refused else {
+        return started;
+    };
+    // It then asks before commands instead.
+    for arg in &mut args {
+        if arg == refused {
+            *arg = EDITS_ONLY.to_string();
+        }
     }
+    start_with(launch, &args).await
 }
 
 async fn start_with(launch: &Launch, args: &[String]) -> Result<Process, AgentError> {
@@ -532,8 +720,28 @@ fn error_text(result: &Value) -> String {
     text.unwrap_or_default().to_string()
 }
 
-fn interrupt() -> Value {
-    json!({"subtype": "interrupt", "cancel_queued": true})
+/// Never without a time.
+async fn reached(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `all`: also what waits for the end of this turn.
+fn interrupt(all: bool) -> Value {
+    json!({"subtype": "interrupt", "cancel_queued": all})
+}
+
+/// A message that Claude got during the turn.
+struct Handed {
+    /// Mirk's own id.
+    id: String,
+    /// Claude repeats this one.
+    uuid: String,
+    is_read: bool,
+    /// Claude has answered it, or never will.
+    is_over: bool,
 }
 
 /// One turn from the sent message to its result.
@@ -565,6 +773,28 @@ struct Running {
     stopping: Option<Instant>,
     /// What Claude's last request had in mind, with its answer.
     context: u64,
+    said: Vec<Handed>,
+    /// Messages that came before it was known whether Claude tells what becomes of them.
+    early: Vec<(Said, oneshot::Sender<bool>)>,
+    /// Whether Claude tells what becomes of each message. Without that, none is handed over during a
+    /// turn. `None`: not known yet.
+    tells_fates: Option<bool>,
+    /// The message of the turn has its answer. A later one may still wait for its own.
+    is_answered: bool,
+    /// What the answers so far have used.
+    used: Option<MorseUsage>,
+    /// Until when Claude has to begin with a message that is still to be answered, or with the news
+    /// of a helper.
+    next_turn_until: Option<Instant>,
+    /// When the last message of the program came.
+    heard: Instant,
+    /// Claude has ended a turn and not begun another one.
+    is_idle: bool,
+    /// A helper has ended, and Claude has not gone on with its news yet.
+    has_helper_news: bool,
+    /// Whether the last request to the model has these news in it. `None`: this version does not
+    /// tell when it sends one.
+    asks_with_news: Option<bool>,
 }
 
 type TurnResult = Result<TurnOutcome, AgentError>;
@@ -585,17 +815,25 @@ impl Running {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<TurnCommand>) -> TurnResult {
         let mut steered = true;
         let end = loop {
-            let stop_at = self.stopping;
+            let (stop_at, next_turn_until) = (self.stopping, self.next_turn_until);
+            let is_waiting = self.is_idle && self.is_answered && self.open.is_empty();
+            let silent = is_waiting.then(|| self.heard + HELPER_SILENCE);
             tokio::select! {
                 message = self.process.next() => match message {
                     None => break End::Gone,
-                    Some(message) => if let Some(end) = self.on_message(&message).await {
-                        break end;
-                    },
+                    Some(message) => {
+                        self.heard = Instant::now();
+                        if let Some(end) = self.on_message(&message).await {
+                            break end;
+                        }
+                    }
                 },
                 command = commands.recv(), if steered => match command {
                     None => steered = false,
-                    Some(TurnCommand::Stop) => self.stop().await,
+                    Some(TurnCommand::Stop) => if let Some(end) = self.stop().await {
+                        break end;
+                    },
+                    Some(TurnCommand::Say { said, done }) => self.say(said, done).await,
                     Some(TurnCommand::Decide { approval_id, decision, done }) => {
                         self.decide(approval_id, decision, done).await;
                     }
@@ -604,12 +842,23 @@ impl Running {
                     let text = self.answer.live.flush();
                     self.show(text).await;
                 }
-                () = async {
-                    match stop_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
+                () = reached(stop_at) => break End::Kill,
+                () = reached(next_turn_until.or(silent)) => {
+                    if next_turn_until.is_some() && self.is_over() && self.waits_for_helper() {
+                        // Those were news for another helper: it goes on, and Claude does not.
+                        (self.next_turn_until, self.has_helper_news) = (None, false);
+                        continue;
                     }
-                } => break End::Kill,
+                    let why = next_turn_until.map_or(SILENT_HELPER, |_| "");
+                    self.give_up_helpers();
+                    let outcome = Ok(self.answered(why));
+                    break if self.is_over() {
+                        End::Ready(outcome)
+                    } else {
+                        // This program must not come back to the message: it is sent again.
+                        End::Close(outcome)
+                    };
+                }
             }
         };
         let text = self.answer.live.flush();
@@ -621,25 +870,39 @@ impl Running {
     }
 
     async fn end(mut self, end: End) -> TurnResult {
+        let watch = &mut self.process.watch;
+        watch.is_working = false;
         let (result, time) = match end {
             // Mirk could not see that somebody goes on with the session on the other computer.
             End::Ready(result) if crate::ssh::is_address(&self.launch.program) => {
+                watch.why_ended = "On a connected computer it ends with the answer.";
                 (result, Duration::ZERO)
             }
             End::Ready(result) => (result, IDLE_TIME),
-            End::Close(result) => (result, Duration::ZERO),
+            End::Close(result) => {
+                watch.why_ended = "Claude Code had to start afresh.";
+                (result, Duration::ZERO)
+            }
             End::Kill => {
+                watch.why_ended = "Claude Code did not react to Stop, so it was closed.";
                 let stopped = self.outcome("", TurnStatus::Stopped, None);
                 self.process.kill().await;
                 return Ok(stopped);
             }
             End::Gone => {
-                let stopped = self.outcome("", TurnStatus::Stopped, None);
+                // Then only a helper was still at work, or Claude wrote about its news.
+                let is_done = self.is_over();
+                let used = self.used.take().filter(|_| is_done);
+                let stopped = self.outcome("", TurnStatus::Stopped, used);
                 let (status, errors) = self.process.ended().await;
                 if self.stopping.is_some() {
                     return Ok(stopped);
                 }
                 let why = errors.ended_message(AgentKind::Claude, status);
+                if is_done {
+                    let status = TurnStatus::Completed;
+                    return Ok(with_note(TurnOutcome { status, ..stopped }, &why));
+                }
                 return Err(if self.arrived {
                     AgentError::MaybeSent(format!(
                         "{why} Your message had arrived, so Mirk does not send it again. Claude \
@@ -683,17 +946,31 @@ impl Running {
 
     async fn on_message(&mut self, message: &Value) -> Option<End> {
         let own = message["parent_tool_use_id"].is_null();
+        if pool::begins_turn(message) {
+            self.next_turn_until = None;
+            self.is_idle = false;
+        }
         match message["type"].as_str()? {
             "system" => self.on_system(message).await,
             "stream_event" => {
                 self.arrived = true;
                 // Helpers of Claude write for Claude, not for the person.
                 if own {
+                    self.begins_without_fates();
+                    if message["event"]["type"] == "message_start" {
+                        // News that came after the request are answered in a turn of their own.
+                        self.has_helper_news &= self.asks_with_news == Some(false);
+                    }
                     let event = self.answer.stream(&message["event"]);
                     self.show(event).await;
                 }
             }
-            "assistant" => self.on_assistant(message, own).await,
+            "assistant" => {
+                if own {
+                    self.begins_without_fates();
+                }
+                self.on_assistant(message, own).await;
+            }
             "user" => self.on_results(message).await,
             "control_request" => self.on_request(message).await,
             "control_cancel_request" => {
@@ -708,12 +985,31 @@ impl Running {
                 if message["state"] == "cancelled" && self.stopping.is_some() {
                     return Some(End::Ready(Ok(self.outcome("", TurnStatus::Stopped, None))));
                 }
+                self.tells_fates = Some(true);
+                for (said, done) in std::mem::take(&mut self.early) {
+                    self.say(said, done).await;
+                }
+            }
+            "command_lifecycle" => {
+                let uuid = message["command_uuid"].as_str()?;
+                let at = self.said.iter().position(|said| said.uuid == uuid)?;
+                match message["state"].as_str()? {
+                    "started" => self.read(at).await,
+                    "completed" | "cancelled" | "discarded" | "refused" => {
+                        self.said[at].is_over = true;
+                        // Stopped before Claude began with it: no result follows here either.
+                        if self.stopping.is_some() && self.is_idle && self.is_over() {
+                            return Some(self.stopped());
+                        }
+                    }
+                    _ => {}
+                }
             }
             // Another computer may be signed in to another account.
             "rate_limit_event" if !crate::ssh::is_address(&self.launch.program) => {
                 crate::usage::note_claude_limits(&message["rate_limit_info"]);
             }
-            "result" if self.is_ours(message) => return Some(self.on_result(message)),
+            "result" => return self.on_turn_end(message).await,
             _ => {}
         }
         None
@@ -723,6 +1019,12 @@ impl Running {
         match message["subtype"].as_str().unwrap_or_default() {
             "init" => {
                 self.arrived = true;
+                if self.access == Access::Auto && message["permissionMode"] == "default" {
+                    // The person's organization or the model does not allow it, and Claude would ask
+                    // before every change now.
+                    let request = json!({"subtype": "set_permission_mode", "mode": EDITS_ONLY});
+                    self.process.request(request);
+                }
                 let id = message["session_id"].as_str().unwrap_or_default();
                 if is_safe_session_id(id) && self.session_id.as_deref() != Some(id) {
                     if self.hold.as_ref().is_none_or(|hold| hold.id() != id) {
@@ -733,6 +1035,25 @@ impl Running {
                     let id = id.to_string();
                     self.emit(AgentEvent::Session { id, forked }).await;
                 }
+            }
+            "task_progress" if self.is_helper(message) => {
+                let what = message["description"].as_str().unwrap_or_default();
+                let line = format!("Helper: {}", one_line(what, 120));
+                self.emit(AgentEvent::Activity(line)).await;
+            }
+            "task_notification" if self.is_helper(message) => {
+                self.has_helper_news = true;
+                self.asks_with_news = self.asks_with_news.map(|_| false);
+            }
+            "status" if message["status"] == "requesting" => self.asks_with_news = Some(true),
+            // The last one is done, and Claude is about to go on.
+            "background_tasks_changed"
+                if self.is_idle
+                    && self.is_answered
+                    && !self.waits_for_helper()
+                    && self.next_turn_until.is_none() =>
+            {
+                self.next_turn_until = Some(Instant::now() + NEXT_TURN_LIMIT);
             }
             "status" if message["status"] == "compacting" => {
                 let line = "Summarizing the chat so far".to_string();
@@ -754,6 +1075,30 @@ impl Running {
             }
             _ => {}
         }
+    }
+
+    /// The answer begins, and Claude has not said that it began with the message: this version never
+    /// tells what becomes of one. Whoever has a further message then keeps it for later.
+    fn begins_without_fates(&mut self) {
+        if self.tells_fates.is_none() {
+            self.tells_fates = Some(false);
+            self.early.clear();
+        }
+    }
+
+    fn is_helper(&self, message: &Value) -> bool {
+        let mut helpers = self.process.watch.helpers().iter();
+        helpers.any(|id| message["task_id"] == id.as_str())
+    }
+
+    /// Every message has its answer.
+    fn is_over(&self) -> bool {
+        self.is_answered && self.said.iter().all(|said| said.is_over)
+    }
+
+    /// Claude goes on by itself when it is done.
+    fn waits_for_helper(&self) -> bool {
+        !self.process.watch.helpers().is_empty()
     }
 
     async fn on_assistant(&mut self, message: &Value, own: bool) {
@@ -862,6 +1207,8 @@ impl Running {
             Ok(answer) => {
                 self.process.respond(&id, answer);
                 self.open.remove(&id);
+                // Whoever asked goes on only now.
+                self.heard = Instant::now();
                 let _ = done.send(Ok(()));
                 self.emit(AgentEvent::ApprovalGone(id)).await;
             }
@@ -871,16 +1218,157 @@ impl Running {
         }
     }
 
-    async fn stop(&mut self) {
+    async fn stop(&mut self) -> Option<End> {
         if self.stopping.is_some() {
-            return;
+            return None;
         }
         self.stopping = Some(Instant::now() + STOP_GRACE);
+        self.next_turn_until = None;
+        self.early.clear();
         for (id, ask) in std::mem::take(&mut self.open) {
             self.process.respond(&id, ask.stopped());
             self.emit(AgentEvent::ApprovalGone(id)).await;
         }
-        self.process.request(interrupt());
+        // Helpers go on when only the answer is stopped.
+        self.give_up_helpers();
+        if self.is_idle && self.is_over() {
+            return Some(self.stopped());
+        }
+        self.process.request(interrupt(true));
+        None
+    }
+
+    /// Claude did nothing any more when the person stopped it.
+    fn stopped(&mut self) -> End {
+        let used = self.used.take();
+        End::Ready(Ok(self.outcome("", TurnStatus::Stopped, used)))
+    }
+
+    /// Stops the helpers, and nothing waits for them any more, also when one does not react.
+    fn give_up_helpers(&mut self) {
+        for id in self.process.watch.give_up_helpers() {
+            self.process.send(background::stop_request(&id));
+        }
+    }
+
+    /// Gives Claude a further message. It reads it in this turn, after the steps that run right now,
+    /// or answers it in a turn of its own when this one is just ending. Leaving without `done` says
+    /// that Claude did not get it.
+    async fn say(&mut self, said: Said, done: oneshot::Sender<bool>) {
+        if self.said.iter().any(|known| known.id == said.id) {
+            let _ = done.send(true);
+            return;
+        }
+        if self.stopping.is_some() {
+            return;
+        }
+        match self.tells_fates {
+            Some(true) => {}
+            Some(false) => return,
+            None => return self.early.push((said, done)),
+        }
+        let Ok(content) = message_content(&said.text, &said.images).await else {
+            return;
+        };
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.process.send(user_message(content, &uuid));
+        self.said.push(Handed {
+            id: said.id,
+            uuid,
+            is_read: false,
+            is_over: false,
+        });
+        let _ = done.send(true);
+    }
+
+    async fn read(&mut self, at: usize) {
+        let said = &mut self.said[at];
+        if !std::mem::replace(&mut said.is_read, true) {
+            let id = said.id.clone();
+            self.emit(AgentEvent::Read(id)).await;
+        }
+    }
+
+    /// Claude has ended a turn. That is the end of Mirk's turn too when every message has its
+    /// answer.
+    async fn on_turn_end(&mut self, result: &Value) -> Option<End> {
+        let lists = |uuid: &str| {
+            let ids = result["user_message_uuids"].as_array();
+            result["user_message_uuid"] == uuid
+                || ids.is_some_and(|ids| ids.iter().any(|id| id == uuid))
+        };
+        let answers_this = self.is_ours(result);
+        // Claude went on by itself, because a helper is done.
+        let goes_on =
+            self.is_answered && !matches!(result["origin"]["kind"].as_str(), None | Some("human"));
+        self.is_answered |= answers_this;
+        let answered: Vec<usize> = (0..self.said.len())
+            .filter(|at| lists(&self.said[*at].uuid))
+            .collect();
+        for at in &answered {
+            self.read(*at).await;
+            self.said[*at].is_over = true;
+        }
+        let is_waited_for = !self.is_answered || self.said.iter().any(|said| !said.is_over);
+        if !answers_this && answered.is_empty() && !goes_on {
+            if self.stopping.is_none() && is_waited_for && self.is_answered {
+                self.next_turn_until = Some(Instant::now() + NEXT_TURN_LIMIT);
+            }
+            return None;
+        }
+        self.is_idle = true;
+        // A helper takes as long as it takes; everything else begins at once.
+        let begins_soon = self.has_helper_news || (is_waited_for && self.is_answered);
+        let is_waited_for = is_waited_for || begins_soon || self.waits_for_helper();
+        if self.stopping.is_none() && begins_soon {
+            self.next_turn_until = Some(Instant::now() + NEXT_TURN_LIMIT);
+        }
+        let had_answer = self.used.is_some();
+        match self.on_result(result) {
+            End::Ready(end) if is_waited_for && self.stopping.is_none() => {
+                let text = result["result"].as_str().unwrap_or_default();
+                if let Some(event) = self.answer.goes_on(text) {
+                    self.emit(event).await;
+                }
+                let used = end.ok().and_then(|outcome| outcome.usage);
+                self.used = Some(self.with_earlier(used));
+                None
+            }
+            End::Ready(Ok(outcome)) => {
+                let usage = match outcome.usage {
+                    None if !had_answer => None,
+                    usage => Some(self.with_earlier(usage)),
+                };
+                Some(End::Ready(Ok(TurnOutcome { usage, ..outcome })))
+            }
+            // The first message has its answer, so only the later one has failed.
+            End::Close(Err(why)) if had_answer => {
+                Some(End::Close(Ok(self.answered(&why.to_string()))))
+            }
+            end => Some(end),
+        }
+    }
+
+    /// The answer as it is, with a word about what is missing.
+    fn answered(&mut self, why: &str) -> TurnOutcome {
+        let used = self.used.take();
+        with_note(self.outcome("", TurnStatus::Completed, used), why)
+    }
+
+    /// What this answer and those before it have used.
+    fn with_earlier(&mut self, usage: Option<MorseUsage>) -> MorseUsage {
+        let (before, now) = (
+            self.used.take().unwrap_or_default(),
+            usage.unwrap_or_default(),
+        );
+        MorseUsage {
+            requests: before.requests + now.requests,
+            prompt_tokens: before.prompt_tokens + now.prompt_tokens,
+            cached_tokens: before.cached_tokens + now.cached_tokens,
+            completion_tokens: before.completion_tokens + now.completion_tokens,
+            context_tokens: now.context_tokens.max(self.context),
+            cost: now.cost,
+        }
     }
 
     /// Claude may first finish a turn it began by itself, e.g. after a background command.
@@ -945,6 +1433,13 @@ impl Running {
             usage,
         }
     }
+}
+
+fn with_note(mut outcome: TurnOutcome, why: &str) -> TurnOutcome {
+    if !why.is_empty() {
+        outcome.reply = format!("{}\n\n> {why}", outcome.reply).trim().to_string();
+    }
+    outcome
 }
 
 /// The tokens of this turn. The cost in the result is left out: it counts the whole session, and

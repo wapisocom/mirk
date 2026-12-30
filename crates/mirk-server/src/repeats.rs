@@ -189,6 +189,9 @@ fn limit_of(path: &str) -> usize {
     match path {
         "/api/v1/import/claude-export" => crate::CLAUDE_EXPORT_MAX_BYTES,
         "/api/v1/external-sessions/import-raw" => crate::IMPORT_RAW_MAX_BYTES,
+        path if path.starts_with("/api/v1/threads/") && path.ends_with("/pictures") => {
+            crate::pictures::MAX_BYTES
+        }
         _ => crate::DEFAULT_BODY_LIMIT_BYTES,
     }
 }

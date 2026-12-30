@@ -756,6 +756,11 @@ async fn a_session_that_is_gone_goes_on_with_a_model_of_this_computer() {
     assert_eq!(app.call(Method::PATCH, &path, dir).await.0, 204);
     let code = |body: &Value| body["code"].clone();
 
+    // Claude's cloud gets no pictures from Mirk.
+    let png = b"\x89PNG\r\n\x1a\n";
+    let is_elsewhere = |body: Value| body["error"].to_string().contains("on another computer");
+    assert!(is_elsewhere(app.add_picture(&chat, png).await.1));
+
     // The message shows it, and says so in the chat.
     let (status, body) = app.send(&chat, json!({"prompt": "Go on"})).await;
     assert_eq!(
@@ -766,6 +771,7 @@ async fn a_session_that_is_gone_goes_on_with_a_model_of_this_computer() {
     let now = texts(&app, &chat).await;
     assert_eq!(now.len(), 4);
     assert!(now[3].contains("your message was not sent"), "{now:?}");
+    assert!(!is_elsewhere(app.add_picture(&chat, png).await.1));
     // From now on nothing is written into a chat that takes no message.
     let (status, body) = app.send(&chat, json!({"prompt": "Go on"})).await;
     assert_eq!(

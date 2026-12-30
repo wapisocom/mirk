@@ -134,6 +134,16 @@ pub struct ChatTurn {
     pub needs_resubmission: bool,
 }
 
+impl ChatTurn {
+    /// The names of the pictures that go with the message.
+    pub fn pictures(&self) -> Vec<String> {
+        let names = self.request["pictures"].as_array().into_iter().flatten();
+        names
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionApproval {
@@ -155,6 +165,9 @@ pub struct PendingCommand {
     pub enqueued_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatTurn>,
+    /// The tool that works on the message before it has this one, but has not read it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +357,7 @@ impl SessionMachine {
                 requires_approval_on_commit,
                 enqueued_at: Utc::now(),
                 chat,
+                handed: false,
             };
             self.pending_queue.push_back(cmd.clone());
             // The session is idle but had a backlog (e.g. after FAILED): start the oldest item now.

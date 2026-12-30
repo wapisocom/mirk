@@ -7,6 +7,13 @@ use crate::state_machine::{
     ClientOrigin, DispatchOutcome, PendingCommand, SessionEvent, SessionState, TransitionRecord,
 };
 
+/// A chat in which Mirk does not answer any more, and how that ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedWork {
+    pub session_id: String,
+    pub state: SessionState,
+}
+
 /// Client -> `mirkd` WebSocket messages (shared by CLI, Desktop Studio, Mobile, Web).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -116,6 +123,9 @@ pub enum ServerWsEvent {
     /// The sessions of all chats in which Mirk answers right now. Comes when one begins or ends.
     ChatsWorking {
         session_ids: Vec<String>,
+        /// The one that has just come to its end by itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<EndedWork>,
     },
     /// A chat got messages outside of a turn: written in a terminal, or kept after a Stop.
     ChatChanged {
@@ -159,6 +169,13 @@ pub enum ServerWsEvent {
         tool: String,
         is_working: bool,
         doing: Option<String>,
+    },
+    /// What a tool has left running in a chat beside its answers, and what has ended there since the
+    /// last message.
+    BackgroundWork {
+        session_id: String,
+        thread_id: String,
+        tasks: Vec<serde_json::Value>,
     },
     Error {
         code: String,
