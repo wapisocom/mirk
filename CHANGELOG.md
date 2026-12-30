@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
 ### Added
 - **Talk to the agent while it works.** Enter hands your message to Claude or Codex at once, and it takes it into
   account at its next step. Alt+Enter, or the button with the clock, sends it after the answer as before. A message
@@ -358,7 +360,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.8.6...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/wapisocom/mirk/compare/v0.8.6...v0.9.0
 [0.8.6]: https://github.com/wapisocom/mirk/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/wapisocom/mirk/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/wapisocom/mirk/compare/v0.8.3...v0.8.4
