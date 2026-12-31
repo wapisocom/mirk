@@ -13,6 +13,7 @@ pub mod morse_agent;
 pub mod path_norm;
 #[cfg(windows)]
 pub mod processes;
+pub mod project_files;
 pub mod provider_setup;
 pub mod providers;
 pub mod running_agents;

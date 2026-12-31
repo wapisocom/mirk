@@ -11,10 +11,12 @@ mod known_providers;
 mod live_chat;
 mod local_folders;
 pub mod measure;
+mod message_search;
 mod ongoing_task;
 pub mod paths;
 mod pictures;
 mod preview;
+mod project_files;
 mod provider_jobs;
 mod remote_sessions;
 mod repeats;
@@ -244,6 +246,7 @@ pub struct AppState {
     /// Shared AI-synced workspace terminal sessions per chat thread.
     pub terminals: terminal::WorkspaceTerminalHub,
     previews: Arc<preview::Previews>,
+    file_lists: Arc<project_files::Lists>,
     /// DevSly network lookups and skills catalog (off until [`AppState::with_user_integrations`]).
     pub devsly: Arc<mirk_bridge::DevslyHub>,
     /// Held while the record of a cloud chat is read, changed and written.
@@ -368,6 +371,7 @@ impl AppState {
             login_poll: mirk_bridge::LoginPollOptions::default(),
             terminals: terminal::WorkspaceTerminalHub::new(),
             previews: Arc::default(),
+            file_lists: Arc::default(),
             devsly: Arc::new(mirk_bridge::DevslyHub::disabled()),
             cloud_records: Arc::default(),
             desktop_hook: None,
@@ -1694,6 +1698,8 @@ pub fn build_router(state: AppState) -> Router {
             get(local_folders::projects_handler),
         )
         .route("/api/v1/fs/folder", get(local_folders::folder_handler))
+        .route("/api/v1/files", get(project_files::handler))
+        .route("/api/v1/search", get(message_search::handler))
         .route(
             "/api/v1/connections",
             get(get_connections_handler).put(put_connection_handler),
@@ -3766,7 +3772,7 @@ struct ListThreadsQuery {
     /// Cursor: `updated_at` + `before_id` of the last thread of the previous page.
     before: Option<String>,
     before_id: Option<String>,
-    /// Case-insensitive title / folder search.
+    /// Words of the title, the project or the tool. What was said is found by `/api/v1/search`.
     q: Option<String>,
     /// `cloud` or `local` chats only, or `remote`: cloud chats and those opened for another device.
     origin: Option<String>,

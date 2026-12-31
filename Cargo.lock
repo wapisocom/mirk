@@ -1878,6 +1878,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "icu_normalizer",
  "mirk-core",
  "rusqlite",
  "serde",

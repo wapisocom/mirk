@@ -484,3 +484,59 @@ async fn a_chat_shows_the_servers_that_run() {
     assert_eq!(all["servers"], expected);
     app.close().await;
 }
+
+#[tokio::test]
+async fn a_message_can_name_the_files_of_its_project_only() {
+    let app = quiet_app().await;
+    let shop = app.root.join("shop");
+    std::fs::create_dir_all(shop.join("src")).unwrap();
+    std::fs::write(shop.join("src/Ürün.rs"), "").unwrap();
+    std::fs::write(app.root.join("outside.rs"), "").unwrap();
+    let body = json!({ "folder_name": "shop", "working_dir": shop });
+    let (status, body) = app.call(Method::POST, "/folders", body).await;
+    assert_eq!(status, 201, "{body}");
+    let body = json!({ "folder": "shop", "title": "Prices" });
+    let (_, chat) = app.call(Method::POST, "/threads", body).await;
+    let chat = chat["thread_id"].as_str().unwrap();
+
+    let file = json!([{ "path": "src/Ürün.rs" }]);
+    for place in [format!("thread={chat}"), "folder=shop".into()] {
+        let found = app.get(&format!("/files?{place}&q=urun")).await;
+        assert_eq!((&found["files"], &found["total"]), (&file, &json!(1)));
+    }
+    let found = app.get("/files?folder=shop&q=outside").await;
+    assert_eq!(found["files"], json!([]));
+
+    let ask = |place: &'static str| app.call(Method::GET, place, json!({}));
+    assert_eq!(ask("/files?thread=nobody").await.0, 404);
+    assert_eq!(ask("/files?q=a").await.0, 400);
+    assert_eq!(ask("/files?folder=nowhere").await.0, 409);
+    std::fs::remove_dir_all(&shop).unwrap();
+    assert_eq!(ask("/files?folder=shop").await.0, 409);
+}
+
+#[tokio::test]
+async fn a_search_finds_the_chat_by_what_was_said() {
+    let app = app_that_says("The **prompt cache** of Morse holds for five minutes.").await;
+    let chat = app.chat().await;
+    app.ask(&chat, "How long does it hold?").await;
+
+    let found = app.get("/search?q=cache+morse&origin=local").await;
+    assert_eq!(found["is_complete"], true, "{found}");
+    let hit = &found["chats"][0];
+    assert_eq!(
+        (&hit["thread"]["thread_id"], &hit["hits"], &hit["role"]),
+        (&json!(chat), &json!(1), &json!("assistant"))
+    );
+    let text: Vec<_> = hit["excerpt"].as_array().unwrap().iter().collect();
+    let marked = text.iter().filter(|part| part[1] == true);
+    let marked: Vec<_> = marked.map(|part| part[0].as_str().unwrap()).collect();
+    assert_eq!(marked, ["cache", "Morse"]);
+    let messages = app.get(&format!("/threads/{chat}")).await["messages"].clone();
+    assert_eq!(hit["message_id"], messages[1]["message_id"]);
+
+    assert_eq!(app.get("/search?q=nowhere").await["total"], 0);
+    assert_eq!(app.get("/search?q=cache&origin=remote").await["total"], 0);
+    // The list itself goes by names.
+    assert!(listed(&app, "q=morse").await.is_empty());
+}

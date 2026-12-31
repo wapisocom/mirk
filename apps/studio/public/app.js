@@ -1546,13 +1546,8 @@ function setBootProgress(pct, label) {
   if (status && label) status.textContent = label;
 }
 
-async function finishBootCurtain(bootStartedAt = Date.now()) {
+async function finishBootCurtain() {
   setBootProgress(100, "Ready");
-  const minFloorMs = prefersReducedMotion.matches ? 80 : 420;
-  const elapsed = Date.now() - bootStartedAt;
-  if (elapsed < minFloorMs) {
-    await new Promise((r) => setTimeout(r, minFloorMs - elapsed));
-  }
   // Two frames let the first paint land; a hidden or minimised window never paints, so do not
   // let that hold up the rest of start-up.
   await Promise.race([
@@ -3660,6 +3655,10 @@ const archive = { open: false };
 /** Chats of which the daemon said that they fit the search, whatever this page finds in them. */
 let searchHits = new Set();
 let searchIsRunning = false;
+/** What the messages of all chats have of the search. `words` is what was looked for. */
+const NOTHING_FOUND = { words: "", chats: [], total: 0, is_complete: true };
+let foundInMessages = NOTHING_FOUND;
+let messageSearch = null;
 
 /** One page of a list, or everything again that is loaded of it. Null when that did not work. */
 async function askForChats(list, { more = false } = {}) {
@@ -3831,12 +3830,10 @@ async function loadFoldersAndThreads(selectFirst = false, again = 0) {
   renderFolderTree();
   renderMiniRail();
   renderConnectionsModal();
+  searchMessagesAgain();
 
   if (wantsChat && !state.activeThreadId && !leaving && navigation === openThreadSeq) {
-    let savedId = null;
-    try {
-      savedId = localStorage.getItem("mirk-last-thread-id");
-    } catch (_) {}
+    const savedId = lastChatId();
     // Another list that comes meanwhile does not begin with it again.
     wantsChat = false;
     const open = (id) => {
@@ -4045,7 +4042,11 @@ const foldText = (text) =>
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
-    .replace(/ı/g, "i");
+    .replace(/ı/g, "i")
+    .replace(/ς/g, "σ");
+
+const searchWords = () => foldText(state.searchQuery).split(/\s+/).filter(Boolean);
+const hasWords = (text, words) => words.every((word) => text.includes(word));
 
 function noteSearchHits(threads) {
   threads.forEach((t) => searchHits.add(t.thread_id));
@@ -4057,12 +4058,18 @@ function searchThreadsOnServer() {
   clearTimeout(threadSearchTimer);
   chatLists.delete("search");
   searchHits = new Set();
+  messageSearch?.abort();
+  messageSearch = null;
   const q = state.searchQuery.trim();
   searchIsRunning = Boolean(q);
+  // What was found for the last word stays until there is something new, so that the list does not jump.
+  if (!q) foundInMessages = NOTHING_FOUND;
   if (!q) return;
+  messageSearch = new AbortController();
   const query = state.historyTab === "remote" ? { q, origin: "remote" } : { q };
   const list = { query, threads: [], next: null };
   threadSearchTimer = setTimeout(async () => {
+    searchMessages(q, messageSearch);
     chatLists.set("search", list);
     const answer = await askForChats(list).catch(() => null);
     if (chatLists.get("search") !== list) return;
@@ -4074,6 +4081,76 @@ function searchThreadsOnServer() {
     }
     renderFolderTree();
   }, 200);
+}
+
+/** Looks for the words in what was said. The names of the chats do not wait for it. */
+async function searchMessages(q, own, isAgain = false) {
+  const { signal } = own;
+  const params = new URLSearchParams({ q, origin: state.historyTab });
+  const res = await api(`/api/v1/search?${params}`, { signal }, { patient: true }).catch(() => null);
+  const found = res?.ok ? await res.json().catch(() => null) : null;
+  if (messageSearch !== own) return;
+  messageSearch = null;
+  if (isAgain && !found) return;
+  foundInMessages = { ...NOTHING_FOUND, ...found, words: q, isBroken: !found };
+  foundInMessages.chats.forEach(({ thread }) => tidyThreadRecord(thread));
+  renderFolderTree();
+  if (found?.total && !isAgain) announce(`${counted(found.total, "chat")} with this in the messages.`);
+}
+
+/** Chats were deleted, renamed or put away: what was found can be one of them. */
+function searchMessagesAgain() {
+  const q = state.searchQuery.trim();
+  if (!q || messageSearch || foundInMessages.words !== q) return;
+  messageSearch = new AbortController();
+  searchMessages(q, messageSearch, true);
+}
+
+/** The chats with the words in their messages, under those that have them in their names. */
+function foundInMessagesHtml() {
+  const { chats, total, is_complete: isComplete, isBroken } = foundInMessages;
+  if (!state.searchQuery.trim() || (!chats.length && isComplete && !isBroken)) return "";
+  const notes = [
+    isBroken && "The messages could not be searched.",
+    total > chats.length && `The first ${chats.length} of ${total} chats. Another word makes it fewer.`,
+    !isComplete && "This took too long, so older chats were left out.",
+  ];
+  return `
+    <h2 id="found-title" class="found-title"><button type="button" class="remote-fold" data-found-jump="1">In messages${
+      total ? ` <span class="folder-count">${total}</span>` : ""
+    }</button></h2>
+    <div class="remote-group found-group" role="group" aria-labelledby="found-title" data-remote-group="found"${
+      foundInMessages.words === state.searchQuery.trim() ? "" : ' aria-busy="true"'
+    }>
+      ${chats.map(foundRowHtml).join("")}
+      ${notes.filter(Boolean).map((note) => `<p class="remote-note">${escapeHtml(note)}</p>`).join("")}
+    </div>`;
+}
+
+function foundRowHtml({ thread, hits, message_id: messageId, role, created_at: at, excerpt }) {
+  const src = sourceAgentMeta(thread.source_agent);
+  const place = projectLabel(thread.folder, thread.computer);
+  const isOpen = thread.thread_id === state.activeThreadId;
+  const text = excerpt.map(([part, isHit]) => (isHit ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part))).join("");
+  return `
+    <div class="thread-row found-row${isOpen ? " is-active" : ""}">
+      <button type="button" class="thread-select-btn" data-found-thread="${escapeHtml(thread.thread_id)}" data-found-message="${escapeHtml(
+        messageId
+      )}" title="${escapeHtml([thread.title, src.label, place, new Date(at).toLocaleString()].filter(Boolean).join(" · "))}">
+        <span class="thread-icon" aria-label="${escapeHtml(src.label)}">${src.brand.svg}</span>
+        <span class="thread-title-text">${escapeHtml(thread.title)}</span>
+        ${hits > 1 ? `<span class="folder-count" title="${counted(hits, "message")}">${hits}</span>` : ""}
+        ${timeHtml(at)}
+        <span class="found-text">${role === "user" ? '<span class="found-who">You:</span> ' : ""}${text}</span>
+      </button>
+    </div>`;
+}
+
+/** Opens a chat at the message that was found, with the words in the search of the chat. */
+async function openFound({ foundThread, foundMessage }) {
+  const { words } = foundInMessages;
+  const opened = await showThread(foundThread);
+  if (opened && opened === state.activeThreadId) showInChat(foundMessage, words);
 }
 
 function clearSearch() {
@@ -4204,6 +4281,7 @@ function setHistoryTab(tab) {
     localStorage.setItem("mirk.historyTab", next);
   } catch (_) {}
   // The daemon looks in one tab at a time.
+  foundInMessages = NOTHING_FOUND;
   if (state.searchQuery.trim()) searchThreadsOnServer();
   renderFolderTree();
   lookAtSessions();
@@ -5338,13 +5416,14 @@ function remoteGroupHtml({ id, name, hint }, rows, searching) {
 }
 
 function remoteListHtml(all) {
-  const q = foldText(state.searchQuery.trim());
+  const words = searchWords();
+  const q = words.length > 0;
   const rows = all
     .filter(
       (row) =>
         !q ||
         searchHits.has(row.threadId) ||
-        [row.title, sourceAgentMeta(row.source).label, ...row.facts].some((text) => foldText(text).includes(q))
+        hasWords(foldText([row.title, sourceAgentMeta(row.source).label, ...row.facts].join(" ")), words)
     )
     .sort((x, y) => (Date.parse(y.updatedAt) || 0) - (Date.parse(x.updatedAt) || 0));
   const tools = remoteList.tools || [];
@@ -5360,12 +5439,16 @@ function remoteListHtml(all) {
         return remoteNoteHtml(tool.message || `Could not load the sessions of ${known?.name || "this tool"}.`, known);
       }),
   ];
-  const groups = REMOTE_GROUPS.map((group) => remoteGroupHtml(group, rows.filter((row) => row.group === group.id), Boolean(q)));
+  const groups = REMOTE_GROUPS.map((group) => remoteGroupHtml(group, rows.filter((row) => row.group === group.id), q));
   const skeleton = loading ? remoteSkeletonHtml(rows.length ? 2 : 4) : "";
+  const foundHtml = foundInMessagesHtml();
+  const isSearching = searchIsRunning || messageSearch;
   const nothing =
-    q && !rows.length && !loading && !searchIsRunning ? `<p class="remote-note">No session matches “${escapeHtml(state.searchQuery.trim())}”.</p>` : "";
+    q && !rows.length && !loading && !foundHtml
+      ? `<p class="remote-note">${isSearching ? "Searching…" : `No session matches “${escapeHtml(state.searchQuery.trim())}”.`}</p>`
+      : "";
   const older = moreChatsHtml(state.threads.filter(isRemoteChat).length, "remote");
-  return notes.filter(Boolean).join("") + groups.join("") + nothing + skeleton + older;
+  return notes.filter(Boolean).join("") + groups.join("") + nothing + skeleton + older + foundHtml;
 }
 
 /** Draws the list of the Remote tab when something in it changed. The focus follows its session, also
@@ -5407,10 +5490,10 @@ function keepPlace(container) {
   const top = scroller.getBoundingClientRect().top;
   const places = () =>
     [...container.querySelectorAll(".thread-row")].map((row) => {
-      const { remoteId, openThread, runId } = row.querySelector(".thread-select-btn").dataset;
+      const { remoteId, openThread, runId, foundThread } = row.querySelector(".thread-select-btn").dataset;
       const group = row.closest(".remote-group, .folder-group")?.dataset || {};
       return {
-        key: [group.remoteGroup || group.folderGroup, remoteId || openThread || runId].join(),
+        key: [group.remoteGroup || group.folderGroup, remoteId || openThread || runId || foundThread].join(),
         y: row.getBoundingClientRect().top,
       };
     });
@@ -6154,7 +6237,7 @@ function syncCloudComposer() {
   input.placeholder = takingOver
     ? "What should happen next? The model gets a summary of this chat."
     : !agent
-      ? "Ask Mirk to build, fix or explain something…"
+      ? "Ask Mirk to build, fix or explain something… @ names a file"
       : isRemoteCopy(state.activeThread) && session?.place !== "cloud"
         ? `Message ${agent.name}${session ? " on the other computer" : ""}…`
         : `Message ${agent.name} in the cloud…`;
@@ -6198,23 +6281,22 @@ function folderOfSession(s) {
 let lastFolderTreeHtml = null;
 
 /** What the list of Local shows of a search: a chat fits by itself, by its project, or by a part of it. */
-function searchFamily(family, q) {
-  if (!q) return { shown: true };
-  const fits = (t) => foldText(t.title).includes(q) || foldText(t.source_agent.replaceAll("_", " ")).includes(q);
+function searchFamily(family, words) {
+  if (!words.length) return { shown: true };
+  const own = (t) => foldText(`${t.title} ${t.source_agent.replaceAll("_", " ")}`);
   const { main, parts } = family;
-  const isPartFound = parts.some(fits);
-  const isFound =
-    isPartFound ||
-    fits(main) ||
-    searchHits.has(main.thread_id) ||
-    [main.folder, sourceAgentMeta(main.source_agent).label].some((text) => foldText(text).includes(q));
+  const isPartFound = parts.some((t) => hasWords(own(t), words));
+  const all = [main, ...parts].map(own).join(" ");
+  const place = foldText(`${main.folder} ${sourceAgentMeta(main.source_agent).label}`);
+  const isFound = isPartFound || searchHits.has(main.thread_id) || hasWords(`${all} ${place}`, words);
   return { shown: isFound, open: isPartFound || undefined };
 }
 
-function folderGroupHtml(fObj, families, q) {
+function folderGroupHtml(fObj, families, words) {
   const folder = fObj.folder_name;
-  const found = families.map((family) => ({ family, ...searchFamily(family, q) })).filter((one) => one.shown);
-  if (q && found.length === 0 && !foldText(folder).includes(q)) return "";
+  const q = words.length > 0;
+  const found = families.map((family) => ({ family, ...searchFamily(family, words) })).filter((one) => one.shown);
+  if (q && found.length === 0 && !hasWords(foldText(folder), words)) return "";
   const isCollapsed = state.collapsedFolders.has(folder) && !q;
   const label = projectLabel(folder, fObj.computer);
   const spoken = fObj.computer ? `${label} on ${fObj.computer}` : label;
@@ -6265,12 +6347,13 @@ function folderGroupHtml(fObj, families, q) {
 }
 
 /** The chats that are put away, in a group of their own under the projects. */
-function archiveHtml(families, q) {
+function archiveHtml(families, words) {
+  const q = words.length > 0;
   const all = Math.max(state.archivedTotal, families.length);
-  const found = families.map((family) => ({ family, ...searchFamily(family, q) })).filter((one) => one.shown);
+  const found = families.map((family) => ({ family, ...searchFamily(family, words) })).filter((one) => one.shown);
   if (!(q ? found.length : all)) return "";
   const list = chatLists.get("archived");
-  const isOpen = Boolean(q) || archive.open;
+  const isOpen = q || archive.open;
   const label = `Archived <span class="folder-count">${q ? found.length : all}</span>`;
   const rows = isOpen
     ? found.map(({ family, open }) =>
@@ -6335,7 +6418,7 @@ function renderFolderTree(remote = remoteRows()) {
     return;
   }
 
-  const q = foldText(state.searchQuery.trim());
+  const words = searchWords();
   const families = chatFamilies(state.threads.filter((t) => threadOrigin(t) === "local"));
   const shown = families.filter(({ main }) => !main.archived);
   const byFolder = new Map();
@@ -6351,17 +6434,18 @@ function renderFolderTree(remote = remoteRows()) {
       // The folder of cloud chats is no project, and one whose chats are all elsewhere would only
       // look empty. One without any chat is a project.
       if (!own.length && isElsewhere(fObj, cloudFolders)) return "";
-      return folderGroupHtml(fObj, own, q);
+      return folderGroupHtml(fObj, own, words);
     })
     .join("");
-  const awayHtml = archiveHtml(families.filter(({ main }) => main.archived), q);
+  const awayHtml = archiveHtml(families.filter(({ main }) => main.archived), words);
 
-  if (!listHtml && !awayHtml && q) {
+  const foundHtml = foundInMessagesHtml();
+  if (!listHtml && !awayHtml && !foundHtml && words.length) {
     listHtml = `<div class="folder-empty" style="padding:10px 8px;">${
-      searchIsRunning ? "Searching…" : `No chat matches “${escapeHtml(state.searchQuery.trim())}”.`
+      searchIsRunning || messageSearch ? "Searching…" : `No chat matches “${escapeHtml(state.searchQuery.trim())}”.`
     }</div>`;
   }
-  const nextHtml = listHtml + moreChatsHtml(shown.length, "local") + awayHtml;
+  const nextHtml = listHtml + moreChatsHtml(shown.length, "local") + awayHtml + foundHtml;
   // Most refreshes change nothing in the list: keep its rows (and the pointer's place) then.
   if (lastFolderTreeHtml === nextHtml && container.childElementCount) {
     paintAttention();
@@ -6370,11 +6454,17 @@ function renderFolderTree(remote = remoteRows()) {
   // The field with the new name must stay until it is done.
   if (renaming) return;
   lastFolderTreeHtml = nextHtml;
+  const wasOnFound = container.contains(document.activeElement) && document.activeElement.dataset.foundThread;
   const restoreFocus = keepFocus(container);
   const restorePlace = keepPlace(container);
   container.innerHTML = nextHtml;
   restorePlace();
   restoreFocus();
+  // The answer to the next word is without that chat.
+  if (wasOnFound && !container.contains(document.activeElement)) {
+    const first = container.querySelector(".thread-select-btn") || document.getElementById("thread-search-input");
+    first.focus({ preventScroll: true });
+  }
   paintAttention();
 }
 
@@ -6878,6 +6968,40 @@ async function makeNewThread(made) {
   return created.thread_id;
 }
 
+function lastChatId() {
+  try {
+    return localStorage.getItem("mirk-last-thread-id");
+  } catch (_) {
+    return null;
+  }
+}
+
+/** The chat that the page begins with, on its way before the lists say that it is there. */
+let earlyChat = null;
+/** It is asked for again when that took longer, because it can have changed. */
+const EARLY_CHAT_MS = 2000;
+
+function askForLastChat() {
+  const id = lastChatId();
+  if (!id) return;
+  earlyChat = { id, at: Date.now(), heard: chatEventsHeard, answer: askForChat(id) };
+  // Whoever takes it hears about it.
+  earlyChat.answer.catch(() => {});
+}
+
+async function askForChat(id) {
+  const res = await api(`/api/v1/threads/${encodeURIComponent(id)}`);
+  return { isGone: res.status === 404, data: res.ok ? await res.json() : null };
+}
+
+/** The answer that is on its way for this chat, or a new one. */
+function loadChat(id) {
+  const early = earlyChat;
+  earlyChat = null;
+  const isGood = early?.id === id && early.heard === chatEventsHeard && Date.now() - early.at < EARLY_CHAT_MS;
+  return isGood ? early.answer : askForChat(id);
+}
+
 let openThreadSeq = 0;
 /** Opens a chat. Returns the id of the one that is open now, which is another one for a copy, false when it is
     gone or another one was opened, or null when it did not come. `quiet`: without a word about that.
@@ -6893,9 +7017,9 @@ async function openThread(threadId, { quiet = false, isReload = false } = {}) {
   // The chat that stays open: a look at it that was on its way does not count any more.
   const stay = () => state.activeSessionId && refreshActiveChat(state.activeSessionId);
   const load = async (id) => {
-    const res = await api(`/api/v1/threads/${encodeURIComponent(id)}`);
-    isGone = res.status === 404;
-    return res.ok ? res.json() : null;
+    const answer = await loadChat(id);
+    isGone = answer.isGone;
+    return answer.data;
   };
   try {
     let data = await load(threadId);
@@ -7508,9 +7632,16 @@ function watchChatStart() {
 const chatFind = { hits: [], at: -1, messages: null };
 
 const isFindOpen = () => !document.getElementById("chat-find").hidden;
-/** Upper and lower case are the same, and so are the four letters i of Turkish. */
-const foldCase = (text) => String(text || "").toLowerCase().replaceAll("i\u0307", "i").replaceAll("ı", "i");
+/** Upper and lower case are the same, and so are letters with and without accents, as in the search of all
+    chats. The text keeps its length. */
+const foldCase = (text) =>
+  String(text || "")
+    .toLowerCase()
+    .replaceAll("i\u0307", "i")
+    .replace(/[\u00c0-\u052f\u1e00-\u1fff]/g, (sign) => ({ ı: "i", ς: "σ" })[sign] || sign.normalize("NFD")[0]);
+/** What is marked: the text as it was typed, or where no message has that, each of its words. */
 const wantedInChat = () => foldCase(document.getElementById("chat-find-input").value.trim());
+let wantedParts = [];
 
 function openFind() {
   if (!state.messages.length) return false;
@@ -7564,10 +7695,32 @@ function readableText(m) {
     .replace(/&(?:amp|lt|gt|quot|#39);/g, (sign) => WRITTEN_SIGNS[sign]);
 }
 
-function hitsInChat() {
+const messagesWith = (parts) => state.messages.flatMap((m, i) => (hasWords(searchedText(m), parts) ? [i] : []));
+
+/** `shown`: a message that is one of them in any case. */
+function hitsInChat(shown = -1) {
   const wanted = wantedInChat();
   chatFind.messages = state.messages;
-  chatFind.hits = wanted ? state.messages.flatMap((m, i) => (searchedText(m).includes(wanted) ? [i] : [])) : [];
+  wantedParts = wanted ? [wanted] : [];
+  chatFind.hits = wanted ? messagesWith(wantedParts) : [];
+  const words = [...new Set(wanted.split(/\s+/))];
+  // Or they stand together in other messages only.
+  if ((!chatFind.hits.length || (shown >= 0 && !chatFind.hits.includes(shown))) && words.length > 1) {
+    wantedParts = words;
+    chatFind.hits = messagesWith(words);
+  }
+  // Text that the page does not show, such as a link, was searched too.
+  if (shown >= 0 && !chatFind.hits.includes(shown)) chatFind.hits = [...chatFind.hits, shown].sort((a, b) => a - b);
+}
+
+/** Goes to a message that was found from outside, with the words for the others. */
+function showInChat(messageId, words) {
+  const at = state.messages.findIndex((m) => m.message_id === messageId);
+  if (at < 0) return;
+  document.getElementById("chat-find-input").value = words;
+  document.getElementById("chat-find").hidden = false;
+  hitsInChat(at);
+  goToHit(chatFind.hits.indexOf(at));
 }
 
 /** The newest message with the text comes first: most often that is the one. */
@@ -7579,8 +7732,9 @@ function findInChat() {
 /** The chat has other messages now. Whoever reads stays where they are. */
 function lookAgain() {
   const shown = chatFind.messages?.[chatFind.hits[chatFind.at]]?.message_id;
-  hitsInChat();
-  chatFind.at = shown ? chatFind.hits.findIndex((i) => state.messages[i].message_id === shown) : -1;
+  const at = shown ? state.messages.findIndex((m) => m.message_id === shown) : -1;
+  hitsInChat(at);
+  chatFind.at = chatFind.hits.indexOf(at);
   showFindCount();
 }
 
@@ -7599,7 +7753,7 @@ function goToHit(at) {
   chatFind.at = hits.length ? (at + hits.length) % hits.length : -1;
   showFindCount();
   const el = hits.length ? messageElement(hits[chatFind.at]) : null;
-  const [first] = markFound(el, wantedInChat());
+  const [first] = markFound(el, wantedParts);
   if (!el) return;
   // Thoughts are folded, and what is in there has no place until they open.
   first?.startContainer.parentElement.closest("details")?.setAttribute("open", "");
@@ -7612,13 +7766,15 @@ function goToHit(at) {
 }
 
 /** Marks the text in a message, and returns where it is. */
-function markFound(el, wanted) {
+function markFound(el, wanted = []) {
   document.querySelectorAll(".is-found").forEach((old) => old.classList.remove("is-found"));
   window.CSS?.highlights?.delete("chat-find");
   if (!el) return [];
   el.classList.add("is-found");
   const parts = el.matches(SEARCHED_PARTS) ? [el] : [...el.querySelectorAll(SEARCHED_PARTS)];
-  const places = parts.flatMap((part) => placesOf(wanted, part));
+  const places = parts.flatMap((part) => wanted.flatMap((words) => placesOf(words, part)));
+  // Of several words the one that stands first.
+  if (wanted.length > 1) places.sort((a, b) => a.compareBoundaryPoints(Range.START_TO_START, b));
   if (window.Highlight && places.length) CSS.highlights.set("chat-find", new Highlight(...places));
   return places;
 }
@@ -9530,6 +9686,8 @@ function keepDraftSoon() {
 function fillComposer(draft) {
   const input = document.getElementById("composer-input");
   if (input) input.value = draft?.prompt || "";
+  closeFileMenu();
+  Object.assign(fileMenu, { ...NO_NAME, done: -1, taken: null });
   state.attachedSkills = new Set(draft?.skills);
   state.attachedSkillMeta = new Map(draft?.skillMeta);
   boxAsKept = boxNow();
@@ -10049,6 +10207,251 @@ function growComposer() {
   input.style.height = `${input.scrollHeight}px`;
   // While the box was measured the chat had more room and could have moved.
   scroller.scrollTop = place;
+}
+
+/* ---------- Files of the project, named with @ ---------- */
+/** `mention`: the name that the menu is open for. `files`: what was found for `query`. */
+const fileMenu = { mention: null, files: [], query: null, at: 0, note: "" };
+/** These outlast the menu. `begun`: where the name begins that was typed last, and `behind` what stood behind the
+    caret when that began, if somebody did not go back into a name. `done`: where a name begins whose menu the person
+    closed, and `taken` the file that was taken last: it stays closed for both. */
+const NO_NAME = { begun: -1, behind: null };
+Object.assign(fileMenu, { ...NO_NAME, done: -1, taken: null });
+/** The request for what is typed, the key that waits for its answer, and the request for a newer list. */
+Object.assign(fileMenu, { asking: null, chosen: null, newer: null });
+const FILE_MENU_WAIT_MS = 150;
+
+/** The name of a file that the caret stands behind: { start, query, isQuoted }. */
+function mentionAt(input) {
+  const { selectionStart: caret, value } = input;
+  if (caret !== input.selectionEnd) return null;
+  // Not in an address: something stands before that @.
+  const found = /(?:^|[\s([{<,;:'`])@(?:"([^"\n]{0,200})|([^\s"@]{0,200}))$/.exec(value.slice(Math.max(0, caret - 210), caret));
+  if (!found) return null;
+  const isQuoted = found[1] !== undefined;
+  const query = isQuoted ? found[1] : found[2];
+  return { start: caret - query.length - (isQuoted ? 2 : 1), query, isQuoted };
+}
+
+/** Whose files are asked for: those of the open chat, or before there is one of the project. */
+function placeOfFiles() {
+  if (cloudAgentOf(state.activeThread)) return null;
+  if (state.activeThreadId) return { thread: state.activeThreadId };
+  return state.activeFolder ? { folder: state.activeFolder } : null;
+}
+
+/** Somebody typed in the message box. What Mirk writes there, or what is pasted, opens no menu. */
+function lookForMention(ev) {
+  const input = document.getElementById("composer-input");
+  const isPasted = /^insertFrom(Paste|Drop)/.test(ev.inputType || "");
+  if (!ev.isTrusted || document.activeElement !== input || (isPasted && !fileMenu.mention)) {
+    Object.assign(fileMenu, NO_NAME);
+    return closeFileMenu();
+  }
+  fileMenu.chosen = null;
+  followMention();
+}
+
+function followMention() {
+  const input = document.getElementById("composer-input");
+  // Japanese and Chinese are marked for a moment while they are typed.
+  if (input.selectionStart !== input.selectionEnd) return closeFileMenu();
+  const mention = mentionAt(input);
+  if (mention?.start !== fileMenu.begun) {
+    const isNew = mention && !mention.query;
+    const behind = isNew ? input.value.slice(input.selectionStart) : null;
+    Object.assign(fileMenu, { begun: mention?.start ?? -1, behind });
+  }
+  // With an @ alone somebody begins anew.
+  const isOther = mention ? mention.start !== fileMenu.done || !mention.query : input.value[fileMenu.done] !== "@";
+  if (isOther) fileMenu.done = -1;
+  const isClosed = !mention || fileMenu.done >= 0 || mention.query === fileMenu.taken;
+  const place = isClosed ? null : placeOfFiles();
+  if (!place) return closeFileMenu();
+  fileMenu.mention = mention;
+  if (fileMenu.query !== mention.query || fileMenu.asking) askForFiles(mention.query, place);
+}
+
+/** Whether the caret still stands in the name that the menu is for. */
+function isInMention() {
+  const input = document.getElementById("composer-input");
+  return document.activeElement === input && mentionAt(input)?.start === fileMenu.mention?.start;
+}
+
+async function filesFor(params, signal) {
+  const res = await api(`/api/v1/files?${new URLSearchParams(params)}`, { signal }, { patient: true }).catch(() => null);
+  const found = res?.ok ? await res.json().catch(() => null) : null;
+  // Another computer that does not answer is worth a word. A project without a folder just has no files.
+  const note = res?.status === 502 ? await responseErrorText(res, "The files could not be listed") : "";
+  return { files: found?.files || [], isOld: Boolean(found?.is_old), note };
+}
+
+async function askForFiles(query, place) {
+  fileMenu.asking?.abort();
+  fileMenu.newer?.abort();
+  const own = new AbortController();
+  Object.assign(fileMenu, { asking: own, newer: null });
+  const wait = setTimeout(() => {
+    if (fileMenu.asking === own && !fileMenu.files.length) showFiles({ files: [], note: "Looking for files…" });
+  }, FILE_MENU_WAIT_MS);
+  const found = await filesFor({ ...place, q: query }, own.signal);
+  clearTimeout(wait);
+  if (fileMenu.asking !== own) return;
+  if (!isInMention()) return closeFileMenu();
+  const { chosen } = fileMenu;
+  Object.assign(fileMenu, { asking: null, query, chosen: null });
+  showFiles(found);
+  if (found.isOld) askForNewer(query, place);
+  if (!chosen) return;
+  if (found.files.length) takeFile(0, chosen);
+  // It is no file, so this Enter was for the message.
+  else if (chosen === "Enter") sendPrompt();
+}
+
+/** The list was an old one. The new one comes a moment later, and nobody has to wait for it. */
+async function askForNewer(query, place) {
+  const own = new AbortController();
+  fileMenu.newer = own;
+  const found = await filesFor({ ...place, q: query, wait: true }, own.signal);
+  if (fileMenu.newer !== own) return;
+  fileMenu.newer = null;
+  if (!found.files.length || !isInMention()) return;
+  const names = (files) => files.map(({ path, is_changed: isChanged }) => `${path}${isChanged ? "\n" : ""}`).join("\t");
+  if (names(found.files) === names(fileMenu.files)) return;
+  // Whoever went down the list stays at that file.
+  const marked = fileMenu.at && fileMenu.files[fileMenu.at]?.path;
+  showFiles(found);
+  const at = marked ? found.files.findIndex(({ path }) => path === marked) : 0;
+  if (at > 0) markFile(at);
+}
+
+function showFiles({ files, note = "" }) {
+  Object.assign(fileMenu, { files, note, at: 0 });
+  const menu = document.getElementById("file-menu");
+  const input = document.getElementById("composer-input");
+  menu.hidden = !files.length && !note;
+  menu.innerHTML = note ? `<p class="file-menu-note">${escapeHtml(note)}</p>` : files.map(fileRowHtml).join("");
+  menu.scrollTop = 0;
+  // With the terminal open a small window has little room above the message box.
+  const { top } = document.querySelector(".composer-box").getBoundingClientRect();
+  menu.style.maxHeight = `${Math.round(Math.max(64, Math.min(264, top - 82)))}px`;
+  document.getElementById("file-menu-keys").hidden = !files.length;
+  if (files.length) input.setAttribute("aria-activedescendant", "file-0");
+  else input.removeAttribute("aria-activedescendant");
+}
+
+function fileRowHtml({ path, is_changed: isChanged }, i) {
+  const isFolder = path.endsWith("/");
+  const bare = isFolder ? path.slice(0, -1) : path;
+  const name = bare.slice(bare.lastIndexOf("/") + 1);
+  const folder = bare.slice(0, -name.length);
+  return `<div id="file-${i}" class="file-row${i ? "" : " is-active"}" role="option" aria-selected="${!i}" data-file="${i}" title="${escapeHtml(path)}">
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${
+      isFolder
+        ? '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>'
+        : '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 3 14 8 19 8"/>'
+    }</svg>
+    <span class="file-name">${escapeHtml(name)}${isFolder ? "/" : ""}</span>
+    <span class="file-folder"><bdi>${escapeHtml(folder)}</bdi></span>
+    ${isChanged ? '<span class="file-changed">Changed</span>' : ""}
+  </div>`;
+}
+
+function closeFileMenu() {
+  fileMenu.asking?.abort();
+  fileMenu.newer?.abort();
+  Object.assign(fileMenu, { mention: null, query: null, asking: null, chosen: null, newer: null });
+  if (!document.getElementById("file-menu").hidden) showFiles({ files: [] });
+}
+
+function markFile(at) {
+  const rows = document.getElementById("file-menu").children;
+  rows[fileMenu.at]?.classList.remove("is-active");
+  rows[fileMenu.at]?.setAttribute("aria-selected", "false");
+  fileMenu.at = (at + rows.length) % rows.length;
+  rows[fileMenu.at].classList.add("is-active");
+  rows[fileMenu.at].setAttribute("aria-selected", "true");
+  rows[fileMenu.at].scrollIntoView({ block: "nearest" });
+  document.getElementById("composer-input").setAttribute("aria-activedescendant", `file-${fileMenu.at}`);
+}
+
+/** Keys that are meant for the open menu. Returns whether it was one. */
+function keyInFileMenu(ev) {
+  if (document.getElementById("file-menu").hidden || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+  const { files, at } = fileMenu;
+  if (ev.key === "Escape") {
+    fileMenu.done = fileMenu.mention?.start ?? -1;
+    closeFileMenu();
+  } else if (!files.length || ev.shiftKey) {
+    return false;
+  } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    markFile(at + (ev.key === "ArrowDown" ? 1 : -1));
+  } else if (ev.key === "PageDown" || ev.key === "PageUp") {
+    markFile(Math.max(0, Math.min(files.length - 1, at + (ev.key === "PageDown" ? 8 : -8))));
+  } else if (ev.key === "Enter" || ev.key === "Tab") {
+    // The list is still that of a shorter word: the file is taken when the right one is there.
+    if (fileMenu.asking) fileMenu.chosen = ev.key;
+    else takeFile(at, ev.key);
+  } else {
+    return false;
+  }
+  ev.preventDefault();
+  ev.stopPropagation();
+  return true;
+}
+
+/** Puts the name of a file in place of what was typed. With Tab one looks into a folder. */
+function takeFile(at, key) {
+  const input = document.getElementById("composer-input");
+  const { path } = fileMenu.files[at];
+  if (!isInMention()) return closeFileMenu();
+  const { start, isQuoted } = mentionAt(input);
+  const caret = input.selectionStart;
+  const after = input.value.slice(caret);
+  const end = caret + restOfName(after, isQuoted).length;
+  const needsQuotes = /[\s@]/.test(path);
+  const goesOn = key === "Tab" && path.endsWith("/");
+  // No blank before a comma or a bracket that closes.
+  const space = /^[\s,;:!?.)\]}>'`]/.test(input.value.slice(end)) ? "" : " ";
+  const name = goesOn ? `@${needsQuotes ? '"' : ""}${path}` : `@${needsQuotes ? `"${path}"` : path}${space}`;
+  const next = goesOn ? { begun: start, behind: input.value.slice(end) } : { ...NO_NAME, taken: path };
+  if (!goesOn) closeFileMenu();
+  Object.assign(fileMenu, next);
+  input.focus();
+  input.setSelectionRange(start, end);
+  // This way Ctrl+Z takes it back.
+  if (document.execCommand?.("insertText", false, name)) return;
+  input.setRangeText(name, start, end, "end");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  Object.assign(fileMenu, next);
+  if (goesOn) followMention();
+}
+
+/** What stands behind the caret and still belongs to the name: something if the caret was moved within it. */
+function restOfName(after, isQuoted) {
+  const { behind } = fileMenu;
+  if (behind !== null && after.endsWith(behind)) return after.slice(0, after.length - behind.length);
+  // A quote with a blank before it opens another one.
+  if (isQuoted) return /^(?:"|[^"\n]*[^\s"]"(?=$|[\s,;:!?.)\]}>]))?/.exec(after)[0];
+  return /^[^\s"@,;:!?()[\]{}<>'`]*/.exec(after)[0].replace(/\.+$/, "");
+}
+
+function initFileMenu() {
+  const menu = document.getElementById("file-menu");
+  const input = document.getElementById("composer-input");
+  // The message box keeps the focus.
+  document.getElementById("file-menu-place").addEventListener("mousedown", (ev) => ev.preventDefault());
+  menu.addEventListener("click", (ev) => {
+    const row = ev.target.closest("[data-file]");
+    if (row && !fileMenu.asking) takeFile(Number(row.dataset.file), "Enter");
+  });
+  // The caret went somewhere else.
+  document.addEventListener("selectionchange", () => {
+    if (!fileMenu.mention) return;
+    if (!isInMention()) closeFileMenu();
+    else if (mentionAt(input).query !== fileMenu.mention.query) followMention();
+  });
+  input.addEventListener("blur", closeFileMenu);
 }
 
 /** The message box takes its room from the chat: whoever was at the end of it stays there. */
@@ -12545,6 +12948,9 @@ const SOCKET_AGAIN_MS = [0, 1000, 2500];
 let socketsLost = 0;
 let eventsMissed = false;
 
+/** Counts what was said about any chat. */
+let chatEventsHeard = 0;
+
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/client`);
@@ -12590,6 +12996,7 @@ function connectWebSocket() {
     socketsLost = 0;
     try {
       const msg = JSON.parse(ev.data);
+      if (msg.session_id || msg.thread_id) chatEventsHeard += 1;
       // Only the chat's own events prove the turn is still being reported. Terminal output can
       // stream for minutes; counting it kept the watchdog from ever fetching a finished reply.
       if (msg.session_id && msg.event !== "terminal_event" && msg.event !== "tasks_updated") {
@@ -13925,6 +14332,19 @@ function bindEvents() {
       return;
     }
 
+    if (ev.target.closest("[data-found-jump]")) {
+      document.querySelector(".found-group")?.scrollIntoView({ block: "start" });
+      return;
+    }
+
+    const found = ev.target.closest("[data-found-thread]");
+    if (found) {
+      const endSlow = markSlowRow(found);
+      await openFound(found.dataset);
+      endSlow();
+      return;
+    }
+
     const openTarget = ev.target.closest("[data-open-thread], [data-thread-id]");
     if (openTarget) {
       const tid =
@@ -13950,6 +14370,17 @@ function bindEvents() {
     if (ev.target.closest(".thread-select-btn")) startRename(ev.target.closest(".thread-row"));
   });
   tree?.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      const rows = [...tree.querySelectorAll(".thread-select-btn")].filter((row) => row.offsetParent);
+      const at = rows.indexOf(ev.target.closest(".thread-select-btn"));
+      if (at < 0) return;
+      ev.preventDefault();
+      const next = rows[at + (ev.key === "ArrowDown" ? 1 : -1)];
+      if (next) next.focus();
+      // Up from the first one: back to where the search is typed.
+      else if (at === 0) document.getElementById("thread-search-input")?.focus();
+      return;
+    }
     if (ev.key !== "F2") return;
     const row = ev.target.closest(".thread-row");
     if (!row) return;
@@ -13970,6 +14401,8 @@ function bindEvents() {
     state.searchQuery = ev.target.value;
     syncSearchClear();
     searchThreadsOnServer();
+    // The best results of a new word are at the top.
+    if (state.searchQuery.trim()) document.querySelector(".folder-tree").scrollTop = 0;
     renderFolderTree();
   });
   threadSearch?.addEventListener("keydown", (ev) => {
@@ -13994,13 +14427,15 @@ function bindEvents() {
   });
 
   const composer = document.getElementById("composer-input");
-  composer?.addEventListener("input", () => {
+  composer?.addEventListener("input", (ev) => {
     writesWithoutChat();
     growComposer();
     keepDraftSoon();
     syncWorkingChrome();
     scheduleLivePreview();
+    lookForMention(ev);
   });
+  initFileMenu();
   window.addEventListener("pagehide", keepUnsent);
   // The browser kept this page and shows it again. What it was sending is in the box too, so it starts anew and
   // looks what arrived.
@@ -14029,6 +14464,7 @@ function bindEvents() {
   composer?.addEventListener("keydown", (ev) => {
     // This Enter accepts the word that a Japanese, Chinese or Korean keyboard suggests.
     if (ev.isComposing || ev.keyCode === 229) return;
+    if (keyInFileMenu(ev)) return;
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
       sendPrompt({ isLater: ev.altKey });
@@ -15002,12 +15438,11 @@ function bindTerminalDockEvents() {
 }
 
 async function bootstrapStudioBeforeReveal() {
-  const bootStartedAt = Date.now();
   // The curtain only waits for what is local and fast (the chat list). Provider probes, the
   // model catalogue, history scans and usage can take many seconds on a cold machine; they fill
   // in after the window is usable instead of holding it shut.
   const safetyTimer = setTimeout(() => {
-    if (state.isBooting) finishBootCurtain(bootStartedAt);
+    if (state.isBooting) finishBootCurtain();
   }, 3500);
   let chatsReady = Promise.resolve(null);
 
@@ -15034,16 +15469,18 @@ async function bootstrapStudioBeforeReveal() {
     connectWebSocket();
 
     setBootProgress(40, "Opening conversations…");
+    askForLastChat();
     chatsReady = loadFoldersAndThreads(true).catch(() => null);
-    await withBootTimeout(chatsReady, 2500);
     // The list of the last time starts no tool, and with it the model picker is right on first paint.
-    await withBootTimeout(loadProviders({ knownOnly: true }), 800);
+    const modelsReady = withBootTimeout(loadProviders({ knownOnly: true }), 800);
+    await withBootTimeout(chatsReady, 2500);
+    await modelsReady;
     setBootProgress(90, "Ready");
     syncWorkingChrome();
   } finally {
     clearTimeout(safetyTimer);
     if (state.isBooting) {
-      await finishBootCurtain(bootStartedAt);
+      await finishBootCurtain();
     }
   }
   continueBootInBackground(chatsReady);

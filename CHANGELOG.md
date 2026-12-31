@@ -6,6 +6,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Name a file with @.** Type `@` in the message box and a few letters, and Mirk lists the files and folders of the
+  project; what you worked on last comes first. Enter puts the path into the message, Tab goes into a folder.
+  - It shows what git counts as part of the project, and also works in projects on a connected computer.
+- **Search in all chats.** The search of the sidebar (Ctrl+K) also looks through the messages. It shows the place, and
+  a click opens the chat there with the words marked.
+
+### Changed
+- Mirk opens faster: the last chat is fetched together with the lists, and the start picture goes as soon as the chat is
+  there. With a very long last chat the page opened after 0.45 instead of 0.67 seconds in our test.
+- A search with several words finds chats that have all of them, in any order. *Find in a chat* does the same when no
+  message has the words side by side, and it no longer minds accents.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

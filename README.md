@@ -86,7 +86,9 @@ imported from a small sample Claude Code transcript.
   task / workflow panel. Dark and light themes, keyboard-accessible, reduced-motion aware.
 - **Open a project** by typing a few letters of its name: Mirk lists the projects it finds on your computer. On
   Windows, Mirk Studio also opens the folder window of the system and takes a folder that you drop on it.
-- **Find in a chat** with Ctrl+F (⌘F), also in the earlier messages of a long chat.
+- **Search all chats** with Ctrl+K (⌘K), by name and by what was said. **Find in a chat** with Ctrl+F (⌘F), also in
+  the earlier messages of a long chat.
+- **Name a file with `@`** in a message: a few letters are enough, and what you worked on last comes first.
 - **Agent history import.** *Sync* scans this computer for Claude Code, Codex, Gemini CLI, Antigravity and
   Cursor histories; *Import* accepts a `.jsonl` / `.json` transcript or a Claude export file. Imported chats
   keep their original working directory and a ready-to-run resume command.

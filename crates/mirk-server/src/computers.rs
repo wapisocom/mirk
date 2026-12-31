@@ -199,7 +199,7 @@ impl AppState {
     }
 
     /// Whether the person has connected `host`.
-    fn is_connected(&self, host: &str) -> bool {
+    pub(crate) fn is_connected(&self, host: &str) -> bool {
         let hosts = self.store.list_computers().unwrap_or_default();
         hosts.iter().any(|known| known == host)
     }
@@ -438,11 +438,12 @@ pub(crate) fn not_here(state: &AppState) -> Option<Response> {
     })
 }
 
+pub(crate) fn not_connected(host: &str) -> String {
+    format!("{host} is not connected to Mirk.")
+}
+
 fn unknown(host: &str) -> Response {
-    json_error(
-        StatusCode::NOT_FOUND,
-        &format!("{host} is not connected to Mirk."),
-    )
+    json_error(StatusCode::NOT_FOUND, &not_connected(host))
 }
 
 pub(crate) async fn list_handler(State(state): State<AppState>) -> Response {

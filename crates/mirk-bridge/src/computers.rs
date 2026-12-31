@@ -274,7 +274,8 @@ pub(crate) struct FolderState {
     pub untracked: Option<HashMap<String, (u64, i64)>>,
 }
 
-const GIT: &str = "git -c core.fsmonitor=false -c core.quotePath=false --no-optional-locks";
+pub(crate) const GIT: &str =
+    "git -c core.fsmonitor=false -c core.quotePath=false --no-optional-locks";
 /// Bytes of texts that are asked for at once, well below what is read of one answer.
 pub(crate) const MOST_TEXT: u64 = 3_000_000;
 const LOOK_LIMIT: Duration = Duration::from_secs(45);

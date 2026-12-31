@@ -132,6 +132,30 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     Some(d)
 }
 
+/// The text without the files that are named with an `@`. Their names are not words of the request, and
+/// `@page.test.ts` is no address.
+fn without_named_files(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        // Else it is within a word, as in a mail address.
+        let begins = |c: char| c.is_whitespace() || "([{<,;:'\"`".contains(c);
+        if !out.chars().next_back().is_none_or(begins) {
+            out.push('@');
+            continue;
+        }
+        let quoted = rest.strip_prefix('"').and_then(|name| {
+            let end = name.find(['"', '\n'])?;
+            name[end..].starts_with('"').then_some(end + 2)
+        });
+        let end = quoted.or_else(|| rest.find(char::is_whitespace));
+        rest = &rest[end.unwrap_or(rest.len())..];
+    }
+    out + rest
+}
+
 /// An `http(s)://` URL with a real host.
 fn normalize_url(raw: &str) -> Option<String> {
     let t = raw
@@ -223,6 +247,7 @@ const IP_WORDS: &[&str] = &[
 /// page for acme.com") triggers nothing. HTTP header checks are never automatic: DevSly only
 /// serves them to a signed-in web session, not to an API key.
 pub fn detect_network_lookups(prompt: &str) -> Vec<(DevslyLookup, String)> {
+    let prompt = &without_named_files(prompt);
     let lower = format!(" {} ", prompt.to_lowercase());
     let mut domains = Vec::new();
     let mut ips = Vec::new();
@@ -798,7 +823,7 @@ pub fn query_terms(text: &str) -> Vec<String> {
 /// Each term as matched (singular) with the word to show for it (as the user wrote it).
 fn query_terms_shown(text: &str) -> Vec<(String, String)> {
     // Domains, URLs and addresses say what to look up, not which skill fits ("com", "www").
-    let prose: String = text
+    let prose: String = without_named_files(text)
         .split_whitespace()
         .filter(|tok| {
             !tok.contains("://")
@@ -1331,6 +1356,25 @@ mod tests {
     }
 
     #[test]
+    fn files_that_are_named_are_no_words() {
+        for (text, rest) in [
+            ("look at @src/cart.ts and fix it", "look at  and fix it"),
+            ("(see @\"docs/my notes.md\"), please", "(see ), please"),
+            (
+                "mail me@example.com or a@b @c",
+                "mail me@example.com or a@b ",
+            ),
+            ("@\"never closed\n next", " closed\n next"),
+            ("çözüm @ü", "çözüm "),
+            ("@", ""),
+        ] {
+            assert_eq!(without_named_files(text), rest);
+        }
+        assert!(query_terms("@src/pages/react.tsx").is_empty());
+        assert_eq!(query_terms("@src/api.rs react"), ["react"]);
+    }
+
+    #[test]
     fn explicit_asks_trigger_lookups_and_mentions_do_not() {
         assert_eq!(
             kinds("wapi.com.tr whois bilgisi nedir?"),
@@ -1356,6 +1400,7 @@ mod tests {
         // Just mentioning a domain or a file in a coding task does nothing.
         assert!(kinds("Build a landing page for acme.com in React").is_empty());
         assert!(kinds("Edit src/main.rs and fix the build").is_empty());
+        assert!(kinds("add the domain model to @cart.test.ts").is_empty());
         // Never more than three lookups for one message.
         assert!(kinds("a.com b.com c.com whois dns").len() <= MAX_LOOKUPS_PER_PROMPT);
     }

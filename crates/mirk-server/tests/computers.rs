@@ -472,3 +472,46 @@ async fn a_disconnected_computer_keeps_its_chats_but_does_nothing() {
     assert!(app.chats().await.contains(&chat));
     assert!(far.turns().is_empty());
 }
+
+#[tokio::test]
+async fn the_files_of_a_project_there_can_be_named() {
+    let Some((app, far)) = start(&[], ":").await else {
+        return;
+    };
+    std::fs::create_dir_all(far.project.join("src/deep")).unwrap();
+    std::fs::write(far.project.join("src/deep/new part.rs"), "").unwrap();
+    let chat = far_chat(&app, &far).await;
+    let files = |place: String, words: &'static str| {
+        let app = &app;
+        async move {
+            let found = app.get(&format!("/files?{place}&q={words}")).await;
+            found["files"].clone()
+        }
+    };
+    let new = json!({"path": "src/deep/new part.rs", "is_changed": true});
+    assert_eq!(files(format!("thread={chat}"), "part").await, json!([new]));
+    let all = files(format!("thread={chat}"), "").await;
+    let expected = json!([new, {"path": "app.txt"}, {"path": "src/"}, {"path": "src/deep/"}]);
+    assert_eq!(all, expected);
+
+    // One without git.
+    let plain = far.home.join("plain");
+    for dir in ["notes/2026", "node_modules/x", ".cache"] {
+        std::fs::create_dir_all(plain.join(dir)).unwrap();
+        std::fs::write(plain.join(dir).join("a.md"), "").unwrap();
+    }
+    let body = json!({"computer": HOST, "working_dir": there(&plain)});
+    let (status, folder) = app.call(Method::POST, "/folders", body).await;
+    assert_eq!(status, 201, "{folder}");
+    let name = folder["folder_name"].as_str().unwrap().replace(' ', "%20");
+    let found = files(format!("folder={name}"), "a.md").await;
+    assert_eq!(found, json!([{"path": "notes/2026/a.md"}]));
+
+    std::fs::remove_dir_all(&plain).unwrap();
+    let path = format!("/computers/{HOST}");
+    app.call(Method::DELETE, &path, json!({})).await;
+    let (status, body) = app
+        .call(Method::GET, &format!("/files?thread={chat}"), json!({}))
+        .await;
+    assert_eq!(status, 404, "{body}");
+}

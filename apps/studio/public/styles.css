@@ -157,7 +157,7 @@ body.is-desktop-app .win-resize-layer {
   align-items: center;
   justify-content: center;
   gap: 14px;
-  transition: opacity 340ms var(--ease-apple), visibility 340ms var(--ease-apple);
+  transition: opacity 160ms var(--ease-apple), visibility 160ms var(--ease-apple);
 }
 
 .boot-curtain.is-done {
@@ -169,20 +169,20 @@ body.is-desktop-app .win-resize-layer {
 .boot-mark .wing-left {
   transform: translateX(-8px);
   opacity: 0;
-  animation: bootWingLeft 520ms var(--ease-apple) 40ms forwards;
+  animation: bootWingLeft 240ms var(--ease-apple) forwards;
 }
 
 .boot-mark .wing-right {
   transform: translateX(8px);
   opacity: 0;
-  animation: bootWingRight 520ms var(--ease-apple) 90ms forwards;
+  animation: bootWingRight 240ms var(--ease-apple) 20ms forwards;
 }
 
 .boot-mark .apex-diamond {
   transform: translateY(-8px) scale(0.7);
   transform-origin: 24px 15px;
   opacity: 0;
-  animation: bootApex 480ms var(--ease-apple) 170ms forwards;
+  animation: bootApex 220ms var(--ease-apple) 40ms forwards;
 }
 
 .boot-wordmark {
@@ -193,7 +193,7 @@ body.is-desktop-app .win-resize-layer {
   color: var(--text-primary);
   opacity: 0;
   transform: translateY(4px);
-  animation: bootWord 460ms var(--ease-apple) 210ms forwards;
+  animation: bootWord 220ms var(--ease-apple) 50ms forwards;
 }
 
 .boot-loader-meta {
@@ -204,7 +204,8 @@ body.is-desktop-app .win-resize-layer {
   gap: 9px;
   min-width: 190px;
   opacity: 0;
-  animation: bootMetaIn 380ms var(--ease-apple) 230ms forwards;
+  /* Most starts are over before that. */
+  animation: bootMetaIn 240ms var(--ease-apple) 700ms forwards;
 }
 
 .boot-progress-track {
@@ -1745,6 +1746,114 @@ body.is-desktop-app .app-titlebar {
   outline: none;
 }
 
+/* The files of the project while a name is typed behind an @. */
+.file-menu-place {
+  position: absolute;
+  right: -1px;
+  bottom: calc(100% + 8px);
+  left: -1px;
+  z-index: 65;
+  overflow: hidden;
+  border-radius: 12px;
+  background-color: var(--bg-sidebar);
+  box-shadow: 0 0 0 1px var(--border-strong), var(--shadow-modal);
+}
+
+.file-menu-place:not(:has(.file-menu:not([hidden]))) {
+  display: none;
+}
+
+.file-menu {
+  max-height: 264px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.file-row svg {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.file-row:hover {
+  background-color: var(--bg-hover);
+}
+
+.file-row.is-active {
+  background-color: color-mix(in srgb, var(--focus-ring) 17%, transparent);
+}
+
+.file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Of a long folder the end is worth more than the beginning. */
+.file-folder {
+  flex: 1;
+  min-width: 40px;
+  overflow: hidden;
+  direction: rtl;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.file-changed {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.file-menu-note {
+  margin: 0;
+  padding: 5px 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.file-menu-keys {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px 6px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.file-menu-keys[hidden] {
+  display: none;
+}
+
+.file-menu-keys kbd:not(:first-child) {
+  margin-left: 8px;
+}
+
+.file-menu-keys kbd {
+  padding: 0 4px;
+  border-radius: 4px;
+  background-color: var(--bg-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  line-height: 15px;
+}
+
 .composer-box:focus-within {
   outline: none;
 }
@@ -2544,6 +2653,14 @@ body.is-desktop-app .app-titlebar {
 @media (forced-colors: active) {
   :focus-visible {
     outline: 2px solid Highlight;
+  }
+  /* The focus stays in the message box. */
+  .file-row.is-active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .file-menu-place {
+    outline: 1px solid CanvasText;
   }
 }
 
@@ -7394,6 +7511,69 @@ html.theme-switching *::after {
 
 .thread-row.has-sub[data-state="needs"] .thread-time {
   display: block;
+}
+
+/* What was found in the messages, under what was found by name. Its heading is always in view. */
+.found-title {
+  position: sticky;
+  top: 40px;
+  bottom: -16px; /* the padding under the list */
+  z-index: 2;
+  margin: 6px 0 0;
+  padding: 4px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-sidebar);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+/* A row that gets the focus is not behind one of the headings. */
+.folder-tree:has(.found-title) {
+  scroll-padding: 68px 0 28px;
+}
+
+.found-title .folder-count {
+  margin-left: 4px;
+}
+
+.found-group[aria-busy="true"] .found-row {
+  opacity: 0.6;
+}
+
+.found-row .thread-select-btn {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto auto;
+  gap: 1px 8px;
+  padding: 6px 8px;
+}
+
+.found-row .thread-title-text {
+  line-height: 17px;
+}
+
+.found-text {
+  grid-area: 2 / 2 / auto / -1;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.found-text mark {
+  border-radius: 2px;
+  background-color: color-mix(in srgb, #FBBF24 34%, transparent);
+  color: var(--text-primary);
+}
+
+.found-who {
+  color: var(--text-muted);
 }
 
 /* What a tool says instead of a list, or why its list is not up to date. */

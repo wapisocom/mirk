@@ -139,7 +139,7 @@
           <div class="sidebar-search-row">
             <div id="sidebar-search-field" class="sidebar-search-field">
               <svg class="sidebar-search-glass" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
-              <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Search chats" aria-label="Search chats" aria-keyshortcuts="Control+K" autocomplete="off" spellcheck="false" />
+              <input id="thread-search-input" type="search" class="sidebar-search" placeholder="Search all chats" aria-label="Search chats and messages" aria-keyshortcuts="Control+K" autocomplete="off" spellcheck="false" />
               <kbd class="sidebar-search-kbd" aria-hidden="true">Ctrl K</kbd>
               <button id="sidebar-search-clear" type="button" class="sidebar-search-clear" aria-label="Clear search" title="Clear search">
                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
@@ -273,7 +273,11 @@
 
               <div class="composer-box">
                 <div id="composer-pictures" class="pictures" role="group" aria-label="Pictures of this message" hidden></div>
-                <textarea id="composer-input" class="composer-textarea" rows="2" aria-label="Message" placeholder="Ask Mirk to build, fix or explain something…"></textarea>
+                <div id="file-menu-place" class="file-menu-place">
+                  <div id="file-menu" class="file-menu" role="listbox" aria-label="Files of the project" hidden></div>
+                  <div id="file-menu-keys" class="file-menu-keys" aria-hidden="true" hidden><kbd>Enter</kbd> insert <kbd>Tab</kbd> open folder <kbd>Esc</kbd> close</div>
+                </div>
+                <textarea id="composer-input" class="composer-textarea" rows="2" aria-label="Message" aria-autocomplete="list" aria-controls="file-menu" placeholder="Ask Mirk to build, fix or explain something… @ names a file"></textarea>
 
                 <div class="composer-toolbar">
                   <div class="composer-pills-left">

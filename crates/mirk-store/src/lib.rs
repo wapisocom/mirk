@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
 use mirk_core::{
     embedded_benchlm_catalog, AgentPlan, ArbiterReport, ChatTurn, ClientOrigin, DispatchOutcome,
     PendingCommand, SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
@@ -16,12 +17,14 @@ mod agent_sessions;
 mod backup;
 mod chat_parts;
 mod cloud;
+mod message_search;
 mod remote_chats;
 mod session_sync;
 mod token_use;
 pub use agent_sessions::{AgentSession, RemoteMark};
 pub use chat_parts::{AppSession, ChatPart};
 pub use cloud::CloudThread;
+pub use message_search::{FoundChat, FoundInMessages, SearchLimits};
 pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
 pub use token_use::{ChatTokens, TokenReport, TokenShare, TokenSums, TokenUse};
@@ -216,6 +219,10 @@ const CLOUD_THREAD_SQL: &str = r"(source_agent IN ('codex_cloud', 'jules_cloud',
 const REMOTE_THREAD_SQL: &str = "(thread_id IN
     (SELECT thread_id FROM imported_sources WHERE external_session_id GLOB 'remote:*'))";
 
+/// SQL condition matching all chats but those that are only a copy of another one.
+const NO_COPY_SQL: &str = "NOT EXISTS(SELECT 1 FROM chat_parts p
+    WHERE p.thread_id = chat_threads.thread_id AND p.part = 'same')";
+
 /// `"cloud"` for chats that live in a cloud service, else `"local"`.
 pub fn thread_origin(source_agent: &str, external_session_id: Option<&str>) -> &'static str {
     let ext = external_session_id.unwrap_or("");
@@ -258,7 +265,7 @@ pub struct ThreadPage {
 /// Which chats [`MirkStore::list_chats`] lists.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ThreadFilter<'a> {
-    /// Part of a title or of a folder.
+    /// Words that are all in the title, the folder, the tool or the names of its parts.
     pub query: Option<&'a str>,
     /// `"cloud"` or `"local"` chats, `None`: all. `"remote"` are the cloud chats and those marked as
     /// remote, which are local ones too.
@@ -1042,29 +1049,61 @@ fn enum_to_string<T: Serialize>(value: &T) -> Result<String> {
 
 /// The text as a search compares it: without upper case, accents and the dots of the Turkish i.
 pub fn folded(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .filter_map(|c| match c {
-            '\u{300}'..='\u{36f}' => None,
-            'ı' | 'ì' | 'í' | 'î' | 'ï' => Some('i'),
-            'ş' | 'ś' | 'š' => Some('s'),
-            'ğ' => Some('g'),
-            'ç' | 'ć' | 'č' => Some('c'),
-            'à'..='å' => Some('a'),
-            'è'..='ë' => Some('e'),
-            'ò'..='ö' => Some('o'),
-            'ù'..='ü' => Some('u'),
-            'ñ' => Some('n'),
-            _ => Some(c),
-        })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    fold_into(&mut out, text);
+    out
+}
+
+/// [`folded`] in place of what is in `out`. Most text is plain, and that goes at once.
+fn fold_into(out: &mut String, text: &str) {
+    out.clear();
+    let mut rest = text;
+    loop {
+        let plain = rest.bytes().position(|byte| !byte.is_ascii());
+        let (ascii, other) = rest.split_at(plain.unwrap_or(rest.len()));
+        let at = out.len();
+        out.push_str(ascii);
+        out[at..].make_ascii_lowercase();
+        let mut signs = other.chars();
+        let Some(sign) = signs.next() else { return };
+        fold_char(sign, |c| out.push(c));
+        rest = signs.as_str();
+    }
+}
+
+/// What one sign becomes: one letter mostly, and nothing for an accent that stands by itself. The page
+/// does the same with `foldText`.
+fn fold_char(sign: char, mut add: impl FnMut(char)) {
+    for c in sign.to_lowercase() {
+        take_apart(c, &mut add);
+    }
+}
+
+fn take_apart(sign: char, add: &mut impl FnMut(char)) {
+    const LETTERS: CanonicalDecompositionBorrowed<'static> = CanonicalDecompositionBorrowed::new();
+    match LETTERS.decompose(sign) {
+        Decomposed::Expansion(letter, accent) => {
+            take_apart(letter, add);
+            take_apart(accent, add);
+        }
+        Decomposed::Singleton(other) => take_apart(other, add),
+        Decomposed::Default => match sign {
+            '\u{300}'..='\u{36f}' => {}
+            'ı' => add('i'),
+            // The same letter at the end of a Greek word.
+            'ς' => add('σ'),
+            _ => add(sign),
+        },
+    }
 }
 
 fn add_search_function(conn: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    Ok(conn.create_scalar_function("folded", 1, flags, |ctx| {
-        Ok(folded(ctx.get_raw(0).as_str_or_null()?.unwrap_or_default()))
+    Ok(conn.create_scalar_function("has_words", 2, flags, |ctx| {
+        let text = folded(ctx.get_raw(0).as_str_or_null()?.unwrap_or_default());
+        let words = ctx.get_raw(1).as_str_or_null()?.unwrap_or_default();
+        Ok(words.split_whitespace().all(|word| text.contains(word)))
     })?)
 }
 
@@ -1770,14 +1809,11 @@ impl MirkStore {
         let words = words.filter(|words| !words.is_empty());
         const MAIN_SQL: &str = "NOT EXISTS(SELECT 1 FROM chat_parts p
             WHERE p.thread_id = chat_threads.thread_id)";
-        const NO_COPY_SQL: &str = "NOT EXISTS(SELECT 1 FROM chat_parts p
-            WHERE p.thread_id = chat_threads.thread_id AND p.part = 'same')";
-        const SEARCH_SQL: &str =
-            "(?5 IS NULL OR folder = ?5) AND (?1 IS NULL OR instr(folded(title), ?1)
-              OR instr(folded(folder), ?1) OR instr(replace(source_agent, '_', ' '), ?1)
-              OR EXISTS(SELECT 1 FROM chat_parts p JOIN chat_threads u ON u.thread_id = p.thread_id
-                         WHERE p.main_id = chat_threads.thread_id AND p.part <> 'same'
-                           AND instr(folded(u.title), ?1)))";
+        const SEARCH_SQL: &str = "(?5 IS NULL OR folder = ?5) AND (?1 IS NULL OR has_words(
+                title || ' ' || folder || ' ' || replace(source_agent, '_', ' ') || ' ' || COALESCE(
+                    (SELECT group_concat(u.title, ' ') FROM chat_parts p
+                       JOIN chat_threads u ON u.thread_id = p.thread_id
+                      WHERE p.main_id = chat_threads.thread_id AND p.part <> 'same'), ''), ?1))";
         const ACTIVE_SQL: &str = "MAX(updated_at, COALESCE(
             (SELECT MAX(u.updated_at) FROM chat_parts p JOIN chat_threads u ON u.thread_id = p.thread_id
               WHERE p.main_id = chat_threads.thread_id AND p.part <> 'same'), updated_at))";

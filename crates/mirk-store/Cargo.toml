@@ -10,6 +10,7 @@ description = "ACID SQLite WAL persistence layer (PostgreSQL schema is an unused
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 mirk-core = { path = "../mirk-core" }
 rusqlite.workspace = true
 serde.workspace = true

@@ -6790,3 +6790,542 @@ test("Ctrl with + and - makes the desktop window larger and smaller, and it stay
   await next.document.fire("keydown", undefined, { key: "0", ctrlKey: true });
   assert.deepEqual(next.zooms(), ["win:zoom:100"]);
 });
+
+/* ---------- The words in the messages of all chats ---------- */
+const foundChat = (id, more) => ({
+  thread: { ...local(id, "10"), title: `Chat ${id}` },
+  hits: 1,
+  message_id: `m-${id}`,
+  role: "assistant",
+  created_at: "2026-12-10T10:00:00Z",
+  excerpt: [["… the ", false], ["prompt cache", true], [" of <b>", false]],
+  ...more,
+});
+
+/** Local with a search field. `search(text)` types there and waits; `answers` play the search of the messages. */
+function openSearchPage(answers, more) {
+  const page = openLivePage((method, path) => {
+    if (path.startsWith("/api/v1/search?")) return answers(new URLSearchParams(path.split("?")[1]));
+    return more?.(method, path) || (path.includes("q=") && { threads: [] });
+  });
+  page.run(`state.activeThread = null; state.activeThreadId = null; state.historyTab = "local";
+    state.threads = ${JSON.stringify([local("t", "10", { title: "Kitchen lights" })])}; renderFolderTree()`);
+  let timer = () => {};
+  page.window.setTimeout = (callback, ms) => (ms === 200 && (timer = callback), 1);
+  page.type = (text) => page.run(`state.searchQuery = ${JSON.stringify(text)}; searchThreadsOnServer(); renderFolderTree()`);
+  page.search = async (text) => {
+    page.type(text);
+    timer();
+    await idle();
+  };
+  return page;
+}
+
+test("a search shows the chats that have the words in a message under those with them in the name", async () => {
+  const page = openSearchPage(() => ({ chats: [foundChat("x", { hits: 3 }), foundChat("y", { role: "user" })], total: 9, is_complete: false }));
+  await page.search("lights");
+  const html = page.list.innerHTML;
+  assert.ok(page.asked("/api/v1/search?q=lights&origin=local").length);
+  assert.ok(html.indexOf('data-open-thread="t"') < html.indexOf("In messages"));
+  assert.match(html, /In messages <span class="folder-count">9</);
+  assert.match(html, /… the <mark>prompt cache<\/mark> of &lt;b&gt;/);
+  assert.match(html, /title="3 messages">3</);
+  assert.match(html, /You:<\/span> … the/);
+  assert.match(html, /The first 2 of 9 chats/);
+  assert.match(html, /older chats were left out/);
+  page.run("clearSearch(); renderFolderTree()");
+  assert.doesNotMatch(page.list.innerHTML, /In messages|found-row/);
+});
+
+test("what was found for the last word stays until the next answer, and a late answer is dropped", async () => {
+  const waiting = new Map();
+  const page = openSearchPage((query) => new Promise((done) => waiting.set(query.get("q"), done)));
+  await page.search("cache");
+  assert.match(page.list.innerHTML, /Searching…/);
+  waiting.get("cache")({ chats: [foundChat("x")], total: 1, is_complete: true });
+  await idle();
+  assert.match(page.list.innerHTML, /data-found-thread="x"/);
+  await page.search("cache m");
+  assert.match(page.list.innerHTML, /found-group"[^>]*aria-busy="true"/);
+  await page.search("cache morse");
+  waiting.get("cache m")({ chats: [foundChat("late")], total: 1, is_complete: true });
+  await idle();
+  assert.doesNotMatch(page.list.innerHTML, /data-found-thread="late"/);
+  waiting.get("cache morse")({ chats: [], total: 0, is_complete: true });
+  await idle();
+  assert.match(page.list.innerHTML, /No chat matches “cache morse”/);
+});
+
+test("what was found is of the open tab only, has tidy names, and is looked for again when chats change", async () => {
+  let titles = { x: '<pasted_content id="1">', y: "Old name" };
+  const page = openSearchPage(
+    (query) => {
+      const ids = query.get("origin") === "remote" ? [] : Object.keys(titles);
+      const chats = ids.map((id) => foundChat(id, { thread: { ...local(id, "10"), title: titles[id] } }));
+      return { chats, total: chats.length, is_complete: true };
+    },
+    (_, path) => path.startsWith("/api/v1/threads") && { threads: [local("t", "10")], total: 1 }
+  );
+  await page.search("cache");
+  assert.match(page.list.innerHTML, /Pasted content/);
+  assert.match(page.list.innerHTML, /Old name/);
+  titles = { y: "New name" };
+  await page.run("loadFoldersAndThreads()");
+  await idle();
+  assert.doesNotMatch(page.list.innerHTML, /data-found-thread="x"|Old name/);
+  assert.match(page.list.innerHTML, /New name/);
+  page.run('remoteList.tools = []; setHistoryTab("remote")');
+  assert.doesNotMatch(page.list.innerHTML, /data-found-thread/, "that was found in Local");
+  assert.match(page.run("remoteListHtml([])"), /Searching…/);
+});
+
+test("the focus stays in the list when the chat it was on is not in the next answer", async () => {
+  let ids = ["x", "y"];
+  const page = openSearchPage(() => ({ chats: ids.map((id) => foundChat(id)), total: ids.length, is_complete: true }));
+  await page.search("cache");
+  page.list.querySelectorAll("[data-found-thread]")[1].focus();
+  ids = ["z"];
+  await page.search("cache morse");
+  assert.equal(page.document.activeElement.dataset.foundThread, "z");
+});
+
+test("a search of the messages that fails says so and leaves the names", async () => {
+  const page = openSearchPage(() => [500, { error: "no" }]);
+  await page.search("kitchen");
+  assert.deepEqual(openedRows(page), ["t"]);
+  assert.match(page.list.innerHTML, /The messages could not be searched/);
+});
+
+test("all words have to be there, but not side by side", () => {
+  const page = openSearchPage(() => ({ chats: [], total: 0, is_complete: true }));
+  const shows = (text) => (page.type(text), openedRows(page).length === 1);
+  assert.equal(shows("lights kit"), true);
+  assert.equal(shows("lights demo claude"), true, "its project and its tool count too");
+  assert.equal(shows("lights garden"), false);
+});
+
+test("a click opens the chat at the message, with the words in its own search", async () => {
+  const messages = [
+    { message_id: "m0", role: "user", content: "Where is the cache?" },
+    { message_id: "m-x", role: "assistant", content: "The cache of the prompt" },
+    { message_id: "m2", role: "assistant", content: "Nothing" },
+  ];
+  const page = openSearchPage(
+    () => ({ chats: [foundChat("x")], total: 1, is_complete: true }),
+    (_, path) => path === "/api/v1/threads/x" && { ...chat("x", "IDLE"), messages }
+  );
+  page.run("globalThis.gone = []; messageElement = (i) => (gone.push(i), document.createElement('div')); markFound = () => []");
+  await page.search("prompt cache");
+  await page.click("[data-found-thread]");
+  assert.equal(page.run("state.activeThreadId"), "x");
+  assert.deepEqual([...page.run("gone")], [1]);
+  assert.equal(page.element("chat-find").hidden, false);
+  assert.equal(page.element("chat-find-input").value, "prompt cache");
+  assert.equal(page.element("chat-find-count").textContent, "1 of 1");
+  // The words are not in there as the page reads it: the message is shown all the same.
+  page.run('showInChat("m2", "prompt cache")');
+  assert.equal(page.element("chat-find-count").textContent, "2 of 2");
+  page.run('showInChat("gone", "x")');
+  assert.equal(page.element("chat-find-input").value, "prompt cache");
+});
+
+test("the message from the search stays the one that is shown when others have the words side by side", () => {
+  const texts = ["The cache of the prompt", "nothing", "The prompt cache"];
+  const { run, element } = openLongChat(3, (i) => texts[i]);
+  run("markFound = () => []; messageElement = () => document.createElement('div')");
+  const count = () => element("chat-find-count").textContent;
+  run('showInChat(state.messages[0].message_id, "prompt cache")');
+  assert.deepEqual([...run("wantedParts")], ["prompt", "cache"], "so that they are marked in there");
+  assert.equal(count(), "1 of 2");
+  const add = (text) => run(`state.messages = [...state.messages, { message_id: "new", role: "assistant", content: ${JSON.stringify(text)} }]; lookAgain()`);
+  add("A prompt cache again");
+  assert.equal(count(), "1 of 3");
+  run('showInChat(state.messages[1].message_id, "nowhere")');
+  add("More");
+  assert.equal(count(), "1 of 1", "its text has the word where the page does not show it");
+});
+
+test("find in the chat knows accents, and words that stand apart when no message has them together", async () => {
+  const texts = ["the prompt cache", "a cache for each prompt", "GÖRÜNÜM değişti", "prompt only"];
+  const { run, element } = openLongChat(4, (i) => texts[i]);
+  run("markFound = () => []; messageElement = () => document.createElement('div')");
+  const input = element("chat-find-input");
+  const look = async (text) => {
+    input.value = text;
+    await input.fire("input");
+    return element("chat-find-count").textContent;
+  };
+  assert.equal(await look("prompt cache"), "1 of 1", "together it is only there once");
+  assert.equal(await look("cache prompt"), "2 of 2");
+  assert.deepEqual([...run("wantedParts")], ["cache", "prompt"]);
+  assert.equal(await look("gorunum degisti"), "1 of 1");
+  assert.equal(await look("cache nowhere"), "Not found");
+  assert.equal(run('foldCase("İıŞÉ ﬁ e\\u0301").length'), "İıŞÉ ﬁ e\u0301".length);
+});
+
+/* ---------- The start ---------- */
+test("the chat of the last time is asked for together with the lists, and only once", async () => {
+  const { waits, release } = held();
+  const page = openAtStart(async (_, path) => {
+    if (path === "/api/v1/folders") await waits;
+    if (path === "/api/v1/threads/old") return chat("old", "IDLE");
+  });
+  page.run("askForLastChat(); loadFoldersAndThreads(true)");
+  await page.pass(10);
+  assert.equal(page.asked("/api/v1/threads/old").length, 1);
+  assert.equal(page.open(), null);
+  release();
+  await page.pass(10);
+  assert.equal(page.open(), "old");
+  assert.equal(page.asked("/api/v1/threads/old").length, 1);
+  await page.run('openThread("old")');
+  assert.equal(page.asked("/api/v1/threads/old").length, 2, "later it is asked for anew");
+});
+
+test("an early answer is not used after something happened in a chat, for another chat, or when it is old", async () => {
+  for (const what of ["chatEventsHeard += 1", "earlyChat.at -= 5000", "earlyChat.id = 'other'"]) {
+    const page = openAtStart((_, path) => path === "/api/v1/threads/old" && chat("old", "IDLE"));
+    page.run(`askForLastChat(); ${what}; loadFoldersAndThreads(true)`);
+    await page.pass(10);
+    assert.equal(page.open(), "old", what);
+    assert.equal(page.asked("/api/v1/threads/old").length, 2, what);
+  }
+});
+
+/* ---------- Files behind an @ ---------- */
+const FILES = ["src/app.js", "src/", "docs/my notes.md"].map((path, i) => ({ path, ...(i || { is_changed: true }) }));
+
+/** A message box with a caret. `type` writes at its end; `key` presses a key and says whether it was sent on. */
+function openFilePage(answer = () => ({ files: FILES, total: 3 })) {
+  const page = openComposer(
+    (_, path) => path.startsWith("/api/v1/files?") && answer(new URLSearchParams(path.split("?")[1])),
+    { clock: true }
+  );
+  const { box } = page;
+  page.menu = withContents(page.element("file-menu"), page.document);
+  Object.defineProperty(page.menu, "children", { get: () => page.menu.querySelectorAll("[data-file]") });
+  page.menu.hidden = true;
+  box.setSelectionRange = (start, end) => Object.assign(box, { selectionStart: start, selectionEnd: end });
+  box.setRangeText = (text, start, end) => {
+    box.value = box.value.slice(0, start) + text + box.value.slice(end);
+    box.setSelectionRange(start + text.length, start + text.length);
+  };
+  page.run("globalThis.sent = 0; sendPrompt = () => (sent += 1)");
+  page.type = async (text, caret = text.length, more = {}) => {
+    page.document.activeElement = box;
+    box.value = text;
+    box.setSelectionRange(caret, caret);
+    await box.fire("input", box, { isTrusted: true, inputType: "insertText", ...more });
+    await page.pass(1);
+  };
+  /** Letter by letter, in front of what is there already. */
+  page.write = async (text, behind = "", before = "") => {
+    for (let i = 1; i <= text.length; i++) await page.type(before + text.slice(0, i) + behind, before.length + i);
+  };
+  page.key = async (key, more) => {
+    await box.fire("keydown", box, { key, ...more });
+    await page.pass(1);
+  };
+  page.active = () => page.menu.querySelector(".is-active")?.title ?? page.menu.querySelector(".is-active")?.getAttribute("title");
+  page.sends = () => page.run("sent");
+  return page;
+}
+
+test("an @ at the beginning of a word asks for files, one within a word does not", () => {
+  const page = openFilePage();
+  const at = (text, caret = text.length) => {
+    page.box.value = text;
+    page.box.setSelectionRange(caret, caret);
+    const found = page.run('mentionAt(document.getElementById("composer-input"))');
+    return found && [found.start, found.query];
+  };
+  assert.deepEqual(at("@"), [0, ""]);
+  assert.deepEqual(at("look at @src/ap"), [8, "src/ap"]);
+  assert.deepEqual(at("(@a"), [1, "a"]);
+  assert.deepEqual(at('see @"my no'), [4, "my no"]);
+  assert.deepEqual(at("@one @two", 4), [0, "one"]);
+  for (const text of ["", "a", "me@example", "@a b", '@"a" ', "@a@b"]) assert.equal(at(text), null, text);
+  page.box.setSelectionRange(0, 1);
+  assert.equal(page.run('mentionAt(document.getElementById("composer-input"))'), null, "some text is selected");
+});
+
+test("the keys choose a file, and only then Enter sends", async () => {
+  const page = openFilePage();
+  await page.type("look at @ap");
+  assert.ok(page.asked("/api/v1/files?thread=a&q=ap").length);
+  assert.equal(page.menu.hidden, false);
+  assert.match(page.menu.innerHTML, /file-name">app\.js<[^]*?<bdi>src\/<[^]*?Changed/);
+  assert.equal(page.active(), "src/app.js");
+  await page.key("ArrowUp");
+  assert.equal(page.active(), "docs/my notes.md", "round to the last one");
+  await page.key("ArrowDown");
+  await page.key("Enter");
+  assert.equal(page.box.value, "look at @src/app.js ");
+  assert.equal(page.menu.hidden, true);
+  assert.equal(page.sends(), 0);
+  await page.key("Enter");
+  assert.equal(page.sends(), 1);
+});
+
+test("a name with a space gets quotes, and what stands behind the caret belongs to the name", async () => {
+  const page = openFilePage();
+  await page.type("@my");
+  await page.key("ArrowUp");
+  await page.key("Enter");
+  assert.equal(page.box.value, '@"docs/my notes.md" ');
+  await page.type("open @apxx now", 8);
+  await page.key("Enter");
+  assert.equal(page.box.value, "open @src/app.js now");
+  await page.type('see @"ap then', 8);
+  await page.key("Enter");
+  assert.equal(page.box.value, "see @src/app.js then", "only the quote that was opened goes");
+});
+
+test("a file that is taken in front of other text leaves that text alone, and the next Enter sends", async () => {
+  const cases = [
+    ["look at ", "@ap", ", and tell me", "look at @src/app.js, and tell me"],
+    ["(see ", "@ap", ")", "(see @src/app.js)"],
+    ["fix ", "@ap", "login bug", "fix @src/app.js login bug"],
+    ["看 ", "@ap", "这个文件", "看 @src/app.js 这个文件"],
+    ["look at ", "@ap", " and explain", "look at @src/app.js and explain"],
+    ["", '@"ap', " now", "@src/app.js now"],
+  ];
+  for (const [before, name, behind, expected] of cases) {
+    const page = openFilePage();
+    await page.write(name, behind, before);
+    await page.key("Enter");
+    assert.equal(page.box.value, expected);
+    assert.equal(page.menu.hidden, true, expected);
+    await page.key("Enter");
+    assert.equal(page.sends(), 1, expected);
+  }
+  // Somebody goes back into a name at the end of a sentence.
+  const page = openFilePage();
+  await page.type("open @apxx.", 8);
+  await page.key("Enter");
+  assert.equal(page.box.value, "open @src/app.js.");
+});
+
+test("the text behind the caret stays when the list closed and opens again", async () => {
+  const leaves = {
+    "another window": async (page) => page.box.fire("blur"),
+    "some text selected": async (page) => {
+      page.box.setSelectionRange(4, 7);
+      await page.document.fire("selectionchange");
+    },
+    "a clause that is marked while it is typed": async (page) => {
+      page.box.setSelectionRange(4, 7);
+      await page.box.fire("input", page.box, { isTrusted: true, inputType: "insertCompositionText", isComposing: true });
+    },
+  };
+  for (const [what, leave] of Object.entries(leaves)) {
+    const page = openFilePage();
+    await page.write("@ap", "login bug", "fix ");
+    await leave(page);
+    assert.equal(page.menu.hidden, true, what);
+    await page.type("fix @applogin bug", 8);
+    await page.key("Enter");
+    assert.equal(page.box.value, "fix @src/app.js login bug", what);
+  }
+  // Text that was written after the name is not a part of it later.
+  const page = openFilePage();
+  await page.write("@ap", "", "fix ");
+  await page.box.fire("blur");
+  await page.type("fix @ap and more");
+  await page.type("fix @app and more", 8);
+  await page.key("Enter");
+  assert.equal(page.box.value, "fix @src/app.js and more");
+});
+
+test("somebody who goes back into a name with quotes gets another in its place", async () => {
+  const page = openFilePage();
+  const cases = [
+    ['see @"docs/m notes.md" please', 12, "see @src/app.js please"],
+    ['see @"docs/m notes.md"', 12, "see @src/app.js "],
+    ['see @"ap then "quoted" text', 8, 'see @src/app.js then "quoted" text'],
+  ];
+  for (const [text, caret, expected] of cases) {
+    await page.type(text, caret);
+    await page.key("Enter");
+    assert.equal(page.box.value, expected);
+  }
+});
+
+test("the list stays closed for a file that was taken, and for a name that was closed, also after a blank", async () => {
+  const page = openFilePage();
+  await page.type("see @ap");
+  await page.key("Enter");
+  await page.type("see @src/app.js");
+  assert.equal(page.menu.hidden, true, "the blank was deleted");
+  await page.key("Enter");
+  assert.equal(page.sends(), 1);
+  await page.type("see @src/ap");
+  assert.equal(page.menu.hidden, false, "it is to be another file");
+
+  await page.key("Escape");
+  await page.type("see @src/ap ");
+  await page.type("see @src/ap");
+  assert.equal(page.menu.hidden, true);
+  await page.type("see @");
+  assert.equal(page.menu.hidden, false, "somebody begins anew");
+});
+
+test("what Mirk writes into the box, and what is pasted, opens no list", async () => {
+  const waiting = [];
+  const page = openFilePage(() => new Promise((done) => waiting.push(done)));
+  // The message goes before the first answer is there.
+  await page.type("thanks @ap");
+  page.run("fillComposer()");
+  waiting.shift()({ files: FILES, total: 3 });
+  await page.pass(1);
+  assert.equal(page.menu.hidden, true);
+  await page.type("fix @README.md", undefined, { isTrusted: false });
+  await page.type("mail from @ann", undefined, { inputType: "insertFromPaste" });
+  assert.equal(waiting.length, 0);
+  // Pasting a part of the name goes on with it.
+  await page.type("see @");
+  await page.type("see @app", undefined, { inputType: "insertFromPaste" });
+  assert.equal(waiting.length, 2);
+});
+
+test("the list goes when the caret leaves the name, and nothing is written somewhere else", async () => {
+  const waiting = [];
+  const page = openFilePage(() => new Promise((done) => waiting.push(done)));
+  const { box } = page;
+  await page.type("line one\nsee @ap");
+  box.setSelectionRange(3, 3);
+  waiting.shift()({ files: FILES, total: 3 });
+  await page.pass(1);
+  assert.equal(page.menu.hidden, true, "it left before the answer came");
+
+  await page.type("see @ap");
+  waiting.shift()({ files: FILES, total: 3 });
+  await page.pass(1);
+  assert.equal(page.menu.hidden, false);
+  box.setSelectionRange(0, 7);
+  await page.document.fire("selectionchange");
+  assert.equal(page.menu.hidden, true, "all is selected");
+  await page.key("Enter");
+  assert.deepEqual([box.value, page.sends()], ["see @ap", 1]);
+});
+
+test("after Escape and sending, an @ at the same place opens the list again", async () => {
+  const page = openFilePage();
+  await page.type("@ap");
+  await page.key("Escape");
+  page.run("fillComposer()");
+  await page.type("@");
+  assert.equal(page.menu.hidden, false);
+});
+
+test("an old list is there at once, and the new one takes its place", async () => {
+  let release;
+  const page = openFilePage((query) =>
+    query.get("wait")
+      ? new Promise((done) => (release = () => done({ files: [{ path: "src/apart.js", is_changed: true }, ...FILES], total: 4 })))
+      : { files: FILES, total: 3, is_old: true }
+  );
+  await page.type("@ap");
+  assert.equal(page.active(), "src/app.js");
+  await page.key("ArrowDown");
+  release();
+  await page.pass(1);
+  assert.match(page.menu.innerHTML, /apart\.js/);
+  assert.equal(page.active(), "src/", "the one that was chosen stays so");
+  // The answer for a name that is over changes nothing.
+  await page.type("@app");
+  await page.key("Escape");
+  release();
+  await page.pass(1);
+  assert.equal(page.menu.hidden, true);
+});
+
+test("Tab goes into a folder, Enter takes it", async () => {
+  const page = openFilePage((query) => ({ files: query.get("q") === "src/" ? [FILES[0]] : [FILES[1]], total: 1 }));
+  await page.type("@sr");
+  await page.key("Tab");
+  assert.equal(page.box.value, "@src/");
+  assert.equal(page.active(), "src/app.js");
+  await page.type("@sr");
+  await page.key("Enter");
+  assert.equal(page.box.value, "@src/ ");
+  assert.equal(page.menu.hidden, true);
+});
+
+test("Escape closes the list for this name, and the next @ opens it again", async () => {
+  const page = openFilePage();
+  await page.type("@a");
+  await page.key("Escape");
+  assert.equal(page.menu.hidden, true);
+  await page.type("@ap");
+  assert.equal(page.menu.hidden, true);
+  await page.key("Enter");
+  assert.equal(page.sends(), 1);
+  await page.type("@ap and @a");
+  assert.equal(page.menu.hidden, false);
+  await page.box.fire("blur");
+  assert.equal(page.menu.hidden, true);
+});
+
+test("Enter before the answer takes the file of the whole word, not of the word so far", async () => {
+  const waiting = new Map();
+  const page = openFilePage((query) => new Promise((done) => waiting.set(query.get("q"), done)));
+  await page.type("@a");
+  waiting.get("a")({ files: [{ path: "a-wrong.txt" }], total: 1 });
+  await page.pass(1);
+  await page.type("@app");
+  await page.key("Enter");
+  assert.equal(page.box.value, "@app");
+  assert.equal(page.sends(), 0);
+  waiting.get("app")({ files: FILES, total: 3 });
+  await page.pass(1);
+  assert.equal(page.box.value, "@src/app.js ");
+});
+
+test("Enter before the answer sends when it was no file, and is over when typing goes on", async () => {
+  const waiting = new Map();
+  const page = openFilePage((query) => new Promise((done) => waiting.set(query.get("q"), done)));
+  const answer = async (q, files) => {
+    waiting.get(q)({ files, total: files.length });
+    await page.pass(1);
+  };
+  await page.type("thanks @joh");
+  await answer("joh", FILES);
+  await page.type("thanks @john");
+  await page.key("Enter");
+  assert.equal(page.sends(), 0);
+  await answer("john", []);
+  assert.deepEqual([page.box.value, page.sends()], ["thanks @john", 1]);
+
+  await page.type("@a");
+  await answer("a", FILES);
+  await page.type("@ap");
+  await page.key("Enter");
+  await page.type("@app");
+  await answer("app", FILES);
+  assert.equal(page.box.value, "@app", "nothing is taken in the middle of a word");
+});
+
+test("a name that no file has is sent as it is, and a computer that does not answer is named", async () => {
+  const page = openFilePage((query) => (query.get("q") === "far" ? [502, { error: "devbox did not answer in time." }] : { files: [], total: 0 }));
+  await page.type("@types/node");
+  assert.equal(page.menu.hidden, true);
+  await page.key("Enter");
+  assert.equal(page.sends(), 1);
+  await page.type("@far");
+  assert.match(page.menu.innerHTML, /devbox did not answer in time/);
+  await page.key("Enter");
+  assert.equal(page.sends(), 2, "a note cannot be chosen");
+});
+
+test("before there is a chat the files are those of the project, and a cloud chat has none", async () => {
+  const page = openFilePage();
+  page.run('state.activeThreadId = null; state.activeThread = null; state.activeFolder = "demo"');
+  await page.type("@");
+  assert.ok(page.asked("/api/v1/files?folder=demo&q=").length);
+  const before = page.requests.length;
+  page.run('state.activeThreadId = "c"; state.activeThread = { thread_id: "c", source_agent: "codex_cloud", origin: "cloud" }');
+  await page.type("@a");
+  assert.equal(page.requests.slice(before).filter(({ path }) => path.startsWith("/api/v1/files")).length, 0);
+  assert.equal(page.menu.hidden, true);
+});
