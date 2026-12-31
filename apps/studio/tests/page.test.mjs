@@ -2466,6 +2466,53 @@ test("an answer says what the tests showed", () => {
   assert.match(card({ ...own, verdict: "unverified", tests: { status: "unverified", runs: [] } }), /Not verified/);
   assert.match(card({ ...own, verdict: "unverified", tests: { status: "passed", runs: [{ ...run, status: "passed" }] } }), /Tests passed/);
   assert.equal(card({ ...own, verdict: "unverified" }), "", "nothing was changed and nothing was tested");
+  const again = { command: "npm test -- cart", status: "passed" };
+  const corrected = card({ ...own, verdict: "unverified", tests: { status: "passed", runs: [{ ...run, is_old: true }, again] } });
+  assert.match(corrected, /title="npm test: failed, before the last change of a file\nnpm test -- cart: passed"/);
+});
+
+test("an answer says why no Judge looked at it, and what a correction brought", () => {
+  const page = openPage();
+  const card = (arbiter) => page.run(`renderArbiterVerdictCard(${JSON.stringify(arbiter)}, 0)`);
+  const own = { judge_model_slug: "mirk-internal-arbiter", issues: [], score: 100, verdict: "unverified" };
+  const passed = { status: "passed", runs: [{ command: "npm test", status: "passed" }] };
+  const failed = { status: "failed", runs: [{ command: "npm <test>", status: "failed" }] };
+  const decided = card({ ...own, course: "tests_decided", tests: passed, summary: "The change is <small>." });
+  assert.match(decided, /Tests passed.*title="The change is &lt;small&gt;.">No Judge needed</s);
+  assert.doesNotMatch(decided, /arbiter-verdict-card/, "one line is enough");
+  const silent = card({ ...own, course: "no_answer", summary: 'The Judge did not answer: "limit"' });
+  assert.match(silent, /title="The Judge did not answer: &quot;limit&quot;">The Judge did not answer</);
+
+  const judged = {
+    judge_model_slug: "gpt", judge_model_name: "GPT", verdict: "advisory", score: 100, judge_unscored: true, initial_score: 85,
+    issues: ["No test for an empty list"], findings: [{ severity: "medium", text: "No test for an empty list" }],
+    criteria: [{ name: "correctness", score: 85 }], refinement_applied: true,
+  };
+  const settled = card({ ...judged, course: "settled_by_tests", tests: passed });
+  assert.match(settled, /Judge 85 before/);
+  assert.match(settled, /It has not looked at the corrected answer again/);
+  assert.match(settled, />Corrected</);
+  assert.match(settled, /Worked in.*No test for an empty list/s);
+  for (const wrong of [/No score/, /Ask to fix/, /Correctness/, /Advisory/]) assert.doesNotMatch(settled, wrong);
+  // What Mirk itself found in the corrected answer is still open.
+  const leaked = { ...judged, course: "settled_by_tests", tests: passed, issues: [...judged.issues, "A <secret> was in it"] };
+  assert.match(card(leaked), /Advisory.*A &lt;secret&gt; was in it.*Worked in.*No test for an empty list.*Ask to fix this</s);
+  assert.doesNotMatch(card(leaked), />Corrected</);
+  assert.match(page.run(`judgeFixPrompt(${JSON.stringify(leaked)})`), /in your last reply:\n- A <secret> was in it$/);
+
+  const back = { ...judged, verdict: "needs_changes", course: "sent_back", tests: failed };
+  for (const arb of [back, { ...own, verdict: "needs_changes", course: "sent_back", tests: failed, issues: ["Failed: npm <test>"], summary: "The tests fail: npm <test>." }]) {
+    const html = card(arb);
+    assert.match(html, /The tests fail after one correction\./);
+    assert.match(html, /Ask to fix the failed test</);
+    assert.doesNotMatch(html, /No score|npm <test>/);
+    assert.match(page.run(`judgeFixPrompt(${JSON.stringify(arb)})`), /The tests fail after your correction\..*\n- npm <test>$/s);
+  }
+
+  const old = card({ ...judged, judge_unscored: false, score: 96 });
+  assert.match(old, /85 → 96 · refined/);
+  assert.match(old, /Ask to fix this</);
+  assert.match(card({ ...judged, initial_score: null }), /No score/);
 });
 
 /* ---------- Other computers ---------- */
@@ -2786,6 +2833,63 @@ test("each computer has its own models and its own pinned model", async () => {
   assert.doesNotMatch(page.element("model-list").innerHTML, /Name there/);
 });
 
+const limit = (label, used_percent, more) => ({ key: label, label, used_percent, resets_at: null, scope: null, ...more });
+
+test("the limits of a tool stand in one line, and all of them with their time in its title", () => {
+  const page = openPage();
+  const told = Math.floor(new Date().setHours(9, 5, 0, 0) / 1000);
+  const end = Math.floor(new Date().setHours(23, 30, 0, 0) / 1000);
+  const usage = (provider_id, windows, more) => ({ provider_id, windows, source: "", unlimited: false, note: null, fetched_at: told, ...more });
+  const all = [
+    usage("open_ai_codex", [limit("5h", 20, { resets_at: end }), limit("Weekly", 40)]),
+    usage("claude_code", [limit("5h", 10), limit("Weekly · Opus", 90, { scope: "opus" })]),
+    // Every group has two limits.
+    usage("grouped", [
+      limit("Gemini · 5h", 40, { scope: "gemini" }),
+      limit("Gemini · Weekly", 30, { scope: "gemini" }),
+      limit("<b>Claude</b> · 5h", 5, { scope: "claude" }),
+      limit("<b>Claude</b> · Weekly", 10, { scope: "claude" }),
+    ]),
+    usage("antigravity", [], { note: 'Nothing is told "yet"' }),
+  ];
+  page.run(`state.usage = ${JSON.stringify(all)}`);
+  const line = (id) => page.run(`providerLimitLine("${id}")`);
+  assert.equal(line("open_ai_codex"), "5h 80% · Weekly 60%");
+  assert.equal(line("claude_code"), "5h 90%");
+  assert.equal(line("grouped"), "Gemini · 5h 60% · &lt;b&gt;Claude&lt;/b&gt; · Weekly 90%");
+  assert.equal(line("antigravity"), "", "no number that nobody told");
+  assert.equal(
+    page.run('providerLimitTitle("open_ai_codex")'),
+    "5h 80% left, resets 11:30 PM\nWeekly 60% left\nAs of 09:05 AM"
+  );
+
+  const models = [{ slug: "m", name: "M", api_model_id: "m", provider_id: "grouped" }];
+  const providers = [
+    provider("grouped", "Grouped", { models }),
+    provider("antigravity", "Antigravity", { models: [{ ...models[0], slug: "agy-m", provider_id: "antigravity" }] }),
+  ];
+  page.run(`state.providers = ${JSON.stringify(providers)}; renderModelPopover()`);
+  const list = page.element("model-list").innerHTML;
+  assert.match(list, /title="Gemini · 5h 60% left\n[^"]*&lt;b&gt;Claude&lt;\/b&gt; · 5h 95% left/);
+  assert.match(list, /title="Nothing is told &quot;yet&quot;"/);
+});
+
+test("a look at the models or the providers asks for new limits, also right after the start", async () => {
+  const page = openComposer();
+  const usage = () => page.requests.map(({ path }) => path).filter((path) => path.startsWith("/api/v1/providers/usage"));
+  await page.run("loadUsage()");
+  await page.run("loadUsage()");
+  assert.deepEqual(usage(), ["/api/v1/providers/usage"]);
+  await page.element("model-pill-btn").fire("click");
+  assert.deepEqual(usage().slice(1), ["/api/v1/providers/usage?look=1"]);
+  await page.element("model-pill-btn").fire("click");
+  assert.equal(usage().length, 2, "closing it is no look");
+  page.run('openBrainModal("bench")');
+  assert.equal(usage().length, 2);
+  page.run('openBrainModal("companies")');
+  assert.deepEqual(usage().slice(2), ["/api/v1/providers/usage?look=1"]);
+});
+
 test("a computer that does not answer says so at the model", async () => {
   const page = openPage((_, path) => path === "/api/v1/route/preview" && [409, { error: "box cannot be reached." }]);
   page.run(`applyThreadPayload(${JSON.stringify(farChat("far"))})`);
@@ -2958,6 +3062,47 @@ test("the token report says what the tokens were for and hides what it cannot tr
   assert.match(html, /From cache<\/dt><dd>9K <small>90%/);
   assert.match(html, /Judge/);
   assert.match(html, /&lt;b&gt;Opus/);
+  assert.doesNotMatch(html, /token-work/, "an answer of an older Mirk has no times");
+});
+
+test("the token report says how long answers take and what Auto and the Judge did", async () => {
+  const sums = { calls: 2, fresh: 1000, cached: 9000, output: 500 };
+  const report = { total: sums, by_purpose: [], by_model: [] };
+  let work = {
+    models: [
+      { name: "<b>Opus</b>", answers: 42, first_ms: 4000, done_ms: 80_000 },
+      { name: "Haiku", answers: 5, first_ms: null, done_ms: 640 },
+      { name: "Sonnet", answers: 6, first_ms: null, done_ms: null },
+    ],
+    chosen: 58,
+    changed: 3,
+    judge: { answers: 12, corrected: 5, check_ms: 40_400, tokens: 340_000, at_least: true },
+  };
+  const page = openConnectPage((_, path) => (path.startsWith("/api/v1/tokens") ? { report, work } : undefined));
+  const box = page.element("token-report");
+  const lines = async () => {
+    await page.run("loadTokenReport()");
+    assert.equal(box.hidden, false);
+    const [, ours = ""] = box.innerHTML.split('<div class="token-work">');
+    return [...ours.matchAll(/<(li|p)>(.*?)<\/\1>/g)].map((found) => found[2].replace(/<\/?b>/g, ""));
+  };
+  assert.deepEqual(await lines(), [
+    "&lt;b&gt;Opus&lt;/b&gt; · first sign after 4 s · done after 1 min 20 s · 42 answers",
+    "Haiku · done after 0.6 s · 5 answers",
+    "Sonnet · 6 answers",
+    "Half of the answers were faster than these times.",
+    "Auto changed the model in 3 of 58 answers.",
+    "The Judge read 12 answers. With the corrections this took about 40 s per answer and used at least 340K tokens. 5 answers were corrected.",
+  ]);
+
+  // Not one model with enough answers yet, and a Judge that tells no numbers.
+  work = { models: [], chosen: 7, changed: 0, judge: { answers: 1, corrected: 0, check_ms: null, tokens: 0, at_least: true } };
+  assert.deepEqual(await lines(), [
+    "Auto never changed the model in 7 answers.",
+    "The Judge read 1 answer. No answer was corrected.",
+  ]);
+  work = { models: [], chosen: 0, changed: 0, judge: { answers: 0, corrected: 0, check_ms: null, tokens: 0, at_least: false } };
+  assert.deepEqual(await lines(), []);
 });
 
 /* ---------- The message box and the cards above it ---------- */
@@ -6434,6 +6579,9 @@ test("the stage names a Judge only when one has looked", () => {
   assert.equal(said({ judge_model_slug: own, verdict: "needs_changes", score: 40 }), "Run checks 40/100 · asked for changes");
   assert.equal(said({ judge_model_slug: "gpt", verdict: "approved", score: 91 }), "Judge 91/100 · passed");
   assert.equal(said({ judge_model_slug: "gpt", verdict: "unverified", judge_unscored: true }), "Judge gave no score · not reviewed");
+  assert.equal(said({ judge_model_slug: own, verdict: "unverified", course: "tests_decided" }), "");
+  assert.equal(said({ judge_model_slug: "gpt", verdict: "advisory", course: "settled_by_tests" }), "Corrected after the Judge, and the tests pass");
+  assert.equal(said({ judge_model_slug: own, verdict: "needs_changes", course: "sent_back" }), "The tests fail after one correction");
 });
 
 test("a provider that is not ready says what it needs", () => {

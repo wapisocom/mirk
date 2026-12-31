@@ -553,6 +553,22 @@ impl AppState {
         set
     }
 
+    /// Slugs that may judge an answer in Auto. Antigravity never judges, so when nothing else is left
+    /// there is no Judge.
+    pub(crate) fn judge_slugs(
+        &self,
+        active_models: &[ProviderModelSpec],
+        is_exhausted: &dyn Fn(&str) -> bool,
+    ) -> HashSet<String> {
+        let mut slugs = self.chat_allowed_slugs(active_models, None, is_exhausted);
+        for model in active_models {
+            if model.provider_id == ProviderId::Antigravity {
+                slugs.remove(&model.slug);
+            }
+        }
+        slugs
+    }
+
     /// Connected-model slugs for task submission / handoff: enabled + available provider
     /// models, plus a manually pinned model.
     pub(crate) fn routing_connected_slugs(&self, pinned: Option<&str>) -> HashSet<String> {
@@ -689,5 +705,28 @@ mod tests {
         let known_family = specs(ProviderId::OllamaLocal, "qwen4-coder");
         let slugs = state.chat_allowed_slugs(&[all, known_family].concat(), None, &|_| false);
         assert_eq!(slugs.len(), 2, "{slugs:?}");
+    }
+
+    #[test]
+    fn antigravity_never_judges() {
+        let state = AppState::new(DaemonMode::Local, MirkStore::open_in_memory().unwrap());
+        let mut all = Vec::new();
+        for provider in [ProviderId::ClaudeCode, ProviderId::Antigravity] {
+            let id = "claude-opus-4-8";
+            let model = DiscoveredModel::new(id, id, ModelSource::Live, RunnableVia::Cli);
+            let specs = specs_from_discovered(provider, &[model]);
+            let inputs: Vec<_> = specs.iter().map(model_input).collect();
+            state
+                .store
+                .upsert_discovered_models(provider.as_str(), &inputs)
+                .unwrap();
+            all.extend(specs);
+        }
+        assert_eq!(state.chat_allowed_slugs(&all, None, &|_| false).len(), 2);
+        let claude = HashSet::from(["claude-opus-4-8".to_string()]);
+        assert_eq!(state.judge_slugs(&all, &|_| false), claude);
+        // Not even when Claude Code is used up.
+        let is_claude_code = |slug: &str| claude.contains(slug);
+        assert!(state.judge_slugs(&all, &is_claude_code).is_empty());
     }
 }

@@ -16,9 +16,10 @@ use mirk_bridge::providers::{self, ClaudeResume, WorkingTreeSnapshot};
 use mirk_bridge::{MorseLiveProgress, ProviderTurnOutput};
 use mirk_core::state_machine::PendingCommand;
 use mirk_core::{PlanNews, TestReport, TestRuns, TestStatus};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant as Clock;
 
@@ -193,6 +194,51 @@ pub(crate) struct TurnScope<'a> {
     pub pictures: Vec<PathBuf>,
     /// The session that has them already.
     pub pictures_in: Mutex<Option<String>>,
+    /// What a correction changed before it ended with an error. `None`: nobody could look.
+    pub left_behind: Mutex<Option<Option<RealGitDiff>>>,
+    pub times: Mutex<TurnTimes>,
+}
+
+/// When the last test of a call ended. `None`: none ran.
+type Tested = Mutex<Option<SystemTime>>;
+
+/// When a tool gave its signs of life for a message.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TurnTimes {
+    started: Option<Clock>,
+    /// Stays empty for a tool that does not tell.
+    ready: Option<Clock>,
+    first: Option<Clock>,
+    /// The person had to answer a question, and that took a part of the time.
+    pub asked: bool,
+}
+
+impl TurnTimes {
+    /// An attempt that has shown nothing gives its place to the next one.
+    fn started(&mut self) {
+        if self.first.is_none() {
+            (self.started, self.ready) = (Some(Clock::now()), None);
+        }
+    }
+
+    fn is_ready(&mut self) {
+        if self.first.is_none() {
+            self.ready = Some(Clock::now());
+        }
+    }
+
+    fn worked(&mut self) {
+        self.first.get_or_insert_with(Clock::now);
+    }
+
+    /// Milliseconds from `began` until the tool was started, was ready and gave its first sign.
+    pub(crate) fn since(&self, began: Clock) -> [Option<u64>; 3] {
+        [self.started, self.ready, self.first].map(|at| Some(millis(at? - began)))
+    }
+}
+
+pub(crate) fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Keeps the agent's own task list of a chat and shows it.
@@ -249,7 +295,8 @@ impl TurnScope<'_> {
             let why = "Mirk was closed before this could run.".to_string();
             return Err(AgentError::Busy(why).into());
         }
-        let tested = AtomicBool::new(false);
+        let tested = Tested::default();
+        *locked(&self.left_behind) = None;
         let out = self.run_call(call, &tested).await;
         if let Ok(out) = &out {
             let mut usage = out.usage.clone();
@@ -259,12 +306,46 @@ impl TurnScope<'_> {
             }
             self.note_use(call.purpose, call.spec, usage.as_ref());
         }
+        let left_behind = locked(&self.left_behind);
+        let seen = match &out {
+            Ok(out) => Some(&out.git_diff),
+            Err(_) => left_behind.as_ref(),
+        };
         // A call that failed may have changed files as well.
-        let has_changed = out.as_ref().map_or(true, |out| out.git_diff.is_some());
-        if has_changed && !tested.load(Ordering::Relaxed) {
-            locked(&self.checks).files_changed();
+        let has_changed = seen.is_none_or(Option::is_some);
+        let diff = seen.and_then(Option::as_ref);
+        let tested_at = *locked(&tested);
+        let is_stale = tested_at.is_none_or(|at| diff.is_some_and(|diff| self.is_newer(diff, at)));
+        if has_changed {
+            let mut checks = locked(&self.checks);
+            if tested_at.is_some() {
+                checks.first_change_unseen();
+            }
+            if is_stale {
+                checks.files_changed();
+            }
         }
+        drop(left_behind);
         out
+    }
+
+    /// Whether one of the files was written after `tested_at`. A command can do that, and no tool
+    /// tells of it.
+    fn is_newer(&self, diff: &RealGitDiff, tested_at: SystemTime) -> bool {
+        // The files of another computer do not lie here.
+        self.state.computer.is_none()
+            && diff.files.iter().any(|file| {
+                let meta = std::fs::metadata(self.working_dir.join(&file.path));
+                meta.and_then(|meta| meta.modified())
+                    .is_ok_and(|time| time > tested_at)
+            })
+    }
+
+    /// Only the answer itself has these times, not what is done with it afterwards.
+    fn time(&self, call: Call<'_>, note: impl FnOnce(&mut TurnTimes)) {
+        if matches!(call.purpose, Purpose::Answer | Purpose::Step) {
+            note(&mut locked(&self.times));
+        }
     }
 
     /// Remembers what a call used, when the tool tells.
@@ -303,8 +384,23 @@ impl TurnScope<'_> {
         (has_changed || !checks.is_empty()).then(|| checks.report())
     }
 
+    pub(crate) fn take_left_behind(&self) -> Option<RealGitDiff> {
+        locked(&self.left_behind).take().flatten()
+    }
+
     pub(crate) fn tests_passed(&self) -> bool {
         locked(&self.checks).report().status == TestStatus::Passed
+    }
+
+    /// See [`TestRuns::covers_change`]. Of another computer nobody can tell here.
+    pub(crate) fn is_proven(&self, changed: &[mirk_core::ChangedFile<'_>]) -> bool {
+        let folder = self.working_dir.to_string_lossy();
+        self.state.computer.is_none() && locked(&self.checks).covers_change(changed, &folder)
+    }
+
+    /// Whether a test failed after the last change of a file.
+    pub(crate) fn tests_still_fail(&self) -> bool {
+        locked(&self.checks).still_fail()
     }
 
     pub(crate) fn have_passed(&self, earlier: &mirk_core::TestRunSummary) -> bool {
@@ -321,14 +417,14 @@ impl TurnScope<'_> {
     }
 
     /// Remembers how a command has ended, if it was a test.
-    fn note_command(&self, tested: &AtomicBool, folder: &str, ended: &EndedCommand) {
+    fn note_command(&self, tested: &Tested, folder: &str, ended: &EndedCommand) {
         let (command, output) = (&ended.command, &ended.output);
         if locked(&self.checks).note(command, ended.exit_code, output, folder) {
-            tested.store(true, Ordering::Relaxed);
+            *locked(tested) = Some(SystemTime::now());
         }
     }
 
-    async fn run_call(&self, call: Call<'_>, tested: &AtomicBool) -> Result<ProviderTurnOutput> {
+    async fn run_call(&self, call: Call<'_>, tested: &Tested) -> Result<ProviderTurnOutput> {
         let turns = &self.state.agent_turns;
         let Some(kind) = AgentKind::from_provider(call.report.provider_id) else {
             return self.run_once(call, tested).await;
@@ -338,6 +434,7 @@ impl TurnScope<'_> {
                 Err(err) if self.may_run_once(kind, &err) => {
                     info!("{} takes the one-shot way: {err}", kind.name());
                     locked(&turns.too_old).insert(stamp(call.report));
+                    *locked(&self.left_behind) = None;
                 }
                 done => return done,
             }
@@ -372,7 +469,7 @@ impl TurnScope<'_> {
         }
     }
 
-    async fn run_once(&self, call: Call<'_>, tested: &AtomicBool) -> Result<ProviderTurnOutput> {
+    async fn run_once(&self, call: Call<'_>, tested: &Tested) -> Result<ProviderTurnOutput> {
         anyhow::ensure!(
             self.pictures.is_empty() || call.purpose == Purpose::Review,
             "{} cannot look at pictures here, so nothing was sent to it.",
@@ -381,6 +478,10 @@ impl TurnScope<'_> {
         // The programs that Mirk only starts tell nothing about their commands.
         let printed: Mutex<HashMap<String, String>> = Mutex::default();
         let watch = |news: MorseLiveProgress| {
+            // A stage can be Mirk's own, from before the model was asked.
+            if !matches!(news, MorseLiveProgress::Stage { .. }) {
+                self.time(call, TurnTimes::worked);
+            }
             if matches!(news, MorseLiveProgress::Edited) {
                 return locked(&self.checks).files_changed();
             }
@@ -428,6 +529,7 @@ impl TurnScope<'_> {
         if let (Some(own), Some(resume)) = (&own, resume) {
             own.runs_in(resume.session_id);
         }
+        self.time(call, TurnTimes::started);
         let out = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
             call.report,
             call.spec,
@@ -466,7 +568,7 @@ impl TurnScope<'_> {
         &self,
         kind: AgentKind,
         call: Call<'_>,
-        tested: &AtomicBool,
+        tested: &Tested,
     ) -> Result<ProviderTurnOutput> {
         let dir = self.working_dir;
         let there = self.state.computer.as_deref();
@@ -534,52 +636,56 @@ impl TurnScope<'_> {
                     call.show("thinking", note.clone());
                     *locked(&self.note) = Some(note);
                 }
-                done => break done?,
+                done => break done.map_err(anyhow::Error::from),
+            }
+        };
+        let outcome = match outcome.and_then(|outcome| finished(kind, outcome)) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if call.purpose == Purpose::Rework {
+                    let can_tell = before.is_some();
+                    let changes = self.changes_since(before, there, call).await;
+                    let seen = (can_tell || changes.is_some()).then_some(changes);
+                    *locked(&self.left_behind) = seen;
+                }
+                return Err(err);
             }
         };
         if matches!(call.place, Place::Chat(_)) {
             locked(&self.pictures_in).clone_from(&outcome.session_id);
         }
-        let mut reply = redact_sensitive_text(&outcome.reply);
-        if outcome.status == TurnStatus::Stopped {
-            let stopped = format!(
-                "{} was stopped before it was done. It may already have changed files.",
-                kind.name()
-            );
-            // The person's own Stop ends the whole chat turn, so this one came from elsewhere.
-            if reply.trim().is_empty() {
-                return Err(AgentError::MaybeSent(stopped).into());
-            }
-            reply = format!("{}\n\n> {stopped}", reply.trim_end());
-        }
-        if reply.trim().is_empty() {
-            // The turn is done, and nobody knows what it did.
-            let why = "The provider returned an empty reply".to_string();
-            return Err(AgentError::MaybeSent(why).into());
-        }
-        let git_diff = match &there {
-            Some((host, dir)) => {
-                let changes = providers::changes_of_turn_there(before, host, dir).await;
-                changes.unwrap_or_else(|why| {
-                    // Files may have changed since the last test.
-                    locked(&self.checks).files_changed();
-                    let note = format!("Mirk could not look at what changed on {host}: {why}");
-                    call.show("thinking", note.clone());
-                    *locked(&self.note) = Some(note);
-                    None
-                })
-            }
-            None => providers::changes_of_turn(before, dir).await,
-        };
+        let git_diff = self.changes_since(before, there, call).await;
         Ok(ProviderTurnOutput {
-            content: reply,
+            content: outcome.reply,
             provider_id: call.report.provider_id,
             model_slug: call.spec.slug.clone(),
             model_name: call.spec.name.clone(),
             git_diff,
             provider_session_id: outcome.session_id,
             hit_round_limit: false,
+            is_stopped: outcome.status == TurnStatus::Stopped,
             usage: outcome.usage,
+        })
+    }
+
+    /// What a call has changed, in the folder here or `there`.
+    async fn changes_since(
+        &self,
+        before: Option<WorkingTreeSnapshot>,
+        there: Option<(&str, Cow<'_, str>)>,
+        call: Call<'_>,
+    ) -> Option<RealGitDiff> {
+        let Some((host, dir)) = there else {
+            return providers::changes_of_turn(before, self.working_dir).await;
+        };
+        let changes = providers::changes_of_turn_there(before, host, &dir).await;
+        changes.unwrap_or_else(|why| {
+            // Files may have changed since the last test.
+            locked(&self.checks).files_changed();
+            let note = format!("Mirk could not look at what changed on {host}: {why}");
+            call.show("thinking", note.clone());
+            *locked(&self.note) = Some(note);
+            None
         })
     }
 
@@ -745,7 +851,7 @@ impl TurnScope<'_> {
         kind: AgentKind,
         call: Call<'_>,
         request: TurnRequest,
-        tested: &AtomicBool,
+        tested: &Tested,
     ) -> Result<TurnOutcome, AgentError> {
         self.state
             .wait_for_free_chat(&self.thread.thread_id)
@@ -758,11 +864,13 @@ impl TurnScope<'_> {
         if let (Some(own), Some(id), false) = (&own, &request.session_id, request.fork) {
             own.runs_in(id);
         }
+        self.time(call, TurnTimes::started);
         let turn = agents::start_turn(kind, request).await.inspect_err(|err| {
             if let (Some(own), false) = (&own, matches!(err, AgentError::MaybeSent(_))) {
                 own.nothing_was_sent();
             }
         })?;
+        self.time(call, TurnTimes::is_ready);
         let link = self.link(kind, call.place);
         let save = move |event: &AgentEvent| {
             if let AgentEvent::Session { id, forked } = event {
@@ -809,7 +917,10 @@ impl TurnScope<'_> {
             };
             silent_until = Clock::now() + SILENCE_LIMIT;
             live.note(&event);
-            worked |= shows_work(&event);
+            if shows_work(&event) {
+                worked = true;
+                self.time(call, TurnTimes::worked);
+            }
             match event {
                 AgentEvent::Text(text) => draft.set(text),
                 AgentEvent::Command(ended) => {
@@ -833,7 +944,10 @@ impl TurnScope<'_> {
                     }
                     match event {
                         AgentEvent::Activity(line) => call.show("working", line),
-                        AgentEvent::Approval(ask) => call.show("approval", ask.title),
+                        AgentEvent::Approval(ask) => {
+                            locked(&self.times).asked = true;
+                            call.show("approval", ask.title);
+                        }
                         AgentEvent::ApprovalGone(_) => {
                             call.show("working", format!("{} goes on", kind.name()));
                         }
@@ -883,6 +997,27 @@ fn shows_work(event: &AgentEvent) -> bool {
 }
 
 /// The tools say it in different ways.
+/// `outcome` with a text for the chat. An error: the turn is over, and nobody knows what it did.
+fn finished(kind: AgentKind, mut outcome: TurnOutcome) -> Result<TurnOutcome> {
+    let mut reply = redact_sensitive_text(&outcome.reply);
+    let mut why = "The provider returned an empty reply".to_string();
+    if outcome.status == TurnStatus::Stopped {
+        // The person's own Stop ends the whole chat turn, so this one came from elsewhere.
+        why = format!(
+            "{} was stopped before it was done. It may already have changed files.",
+            kind.name()
+        );
+        if !reply.trim().is_empty() {
+            reply = format!("{}\n\n> {why}", reply.trim_end());
+        }
+    }
+    if reply.trim().is_empty() {
+        return Err(AgentError::MaybeSent(why).into());
+    }
+    outcome.reply = reply;
+    Ok(outcome)
+}
+
 fn is_gone(err: &AgentError) -> bool {
     match err {
         AgentError::SessionGone(_) => true,
@@ -1264,5 +1399,37 @@ pub(crate) async fn decide_approval_handler(
             Json(serde_json::json!({ "status": "answered" })).into_response()
         }
         Err(err) => json_error(StatusCode::CONFLICT, &err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_times_are_those_of_the_first_attempt_that_showed_something() {
+        let began = Clock::now();
+        let pause = || std::thread::sleep(Duration::from_millis(20));
+        let mut times = TurnTimes::default();
+        assert_eq!(times.since(began), [None; 3]);
+        times.started();
+        times.is_ready();
+        let failed = times.since(began);
+
+        pause();
+        times.started();
+        assert_eq!(times.since(began)[1], None, "the next one is not ready yet");
+        times.is_ready();
+        pause();
+        times.worked();
+        let shown = times.since(began);
+        assert!(shown[0] > failed[0] && shown[2] > shown[1], "{shown:?}");
+
+        // The answer goes on with another turn of the tool.
+        pause();
+        times.started();
+        times.is_ready();
+        times.worked();
+        assert_eq!(times.since(began), shown);
     }
 }

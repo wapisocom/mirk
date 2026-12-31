@@ -19,11 +19,13 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const START_LIMIT: Duration = Duration::from_secs(60);
 /// For requests that only read or that have no work to do.
 pub(super) const QUICK: Duration = Duration::from_secs(30);
+/// Codex asks its service for the limits. The next turn asks again.
+const LIMITS_LIMIT: Duration = Duration::from_secs(5);
 
 const TOO_OLD: &str =
     "This version of Codex cannot run chats inside Mirk. Update Codex to use this.";
 
-/// Frequent messages that Mirk does not show.
+/// Frequent messages that Mirk does not show. The limits are read as a whole after each turn.
 const NOT_NEEDED: [&str; 7] = [
     "item/commandExecution/outputDelta",
     "item/fileChange/patchUpdated",
@@ -275,6 +277,36 @@ impl From<Refused> for AgentError {
     }
 }
 
+impl crate::usage::CodexLimits {
+    /// What the server of `program` answers about the limits of the account. Without a running server
+    /// one starts only when it `may_start`. The question does not count as use, see [`Listing`].
+    pub(crate) async fn ask(program: &Path, may_start: bool) -> Option<Value> {
+        let server = match may_start {
+            true => connect(program).await.ok()?.0,
+            false => running(program).await?,
+        };
+        // It reads the sign-in only once, and this one still works with an earlier one.
+        if may_start && server.sign_in != file_stamp(&sign_in_file(program)) {
+            return None;
+        }
+        let server = Listing::new(server);
+        let ask = |params| {
+            let method = "account/rateLimits/read";
+            server.rpc.request(method, params, Some(LIMITS_LIMIT))
+        };
+        let answer = ask(json!({"excludeResetCreditDetails": true})).await;
+        match answer {
+            // Older versions allow no parameters here. With these codes a request was not understood.
+            Err(RpcError::Remote {
+                code: -32600 | -32602,
+                message,
+                ..
+            }) if !message.contains("usageUnavailable") => ask(Value::Null).await.ok(),
+            answer => answer.ok(),
+        }
+    }
+}
+
 /// New chats get a new server; turns that still run on this one end normally.
 pub(super) async fn forget(server: &Arc<Server>) {
     let slots: Vec<Arc<Slot>> = lock(&SLOTS).values().cloned().collect();
@@ -507,6 +539,73 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("the server was kept");
+    }
+
+    #[tokio::test]
+    async fn the_limits_are_read_without_keeping_the_server() {
+        let limits = |used: u32| json!({"rateLimits": {"primary": {"usedPercent": used}}});
+        let question = |params: Value| {
+            let method = "account/rateLimits/read";
+            json!({"expect": {"method": method, "params": params}})
+        };
+        let whole = question(json!({"excludeResetCreditDetails": true}));
+        let refused = |code: i64, message: &str| {
+            let error = json!({"code": code, "message": message});
+            json!({"send": {"id": "$last/id", "error": error}})
+        };
+        let fake = FakeAgent::new(&[
+            json!({"expect": {"method": "initialize"}}),
+            json!({"send": {"id": "$last/id", "result": {}}}),
+            json!({"expect": {"method": "initialized"}}),
+            whole.clone(),
+            json!({"send": {"id": "$last/id", "result": limits(10)}}),
+            whole.clone(),
+            refused(-32600, "Invalid request: invalid type: map, expected unit"),
+            question(Value::Null),
+            json!({"send": {"id": "$last/id", "result": limits(20)}}),
+            whole.clone(),
+            refused(-32603, "failed to fetch the limits"),
+            whole,
+            refused(-32600, "usageUnavailable"),
+        ]);
+        let program = fake.program();
+        let ask = |may_start| crate::usage::CodexLimits::ask(&program, may_start);
+        assert_eq!(ask(false).await, None);
+        assert!(
+            fake.starts().is_empty(),
+            "nothing runs, and nothing may start"
+        );
+        let idle = Duration::from_millis(400);
+        let (server, _) = connect_with(&program, idle).await.unwrap();
+        let weak = Arc::downgrade(&server);
+        assert_eq!(ask(false).await, Some(limits(10)));
+        assert_eq!(ask(false).await, Some(limits(20)), "an older version");
+        assert_eq!(ask(true).await, None);
+        assert_eq!(ask(true).await, None);
+        assert_eq!(fake.off_script(), Vec::<String>::new());
+        assert_eq!(fake.starts().len(), 1);
+        drop(server);
+        for _ in 0..200 {
+            let _ = ask(false).await;
+            if weak.strong_count() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the server was kept");
+    }
+
+    #[tokio::test]
+    async fn a_look_at_the_limits_may_start_the_server() {
+        let fake = FakeAgent::new(&[
+            json!({"expect": {"method": "initialize"}}),
+            json!({"send": {"id": "$last/id", "result": {}}}),
+            json!({"expect": {"method": "initialized"}}),
+            json!({"expect": {"method": "account/rateLimits/read"}}),
+            json!({"send": {"id": "$last/id", "result": {"rateLimits": {}}}}),
+        ]);
+        let answer = crate::usage::CodexLimits::ask(&fake.program(), true).await;
+        assert_eq!(answer, Some(json!({"rateLimits": {}})));
     }
 
     #[tokio::test]

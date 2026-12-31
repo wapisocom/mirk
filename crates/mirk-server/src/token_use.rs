@@ -1,4 +1,4 @@
-//! What the chats used, for the page.
+//! What the chats used and how long the answers took, for the page.
 
 use super::*;
 
@@ -13,8 +13,12 @@ pub(crate) async fn report(
 ) -> axum::response::Response {
     let days = period.days.unwrap_or(30).clamp(1, 366);
     let since = Utc::now() - chrono::Duration::days(days.into());
-    match state.store.token_report(since) {
-        Ok(report) => Json(serde_json::json!({"days": days, "report": report})).into_response(),
+    let work = state.store.work_report(since);
+    match state.store.token_report(since).and_then(|r| Ok((r, work?))) {
+        Ok((report, work)) => {
+            let body = serde_json::json!({"days": days, "report": report, "work": work});
+            Json(body).into_response()
+        }
         Err(err) => internal_error("Reading the token use", &err),
     }
 }

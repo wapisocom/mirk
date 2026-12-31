@@ -222,7 +222,6 @@ impl BenchLmSyncClient {
                 if let Some(pr) = price_map.get(&profile.slug) {
                     if let Some(inp) = pr.input_price {
                         profile.input_price_per_m = inp;
-                        profile.cached_input_price_per_m = (inp * 0.15).max(0.0);
                     }
                     if let Some(outp) = pr.output_price {
                         profile.output_price_per_m = outp;
@@ -231,7 +230,7 @@ impl BenchLmSyncClient {
                         profile.context_window_tokens = parse_context_window(cw);
                     }
                 }
-                profile
+                profile.with_cached_price()
             })
             .collect();
 

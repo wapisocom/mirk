@@ -295,13 +295,9 @@ impl StepOrchestrator {
 
             if arbiter.passed {
                 breaker.record_success();
-                self.router.record_outcome(
-                    current_engine,
-                    Some(&current_model_slug),
-                    profile.category,
-                    true,
-                    arbiter.total_score,
-                );
+                let good = arbiter.total_score / 100.0;
+                self.router
+                    .record_outcome(&current_model_slug, profile.category, good, 1.0);
                 for sid in &rec_ids {
                     let _ = self
                         .store
@@ -334,13 +330,8 @@ impl StepOrchestrator {
             }
 
             // Verification failed or Arbiter < 95.0: consult deterministic CircuitBreaker!
-            self.router.record_outcome(
-                current_engine,
-                Some(&current_model_slug),
-                profile.category,
-                false,
-                arbiter.total_score,
-            );
+            self.router
+                .record_outcome(&current_model_slug, profile.category, 0.0, 1.0);
 
             let err_code = out
                 .error_code

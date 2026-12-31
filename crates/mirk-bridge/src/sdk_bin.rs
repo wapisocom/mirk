@@ -194,33 +194,26 @@ fn version_key(name: &str) -> Vec<u64> {
 
 /// Directory of the newest Claude Code build bundled inside the Claude desktop app
 /// (`%APPDATA%\Claude\claude-code\<version>\claude.exe`,
-/// macOS `~/Library/Application Support/Claude/claude-code/<version>/claude`).
+/// macOS `~/Library/Application Support/Claude/claude-code/<version>/claude`). Newer versions of the
+/// app have one more folder below `<version>`.
 pub fn claude_desktop_bundled_cli_dir(get: EnvGet, home: &Path) -> Option<PathBuf> {
     let mut roots = Vec::new();
     if let Some(appdata) = get("APPDATA") {
         roots.push(PathBuf::from(appdata).join("Claude").join("claude-code"));
     }
     roots.push(home.join("Library/Application Support/Claude/claude-code"));
-    for root in roots {
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let best = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.join("claude.exe").is_file() || p.join("claude").is_file())
-            .max_by_key(|p| {
-                version_key(
-                    &p.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                )
-            });
-        if best.is_some() {
-            return best;
+    let has_program =
+        |dir: &PathBuf| dir.join("claude.exe").is_file() || dir.join("claude").is_file();
+    let program_in = |version: PathBuf| {
+        if has_program(&version) {
+            return Some(version);
         }
-    }
-    None
+        let builds = std::fs::read_dir(&version).ok()?.flatten();
+        let builds = builds.map(|e| e.path()).filter(has_program);
+        builds.max_by_key(|dir| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok())
+    };
+    let mut versions = roots.iter().flat_map(|root| versioned_bins(root, ""));
+    versions.find_map(program_in)
 }
 
 /// Every `<root>/<version>/bin` directory, newest first (nvm layout
@@ -1113,6 +1106,25 @@ mod tests {
         assert!(find_in_dir(&d, "noexec", Platform::Linux, &pe).is_none());
         assert!(find_in_dir(&d, "ok", Platform::Linux, &pe).is_some());
         assert!(locate_in(&["noexec"], &[d.join("noexec")], Platform::Linux, &pe, &[]).is_none());
+    }
+
+    #[test]
+    fn the_program_of_the_claude_app_is_found_with_and_without_a_folder_for_its_build() {
+        let home = tmp("claude-app");
+        let get = |name: &str| (name == "APPDATA").then(|| home.to_string_lossy().into_owned());
+        let root = home.join("Claude").join("claude-code");
+        std::fs::create_dir_all(root.join("predownload-version")).unwrap();
+        assert_eq!(claude_desktop_bundled_cli_dir(&get, &home), None);
+        for place in ["2.1.99", "2.1.337/30b9c0b19dc4"] {
+            let dir = root.join(place);
+            std::fs::create_dir_all(&dir).unwrap();
+            touch(&dir.join("claude.exe"), true);
+            assert_eq!(claude_desktop_bundled_cli_dir(&get, &home), Some(dir));
+        }
+        // A download that is not done yet.
+        std::fs::create_dir_all(root.join("2.1.400")).unwrap();
+        let newest = claude_desktop_bundled_cli_dir(&get, &home).unwrap();
+        assert!(newest.ends_with("30b9c0b19dc4"));
     }
 
     #[test]

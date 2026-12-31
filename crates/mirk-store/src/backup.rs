@@ -265,12 +265,12 @@ mod tests {
     #[test]
     fn a_new_database_has_no_copy() {
         let old = Old::new("new");
-        for name in ["mirk.db", "mirk.db-wal", "mirk.db-shm"] {
-            let _ = fs::remove_file(old.0.join(name));
-        }
-        drop(MirkStore::open(old.db()).unwrap());
-        assert_eq!(version_of(&old.db()), LATEST_SCHEMA_VERSION);
-        assert!(old.others().is_empty());
+        // Not in the place of the old one: Windows can keep a file for a moment after it was deleted.
+        let new = Old(old.0.join("new"));
+        fs::create_dir(&new.0).unwrap();
+        drop(MirkStore::open(new.db()).unwrap());
+        assert_eq!(version_of(&new.db()), LATEST_SCHEMA_VERSION);
+        assert!(new.others().is_empty(), "{:?}", new.others());
     }
 
     #[test]

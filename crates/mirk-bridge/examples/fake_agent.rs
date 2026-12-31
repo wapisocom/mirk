@@ -119,6 +119,10 @@ impl Player {
                 self.log("text", input.into());
             }
             "listen" => self.listen(value),
+            "write" => {
+                let path = value["path"].as_str().expect("write has a path");
+                std::fs::write(path, value["text"].as_str().unwrap_or_default()).expect(path);
+            }
             "run_last" => run_last(value),
             _ => std::process::exit(value.as_i64().unwrap_or(1) as i32),
         }
@@ -283,7 +287,7 @@ fn run_last(how: &Value) -> ! {
     std::process::exit(ended.code().unwrap_or(255));
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "listen",
     "expect",
     "send",
@@ -292,6 +296,7 @@ const ACTIONS: [&str; 10] = [
     "note",
     "wait_ms",
     "read_text",
+    "write",
     "run_last",
     "exit",
 ];

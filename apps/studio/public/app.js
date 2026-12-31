@@ -1016,9 +1016,13 @@ function stageOnJudge(verdict) {
   const score = Number(verdict.score);
   turn.score = verdict.judge_unscored || !Number.isFinite(score) ? null : score;
   turn.passed = verdict.verdict !== "needs_changes";
+  const settled = {
+    settled_by_tests: "Corrected after the Judge, and the tests pass",
+    sent_back: "The tests fail after one correction",
+  }[verdict.course];
   stageRecord(
     "verify",
-    `${isOwnCheck ? "Run checks" : "Judge"} ${turn.score === null ? "gave no score" : `${turn.score.toFixed(0)}/100`} · ${
+    settled || `${isOwnCheck ? "Run checks" : "Judge"} ${turn.score === null ? "gave no score" : `${turn.score.toFixed(0)}/100`} · ${
       { approved: "passed", advisory: "accepted, with remarks", unverified: "not reviewed" }[verdict.verdict] || "asked for changes"
     }`,
     {
@@ -2512,6 +2516,7 @@ function renderModelList() {
 
     const notice = discoveryNotice(prov);
     const limitLine = computer ? "" : providerLimitLine(prov.provider_id);
+    const limitTitle = computer ? "" : providerLimitTitle(prov.provider_id);
     const flow = connectFlows[prov.provider_id];
     const showKeyBar = isMorse && (!prov.ready || !!state.popoverKeyOpen[prov.provider_id]);
     const keyToggleHtml = isMorse && prov.ready
@@ -2526,7 +2531,7 @@ function renderModelList() {
       <span>${escapeHtml(prov.company_name)}${
         prov.has_api_key || isMorse ? " · API" : ""
       }</span>
-      <span class="model-group-count" style="display:inline-flex;align-items:center;gap:5px;">
+      <span class="model-group-count" style="display:inline-flex;align-items:center;gap:5px;" title="${escapeHtml(limitTitle)}">
         ${
           isMorse && !prov.ready
             ? "Paste API key"
@@ -2755,23 +2760,67 @@ function showChatTokens() {
   box.innerHTML = `${context}<div><span>Used by this chat</span><strong>${shortCount(tokens.total.fresh + tokens.total.cached + tokens.total.output)}</strong></div>`;
 }
 
-const PURPOSES = { answer: "Answers", step: "Steps of several models", review: "Judge", rework: "Corrections after the Judge" };
+const PURPOSES = { answer: "Answers", step: "Steps of several models", review: "Judge", rework: "Corrections" };
 
 async function loadTokenReport() {
   const box = document.getElementById("token-report");
   if (!box) return;
   let report = null;
+  let work;
   try {
     const res = await api("/api/v1/tokens?days=30", {}, { patient: true });
-    if (res.ok) report = (await res.json()).report;
+    if (res.ok) ({ report, work } = await res.json());
   } catch (_) {
     /* the numbers are an extra */
   }
-  if (report) box.innerHTML = tokenReportHtml(report);
+  if (report) box.innerHTML = tokenReportHtml(report, work);
   box.hidden = !report?.total?.calls;
 }
 
-function tokenReportHtml(report) {
+/** A length of time in words. */
+function roughTime(ms) {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1).replace(/\.0$/, "")} s`;
+  const seconds = Math.round(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  if (!minutes) return `${seconds} s`;
+  if (minutes < 60) return seconds % 60 ? `${minutes} min ${seconds % 60} s` : `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+/** How long the answers took, what Auto did and what the Judge did. A number that is not known is left out. */
+function workHtml(work) {
+  const answers = (n) => `${n} ${n === 1 ? "answer" : "answers"}`;
+  const known = (value, text) => (Number.isFinite(value) ? [text(roughTime(value))] : []);
+  const models = (work?.models || []).slice(0, 5).map((m) => {
+    const times = [
+      ...known(m.first_ms, (t) => `first sign after ${t}`),
+      ...known(m.done_ms, (t) => `done after ${t}`),
+    ];
+    return `<li><b>${escapeHtml(m.name)}</b> · ${[...times, answers(m.answers)].join(" · ")}</li>`;
+  });
+  const lines = [];
+  if (work?.chosen) {
+    const changed = work.changed ? `changed the model in ${work.changed} of` : "never changed the model in";
+    lines.push(`Auto ${changed} ${answers(work.chosen)}.`);
+  }
+  const judge = work?.judge;
+  if (judge?.answers) {
+    const did = [
+      ...known(judge.check_ms, (t) => `took about ${t} per answer`),
+      ...(judge.tokens ? [`used ${judge.at_least ? "at least " : ""}${shortCount(judge.tokens)} tokens`] : []),
+    ];
+    const cost = did.length ? `. With the corrections this ${did.join(" and ")}` : "";
+    const corrected = judge.corrected ? answers(judge.corrected) : "No answer";
+    lines.push(`The Judge read ${answers(judge.answers)}${cost}. ${corrected} ${judge.corrected > 1 ? "were" : "was"} corrected.`);
+  }
+  if (!models.length && !lines.length) return "";
+  const times = models.length
+    ? `<ul aria-label="How long answers take">${models.join("")}</ul><p>Half of the answers were faster than these times.</p>`
+    : "";
+  return `<div class="token-work">${times}${lines.map((line) => `<p>${line}</p>`).join("")}</div>`;
+}
+
+function tokenReportHtml(report, work) {
   const { total } = report;
   const read = total.fresh + total.cached;
   const all = (sums) => sums.fresh + sums.cached + sums.output;
@@ -2795,15 +2844,18 @@ function tokenReportHtml(report) {
       <ul aria-label="What for">${rows(report.by_purpose, (n) => PURPOSES[n] || n)}</ul>
       <ul aria-label="Models">${rows(report.by_model, (n) => n)}</ul>
     </div>
-    <p>What comes from the cache costs far less. Tools that do not tell Mirk their numbers are missing here.</p>`;
+    <p>What comes from the cache costs far less. Tools that do not tell Mirk their numbers are missing here.</p>
+    ${workHtml(work)}`;
 }
 
 /* ---------- Real usage limits (per company / per model) ---------- */
-async function loadUsage(force = false) {
-  if (!force && Date.now() - state.usageFetchedAt < 45000) return;
+/** `look`: the person looks at the limits, so Mirk asks the tools again when what it knows is old. */
+async function loadUsage(force = false, look = false) {
+  if (!force && !look && Date.now() - state.usageFetchedAt < 45000) return;
   state.usageFetchedAt = Date.now();
   try {
-    const res = await api(`/api/v1/providers/usage${force ? "?force=1" : ""}`, {}, { patient: true });
+    const query = force ? "?force=1" : look ? "?look=1" : "";
+    const res = await api(`/api/v1/providers/usage${query}`, {}, { patient: true });
     if (!res.ok) return;
     const data = await res.json();
     applyUsageSnapshot(data.usage, data.model_status);
@@ -2823,6 +2875,17 @@ function formatResetTime(unixSecs) {
   return `${day} ${hm}`;
 }
 
+const percentLeft = (w) => Math.max(0, Math.round(100 - w.used_percent));
+
+/** All limits of a provider with their ends, or why there are none: the title of its line. Not escaped. */
+function providerLimitTitle(providerId) {
+  const u = state.usage.find((x) => x.provider_id === providerId);
+  if (!u?.windows?.length) return u?.note || "";
+  const ends = (w) => (w.resets_at ? `, resets ${formatResetTime(w.resets_at)}` : "");
+  const lines = u.windows.map((w) => `${w.label} ${percentLeft(w)}% left${ends(w)}`);
+  return [...lines, `As of ${formatResetTime(u.fetched_at)}`].join("\n");
+}
+
 function providerLimitLine(providerId) {
   const u = state.usage.find((x) => x.provider_id === providerId);
   if (!u) return "";
@@ -2831,17 +2894,19 @@ function providerLimitLine(providerId) {
   if (typeof u.balance_usd === "number" && Number.isFinite(u.balance_usd) && u.balance_usd > 0) {
     parts.push(`$${u.balance_usd.toFixed(2)}`);
   }
-  const winFilter =
-    providerId === "antigravity"
-      ? (w) => !w.scope || w.scope === "claude"
-      : (w) => !w.scope;
-  (u.windows || [])
-    .filter(winFilter)
-    .forEach((w) => {
-      const left = Math.max(0, Math.round(100 - w.used_percent));
-      parts.push(`${escapeHtml(w.label)} ${left}%`);
+  const windows = u.windows || [];
+  let shown = windows.filter((w) => !w.scope);
+  if (!shown.length) {
+    // Every group of models has its own limits: of each the one that ends first.
+    const tightest = new Map();
+    windows.forEach((w) => {
+      const other = tightest.get(w.scope);
+      if (!other || w.used_percent > other.used_percent) tightest.set(w.scope, w);
     });
-  return parts.length > 0 ? parts.join(" · ") : "";
+    shown = [...tightest.values()];
+  }
+  shown.forEach((w) => parts.push(`${escapeHtml(w.label)} ${percentLeft(w)}%`));
+  return parts.join(" · ");
 }
 
 const editingApiKeyProviders = {};
@@ -3124,6 +3189,7 @@ function renderConnectionsModal(remote) {
           (m) => modelAvailability(m, HERE) !== "ok" || !!state.modelStatus[m.slug]?.exhausted
         ).length;
         const limitSummary = providerLimitLine(p.provider_id);
+        const subTitle = [`${p.sdk_label} · ${p.auth_detail}`, providerLimitTitle(p.provider_id)].filter(Boolean).join("\n");
         const subLine = p.ready
           ? `${models.length} model${models.length === 1 ? "" : "s"}${
               limitSummary ? ` · ${limitSummary}` : ""
@@ -3156,7 +3222,7 @@ function renderConnectionsModal(remote) {
                     }
                   </div>
                   ${factsHtml}
-                  <div class="company-sdk-sub" title="${escapeHtml(`${p.sdk_label} · ${p.auth_detail}`)}">${escapeHtml(subLine)}</div>
+                  <div class="company-sdk-sub" title="${escapeHtml(subTitle)}">${escapeHtml(subLine)}</div>
                 </div>
               </div>
               ${controlsHtml}
@@ -5656,7 +5722,7 @@ function takeOverHtml(session) {
   const host = session.computer;
   const what = host
     ? `This Claude session is on ${escapeHtml(host)}, which is connected. Open it here and Mirk goes on with it as one of its own chats.`
-    : "This Claude session runs on another computer. Connect that computer and Mirk goes on with it here: it picks the model for each message, and the Judge checks the work.";
+    : "This Claude session runs on another computer. Connect that computer and Mirk goes on with it here: it picks the model, and the Judge checks the work.";
   const claude = !page
     ? ""
     : remotePagesInside
@@ -7163,12 +7229,26 @@ function judgeScoreRing(score, gate) {
 
 /** The findings of a Judge card as a follow-up request the worker can act on. */
 function judgeFixPrompt(arb) {
+  if (arb.course === "sent_back") {
+    const failed = failedTestsOf(arb).map((command) => `- ${command}`);
+    return `The tests fail after your correction. Find the cause and correct it:\n${failed.join("\n")}`;
+  }
+  if (arb.course === "settled_by_tests") {
+    return `Please correct this in your last reply:\n${openChecksOf(arb).map((f) => `- ${f.text}`).join("\n")}`;
+  }
   const rank = { high: 0, medium: 1, low: 2 };
   const findings = judgeFindingsOf(arb).sort((a, b) => rank[a.severity] - rank[b.severity]);
   const lines = findings.map((f, i) => `${i + 1}. [${f.severity}] ${f.text}${f.fix ? ` (suggested fix: ${f.fix})` : ""}`);
   return `Please address the Judge's findings on your last reply${
     arb.judge_model_name ? ` (${arb.judge_model_name}${arb.judge_unscored ? "" : `, ${Math.round(Number(arb.score) || 0)}/100`})` : ""
   }:\n${lines.join("\n")}`;
+}
+
+/** What Mirk's own checks found in an answer whose remarks of the Judge were worked in. */
+function openChecksOf(arb) {
+  const workedIn = new Set((arb.findings || []).map((f) => String(f?.text)));
+  const open = (arb.issues || []).filter((text) => text && !workedIn.has(String(text)));
+  return open.map((text) => ({ severity: "high", text: String(text), fix: "" }));
 }
 
 /** Structured findings, falling back to plain `issues` from older records. */
@@ -7184,6 +7264,11 @@ function judgeFindingsOf(arb) {
     .map((t) => ({ severity: fallback, text: String(t), fix: "" }));
 }
 
+function failedTestsOf(arb) {
+  const runs = Array.isArray(arb.tests?.runs) ? arb.tests.runs : [];
+  return runs.filter((run) => run.status === "failed").map((run) => String(run.command));
+}
+
 const TEST_STATES = {
   passed: ["is-pass", "Tests passed"],
   failed: ["is-fail", "Tests failed"],
@@ -7196,7 +7281,10 @@ function testsPill(tests) {
   if (!label) return "";
   const runs = Array.isArray(tests.runs) ? tests.runs : [];
   const why = runs.length
-    ? runs.map((run) => `${run.command}: ${run.status === "unverified" ? "no clear result" : run.status}`).join("\n")
+    ? runs.map((run) => {
+      const end = run.status === "unverified" ? "no clear result" : run.status;
+      return `${run.command}: ${end}${run.is_old ? ", before the last change of a file" : ""}`;
+    }).join("\n")
     : "The files changed, and no test was run.";
   const more = tests.changed_since ? "\nFiles changed after the last passing run." : "";
   return `<span class="arbiter-score-pill tests-pill ${look}" title="${escapeHtml(why + more)}">${label}</span>`;
@@ -7211,8 +7299,17 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
   // unless an actual issue/warning was flagged or an external Judge model reviewed the turn.
   const testsHtml = testsPill(arb.tests);
   if (isInternalOnly && !hasIssues && rawVerdict !== "needs_changes") {
-    return testsHtml ? `<div class="tests-note">${testsHtml}</div>` : "";
+    const [words, why] = {
+      tests_decided: ["No Judge needed", arb.summary],
+      no_answer: ["The Judge did not answer", arb.summary],
+    }[arb.course] || [];
+    const note = words ? `<span title="${escapeHtml(why || "")}">${words}</span>` : "";
+    return testsHtml || note ? `<div class="tests-note">${testsHtml}${note}</div>` : "";
   }
+  // The remarks of the Judge were worked in, and the tests tell how that ended.
+  const isSettled = arb.course === "settled_by_tests";
+  const isSentBack = arb.course === "sent_back";
+  const openFindings = isSettled ? openChecksOf(arb) : judgeFindingsOf(arb);
   const judgeBrand = isInternalOnly
     ? providerBrand("mirk")
     : providerBrand(arb.judge_model_slug || arb.judge_model_name || "");
@@ -7221,6 +7318,9 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
   const notReviewed = isInternalOnly && (rawVerdict === "approved" || rawVerdict === "unverified");
   if (notReviewed) {
     statusLabel = "Not reviewed";
+  } else if (isSettled && !openFindings.length) {
+    statusCls = "is-approved";
+    statusLabel = "Corrected";
   } else if (rawVerdict === "approved") {
     statusCls = "is-approved";
     // The Judge read the answer. Whether the code works is what the tests beside it say.
@@ -7249,7 +7349,9 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
     .join("");
 
   // The Judge model's own rubric.
-  const criteria = (Array.isArray(arb.criteria) ? arb.criteria : []).filter(
+  // It is about the text that was corrected since.
+  const isOldRubric = isSettled || isSentBack;
+  const criteria = (Array.isArray(arb.criteria) && !isOldRubric ? arb.criteria : []).filter(
     (c) => c && Number.isFinite(Number(c.score))
   );
   const criteriaHtml = criteria.length
@@ -7266,11 +7368,10 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
         .join("")}</div>`
     : "";
 
-  const findings = judgeFindingsOf(arb);
   const order = { high: 0, medium: 1, low: 2 };
-  const sorted = [...findings].sort((a, b) => order[a.severity] - order[b.severity]);
-  const findingsHtml = sorted.length
-    ? `<ul class="judge-findings">${sorted
+  const listHtml = (findings) => findings.length
+    ? `<ul class="judge-findings">${[...findings]
+        .sort((a, b) => order[a.severity] - order[b.severity])
         .map(
           (f) => `<li class="judge-finding sev-${f.severity}">
             <span class="judge-sev">${f.severity === "high" ? "High" : f.severity === "medium" ? "Medium" : "Low"}</span>
@@ -7282,22 +7383,33 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
         )
         .join("")}</ul>`
     : "";
+  const workedInHtml = isSettled && arb.findings?.length ? listHtml(judgeFindingsOf(arb)) : "";
+  const findingsHtml = `${listHtml(openFindings)}${workedInHtml && `<div class="judge-worked-in">Worked in</div>${workedInHtml}`}`;
 
   const initial = Number(arb.initial_score);
+  const hasInitial = arb.initial_score != null && Number.isFinite(initial);
   const refinedHtml =
-    arb.refinement_applied && Number.isFinite(initial) && scoreNum !== null
+    isSettled || isSentBack
+      ? hasInitial
+        ? `<span class="arbiter-score-pill is-refined" title="The Judge's score before the correction. It has not looked at the corrected answer again.">Judge ${Math.round(initial)} before</span>`
+        : ""
+      : arb.refinement_applied && hasInitial && scoreNum !== null
       ? `<span class="arbiter-score-pill is-refined" title="Mirk sent the Judge's findings back to the worker once and re-reviewed the result">${Math.round(initial)} → ${scoreNum} · refined</span>`
       : arb.refinement_applied
-      ? '<span class="arbiter-score-pill is-refined" title="Self-healed after Judge feedback">Refined</span>'
+      ? '<span class="arbiter-score-pill is-refined" title="Corrected once after it was checked">Corrected</span>'
       : "";
 
   const titleLabel = isInternalOnly
     ? "Mirk · Run checks"
     : `Judge · ${arb.judge_model_name || "Mirk"}`;
-  const canAct = !isInternalOnly && findings.length > 0 && msgIdx >= 0;
+  const canAct = (isSentBack || !isInternalOnly) && openFindings.length > 0 && msgIdx >= 0;
+  const failed = isSentBack ? failedTestsOf(arb).length : 0;
+  const what = isSentBack
+    ? `the ${failed > 1 ? `${failed} failed tests` : "failed test"}`
+    : openFindings.length === 1 ? "this" : `these ${openFindings.length}`;
   const actionsHtml = canAct
     ? `<div class="judge-actions">
-        <button type="button" class="judge-act is-primary" data-judge-fix="${msgIdx}" title="Put a follow-up request with these findings in the message box">Ask to fix ${findings.length === 1 ? "this" : `these ${findings.length}`}</button>
+        <button type="button" class="judge-act is-primary" data-judge-fix="${msgIdx}" title="Put a follow-up request with these findings in the message box">Ask to fix ${what}</button>
         <button type="button" class="judge-act" data-judge-copy="${msgIdx}" title="Copy the findings">Copy findings</button>
       </div>`
     : "";
@@ -7320,13 +7432,14 @@ function renderArbiterVerdictCard(arb, msgIdx = -1) {
               ? isInternalOnly
                 ? `<span class="arbiter-score-pill" title="Mandatory quality gate ≥ ${minGate}/100">${scoreNum}/100 · ≥${minGate}</span>`
                 : judgeScoreRing(scoreNum, minGate)
-              : arb.judge_unscored
+              : arb.judge_unscored && !isOldRubric
               ? '<span class="arbiter-score-pill" title="The Judge reviewed this reply but gave no score">No score</span>'
               : ""
           }
         </span>
       </div>
-      ${arb.summary ? `<div class="arbiter-summary">${formatInlineMd(escapeHtml(String(arb.summary)))}</div>` : ""}
+      ${isSentBack ? '<div class="arbiter-summary">The tests fail after one correction.</div>' : ""}
+      ${arb.summary && !(isSentBack && isInternalOnly) ? `<div class="arbiter-summary">${formatInlineMd(escapeHtml(String(arb.summary)))}</div>` : ""}
       ${criteriaHtml}
       ${findingsHtml}
       ${actionsHtml}
@@ -8297,7 +8410,7 @@ function renderComposerPills() {
     if (modelIconEl) modelIconEl.innerHTML = providerBrand("mirk").svg;
     if (modelLabelEl) modelLabelEl.textContent = "Auto";
     if (modelPillBtn) {
-      modelPillBtn.title = `Mirk picks the best of ${models.length} ${computer ? `models on ${computer}` : "connected models"} for each message. Start typing to see which one.`;
+      modelPillBtn.title = `Mirk chooses among ${models.length} ${computer ? `models on ${computer}` : "connected models"}. A chat keeps its model until the work gets harder or a try fails. Start typing to see which one.`;
     }
   } else {
     const matched = models.find((m) => m.slug === r.selected_model_slug);
@@ -8353,24 +8466,30 @@ function renderComposerPills() {
     if (state.arbiterMode === "off") {
       arbiterLabelEl.textContent = "Judge: Off";
       arbiterPillBtn.classList.remove("is-armed");
-      arbiterPillBtn.title = "External Judge review is turned off (95+ internal self-check stays active)";
+      arbiterPillBtn.title = "No second model looks at the answers";
     } else if (!arb) {
       arbiterLabelEl.textContent =
         state.arbiterMode === "always" ? "Judge: Always" : "Judge: Auto";
       arbiterPillBtn.classList.remove("is-armed");
       // The Judge is always a model of this computer.
+      const checks =
+        state.arbiterMode === "always"
+          ? "every answer"
+          : "security work and changes that tests do not prove";
       arbiterPillBtn.title =
-        state.activeModels.length <= 1 && state.arbiterMode === "auto"
-          ? "Connect a dedicated Judge (e.g. Claude Fable) or a second model to enable external review (≥95/100 gate)"
-          : "Read-only Judge review (≥95/100 quality gate)";
+        state.activeModels.length <= 1
+          ? `Connect a second model. It then checks ${checks}.`
+          : r && !state.livePreviewIsPlaceholder
+          ? "No other model can check this answer now. It has to be strong enough and not at its limit, and models of Antigravity do not judge."
+          : `A second model that only reads checks ${checks}`;
     } else if (state.arbiterMode === "always") {
       arbiterLabelEl.textContent = `Judge · ${arb.name}`;
       arbiterPillBtn.classList.add("is-armed");
-      arbiterPillBtn.title = `${arb.role_reason} — runs a read-only ≥95/100 review on every turn`;
+      arbiterPillBtn.title = `${arb.role_reason}. Reads every answer and changes nothing.`;
     } else if (state.livePreviewArbiterWillRun) {
       arbiterLabelEl.textContent = `Judge · ${arb.name}`;
       arbiterPillBtn.classList.add("is-armed");
-      arbiterPillBtn.title = `${arb.role_reason} — armed for this task (≥95/100 quality gate)`;
+      arbiterPillBtn.title = `${arb.role_reason}. Reads this answer, unless tests prove a small change.`;
     } else {
       arbiterLabelEl.textContent = "Judge: Auto";
       arbiterPillBtn.classList.remove("is-armed");
@@ -9158,7 +9277,7 @@ function buildPendingHeaderMeta() {
       state.liveStagePhase === "verifying"
         ? "Judge · "
         : state.liveStagePhase === "refining"
-        ? "95+ Refinement · "
+        ? "Correcting · "
         : "Relay · ";
     const jb = providerBrand(activeName);
     return {
@@ -11478,6 +11597,7 @@ function openBrainModal(tab = "companies", provider = null) {
   if (tab === "companies") {
     loadComputers();
     loadTokenReport();
+    loadUsage(false, true);
   }
   document.querySelectorAll("[data-mtab]").forEach((b) => {
     b.classList.toggle("is-active", b.getAttribute("data-mtab") === tab);
@@ -14566,7 +14686,7 @@ function bindEvents() {
     modelPop?.classList.toggle("is-open");
     if (modelPop?.classList.contains("is-open")) {
       positionComposerPopover(modelPop, btn);
-      loadUsage(false);
+      loadUsage(false, true);
       document.getElementById("model-search")?.focus({ preventScroll: true });
     }
   });

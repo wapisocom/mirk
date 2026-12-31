@@ -1122,9 +1122,29 @@ async fn a_message_that_comes_after_its_stop_does_not_run() {
     assert!(prompts(&app.claude).is_empty());
 }
 
-/// New usage credits can end a limit early, and only a message can find that out.
 #[tokio::test]
-async fn a_refusal_of_claude_holds_for_an_hour_at_most() {
+async fn a_refusal_that_names_no_time_gets_none() {
+    let refused = json!({"type": "result", "subtype": "success", "is_error": true,
+        "terminal_reason": "api_error", "result": "You've hit your weekly limit"});
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&new_id()),
+        vec![json!({ "send": refused })],
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let (_, body) = app.send(&chat, json!({"prompt": "Hi"})).await;
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("(Mirk tries it again after "), "{body}");
+    assert!(!error.contains("resets"), "{body}");
+}
+
+/// Mirk tries again after an hour, for new usage credits can end a limit early. It still shows what
+/// Claude said.
+#[tokio::test]
+async fn a_refusal_of_claude_shows_when_its_limit_ends() {
     let id = new_id();
     let later = chrono::Utc::now() + chrono::Duration::hours(5);
     let why = format!(
@@ -1144,7 +1164,7 @@ async fn a_refusal_of_claude_holds_for_an_hour_at_most() {
     let chat = app.chat().await;
     let (_, body) = app.send(&chat, json!({"prompt": "Hi"})).await;
     let error = body["error"].as_str().unwrap();
-    assert!(error.contains("usage limit reached"), "{body}");
+    assert!(error.contains("usage limit reached** (resets "), "{body}");
     let now = chrono::Utc::now().timestamp();
     let told = mirk_bridge::detect_limit_error(&why, now).unwrap();
     assert!(told > now + 3 * 3600, "{why}");
@@ -1153,8 +1173,7 @@ async fn a_refusal_of_claude_holds_for_an_hour_at_most() {
     let opus = models
         .find(|one| one["exhausted"] == true && one["slug"].as_str().unwrap().contains("opus"))
         .unwrap_or_else(|| panic!("{known}"));
-    let ends = opus["resets_at"].as_i64().unwrap();
-    assert!((now + 3500..=now + 3600).contains(&ends), "{opus}");
+    assert_eq!(opus["resets_at"], told, "{opus}");
 }
 
 /// Mirk was closed before the message ran, and the page still has its text and its id.
@@ -1437,6 +1456,11 @@ async fn the_judges_findings_go_to_the_session_that_answered() {
     let names = report["by_purpose"].as_array().unwrap().iter();
     let names: std::collections::BTreeSet<_> = names.map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["answer", "review", "rework"].into());
+    let judge = work(&app).await["judge"].clone();
+    assert!(judge["check_ms"].is_u64(), "{judge}");
+    // Twice the Judge and once the model that corrected.
+    let judge = [&judge["answers"], &judge["corrected"], &judge["tokens"]];
+    assert_eq!(judge, [1, 1, 100]);
 }
 
 /// The person sees the first answer, and the session has another one as its last.
@@ -1464,6 +1488,8 @@ async fn a_rejected_correction_is_put_right_with_the_next_message() {
     let (status, reply) = app.send(&chat, check_it("on")).await;
     assert_eq!(status, 200, "{reply}\n{}", app.what_happened());
     assert_eq!(texts(&app, &chat), ["Check it", "The first answer."]);
+    let judge = work(&app).await["judge"].clone();
+    assert_eq!([&judge["answers"], &judge["corrected"]], [1, 0]);
     let more = json!({"prompt": "More", "arbiter_mode": "off", "auto_finish": false,
         "model_override": "claude-opus-4-8"});
     app.send(&chat, more).await;
@@ -2004,4 +2030,169 @@ async fn codex_works_in_its_own_thread() {
     assert_eq!(app.ask(&chat, "Say hello").await, "Hello from Codex.");
     let linked = app.store.agent_session_of(&chat, "codex").unwrap();
     assert_eq!(linked, Some(session));
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is noted about an answer
+
+/// The task of the message with this text.
+fn task_of(app: &App, chat: &str, prompt: &str) -> String {
+    let messages = app.store.list_messages(chat).unwrap();
+    let sent = messages.iter().find(|m| m.content == prompt).unwrap();
+    sent.message_id.strip_prefix("user-").unwrap().to_owned()
+}
+
+async fn work(app: &App) -> Value {
+    app.get("/tokens?days=7").await["work"].clone()
+}
+
+#[tokio::test]
+async fn the_report_tells_how_long_answers_take() {
+    let id = new_id();
+    let mut parts = vec![no_other_windows(), chat_part(&[]), greeting()];
+    for _ in 0..5 {
+        let trouble = json!({"send": {"type": "system", "subtype": "api_retry", "attempt": 1,
+            "max_retries": 10, "session_id": id}});
+        // Only the text is a sign of the model.
+        let slowly = vec![
+            trouble,
+            json!({"wait_ms": 300}),
+            said("Let me look."),
+            json!({"wait_ms": 300}),
+        ];
+        parts.extend([begin(&id), slowly, answer("Done.")]);
+    }
+    let app = App::start(claude(&parts), codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    for i in 0..5 {
+        assert!(work(&app).await["models"].as_array().unwrap().is_empty());
+        app.ask(&chat, &format!("Say number {i}")).await;
+    }
+    let work = work(&app).await;
+    let model = &work["models"][0];
+    let time = |name: &str| model[name].as_u64().unwrap();
+    assert!(time("first_ms") >= 300, "{work}");
+    assert!(time("done_ms") >= time("first_ms") + 300, "{work}");
+    assert_eq!(model["answers"], 5);
+    assert_eq!((&work["chosen"], &work["changed"]), (&json!(4), &json!(0)));
+    assert_eq!(work["judge"]["answers"], 0);
+}
+
+#[tokio::test]
+async fn the_time_of_the_person_is_not_that_of_the_model() {
+    let id = new_id();
+    let command = json!({"command": "git push"});
+    let mut parts = vec![chat_part(&[]), greeting()];
+    for _ in 0..5 {
+        let asks = vec![
+            may_i("a", "Bash", command.clone()),
+            answered("a", json!({"behavior": "allow"})),
+        ];
+        parts.extend([begin(&id), asks, answer("Pushed.")]);
+    }
+    let mut app = App::start(claude(&parts), codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    for i in 0..5 {
+        let prompt = format!("git push the branch {i}");
+        let body = json!({"prompt": prompt, "permission_mode": "ask"});
+        let sending = tokio::spawn(app.http.post(&path).json(&body).send());
+        let question = app.question().await;
+        let number = question["id"].as_str().unwrap();
+        assert_eq!(app.decide(&chat, number, json!("allow")).await.0, 200);
+        assert_eq!(sending.await.unwrap().unwrap().status(), 200);
+    }
+    let model = work(&app).await["models"][0].clone();
+    assert_eq!(model["answers"], 5);
+    assert!(model["first_ms"].is_u64(), "{model}");
+    assert!(model["done_ms"].is_null(), "{model}");
+}
+
+#[tokio::test]
+async fn the_model_that_took_over_is_the_one_that_is_noted() {
+    let failing = vec![fails("API Error: broken"), json!({"exit": 1})];
+    let tool = claude_with(
+        &TWO_MODELS,
+        &[
+            [
+                only_once(chat_part(&[])),
+                greeting(),
+                begin(&new_id()),
+                failing,
+            ]
+            .concat(),
+            chat_part(&[]),
+            greeting(),
+            begin(&new_id()),
+            answer("I took over."),
+        ],
+    );
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    app.ask(&chat, "Add one line").await;
+    let answered = app.store.list_messages(&chat).unwrap().pop().unwrap();
+    let task = task_of(&app, &chat, "Add one line");
+    let noted = app.store.note_still_wrong(&task).unwrap().unwrap();
+    assert_eq!(Some(noted.model), answered.model_slug);
+    assert_eq!((noted.steps, noted.ended.as_str()), (1, "completed"));
+}
+
+#[tokio::test]
+async fn an_answer_that_was_stopped_is_not_noted() {
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&new_id()),
+        vec![said("I begin."), json!({"note": "works"})],
+        interrupted(),
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let path = format!("{}/threads/{chat}/messages", app.base);
+    let body = json!({"prompt": "Say one"});
+    let sending = tokio::spawn(app.http.post(path).json(&body).send());
+    until("the work", || app.claude.notes().contains(&"works".into())).await;
+    app.stop(&chat).await;
+    sending.await.unwrap().unwrap();
+    let task = task_of(&app, &chat, "Say one");
+    assert_eq!(app.store.note_still_wrong(&task).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_message_that_waits_for_approval_is_noted_when_it_ran() {
+    let tool = claude(&[
+        no_other_windows(),
+        chat_part(&[]),
+        greeting(),
+        begin(&new_id()),
+        answer("Pushed."),
+    ]);
+    let app = App::start(tool, codex(&[]), CLAUDE).await;
+    let chat = app.chat().await;
+    let prompt = "git push the branch";
+    let (status, body) = app.send(&chat, json!({ "prompt": prompt })).await;
+    assert_eq!(body["status"], "waiting_approval", "{status} {body}");
+    let task = task_of(&app, &chat, prompt);
+    assert_eq!(app.store.note_still_wrong(&task).unwrap(), None);
+
+    let session = app.store.get_thread(&chat).unwrap().unwrap().session_id;
+    let nonce = app.get(&format!("/sessions/{session}")).await["approval_nonce"].clone();
+    let approve = json!({"type": "approve_action", "approver": "me", "origin": "desktop_studio",
+        "nonce": nonce});
+    let events = format!("/sessions/{session}/events");
+    let (status, body) = app.call(Method::POST, &events, approve).await;
+    assert_eq!(status, 200, "{body}");
+    until("the answer", || {
+        texts(&app, &chat).contains(&"Pushed.".to_string())
+    })
+    .await;
+    // The note is written right after the answer.
+    let mut noted = None;
+    until("the note", || {
+        noted = app.store.note_still_wrong(&task).unwrap();
+        noted.is_some()
+    })
+    .await;
+    assert_eq!(noted.unwrap().ended, "completed");
 }

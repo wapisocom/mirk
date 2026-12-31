@@ -14,7 +14,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use mirk_bridge::agents::{self, AgentError, AgentKind};
 use mirk_bridge::computers::{self as there, FarFolder, FarSession, FoundComputer};
-use mirk_bridge::{build_provider_routing_profiles, ssh, ProviderModelSpec};
+use mirk_bridge::{build_provider_routing_profiles, ssh, ProviderModelSpec, Refusal};
 use mirk_core::protocol::ServerWsEvent;
 use mirk_core::SmartRouter;
 use mirk_store::ChatThreadSummary;
@@ -30,7 +30,7 @@ const GOOD_FOR: Duration = Duration::from_secs(15 * 60);
 /// A computer that could not be reached is not tried again before.
 const FAILED_FOR: Duration = Duration::from_secs(60);
 
-type Limits = Arc<Mutex<HashMap<String, (i64, String)>>>;
+type Limits = Arc<Mutex<HashMap<String, Refusal>>>;
 type Failures = Arc<Mutex<HashMap<String, Instant>>>;
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -366,7 +366,7 @@ impl AppState {
         let limits = self.model_limit_status(&list.reports);
         let is_exhausted = |slug: &str| limits.get(slug).is_some_and(|limit| limit.exhausted);
         Judges {
-            allowed: self.chat_allowed_slugs(&list.active_models, None, &is_exhausted),
+            allowed: self.judge_slugs(&list.active_models, &is_exhausted),
             router: lock(&self.router).clone(),
             list,
         }

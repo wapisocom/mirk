@@ -6,6 +6,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **How long answers take.** *Providers* shows, next to the tokens of the last 30 days, when an answer gives its first
+  sign of work and when it is done, how often Auto changed the model within a chat, and what the Judge did.
+- **What is left of your Codex plan.** Mirk asks the Codex program for its limits: after an answer, and when you look at
+  the models and the numbers are older than 30 minutes. So they are right also when you use Codex elsewhere.
+- Auto learns from what happened: from tests, from the Judge, and when you say that something still does not work. It
+  counts for a model and a kind of work from five results with tests on, or about twelve reviews without tests.
+
+### Changed
+- **A chat keeps its model.** Another model first has to read the whole chat anew, which takes time and uses up your plan.
+  Auto now changes only for work that is clearly harder than the model is good for, or when its last try failed. In five
+  chats that we played through with the Claude models, the model changed once instead of 15 times in 48 messages. After
+  a longer break (about an hour with Claude, half an hour with Codex) or after *Compact context* it chooses anew for the
+  next real task. A task of several parts in a longer chat is done by the model that knows the chat.
+- **The Judge knows what you asked for.** After "apply it now" it saw only these three words. Now it gets the task, what
+  you added later, the answer before, and the test results. It answers in a fixed form where the program supports that.
+- **Tests before the Judge.** With *Judge: Auto*, when a test fails at the end of an answer, the agent corrects it once,
+  before anybody looks at it. Tests that prove a small change take the place of the Judge. Security work still goes to
+  the Judge at once, and Morse checks its own work. *Token saver: Off* turns this off.
+- An answer says when passed tests took the place of the Judge, and when the Judge did not answer.
+- Models of Antigravity no longer judge.
+
+### Fixed
+- A used-up plan of Claude Code no longer blocks the Claude models of Antigravity, and the other way round. Antigravity
+  does not tell its limits: Mirk says so, and knows of one only after a refused message.
+- The reset times that Codex and Google name are understood. When none was named, Mirk says when it tries again instead
+  of inventing one.
+- Codex stays available while credits that you bought pay for it. After you sign in with another account, the numbers of
+  the one before are gone.
+- Mirk finds the Claude Code of the Claude app again, which now lies one folder deeper.
+- A file that a command changed after the tests makes their result old, also when no tool told of the change.
+
 ## [0.9.1] - 2026-12-31
 
 ### Added

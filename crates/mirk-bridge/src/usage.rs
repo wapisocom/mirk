@@ -2,15 +2,16 @@
 //! for this and asks no provider in its name.
 //!
 //! * Claude Code: `rate_limit_event` in its own chats, kept until the window is over.
-//! * OpenAI Codex: the newest `~/.codex/sessions/**/rollout-*.jsonl`, `token_count.rate_limits`.
-//! * Antigravity: its Claude models share the limits of Claude Code.
-//! * Gemini CLI: does not tell. A limit is known once a message was refused for it.
+//! * OpenAI Codex: its app-server when it is asked, else the newest
+//!   `~/.codex/sessions/**/rollout-*.jsonl`, `token_count.rate_limits`.
+//! * Antigravity and Gemini CLI: Mirk cannot read them. A limit is known once a message was refused.
 //! * Morse: the balance, with the key that the person gave to Mirk.
 //! * Ollama: local, no limit.
 
-use crate::auth_detect::{self, AuthEnv};
-use crate::providers::{ProviderId, ProviderProbeReport};
-use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
+use crate::agents::{child, AgentKind};
+use crate::auth_detect::{self, AuthEnv, ANTIGRAVITY_TOO_OLD};
+use crate::providers::{ProviderId, ProviderModelSpec, ProviderProbeReport};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -32,13 +33,9 @@ pub struct UsageWindow {
 }
 
 impl UsageWindow {
-    /// As it is `now`: after its end nothing is used yet.
-    fn at(mut self, now: i64) -> Self {
-        if self.resets_at.is_some_and(|end| end <= now) {
-            self.used_percent = 0.0;
-            self.resets_at = None;
-        }
-        self
+    /// What is used of the next window, e.g. in a terminal, nobody has told.
+    fn lasts(&self, now: i64) -> bool {
+        self.resets_at.is_none_or(|end| end > now)
     }
 }
 
@@ -46,16 +43,13 @@ impl UsageWindow {
 pub struct ProviderUsage {
     pub provider_id: ProviderId,
     pub windows: Vec<UsageWindow>,
-    /// `api_model_id` → remaining percent (0-100) for per-model quotas (Gemini).
-    pub model_remaining: HashMap<String, f64>,
-    /// `api_model_id` → reset time (unix seconds) for per-model quotas.
-    pub model_resets: HashMap<String, i64>,
     /// Live credit balance in USD when reported by a prepaid API key (`GET /v1/key` on Morse).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_usd: Option<f64>,
     pub source: String,
     pub unlimited: bool,
     pub note: Option<String>,
+    /// When the tool told it.
     pub fetched_at: i64,
 }
 
@@ -64,8 +58,6 @@ impl ProviderUsage {
         Self {
             provider_id,
             windows: Vec::new(),
-            model_remaining: HashMap::new(),
-            model_resets: HashMap::new(),
             balance_usd: None,
             source: source.to_string(),
             unlimited: false,
@@ -73,6 +65,16 @@ impl ProviderUsage {
             fetched_at: Utc::now().timestamp(),
         }
     }
+}
+
+/// A model refused a message because of a limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    /// Until then Mirk leaves the model out.
+    pub until: i64,
+    /// When the limit ends, if the tool said so.
+    pub told: Option<i64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -119,12 +121,12 @@ const CLAUDE_WINDOWS: [(&str, &str, Option<&str>); 5] = [
     ),
 ];
 
-/// Shown for a window that is full although Claude has not refused, or not lately: Mirk leaves out
-/// what is used up, and then nobody would ask Claude again.
+/// Shown for a window that is full although the tool has not refused, or not lately: Mirk leaves out
+/// what is used up, and then nobody would ask the tool again.
 const ALMOST_FULL: f64 = 99.0;
 /// A refusal can end before its window does, with another plan or usage credits. So after this time, in
 /// seconds, a message may find out.
-pub const CLAUDE_REFUSAL_HOLDS: i64 = 3600;
+pub const REFUSAL_HOLDS: i64 = 3600;
 
 /// Usage credits pay for what goes past a full window, so that is no refusal.
 fn is_refused(info: &Value) -> bool {
@@ -225,11 +227,10 @@ impl ClaudeLimits {
 
     fn usage(&self, now: i64) -> ProviderUsage {
         let mut usage = ProviderUsage::empty(ProviderId::ClaudeCode, "claude_code");
-        // What is used of the next window, e.g. in a terminal, nobody has told.
-        let lasts = |told: &&ToldWindow| told.window.resets_at.is_none_or(|end| end > now);
+        let lasts = |told: &&ToldWindow| told.window.lasts(now);
         for told in self.windows.iter().filter(lasts) {
             let mut window = told.window.clone();
-            if now - told.told_at >= CLAUDE_REFUSAL_HOLDS {
+            if now - told.told_at >= REFUSAL_HOLDS {
                 window.used_percent = window.used_percent.min(ALMOST_FULL);
             }
             usage.windows.push(window);
@@ -298,54 +299,251 @@ fn codex_window_label(minutes: i64) -> String {
     }
 }
 
-/// Extracts rate-limit windows from one Codex rollout JSONL line, if present.
-pub fn parse_codex_rate_limits_line(line: &str, now: i64) -> Option<Vec<UsageWindow>> {
-    let val: Value = serde_json::from_str(line).ok()?;
-    if val.get("type").and_then(Value::as_str) != Some("event_msg") {
-        return None;
-    }
-    let payload = val.get("payload")?;
-    if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-        return None;
-    }
-    let limits = payload.get("rate_limits").filter(|v| v.is_object())?;
-    let event_ts = val
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_to_unix)
-        .unwrap_or(now);
-    let mut out = Vec::new();
-    for key in ["primary", "secondary"] {
-        let Some(w) = limits.get(key).filter(|w| w.is_object()) else {
-            continue;
-        };
-        let Some(used) = w.get("used_percent").and_then(Value::as_f64) else {
-            continue;
-        };
-        let minutes = w.get("window_minutes").and_then(Value::as_i64).unwrap_or(0);
-        let resets_at = w.get("resets_at").and_then(Value::as_i64).or_else(|| {
-            w.get("resets_in_seconds")
-                .and_then(Value::as_i64)
-                .map(|s| event_ts + s)
-        });
-        let window = UsageWindow {
+/// The same field has one name in the answers of the app-server and another one in the files of the chats.
+fn either<'a>(value: &'a Value, in_answers: &str, in_files: &str) -> &'a Value {
+    value.get(in_answers).unwrap_or(&value[in_files])
+}
+
+/// Whether these limits count for all models. Others have a name, and which models it means nobody tells.
+fn is_general(snapshot: &Value) -> bool {
+    let name = either(snapshot, "limitId", "limit_id").as_str();
+    snapshot.is_object() && name.is_none_or(|name| name == "codex")
+}
+
+/// The windows of one `RateLimitSnapshot`, told at `told_at`. A window is at 100 only when Codex would
+/// refuse a message now. `allowed`: what Codex itself says about that, if it does.
+fn codex_windows(snapshot: &Value, allowed: Option<bool>, told_at: i64) -> Vec<UsageWindow> {
+    let window = |key: &str| {
+        let told = &snapshot[key];
+        let minutes = either(told, "windowDurationMins", "window_minutes");
+        let minutes = minutes.as_i64().unwrap_or(0);
+        let wait = told["resets_in_seconds"].as_i64();
+        let end = either(told, "resetsAt", "resets_at").as_i64();
+        Some(UsageWindow {
             key: if minutes >= 10_000 {
                 "weekly".to_string()
             } else {
                 format!("{key}_{minutes}m")
             },
             label: codex_window_label(minutes),
-            used_percent: used.clamp(0.0, 100.0),
-            resets_at,
+            used_percent: either(told, "usedPercent", "used_percent")
+                .as_f64()?
+                .clamp(0.0, 100.0),
+            resets_at: end.or(wait.map(|seconds| told_at + seconds)),
             scope: None,
-        };
-        out.push(window.at(now));
+        })
+    };
+    let windows = ["primary", "secondary"].into_iter().filter_map(window);
+    let mut windows: Vec<UsageWindow> = windows.collect();
+    let is_full = |window: &UsageWindow| window.used_percent >= 100.0;
+
+    let credits = &snapshot["credits"];
+    let pays = [
+        &credits["unlimited"],
+        either(credits, "hasCredits", "has_credits"),
+    ];
+    let pays = pays.into_iter().any(|yes| *yes == true);
+    let reached = either(snapshot, "rateLimitReachedType", "rate_limit_reached_type");
+    let is_over = allowed == Some(false) || reached.is_string() || windows.iter().any(is_full);
+    // A cap of the workspace holds for credits too.
+    let is_refused = *either(snapshot, "spendControlReached", "spend_control_reached") == true
+        || (is_over && !pays && allowed != Some(true));
+
+    if is_refused && windows.is_empty() {
+        windows.push(UsageWindow {
+            key: "limit".to_string(),
+            label: "Limit".to_string(),
+            used_percent: 100.0,
+            resets_at: None,
+            scope: None,
+        });
     }
-    if out.is_empty() {
-        None
+    if is_refused && !windows.iter().any(is_full) {
+        let used = |window: &&mut UsageWindow| window.used_percent;
+        let fullest = windows
+            .iter_mut()
+            .max_by(|a, b| used(a).total_cmp(&used(b)));
+        if let Some(window) = fullest {
+            window.used_percent = 100.0;
+        }
+    }
+    for window in &mut windows {
+        if !(is_refused && is_full(window)) {
+            window.used_percent = window.used_percent.min(ALMOST_FULL);
+        }
+    }
+    windows
+}
+
+/// The limits in an answer to `account/rateLimits/read`.
+fn codex_answer(answer: &Value, told_at: i64) -> Option<Vec<UsageWindow>> {
+    let general = &answer["rateLimitsByLimitId"]["codex"];
+    let snapshot = if general.is_object() {
+        general
     } else {
-        Some(out)
+        &answer["rateLimits"]
+    };
+    let allowed = answer["ordinaryUsageAllowed"].as_bool();
+    is_general(snapshot).then(|| codex_windows(snapshot, allowed, told_at))
+}
+
+/// Limits of Codex, and when it told them.
+type ToldByCodex = (Vec<UsageWindow>, i64);
+
+/// The limits in one line of a chat, if there are any. `file_time` counts for a line without a time.
+fn codex_line(line: &str, file_time: i64) -> Option<ToldByCodex> {
+    let line: Value = serde_json::from_str(line).ok()?;
+    if line["type"] != "event_msg" || line["payload"]["type"] != "token_count" {
+        return None;
     }
+    let told_at = line["timestamp"].as_str().and_then(parse_iso_to_unix);
+    let told_at = told_at.unwrap_or(file_time);
+    let snapshot = &line["payload"]["rate_limits"];
+    let windows = is_general(snapshot).then(|| codex_windows(snapshot, None, told_at))?;
+    (!windows.is_empty()).then_some((windows, told_at))
+}
+
+/// Why the tools are asked for their limits now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitQuestion {
+    /// A turn is over. No program starts for this.
+    AfterTurn,
+    /// A message is about to pass over what counts as used up.
+    BeforeTurn,
+    /// The person looks at the models or at the providers.
+    Look,
+    /// A message was refused, or the person wants to try again.
+    Now,
+}
+
+/// How old the limits may be, in seconds, before a look starts a program for new ones.
+const OLD: i64 = 30 * 60;
+/// The pause between two questions that cannot wait, in seconds.
+const PAUSE: i64 = 60;
+
+/// What Codex said last about the account on this computer. The files of its chats outlive Mirk, so
+/// this is only in memory.
+#[derive(Default)]
+pub(crate) struct CodexLimits {
+    windows: Vec<UsageWindow>,
+    /// 0: it has told nothing yet.
+    told_at: i64,
+    /// When a program was last allowed to start for this.
+    asked_at: i64,
+    /// The last sign-in. What was told before may be of another account.
+    not_before: i64,
+}
+
+static CODEX_LIMITS: LazyLock<Mutex<CodexLimits>> = LazyLock::new(Mutex::default);
+
+fn codex_limits() -> MutexGuard<'static, CodexLimits> {
+    CODEX_LIMITS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl CodexLimits {
+    fn note(&mut self, windows: Vec<UsageWindow>, told_at: i64) {
+        if told_at >= self.told_at.max(self.not_before) {
+            self.windows = windows;
+            self.told_at = told_at;
+        }
+    }
+
+    /// A chat in a terminal can be newer than what Mirk was told. In the same second the answer of the
+    /// server counts, which says more.
+    fn note_chat(&mut self, (windows, told_at): ToldByCodex) {
+        if told_at > self.told_at {
+            self.note(windows, told_at);
+        }
+    }
+
+    fn forget(&mut self, now: i64) {
+        *self = Self {
+            not_before: now,
+            ..Self::default()
+        };
+    }
+
+    /// `at`: when the sign-in was written. What was told before may be of another account. Codex
+    /// also writes it to renew it, and is then only asked once more.
+    fn signed_in(&mut self, at: i64) {
+        if at > self.told_at {
+            if at > self.not_before {
+                self.forget(at);
+            }
+        } else {
+            self.not_before = self.not_before.max(at);
+        }
+    }
+
+    fn usage(&self, now: i64) -> ProviderUsage {
+        let mut usage = ProviderUsage::empty(ProviderId::OpenAiCodex, "codex");
+        if self.told_at == 0 {
+            usage.note = Some("Known after the next answer of Codex".to_string());
+            return usage;
+        }
+        usage.fetched_at = self.told_at;
+        let windows = self.windows.iter().filter(|window| window.lasts(now));
+        usage.windows = windows.cloned().collect();
+        if now - self.told_at >= REFUSAL_HOLDS {
+            for window in &mut usage.windows {
+                window.used_percent = window.used_percent.min(ALMOST_FULL);
+            }
+        }
+        usage
+    }
+
+    /// Whether it is time to ask, and then whether the server may start for it.
+    fn next_question(&mut self, why: LimitQuestion, now: i64) -> Option<bool> {
+        let is_old = now - self.told_at.max(self.asked_at) >= OLD;
+        let is_time = match why {
+            LimitQuestion::AfterTurn => return Some(false),
+            LimitQuestion::Look => is_old,
+            LimitQuestion::BeforeTurn => {
+                let usage = self.usage(now);
+                is_old && usage.windows.iter().any(|w| w.used_percent >= 100.0)
+            }
+            LimitQuestion::Now => now - self.asked_at >= PAUSE,
+        };
+        is_time.then(|| {
+            self.asked_at = now;
+            true
+        })
+    }
+}
+
+/// The person has signed in to Codex, perhaps with another account.
+pub(crate) fn forget_codex_limits() {
+    codex_limits().forget(Utc::now().timestamp());
+}
+
+/// Asks the tools that tell their limits when they are asked: today that is Codex. This can start a
+/// program and take a while, so no message may wait for it. Returns only what is new, and
+/// [`fetch_provider_usage`] knows it from then on.
+pub async fn ask_for_limits(
+    reports: &[ProviderProbeReport],
+    why: LimitQuestion,
+) -> Vec<ProviderUsage> {
+    let is_codex =
+        |rep: &ProviderProbeReport| rep.ready && rep.provider_id == ProviderId::OpenAiCodex;
+    if !reports.iter().any(is_codex) {
+        return Vec::new();
+    }
+    let asked_at = Utc::now().timestamp();
+    let Some(may_start) = codex_limits().next_question(why, asked_at) else {
+        return Vec::new();
+    };
+    // As a chat finds it, so that this is the same server.
+    let Ok(program) = child::find_program(AgentKind::Codex, None).await else {
+        return Vec::new();
+    };
+    let answer = CodexLimits::ask(&program, may_start).await;
+    let Some(windows) = answer.and_then(|answer| codex_answer(&answer, asked_at)) else {
+        return Vec::new();
+    };
+    let mut limits = codex_limits();
+    limits.signed_in(codex_sign_in(&codex_home()));
+    limits.note(windows, asked_at);
+    vec![limits.usage(Utc::now().timestamp())]
 }
 
 fn collect_rollout_files(
@@ -399,32 +597,49 @@ fn read_end(path: &Path, limit: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&end).into_owned())
 }
 
-fn codex_limits(path: &Path, limit: u64, now: i64) -> Option<Vec<UsageWindow>> {
+fn limits_in_chat(path: &Path, limit: u64, file_time: i64) -> Option<ToldByCodex> {
     let end = read_end(path, limit).ok()?;
     end.lines()
         .rev()
         .filter(|line| line.contains("rate_limits"))
-        .find_map(|line| parse_codex_rate_limits_line(line, now))
+        .find_map(|line| codex_line(line, file_time))
 }
 
-fn fetch_codex_usage(codex_home: &Path) -> ProviderUsage {
-    let mut usage = ProviderUsage::empty(ProviderId::OpenAiCodex, "codex_rollout");
+/// The limits in the newest chat that has some.
+fn limits_in_chats(codex_home: &Path) -> Option<ToldByCodex> {
     let mut files = Vec::new();
     collect_rollout_files(&codex_home.join("sessions"), 4, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let now = Utc::now().timestamp();
-    for (place, (_, path)) in files.into_iter().take(10).enumerate() {
-        let mut found = codex_limits(&path, CHAT_END, now);
-        if found.is_none() && place == 0 {
-            found = codex_limits(&path, LONG_CHAT_END, now);
-        }
-        if let Some(windows) = found {
-            usage.windows = windows;
-            return usage;
-        }
+    let mut files = files.into_iter().take(10).enumerate();
+    files.find_map(|(place, (time, path))| {
+        let file_time = DateTime::<Utc>::from(time).timestamp();
+        let found = limits_in_chat(&path, CHAT_END, file_time);
+        found.or_else(|| {
+            let is_newest = place == 0;
+            is_newest.then(|| limits_in_chat(&path, LONG_CHAT_END, file_time))?
+        })
+    })
+}
+
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map_or_else(|| home_dir().join(".codex"), PathBuf::from)
+}
+
+/// When Codex last wrote its sign-in, or 0 when that is not in a file.
+fn codex_sign_in(codex_home: &Path) -> i64 {
+    let meta = std::fs::metadata(codex_home.join("auth.json"));
+    let written = meta.and_then(|meta| meta.modified()).ok();
+    written.map_or(0, |time| DateTime::<Utc>::from(time).timestamp())
+}
+
+fn codex_usage(codex_home: &Path) -> ProviderUsage {
+    let found = limits_in_chats(codex_home);
+    let mut limits = codex_limits();
+    limits.signed_in(codex_sign_in(codex_home));
+    if let Some(told) = found {
+        limits.note_chat(told);
     }
-    usage.note = Some("No Codex limit data yet (appears after one Codex turn)".to_string());
-    usage
+    limits.usage(Utc::now().timestamp())
 }
 
 /* ------------------------------ Morse ------------------------------ */
@@ -499,21 +714,21 @@ async fn fetch_morse_usage(home: &Path) -> ProviderUsage {
     usage
 }
 
-/// The usage of every provider that is ready.
+/// The usage of every provider that is ready, as far as it is known. Messages wait for this, so it asks
+/// no tool; see [`ask_for_limits`].
 pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<ProviderUsage> {
     let home = home_dir();
     let mut out = Vec::new();
-    for rep in reports.iter().filter(|r| r.ready) {
+    let mut ready: Vec<_> = reports.iter().filter(|r| r.ready).collect();
+    // Morse is asked over the network. What is known about the others must not grow old meanwhile.
+    ready.sort_by_key(|rep| rep.provider_id != ProviderId::MorseApi);
+    for rep in ready {
         let id = rep.provider_id;
         let usage = match id {
             ProviderId::ClaudeCode => claude_usage(),
-            ProviderId::OpenAiCodex => {
-                let codex_home = std::env::var_os("CODEX_HOME")
-                    .map_or_else(|| home.join(".codex"), PathBuf::from);
-                tokio::task::spawn_blocking(move || fetch_codex_usage(&codex_home))
-                    .await
-                    .unwrap_or_else(|_| ProviderUsage::empty(id, "codex_rollout"))
-            }
+            ProviderId::OpenAiCodex => tokio::task::spawn_blocking(|| codex_usage(&codex_home()))
+                .await
+                .unwrap_or_else(|_| ProviderUsage::empty(id, "codex")),
             ProviderId::GoogleGemini => {
                 let mut usage = ProviderUsage::empty(id, "gemini_cli");
                 usage.note = Some("Gemini CLI does not tell how much is left".to_string());
@@ -533,11 +748,10 @@ pub async fn fetch_provider_usage(reports: &[ProviderProbeReport]) -> Vec<Provid
                 usage
             }
             ProviderId::Antigravity => {
-                let mut usage = claude_usage();
-                usage.provider_id = id;
-                for window in &mut usage.windows {
-                    window.scope.get_or_insert_with(|| "claude".to_string());
-                }
+                let mut usage = ProviderUsage::empty(id, "antigravity");
+                let note =
+                    "Mirk cannot read the limits of Antigravity. It knows one after a refusal";
+                usage.note = Some(note.to_string());
                 usage
             }
         };
@@ -647,6 +861,33 @@ fn parse_clock_reset_ts(lower: &str, now: i64) -> Option<i64> {
     Some(candidate)
 }
 
+/// Codex: "try again at 9:00 pm" or "try again at jan 3rd, 2027 9:00 pm", in the time of this computer.
+fn parse_try_again_at(lower: &str, now: i64) -> Option<i64> {
+    const MARKER: &str = "try again at ";
+    let after = &lower[lower.find(MARKER)? + MARKER.len()..];
+    let words: Vec<&str> = after.split_whitespace().take(5).collect();
+    let time = |words: &[&str]| {
+        let text = words.join(" ");
+        NaiveTime::parse_from_str(text.trim_end_matches(['.', ',']), "%I:%M %p").ok()
+    };
+    let local = |date: NaiveDate, time| {
+        let there = Local.from_local_datetime(&date.and_time(time)).earliest();
+        there.map(|there| there.timestamp())
+    };
+    if let Some(time) = words.get(..2).and_then(time) {
+        let now_here = DateTime::from_timestamp(now, 0)?.with_timezone(&Local);
+        let today = now_here.date_naive();
+        let next = local(today, time).filter(|then| *then > now);
+        return next.or_else(|| local(today.succ_opt()?, time));
+    }
+    let [month, day, year, ..] = words[..] else {
+        return None;
+    };
+    let day = day.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let date = NaiveDate::parse_from_str(&format!("{month} {day} {year}"), "%b %d %Y").ok()?;
+    local(date, time(words.get(3..)?)?).filter(|then| *then > now)
+}
+
 /// "37 minutes", "12.5s", "1h30m", "2 hours 5 min": the parts are added up.
 fn parse_wait_seconds(text: &str) -> Option<i64> {
     let mut rest = text;
@@ -710,12 +951,16 @@ pub fn detect_limit_error(text: &str, now: i64) -> Option<i64> {
         "key_spend_limit_reached",
         "credit balance is too low",
         "billing_hard_limit",
+        "spend cap",
     ];
     let hit_needle = NEEDLES.iter().any(|n| lower.contains(n))
         || (lower.contains("hit your ") && lower.contains(" limit"));
-    if !hit_needle {
-        return None;
-    }
+    hit_needle.then(|| limit_reset_told(text, now).unwrap_or(now + 3600))
+}
+
+/// The reset time (unix seconds) that the text of a refusal names.
+pub fn limit_reset_told(text: &str, now: i64) -> Option<i64> {
+    let lower = text.to_lowercase();
     // Claude: "Claude AI usage limit reached|1736200000"
     if let Some(idx) = text.find('|') {
         let digits: String = text[idx + 1..]
@@ -733,8 +978,8 @@ pub fn detect_limit_error(text: &str, now: i64) -> Option<i64> {
             }
         }
     }
-    // "try again in 37 minutes" / "resets in 2 hours"
-    for marker in ["again in ", "resets in ", "reset in "] {
+    // "try again in 37 minutes" / "resets in 2 hours" / "quota will reset after 4h42m9s"
+    for marker in ["again in ", "resets in ", "reset in ", "reset after "] {
         if let Some(pos) = lower.find(marker) {
             if let Some(secs) = parse_wait_seconds(&lower[pos + marker.len()..]) {
                 return Some(now + secs.max(15));
@@ -742,15 +987,12 @@ pub fn detect_limit_error(text: &str, now: i64) -> Option<i64> {
         }
     }
     // "resets 5am (Etc/GMT-3)" / "resets 5:30pm (UTC+2)"
-    if let Some(ts) = parse_clock_reset_ts(&lower, now) {
-        return Some(ts);
-    }
-    Some(now + 3600)
+    parse_try_again_at(&lower, now).or_else(|| parse_clock_reset_ts(&lower, now))
 }
 
 /// The family of Claude models that a refusal names, e.g. in "You've hit your Fable limit". `None`: it
 /// counts for all of them.
-pub fn limited_claude_family(text: &str) -> Option<&'static str> {
+fn limited_claude_family(text: &str) -> Option<&'static str> {
     let text = text.to_lowercase();
     let is_named = |family: &&str| {
         text.contains(&format!("{family} limit"))
@@ -764,6 +1006,77 @@ pub fn limited_claude_family(text: &str) -> Option<&'static str> {
     named.or(is_opus.then_some("opus"))
 }
 
+/// The program of an outdated `agy` cannot run chats, so Claude Code answers for its Claude models.
+fn runs_in_claude_code(rep: &ProviderProbeReport, api_model_id: &str) -> bool {
+    match rep.provider_id {
+        ProviderId::ClaudeCode => true,
+        ProviderId::Antigravity => {
+            rep.auth_detail == ANTIGRAVITY_TOO_OLD && api_model_id.to_lowercase().contains("claude")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the account of Morse has nothing left, which stops all of its models.
+pub fn is_morse_empty(report: &ProviderProbeReport, text: &str) -> bool {
+    let text = text.to_lowercase();
+    let words = ["insufficient_balance", "key_spend_limit_reached", "credits"];
+    report.provider_id == ProviderId::MorseApi && words.iter().any(|word| text.contains(word))
+}
+
+/// The limit that Codex names in "You've hit your usage limit for <name>. Switch to another model".
+fn limited_codex_name(text: &str) -> Option<&str> {
+    const MARKER: &str = "usage limit for ";
+    let name = &text[text.find(MARKER)? + MARKER.len()..];
+    let name = name.split(". ").next()?.lines().next()?;
+    Some(name.trim_end_matches('.'))
+}
+
+/// The slugs of all models that a refusal of `model` counts for: models share limits.
+pub fn refused_slugs(
+    reports: &[ProviderProbeReport],
+    report: &ProviderProbeReport,
+    model: &ProviderModelSpec,
+    text: &str,
+) -> Vec<String> {
+    let is_gemini =
+        |model: &ProviderModelSpec| model.api_model_id.to_lowercase().contains("gemini");
+    let of = |report: &ProviderProbeReport, counts: &dyn Fn(&ProviderModelSpec) -> bool| {
+        let models = report.models.iter().filter(|other| counts(other));
+        models.map(|other| other.slug.clone()).collect::<Vec<_>>()
+    };
+    let mut slugs = if runs_in_claude_code(report, &model.api_model_id) {
+        let family = limited_claude_family(text);
+        let counts = |report: &ProviderProbeReport, other: &ProviderModelSpec| {
+            let id = other.api_model_id.to_lowercase();
+            runs_in_claude_code(report, &id) && family.is_none_or(|name| id.contains(name))
+        };
+        let all = reports.iter();
+        all.flat_map(|report| of(report, &|other| counts(report, other)))
+            .collect()
+    } else {
+        match report.provider_id {
+            ProviderId::OpenAiCodex => {
+                let named = limited_codex_name(text);
+                of(report, &|other| {
+                    named.is_none_or(|name| {
+                        let own = [&other.api_model_id, &other.name];
+                        own.into_iter().any(|own| own.eq_ignore_ascii_case(name))
+                    })
+                })
+            }
+            // Google counts Claude and GPT together there, and says two things about Gemini.
+            ProviderId::Antigravity if !is_gemini(model) => of(report, &|other| !is_gemini(other)),
+            ProviderId::MorseApi if is_morse_empty(report, text) => of(report, &|_| true),
+            _ => Vec::new(),
+        }
+    };
+    if !slugs.contains(&model.slug) {
+        slugs.push(model.slug.clone());
+    }
+    slugs
+}
+
 /* --------------------------- Model status --------------------------- */
 
 fn window_applies(w: &UsageWindow, haystack: &str) -> bool {
@@ -775,77 +1088,48 @@ fn window_applies(w: &UsageWindow, haystack: &str) -> bool {
 
 /// Combines fetched usage + runtime-detected limits into a per-model status map (keyed by slug).
 /// `runtime` maps `model slug → (exhausted until unix secs, reason)`.
-/// Also propagates Claude & Gemini quotas onto Antigravity's underlying `claude-*` / `gemini-*`
-/// models so Antigravity never selects an exhausted local SDK runtime.
 pub fn compute_model_limit_status(
     reports: &[ProviderProbeReport],
     usage: &[ProviderUsage],
-    runtime: &HashMap<String, (i64, String)>,
+    refused: &HashMap<String, Refusal>,
     now: i64,
 ) -> HashMap<String, ModelLimitStatus> {
     let mut out = HashMap::new();
-    let claude_usage = usage
-        .iter()
-        .find(|u| u.provider_id == ProviderId::ClaudeCode);
-    let gemini_usage = usage
-        .iter()
-        .find(|u| u.provider_id == ProviderId::GoogleGemini);
-
     for rep in reports.iter().filter(|r| r.ready) {
-        let pu = usage.iter().find(|u| u.provider_id == rep.provider_id);
         for m in &rep.models {
+            let is_claude = runs_in_claude_code(rep, &m.api_model_id);
+            let own = usage.iter().filter(|u| {
+                u.provider_id == rep.provider_id
+                    || (is_claude && u.provider_id == ProviderId::ClaudeCode)
+            });
             let haystack = format!("{} {} {}", m.slug, m.api_model_id, m.name).to_lowercase();
             let mut remaining: Option<f64> = None;
             let mut blocking_reset: Option<i64> = None;
             let mut reason = None;
 
-            let mut apply_pu = |u: &ProviderUsage| {
-                for w in u.windows.iter().filter(|w| window_applies(w, &haystack)) {
-                    if w.resets_at.map(|r| r <= now).unwrap_or(false) {
-                        continue;
-                    }
-                    let rem = (100.0 - w.used_percent).max(0.0);
-                    remaining = Some(remaining.map_or(rem, |r: f64| r.min(rem)));
-                    if rem <= 0.5 {
-                        blocking_reset = blocking_reset.max(w.resets_at);
-                        reason = Some(format!("{} limit reached", w.label));
-                    }
-                }
-                if let Some(rem) = u.model_remaining.get(&m.api_model_id).copied() {
-                    let reset = u.model_resets.get(&m.api_model_id).copied();
-                    if !reset.map(|r| r <= now).unwrap_or(false) {
-                        remaining = Some(remaining.map_or(rem, |r: f64| r.min(rem)));
-                        if rem <= 0.5 {
-                            blocking_reset = blocking_reset.max(reset);
-                            reason = Some("Model quota exhausted".to_string());
-                        }
-                    }
-                }
-            };
-
-            if let Some(pu) = pu {
-                apply_pu(pu);
-            }
-            if rep.provider_id == ProviderId::Antigravity {
-                if haystack.contains("claude") {
-                    if let Some(cu) = claude_usage {
-                        apply_pu(cu);
-                    }
-                } else if haystack.contains("gemini") {
-                    if let Some(gu) = gemini_usage {
-                        apply_pu(gu);
-                    }
+            let windows = own.flat_map(|u| {
+                // Bought credits can end a limit early, and only a message finds that out.
+                let tells = [ProviderId::ClaudeCode, ProviderId::OpenAiCodex];
+                let is_old = tells.contains(&u.provider_id) && now - u.fetched_at >= REFUSAL_HOLDS;
+                let most = if is_old { ALMOST_FULL } else { 100.0 };
+                u.windows.iter().map(move |w| (w, w.used_percent.min(most)))
+            });
+            let counts = |w: &UsageWindow| w.lasts(now) && window_applies(w, &haystack);
+            for (w, used) in windows.filter(|(w, _)| counts(w)) {
+                let rem = (100.0 - used).max(0.0);
+                remaining = Some(remaining.map_or(rem, |r: f64| r.min(rem)));
+                if rem <= 0.5 {
+                    blocking_reset = blocking_reset.max(w.resets_at);
+                    reason = Some(format!("{} limit reached", w.label));
                 }
             }
 
             let mut exhausted = reason.is_some();
-            if let Some((until, why)) = runtime.get(&m.slug) {
-                if *until > now {
-                    exhausted = true;
-                    blocking_reset = blocking_reset.max(Some(*until));
-                    reason = Some(why.clone());
-                    remaining = Some(0.0);
-                }
+            if let Some(refusal) = refused.get(&m.slug).filter(|r| r.until > now) {
+                exhausted = true;
+                blocking_reset = blocking_reset.max(refusal.told);
+                reason = Some(refusal.reason.clone());
+                remaining = Some(0.0);
             }
             out.insert(
                 m.slug.clone(),
@@ -934,7 +1218,7 @@ mod tests {
         let mut limits = ClaudeLimits::default();
         limits.note(&refused("seven_day"), 0);
         assert_eq!(used(&limits, 60)[0].1, 100.0);
-        assert_eq!(used(&limits, CLAUDE_REFUSAL_HOLDS)[0].1, 99.0);
+        assert_eq!(used(&limits, REFUSAL_HOLDS)[0].1, 99.0);
 
         // An older Claude Code names no numbers when it answers again.
         limits.note(&refused("seven_day_opus"), 0);
@@ -980,18 +1264,200 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
+    /// One line of a chat of Codex.
+    fn chat_line(time: &str, limits: Value) -> String {
+        let payload =
+            serde_json::json!({"type": "token_count", "info": null, "rate_limits": limits});
+        serde_json::json!({"timestamp": time, "type": "event_msg", "payload": payload}).to_string()
+    }
+
+    fn labels(windows: &[UsageWindow]) -> Vec<(&str, f64)> {
+        let one = |w: &UsageWindow| (w.used_percent * 10.0).round() / 10.0;
+        windows.iter().map(|w| (w.label.as_str(), one(w))).collect()
+    }
+
     #[test]
     fn parses_codex_rollout_rate_limits() {
-        let now = 1_900_000_000;
-        let line = r#"{"timestamp":"2030-03-17T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1900003600},"secondary":{"used_percent":40.5,"window_minutes":10080,"resets_at":1900500000}}}}"#;
-        let w = parse_codex_rate_limits_line(line, now).expect("windows");
-        assert_eq!(w.len(), 2);
-        assert_eq!(w[0].label, "5h");
-        assert_eq!(w[1].label, "Weekly");
-        assert!((w[0].used_percent - 100.0).abs() < f64::EPSILON);
-        // expired window resets to 0
-        let w2 = parse_codex_rate_limits_line(line, 1_900_003_700).expect("windows");
-        assert!(w2[0].used_percent.abs() < f64::EPSILON);
+        let line = r#"{"timestamp":"2030-03-17T17:46:40Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1900003600},"secondary":{"used_percent":40.5,"window_minutes":10080,"resets_at":1900500000}}}}"#;
+        let told = codex_line(line, 7).expect("windows");
+        assert_eq!(told.1, 1_900_000_000, "the time of the line");
+        assert_eq!(labels(&told.0), [("5h", 100.0), ("Weekly", 40.5)]);
+        let mut limits = CodexLimits::default();
+        limits.note_chat(told);
+        let at = |now| limits.usage(now).windows;
+        assert_eq!(labels(&at(1_900_000_010)).len(), 2);
+        // What is used of the next five hours nobody has told.
+        assert_eq!(labels(&at(1_900_003_600)), [("Weekly", 40.5)]);
+
+        let named = serde_json::json!({"limit_id": "codex_other",
+            "primary": {"used_percent": 100, "window_minutes": 300}});
+        assert_eq!(codex_line(&chat_line("", named), 7), None);
+        let nothing = serde_json::json!({"limit_id": "codex", "primary": null, "secondary": null});
+        assert_eq!(codex_line(&chat_line("", nothing), 7), None);
+        let old = serde_json::json!({"primary": {"used_percent": 1, "window_minutes": 45,
+            "resets_in_seconds": 60}});
+        let (windows, told_at) = codex_line(&chat_line("", old), 7).unwrap();
+        assert_eq!((windows[0].label.as_str(), told_at), ("45m", 7));
+        assert_eq!(windows[0].resets_at, Some(67));
+    }
+
+    #[test]
+    fn a_window_of_codex_is_full_only_when_codex_refuses() {
+        // What Codex tells of five hours and the week, and what counts then.
+        for (used, more, expected) in [
+            ([100.0, 40.0], "", [100.0, 40.0]),
+            ([100.0, 40.0], "allowed", [99.0, 40.0]),
+            ([100.0, 40.0], "has credits", [99.0, 40.0]),
+            ([100.0, 40.0], "has credits, reached, refused", [99.0, 40.0]),
+            ([100.0, 40.0], "has credits, cap, allowed", [100.0, 40.0]),
+            ([20.0, 80.0], "refused", [20.0, 100.0]),
+            ([20.0, 80.0], "reached", [20.0, 100.0]),
+            ([99.8, 99.7], "reached", [100.0, 99.0]),
+            ([99.8, 80.0], "", [99.0, 80.0]),
+        ] {
+            let is = |word: &str| more.contains(word);
+            let answer = serde_json::json!({
+                "primary": {"usedPercent": used[0], "windowDurationMins": 300, "resetsAt": 5_000},
+                "secondary": {"usedPercent": used[1], "windowDurationMins": 10_080, "resetsAt": 90_000},
+                "credits": {"hasCredits": is("credits"), "unlimited": false, "balance": null},
+                "spendControlReached": is("cap"),
+                "rateLimitReachedType": is("reached").then_some("rate_limit_reached"),
+            });
+            let allowed = is("allowed").then_some(true);
+            let allowed = allowed.or(is("refused").then_some(false));
+            let mut line = answer.to_string();
+            for (in_answers, in_files) in [
+                ("usedPercent", "used_percent"),
+                ("windowDurationMins", "window_minutes"),
+                ("resetsAt", "resets_at"),
+                ("hasCredits", "has_credits"),
+                ("spendControlReached", "spend_control_reached"),
+                ("rateLimitReachedType", "rate_limit_reached_type"),
+            ] {
+                line = line.replace(in_answers, in_files);
+            }
+            for snapshot in [answer, serde_json::from_str(&line).unwrap()] {
+                let windows = codex_windows(&snapshot, allowed, 0);
+                let used: Vec<f64> = windows.iter().map(|w| w.used_percent).collect();
+                assert_eq!(used, expected, "{more}: {snapshot}");
+                assert_eq!(windows[1].resets_at, Some(90_000));
+            }
+        }
+        let nothing = serde_json::json!({"primary": null, "secondary": null});
+        assert_eq!(codex_windows(&nothing, Some(true), 0), []);
+        let refused = codex_windows(&nothing, Some(false), 0);
+        assert_eq!(labels(&refused), [("Limit", 100.0)]);
+        assert_eq!(refused[0].resets_at, None);
+    }
+
+    #[test]
+    fn only_the_general_limit_of_codex_counts() {
+        let limit = |id: Value, used: f64| {
+            serde_json::json!({"limitId": id, "normalModelSlug": "gpt-6",
+                "primary": {"usedPercent": used, "windowDurationMins": 300}})
+        };
+        let used = |answer: Value| codex_answer(&answer, 0).map(|w| w[0].used_percent);
+        let both = serde_json::json!({"codex": limit("codex".into(), 10.0),
+            "codex_reserve": limit("codex_reserve".into(), 100.0)});
+        let answer = serde_json::json!({"rateLimits": limit("codex_reserve".into(), 100.0),
+            "rateLimitsByLimitId": both});
+        assert_eq!(used(answer), Some(10.0));
+        for (id, expected) in [
+            (Value::Null, Some(20.0)),
+            ("codex".into(), Some(20.0)),
+            ("codex_reserve".into(), None),
+        ] {
+            let answer =
+                serde_json::json!({"rateLimits": limit(id, 20.0), "rateLimitsByLimitId": null});
+            assert_eq!(used(answer), expected);
+        }
+        assert_eq!(used(serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn the_newest_word_of_codex_counts_and_a_refusal_holds_for_an_hour() {
+        let window = |used: f64| UsageWindow {
+            key: "weekly".into(),
+            label: "Weekly".into(),
+            used_percent: used,
+            resets_at: Some(900_000),
+            scope: None,
+        };
+        let mut limits = CodexLimits::default();
+        assert!(limits.usage(10).note.is_some());
+        limits.note(vec![window(100.0)], 1_000);
+        let used = |limits: &CodexLimits, now| limits.usage(now).windows[0].used_percent;
+        assert_eq!(used(&limits, 1_000 + REFUSAL_HOLDS - 1), 100.0);
+        assert_eq!(used(&limits, 1_000 + REFUSAL_HOLDS), 99.0);
+        assert_eq!(limits.usage(9_000).fetched_at, 1_000);
+
+        limits.note_chat((vec![window(50.0)], 1_000));
+        assert_eq!(used(&limits, 1_001), 100.0, "the server says more");
+        limits.note_chat((vec![window(60.0)], 1_002));
+        assert_eq!(used(&limits, 1_003), 60.0);
+        limits.note(vec![window(10.0)], 1_001);
+        assert_eq!(used(&limits, 1_003), 60.0, "a slow answer");
+
+        limits.forget(2_000);
+        limits.note_chat((vec![window(70.0)], 1_999));
+        assert!(limits.usage(2_001).note.is_some(), "of the account before");
+        limits.note_chat((vec![window(80.0)], 2_001));
+        assert_eq!(used(&limits, 2_002), 80.0);
+    }
+
+    #[test]
+    fn codex_is_asked_when_its_numbers_are_old() {
+        use LimitQuestion::{AfterTurn, BeforeTurn, Look, Now};
+        let full = |used_percent: f64| UsageWindow {
+            key: "weekly".into(),
+            label: "Weekly".into(),
+            used_percent,
+            resets_at: None,
+            scope: None,
+        };
+        let begin = 1_000_000;
+        let mut limits = CodexLimits::default();
+        assert_eq!(limits.next_question(AfterTurn, begin), Some(false));
+        assert_eq!(limits.next_question(Look, begin), Some(true));
+        // Nothing came of it, and every further look would start the program again.
+        assert_eq!(limits.next_question(Look, begin + OLD - 1), None);
+        assert_eq!(limits.next_question(Now, begin + PAUSE - 1), None);
+        assert_eq!(limits.next_question(Now, begin + PAUSE), Some(true));
+
+        limits.forget(begin);
+        limits.note(vec![full(50.0)], begin);
+        assert_eq!(limits.next_question(Look, begin + OLD - 1), None);
+        assert_eq!(limits.next_question(BeforeTurn, begin + OLD), None);
+        limits.note(vec![full(100.0)], begin);
+        assert_eq!(limits.next_question(BeforeTurn, begin + OLD - 1), None);
+        assert_eq!(limits.next_question(BeforeTurn, begin + OLD), Some(true));
+        assert_eq!(limits.next_question(BeforeTurn, begin + OLD + 1), None);
+        limits.forget(begin);
+        assert_eq!(limits.next_question(Look, begin + 1), Some(true));
+    }
+
+    #[test]
+    fn another_sign_in_forgets_what_codex_told_before() {
+        let window = || UsageWindow {
+            key: "weekly".into(),
+            label: "Weekly".into(),
+            used_percent: 100.0,
+            resets_at: None,
+            scope: None,
+        };
+        let mut limits = CodexLimits::default();
+        limits.signed_in(50);
+        limits.note(vec![window()], 100);
+        limits.signed_in(50);
+        assert_eq!(limits.usage(110).windows.len(), 1);
+        limits.signed_in(105);
+        assert!(limits.usage(110).windows.is_empty());
+        // An old chat is still of the account before.
+        limits.note_chat((vec![window()], 104));
+        assert!(limits.usage(110).windows.is_empty());
+        limits.note(vec![window()], 106);
+        limits.signed_in(105);
+        assert_eq!(limits.usage(110).windows.len(), 1);
     }
 
     #[test]
@@ -1017,10 +1483,7 @@ mod tests {
             let time = std::time::SystemTime::now() - Duration::from_secs(age);
             file.set_modified(time).unwrap();
         };
-        let used = || {
-            let windows = fetch_codex_usage(&dir).windows;
-            windows.first().map(|window| window.used_percent)
-        };
+        let used = || limits_in_chats(&dir).map(|(windows, _)| windows[0].used_percent);
         assert_eq!(used(), None);
         write("rollout-old.jsonl", 60, limits(10.0));
         let text = [limits(1.0), output(300), limits(20.0), output(100)].concat();
@@ -1031,6 +1494,10 @@ mod tests {
         // Too far from the end: the chat before has to do.
         write("rollout-new.jsonl", 0, limits(40.0) + &output(5000));
         assert_eq!(used(), Some(10.0));
+        // A line without a time counts as old as its file.
+        let told_at = limits_in_chats(&dir).unwrap().1;
+        let age = Utc::now().timestamp() - told_at;
+        assert!((59..120).contains(&age), "{age}");
         write("rollout-old.jsonl", 60, limits(50.0) + &output(300));
         assert_eq!(used(), None);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1074,19 +1541,54 @@ mod tests {
             assert_eq!(detect_limit_error(&text, now), Some(now + secs), "{wait}");
         }
         assert!(detect_limit_error("Here is your refactored function", now).is_none());
+        let cap =
+            "You hit your spend cap set in your workspace. Increase your spend cap to continue.";
+        assert_eq!(detect_limit_error(cap, now), Some(now + 3600));
     }
 
     #[test]
-    fn propagates_claude_weekly_exhaustion_to_antigravity_claude_models() {
-        use crate::model_discovery::antigravity_fallback_models;
-        use crate::providers::specs_from_discovered;
+    fn a_reset_time_is_told_or_unknown() {
+        let here = |y, m, d, hour| {
+            let time = Local.with_ymd_and_hms(y, m, d, hour, 0, 0);
+            time.single().unwrap().timestamp()
+        };
+        let noon = here(2026, 12, 31, 12);
+        let codex = "You've hit your usage limit. Upgrade to Pro, or try again at";
+        for (text, expected) in [
+            (format!("{codex} 9:00 PM."), here(2026, 12, 31, 21)),
+            (format!("{codex} 9:00 AM."), here(2027, 1, 1, 9)),
+            (format!("{codex} 12:00 AM."), here(2027, 1, 1, 0)),
+            (format!("{codex} Jan 3rd, 2027 9:00 PM."), here(2027, 1, 3, 21)),
+            (format!("{codex} Feb 21st, 2027 1:00 AM."), here(2027, 2, 21, 1)),
+            ("Your quota will reset after 2s.".to_string(), noon + 15),
+            (
+                "You have exhausted your capacity on this model. Your quota will reset after 4h42m9s."
+                    .to_string(),
+                noon + 4 * 3600 + 42 * 60 + 9,
+            ),
+        ] {
+            assert_eq!(limit_reset_told(&text, noon), Some(expected), "{text}");
+            assert_eq!(detect_limit_error(&text, noon), Some(expected), "{text}");
+        }
+        for text in [
+            "RESOURCE_EXHAUSTED: quota",
+            "You've hit your usage limit. Try again at Jan 3rd, 2020 9:00 PM.",
+            "You've hit your usage limit. Try again at some time.",
+            "You've hit your usage limit. Try again at",
+        ] {
+            assert_eq!(limit_reset_told(text, noon), None, "{text}");
+            assert_eq!(detect_limit_error(text, noon), Some(noon + 3600), "{text}");
+        }
+    }
 
-        let agy_models =
-            specs_from_discovered(ProviderId::Antigravity, &antigravity_fallback_models());
-        let agy_rep = ProviderProbeReport {
-            provider_id: ProviderId::Antigravity,
-            company_name: "Antigravity".into(),
-            sdk_label: "Antigravity".into(),
+    fn report(provider_id: ProviderId, models: &[&str]) -> ProviderProbeReport {
+        use crate::model_discovery::{DiscoveredModel, ModelSource, RunnableVia};
+        let model = |id: &&str| DiscoveredModel::new(id, id, ModelSource::Live, RunnableVia::Cli);
+        let models: Vec<_> = models.iter().map(model).collect();
+        ProviderProbeReport {
+            provider_id,
+            company_name: String::new(),
+            sdk_label: String::new(),
             installed: true,
             authenticated: true,
             enabled: true,
@@ -1096,13 +1598,81 @@ mod tests {
             auth_detail: String::new(),
             install_hint: String::new(),
             login_hint: String::new(),
-            models: agy_models,
+            models: crate::providers::specs_from_discovered(provider_id, &models),
             desktop_app: None,
             discovery: None,
             has_api_key: false,
             api_key_prefix: None,
-        };
+        }
+    }
+
+    const AGY_MODELS: [&str; 5] = [
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "gpt-oss-120b",
+        "gemini-3.1-pro",
+        "gemini-3-flash",
+    ];
+
+    #[test]
+    fn a_refusal_counts_for_the_models_that_share_the_limit() {
+        let claude = report(
+            ProviderId::ClaudeCode,
+            &["claude-opus-4-8", "claude-sonnet-5"],
+        );
+        let mut agy = report(ProviderId::Antigravity, &AGY_MODELS);
+        let codex = report(ProviderId::OpenAiCodex, &["gpt-6", "gpt-6-mini"]);
+        let gemini = report(
+            ProviderId::GoogleGemini,
+            &["gemini-3-pro", "gemini-3-flash"],
+        );
+        let morse = report(ProviderId::MorseApi, &["carbon", "steel"]);
+        let refused =
+            |agy: &ProviderProbeReport, of: &ProviderProbeReport, place: usize, text: &str| {
+                let all = [&claude, agy, &codex, &gemini, &morse].map(Clone::clone);
+                refused_slugs(&all, of, &of.models[place], text).join(" ")
+            };
+        let weekly = "You've hit your weekly limit";
+        let all_of_claude = "claude-opus-4-8 claude-sonnet-5";
+        assert_eq!(refused(&agy, &claude, 0, weekly), all_of_claude);
+        let sonnet = "You've hit your Sonnet limit";
+        assert_eq!(refused(&agy, &claude, 1, sonnet), "claude-sonnet-5");
+
+        let exhausted = "RESOURCE_EXHAUSTED: quota";
+        let no_gemini = "agy-claude-opus-4-6 agy-claude-sonnet-4-6 agy-gpt-oss-120b";
+        assert_eq!(refused(&agy, &agy, 0, exhausted), no_gemini);
+        assert_eq!(refused(&agy, &agy, 2, exhausted), no_gemini);
+        assert_eq!(refused(&agy, &agy, 3, exhausted), "agy-gemini-3-1-pro");
+        agy.auth_detail = ANTIGRAVITY_TOO_OLD.to_string();
+        let both = format!("{all_of_claude} agy-claude-opus-4-6 agy-claude-sonnet-4-6");
+        assert_eq!(refused(&agy, &agy, 0, weekly), both);
+        assert_eq!(refused(&agy, &claude, 0, weekly), both);
+        assert_eq!(refused(&agy, &agy, 3, exhausted), "agy-gemini-3-1-pro");
+
+        let limit = "You've hit your usage limit";
+        let all_of_codex = "codex-gpt-6 codex-gpt-6-mini";
+        assert_eq!(refused(&agy, &codex, 0, limit), all_of_codex);
+        let mini =
+            format!("{limit} for GPT-6-mini. Switch to another model now, or try again later.");
+        assert_eq!(refused(&agy, &codex, 1, &mini), "codex-gpt-6-mini");
+        assert_eq!(
+            refused(&agy, &codex, 0, &mini),
+            "codex-gpt-6-mini codex-gpt-6"
+        );
+        let unknown = format!("{limit} for the reserve.");
+        assert_eq!(refused(&agy, &codex, 0, &unknown), "codex-gpt-6");
+
+        assert_eq!(refused(&agy, &gemini, 0, exhausted), "gemini-3-pro");
+        assert_eq!(refused(&agy, &morse, 0, "rate limit"), "morse-carbon");
+        let empty = "Morse usage limit reached (insufficient_balance)";
+        assert_eq!(refused(&agy, &morse, 0, empty), "morse-carbon morse-steel");
+    }
+
+    #[test]
+    fn the_limits_of_claude_code_stop_antigravity_only_when_it_answers_there() {
+        let mut agy_rep = report(ProviderId::Antigravity, &AGY_MODELS);
         let mut cu = ProviderUsage::empty(ProviderId::ClaudeCode, "claude_code");
+        cu.fetched_at = 1_900_000_000;
         cu.windows.push(UsageWindow {
             key: "seven_day".into(),
             label: "Weekly".into(),
@@ -1111,11 +1681,33 @@ mod tests {
             scope: None,
         });
 
-        let st = compute_model_limit_status(&[agy_rep], &[cu], &HashMap::new(), 1_900_000_000);
+        let status_at = |rep: &ProviderProbeReport, now: i64| {
+            let (reports, usage) = (std::slice::from_ref(rep), std::slice::from_ref(&cu));
+            compute_model_limit_status(reports, usage, &HashMap::new(), now)
+        };
+        let status = |rep: &ProviderProbeReport| status_at(rep, cu.fetched_at);
+        let own = status(&agy_rep);
+        assert_eq!(own.len(), AGY_MODELS.len());
+        assert!(own
+            .values()
+            .all(|s| !s.exhausted && s.remaining_pct.is_none()));
+
+        agy_rep.auth_detail = ANTIGRAVITY_TOO_OLD.to_string();
+        let st = status(&agy_rep);
         assert!(st["agy-claude-sonnet-4-6"].exhausted);
         assert_eq!(st["agy-claude-sonnet-4-6"].remaining_pct, Some(0.0));
         assert!(st["agy-claude-opus-4-6"].exhausted);
-        assert!(!st["agy-gemini-3-1-pro-high"].exhausted);
+        assert!(!st["agy-gemini-3-1-pro"].exhausted);
+        // After an hour a message may try it again, also when nothing new was told.
+        let st = status_at(&agy_rep, cu.fetched_at + REFUSAL_HOLDS);
+        assert!(!st["agy-claude-opus-4-6"].exhausted);
+    }
+
+    #[tokio::test]
+    async fn antigravity_shows_no_number_that_it_did_not_tell() {
+        let agy = report(ProviderId::Antigravity, &AGY_MODELS);
+        let usage = fetch_provider_usage(&[agy]).await;
+        assert!(usage[0].windows.is_empty() && usage[0].note.is_some());
     }
 
     #[test]

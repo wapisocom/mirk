@@ -1,7 +1,11 @@
 //! What a message takes over from the task that is already under way in its chat.
 
 use super::*;
-use mirk_core::{classify_in_chat, message_kind, MessageKind, TaskProfile};
+use mirk_bridge::JudgedRequest;
+use mirk_core::{
+    asks_to_try_again, classify_in_chat, is_fault_report, message_kind, says_still_wrong,
+    MessageKind, TaskProfile,
+};
 
 /// The model and the effort of the last answer, for a message that only says "go on".
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +20,12 @@ pub(crate) struct Kept {
 pub(crate) struct Ongoing {
     pub profile: TaskProfile,
     pub kept: Option<Kept>,
+    /// The task that the person says is still not right.
+    pub still_wrong: Option<String>,
+    /// The task at hand got no answer yet.
+    pub is_unanswered: bool,
+    /// "Try again" after an error: the complaint that it stands for.
+    pub stands_for: Option<String>,
 }
 
 /// Looks at `prompt` together with the messages before it.
@@ -30,6 +40,13 @@ pub(crate) fn look_at(
         .map(|message| message.content.as_str())
         .collect();
     let mut profile = classify_in_chat(prompt, &asked, context_tokens);
+    let is_only_again = message_kind(prompt) == MessageKind::Unclear
+        && asks_to_try_again(prompt)
+        && !is_fault_report(prompt);
+    let complaint = unanswered_complaint(earlier).filter(|_| is_only_again);
+    profile.is_second_try |= complaint.is_some();
+    // A limit or a sign-in that has ended says nothing about the work.
+    profile.is_second_try &= was_answered(earlier);
     let mut kept = None;
     if message_kind(prompt) == MessageKind::GoOn {
         kept = last_answer(earlier);
@@ -39,7 +56,137 @@ pub(crate) fn look_at(
             kept.effort = kept.effort.map(EffortLevel::one_up);
         }
     }
-    Ongoing { profile, kept }
+    let still_wrong = says_still_wrong(prompt).then(|| last_task(earlier));
+    Ongoing {
+        profile,
+        kept,
+        still_wrong: still_wrong.flatten(),
+        is_unanswered: is_unanswered(earlier),
+        stands_for: complaint.map(str::to_string),
+    }
+}
+
+fn is_note(message: &ChatMessageRecord) -> bool {
+    let id = message.message_id.as_str();
+    id.starts_with("gate-") || id.starts_with("compact-")
+}
+
+/// Whether the task at hand got more than an error.
+fn was_answered(earlier: &[ChatMessageRecord]) -> bool {
+    let newest = earlier.iter().rev().filter(|message| !is_note(message));
+    let mut errors_only = false;
+    for message in newest {
+        if message.role == "assistant" {
+            if !message.message_id.starts_with("error-") {
+                return true;
+            }
+            errors_only = true;
+        } else if errors_only
+            && message_kind(&message.content) == MessageKind::Own
+            && !is_fault_report(&message.content)
+        {
+            return false;
+        }
+    }
+    !errors_only
+}
+
+/// What the person wrote since the newest answer, the newest first.
+fn unanswered(earlier: &[ChatMessageRecord]) -> impl Iterator<Item = &str> {
+    let is_answer = |message: &&ChatMessageRecord| {
+        message.role == "assistant"
+            && !is_note(message)
+            && !message.message_id.starts_with("error-")
+    };
+    let since = earlier.iter().rev().take_while(move |m| !is_answer(m));
+    let asked = since.filter(|message| {
+        message.role == "user"
+            && message.selection_reason.as_deref() != Some(mirk_store::READ_DURING_ANSWER)
+    });
+    asked.map(|message| message.content.as_str())
+}
+
+/// Whether the newest task of the person has no answer: it was stopped at once, or it failed.
+fn is_unanswered(earlier: &[ChatMessageRecord]) -> bool {
+    unanswered(earlier).any(|text| message_kind(text) == MessageKind::Own)
+}
+
+/// The newest message about the work, when it is a complaint that got no answer.
+fn unanswered_complaint(earlier: &[ChatMessageRecord]) -> Option<&str> {
+    let is_about_it = |text: &&str| is_fault_report(text) || message_kind(text) == MessageKind::Own;
+    let newest = unanswered(earlier).find(is_about_it);
+    newest.filter(|text| is_fault_report(text))
+}
+
+/// The newest real answer: no error, no approval card and no note.
+fn newest_answer(earlier: &[ChatMessageRecord]) -> Option<&ChatMessageRecord> {
+    earlier.iter().rev().find(|message| {
+        message.role == "assistant"
+            && !is_note(message)
+            && !message.message_id.starts_with("error-")
+    })
+}
+
+/// The task of the last message that was about the work.
+fn last_task(earlier: &[ChatMessageRecord]) -> Option<String> {
+    let about_the_work = |message: &&ChatMessageRecord| {
+        message.role == "user"
+            && message.selection_reason.as_deref() != Some(mirk_store::READ_DURING_ANSWER)
+            && !matches!(
+                message_kind(&message.content),
+                MessageKind::SmallTalk | MessageKind::Aside
+            )
+    };
+    let last = earlier.iter().rev().find(about_the_work)?;
+    last.message_id.strip_prefix("user-").map(str::to_string)
+}
+
+/// How many messages of the person back the task at hand is looked for.
+const LOOK_BACK: usize = 12;
+
+/// What the answer to `prompt` is measured by. "Apply it now" and "still broken" say nothing without
+/// the task they belong to.
+pub(crate) fn words_of_the_task(prompt: &str, earlier: &[ChatMessageRecord]) -> JudgedRequest {
+    let mut request = JudgedRequest {
+        message: prompt.to_string(),
+        ..JudgedRequest::default()
+    };
+    let kind = message_kind(prompt);
+    let is_fault = is_fault_report(prompt);
+    if !is_fault && matches!(kind, MessageKind::Own | MessageKind::SmallTalk) {
+        return request;
+    }
+    if kind != MessageKind::Own {
+        let last = newest_answer(earlier);
+        request.before = last.map(|answer| redact_sensitive_text(&answer.content));
+    }
+    if kind == MessageKind::Aside && !is_fault {
+        return request;
+    }
+    let asked = earlier
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user");
+    let mut later = Vec::new();
+    for message in asked.take(LOOK_BACK) {
+        let text = message.content.as_str();
+        let added = message.selection_reason.as_deref() == Some(mirk_store::READ_DURING_ANSWER);
+        match message_kind(text) {
+            _ if added || is_fault_report(text) => {}
+            MessageKind::Own => {
+                later.push(redact_sensitive_text(text));
+                break;
+            }
+            MessageKind::Unclear => {}
+            MessageKind::GoOn | MessageKind::SmallTalk | MessageKind::Aside => continue,
+        }
+        later.push(redact_sensitive_text(text));
+    }
+    // Without a message that says it clearly, the oldest one is the nearest to it.
+    request.task = later.pop();
+    later.reverse();
+    request.later = later;
+    request
 }
 
 /// The last answer to the task at hand, not to small talk or a question on the side. When the task
@@ -61,11 +208,10 @@ fn last_answer(earlier: &[ChatMessageRecord]) -> Option<Kept> {
             (found, tried) = (None, None);
             continue;
         }
-        let starts = |start: &str| message.message_id.starts_with(start);
-        if message.role != "assistant" || starts("gate-") || starts("compact-") {
+        if message.role != "assistant" || is_note(message) {
             continue;
         }
-        let place = if starts("error-") {
+        let place = if message.message_id.starts_with("error-") {
             &mut tried
         } else {
             &mut found
@@ -151,6 +297,41 @@ mod tests {
     }
 
     #[test]
+    fn a_complaint_that_got_an_error_still_counts_when_it_is_sent_again() {
+        let mut chat = vec![
+            message("user", "u1", "Fix the crash in the parser", "", ""),
+            message("assistant", "m1", "Done", "opus", "High"),
+            message("user", "u2", "hâlâ çalışmıyor", "", ""),
+            message(
+                "assistant",
+                "error-2",
+                "The sign-in has ended",
+                "opus",
+                "High",
+            ),
+        ];
+        assert!(look_at("hâlâ çalışmıyor", &chat, 0).profile.is_second_try);
+        for complaint in ["hâlâ çalışmıyor", "olmadı"] {
+            chat[2].content = complaint.into();
+            for again in ["try again", "tekrar dene"] {
+                let next = look_at(again, &chat, 0);
+                assert!(next.profile.is_second_try, "{again}");
+                assert_eq!(next.stands_for.as_deref(), Some(complaint));
+                assert_eq!(next.still_wrong, None);
+            }
+        }
+        for wish in ["Add a dark theme", "Butonu mavi yap"] {
+            let next = look_at(wish, &chat, 0);
+            assert!(!next.profile.is_second_try, "{wish}");
+            assert_eq!(next.stands_for, None, "{wish}");
+        }
+        assert_eq!(look_at("try again", &chat[..2], 0).stands_for, None);
+        chat.remove(1);
+        assert!(!look_at("try again", &chat, 0).profile.is_second_try);
+        assert!(!look_at("hâlâ çalışmıyor", &chat, 0).profile.is_second_try);
+    }
+
+    #[test]
     fn go_on_keeps_the_last_real_answer() {
         let mut chat = vec![
             message("user", "u1", "Plan the payment service migration", "", ""),
@@ -177,9 +358,78 @@ mod tests {
         let failed = [css, done, large, failed];
         assert_eq!(look_at("devam et", &failed, 0).kept, Some(kept));
         assert_eq!(look_at("devam et", &failed[..3], 0).kept, None);
+        assert!(look_at("devam et", &failed[..3], 0).is_unanswered);
+        assert!(look_at("try again", &failed, 0).is_unanswered);
+        assert!(!look_at("devam et", &failed[..2], 0).is_unanswered);
+        assert!(!look_at("devam et", &chat, 0).is_unanswered);
         assert_eq!(look_at("Write a poem about rain", &chat, 0).kept, None);
         chat.drain(..2);
         chat.truncate(4);
         assert_eq!(look_at("Şimdi uygula", &chat, 0).kept, None);
+    }
+
+    #[test]
+    fn a_complaint_counts_only_against_an_answer() {
+        let mut chat = vec![
+            message("user", "user-1", "Fix the crash in the parser", "", ""),
+            message("assistant", "error-1", "limit", "opus", "High"),
+        ];
+        assert!(!look_at("hâlâ çalışmıyor", &chat, 0).profile.is_second_try);
+        chat.push(message("assistant", "m1", "Done", "opus", "High"));
+        chat.push(message("user", "user-2", "teşekkürler", "", ""));
+        chat.push(message("assistant", "m2", "Rica ederim", "opus", "Low"));
+        let next = look_at("hâlâ çalışmıyor", &chat, 0);
+        assert!(next.profile.is_second_try);
+        assert_eq!(next.still_wrong.as_deref(), Some("1"));
+        assert_eq!(look_at("Add a dark theme", &chat, 0).still_wrong, None);
+    }
+
+    #[test]
+    fn the_judge_reads_the_task_and_not_only_go_on() {
+        let chat = [
+            message("user", "user-0", "Write a poem about rain", "", ""),
+            message("assistant", "m0", "Rain", "opus", "Low"),
+            message("user", "user-1", "Fix the discount in src/cart.js", "", ""),
+            message(
+                "assistant",
+                "m1",
+                "Which place, top or bottom?",
+                "opus",
+                "High",
+            ),
+            message("user", "user-2", "the second option", "", ""),
+            message("assistant", "m2", "Done", "opus", "High"),
+            message("user", "user-3", "thanks", "", ""),
+            message("assistant", "m3", "Welcome", "opus", "Low"),
+            message("user", "user-4", "hala olmuyor", "", ""),
+            message("assistant", "m4", "Now it does", "opus", "High"),
+            message("assistant", "error-5", "limit", "opus", "High"),
+        ];
+        let next = words_of_the_task("devam et", &chat);
+        assert_eq!(
+            next.task.as_deref(),
+            Some("Fix the discount in src/cart.js")
+        );
+        assert_eq!(next.later, ["the second option", "hala olmuyor"]);
+        assert_eq!(next.before.as_deref(), Some("Now it does"));
+        assert_eq!(next.message, "devam et");
+
+        // Nothing says clearly what it is about: then all of it counts.
+        let vague = &chat[4..7];
+        let next = words_of_the_task("devam et", vague);
+        assert_eq!(next.task.as_deref(), Some("the second option"));
+        assert_eq!(next.later.len(), 0);
+
+        let own = words_of_the_task("Check the login form for sql injection", &chat);
+        assert_eq!((own.task, own.before, own.later.len()), (None, None, 0));
+        let aside = words_of_the_task("bu ne demek?", &chat);
+        assert_eq!(aside.task, None);
+        assert_eq!(aside.before.as_deref(), Some("Now it does"));
+
+        let key = "sk-ant-1234567890abcdef";
+        let secret = format!("Fix the login, the key is {key}");
+        let secret = [message("user", "user-1", &secret, "", "")];
+        let task = words_of_the_task("devam et", &secret).task.unwrap();
+        assert!(!task.contains(key), "{task}");
     }
 }

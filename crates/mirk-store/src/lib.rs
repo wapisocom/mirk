@@ -21,13 +21,15 @@ mod message_search;
 mod remote_chats;
 mod session_sync;
 mod token_use;
+mod turn_facts;
 pub use agent_sessions::{AgentSession, RemoteMark};
 pub use chat_parts::{AppSession, ChatPart};
 pub use cloud::CloudThread;
 pub use message_search::{FoundChat, FoundInMessages, SearchLimits};
 pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
-pub use token_use::{ChatTokens, TokenReport, TokenShare, TokenSums, TokenUse};
+pub use token_use::{ChatTokens, LastCall, TokenReport, TokenShare, TokenSums, TokenUse};
+pub use turn_facts::{JudgeWork, ModelTimes, StillWrong, TurnFacts, WorkReport};
 
 use backup::Copies;
 use chat_parts::ARCHIVED_SQL;
@@ -40,7 +42,7 @@ const BUSY_LIMIT: Duration = Duration::from_secs(5);
 const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 14;
+pub const LATEST_SCHEMA_VERSION: i64 = 15;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -664,6 +666,22 @@ pub struct ArbiterVerdictData {
     /// Failed tests are all that keeps the task open, so that it may close when they pass.
     #[serde(default)]
     pub only_tests_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub course: Option<AnswerCourse>,
+}
+
+/// What came of the check of an answer, when there is more to say than the Judge's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerCourse {
+    /// The tests show that a small change works, so nobody else looked at it.
+    TestsDecided,
+    /// The remarks of the Judge were worked in and the tests pass. It did not look at it again.
+    SettledByTests,
+    /// The tests still fail after a correction.
+    SentBack,
+    /// The Judge was asked but did not answer.
+    NoAnswer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -962,6 +980,7 @@ fn apply_migration(tx: &Transaction<'_>, version: i64) -> Result<()> {
                 tx.execute_batch("ALTER TABLE chat_messages ADD COLUMN pictures_json TEXT NULL")?;
             }
         }
+        15 => tx.execute_batch(turn_facts::TABLE)?,
         other => anyhow::bail!("unknown schema migration {other}"),
     }
     Ok(tx.pragma_update(None, "user_version", version)?)
@@ -1247,7 +1266,8 @@ impl MirkStore {
         Ok(out)
     }
 
-    /// What Judge reviews taught the router, saved so that a restart does not forget it.
+    /// What tests, the Judge and the person taught the router, saved so that a restart does not
+    /// forget it.
     pub fn router_outcomes(&self) -> Result<Vec<(String, TaskCategory, f64, f64)>> {
         let guard = self.lock();
         let mut stmt =
@@ -6950,6 +6970,47 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn what_was_counted_before_the_answers_were_timed_stays() {
+        let path = temp_db_path("v14to15");
+        let store = MirkStore::open(&path).unwrap();
+        store.create_thread("th", "proj", "Chat").unwrap();
+        let used = TokenUse {
+            thread_id: "th".into(),
+            ..TokenUse::default()
+        };
+        store.add_token_use(&used).unwrap();
+        store
+            .save_router_outcome("opus", TaskCategory::Algorithms, (1.0, 0.5))
+            .unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE turn_facts; PRAGMA user_version = 14")
+            .unwrap();
+        drop(conn);
+
+        let store = MirkStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM turn_facts"), 0);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM token_use"), 1);
+        assert_eq!(store.router_outcomes().unwrap().len(), 1);
+        {
+            let guard = store.lock();
+            let tx = guard.unchecked_transaction().unwrap();
+            apply_migration(&tx, 15).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+        let copy = format!(
+            "{}.backup-v14-",
+            path.file_name().unwrap().to_str().unwrap()
+        );
+        let files = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten();
+        let mut names = files.map(|file| file.file_name().into_string().unwrap());
+        assert!(names.any(|name| name.starts_with(&copy)));
+        remove_database(&path);
     }
 
     fn input(slug: &str, default_enabled: bool) -> DiscoveredModelInput {

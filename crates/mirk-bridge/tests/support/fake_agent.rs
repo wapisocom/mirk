@@ -32,6 +32,7 @@
 //! * `{"stderr": "text"}` writes to stderr, without a line break.
 //! * `{"wait_ms": 100}` waits; what arrives in the meantime is read afterwards.
 //! * `{"read_text": true}` reads stdin to its end as plain text, see [`FakeAgent::texts`].
+//! * `{"write": {"path": "a.txt", "text": "…"}}` writes a file in the folder of the program.
 //! * `{"note": "text"}` leaves a mark for the test, see [`FakeAgent::notes`].
 //! * `{"run_last": {"shell": "/bin/sh", "env": {…}}}` plays `ssh`: the shell runs the last argument
 //!   with the input and output of the program, which ends with its exit code.

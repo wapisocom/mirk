@@ -116,12 +116,22 @@ imported from a small sample Claude Code transcript.
 ### Routing and cost control
 - **Model and effort router.** A heuristic router ranks the models you have connected for the task category
   (frontend, debugging, refactoring, research, ...) and scales effort with task complexity. Short messages
-  such as "apply it now" keep the model and effort of the task they continue.
+  such as "apply it now" keep the model and effort of the task they continue. A chat also stays with its model:
+  another one has to read all of it anew, so *Auto* changes only when the work gets harder than the model is good
+  for, or when its last try failed. After a longer break (about an hour with Claude, half an hour with Codex) or
+  after *Compact context* it chooses anew for the next real task, because the chat has to be read again anyway.
+- **Tests first, then a second model.** With *Judge: Auto*, when a test fails at the end of an answer that changed
+  files, the agent gets one chance to correct it. Tests that prove a small change take the place of the Judge. Other
+  changes and hard tasks go to a model that only reads, security work at once: it knows the task, the answer, the
+  changed lines and the test results. Plain questions, answers of Morse (it checks its own work) and changes whose
+  tests still fail after the correction do not go there. Mirk sees changes only in a git project. *Token saver: Off*
+  turns the part with the tests off.
 - **Live benchmark data** from BenchLM.ai (24 h cache, embedded fallback marked as stale).
 - **Token saver.** Most tokens of a coding agent are spent on reading a long chat again at every step. *On*
   (default) has Claude Code and Codex sum up long chats in time, lets the Judge read without tools, and sends
   nothing twice. *Strong* also chooses cheaper models and asks for short answers; *Off* leaves the tools as they
-  are. Each answer shows its tokens, and *Providers* shows the last 30 days by purpose and model.
+  are. Each answer shows its tokens, and *Providers* shows the last 30 days by purpose and model, how long
+  answers take, how often Auto changed the model and what the Judge did.
 - **Token engine.** A multi-stage compressor (skeletonisation, dedup, budget packing) for large contexts
   under a per-step token budget.
 - **Workflow DAG.** Split a job into steps; each step is routed on its own.
@@ -360,7 +370,7 @@ the known limitations before exposing hub mode anywhere.
 | Local daemon + embedded Studio web UI, `mirk` CLI | Implemented |
 | Provider integration via local CLIs (Claude Code, Codex, Gemini CLI, Ollama) | Implemented (via child processes) |
 | Session import (Claude Code / Codex / Gemini / Claude export file) | Implemented; known gaps are tracked in the changelog |
-| Model/effort router and BenchLM sync | Implemented as a heuristic; the online-learning loop is **not** connected in production paths |
+| Model/effort router and BenchLM sync | Implemented as a heuristic. It learns from tests, the Judge and your word that something still does not work, from five results with tests on for a model and a kind of work, or about twelve reviews without tests |
 | "Arbiter" scoring (`mirk audit`) | Measures only what can be measured; unmeasured dimensions are labelled `[NOT MEASURED]`. Not a full quality gate yet |
 | Signed human approval | **Planned.** Approval uses a server-issued single-use nonce, not a cryptographic signature |
 | Hub mode / remote agent tunnel (`mirkd --mode hub`, `mirk agent`) | **Experimental.** Token auth, no built-in TLS |

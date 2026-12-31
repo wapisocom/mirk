@@ -125,6 +125,9 @@ async fn read_sessions(program: &Path, running: Option<Arc<Server>>) -> last_lis
 pub(super) async fn restart(program: &Path) {
     server::forget_program(program).await;
     last_list::forget(program);
+    if !crate::ssh::is_address(program) {
+        crate::usage::forget_codex_limits();
+    }
 }
 
 fn session_info(thread: &Value) -> Option<SessionInfo> {

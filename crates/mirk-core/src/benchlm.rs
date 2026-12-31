@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::router::{EngineId, RoutingMode, TaskCategory, TaskProfile};
+use crate::router::{
+    EffortLevel, EngineId, ModelArchetype, RoutingMode, TaskCategory, TaskProfile,
+};
 
 /// Eight canonical capability dimensions published by BenchLM (`categoryScores`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -236,7 +238,7 @@ impl BenchLmLeaderboardRow {
             categories: self.category_scores,
             context_window_tokens,
             input_price_per_m: input_price,
-            cached_input_price_per_m: (input_price * 0.15).max(0.0),
+            cached_input_price_per_m: 0.0,
             output_price_per_m: output_price,
             elo: self.elo,
             tokens_per_sec: self.tokens_per_sec,
@@ -248,6 +250,7 @@ impl BenchLmLeaderboardRow {
             ),
             status_current: true,
         }
+        .with_cached_price()
     }
 }
 
@@ -385,6 +388,14 @@ pub fn compute_benchlm_capability_score(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RankedModelCandidate {
+    #[serde(default = "crate::router::default_general_archetype")]
+    pub archetype: ModelArchetype,
+    /// What the model would be asked with.
+    #[serde(default)]
+    pub effort: Option<EffortLevel>,
+    /// How good it is at this kind of work by its measurements alone, from 1 to 100.
+    #[serde(default)]
+    pub strength: Option<f64>,
     pub slug: String,
     pub name: String,
     pub creator: String,
@@ -399,6 +410,49 @@ pub struct RankedModelCandidate {
     pub context_window_tokens: usize,
     pub value_champion_90pct: bool,
     pub evidence: EvidenceConfidence,
+}
+
+/// What a model charges for text that its provider keeps ready, in USD per million tokens. The price
+/// lists of Anthropic, OpenAI and Google name it as a part of the input price (31 December 2026).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CachePrice {
+    /// For reading it again.
+    pub read: f64,
+    /// For reading it for the first time and keeping it. Claude Code keeps it for an hour.
+    pub write: f64,
+}
+
+impl CachePrice {
+    fn of(slug: &str, api_id: &str, name: &str, input_price: f64) -> Self {
+        let info = parse_model_lineage(slug, api_id, name);
+        let from = |version: f64| info.generation.is_some_and(|own| own > version - 0.01);
+        let (read, write) = match (info.vendor_stem.as_deref(), info.series_stem.as_deref()) {
+            (Some("anthropic"), Some("fable" | "mythos")) if from(5.1) => (0.025, 2.0),
+            (Some("anthropic"), Some("opus" | "sonnet")) if from(5.5) => (0.05, 2.0),
+            (Some("anthropic"), _) => (0.1, 2.0),
+            (Some("openai"), _) if from(6.1) => (0.05, 1.25),
+            (Some("openai"), _) if from(5.6) => (0.1, 1.25),
+            (Some("google"), _) if from(4.0) => (0.05, 1.0),
+            _ => (0.1, 1.0),
+        };
+        Self {
+            read: read * input_price,
+            write: write * input_price,
+        }
+    }
+}
+
+impl BenchLmModelProfile {
+    pub fn cache_price(&self) -> CachePrice {
+        let input = self.input_price_per_m;
+        CachePrice::of(&self.slug, &self.api_model_id, &self.name, input)
+    }
+
+    /// The price lists of others give no price for text that is read again, or a wrong one.
+    pub fn with_cached_price(mut self) -> Self {
+        self.cached_input_price_per_m = self.cache_price().read;
+        self
+    }
 }
 
 /// Provider-independent description of a live-discovered model (the bridge converts its own
@@ -766,6 +820,36 @@ fn canonical_vendor(v: &str) -> &'static str {
     }
 }
 
+/// The model of the same series whose version is closest, with that version.
+fn closest_relative<'a>(
+    info: &ModelLineageInfo,
+    engine_family: EngineId,
+    others: impl Iterator<Item = &'a BenchLmModelProfile>,
+) -> Option<(&'a BenchLmModelProfile, Option<f64>)> {
+    let series = info.series_stem.as_deref()?;
+    others
+        .filter_map(|cand| {
+            let c_info = parse_model_lineage(&cand.slug, &cand.api_model_id, &cand.name);
+            if c_info.series_stem.as_deref() != Some(series) {
+                return None;
+            }
+            let same_vendor = match (&info.vendor_stem, &c_info.vendor_stem) {
+                (Some(a), Some(b)) => a == b,
+                _ => cand.engine_family == engine_family,
+            };
+            if !same_vendor {
+                return None;
+            }
+            let dist = match (info.generation, c_info.generation) {
+                (Some(v_new), Some(v_anc)) => (v_new - v_anc).abs(),
+                _ => 1.0,
+            };
+            Some((cand, c_info.generation, dist))
+        })
+        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(cand, generation, _)| (cand, generation))
+}
+
 /// Infers an internal routing-only 8-axis capability prior for a newly arrived `Unrated` model by
 /// locating its closest rated family/series predecessor in `reference_catalog` and applying a
 /// bounded logarithmic generational progression $\Delta_{\text{gen}}$.
@@ -776,33 +860,11 @@ pub fn infer_lineage_capability_prior(
     reference_catalog: &[BenchLmModelProfile],
 ) -> Option<(CapabilityScores, f64)> {
     let info = parse_model_lineage(&model.slug, &model.api_model_id, &model.name);
-    let series = info.series_stem.as_deref()?;
-
-    let best_ancestor = reference_catalog
+    let rated = reference_catalog
         .iter()
-        .filter(|cand| cand.evidence != EvidenceConfidence::Unrated && cand.slug != model.slug)
-        .filter_map(|cand| {
-            let c_info = parse_model_lineage(&cand.slug, &cand.api_model_id, &cand.name);
-            if c_info.series_stem.as_deref() != Some(series) {
-                return None;
-            }
-            let same_vendor = match (&info.vendor_stem, &c_info.vendor_stem) {
-                (Some(a), Some(b)) => a == b,
-                _ => cand.engine_family == model.engine_family,
-            };
-            if !same_vendor {
-                return None;
-            }
-            let dist = match (info.generation, c_info.generation) {
-                (Some(v_new), Some(v_anc)) => (v_new - v_anc).abs(),
-                _ => 1.0,
-            };
-            Some((cand, c_info, dist))
-        })
-        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-
-    let (anc, anc_info, _) = best_ancestor?;
-    let gen_delta = match (info.generation, anc_info.generation) {
+        .filter(|cand| cand.evidence != EvidenceConfidence::Unrated && cand.slug != model.slug);
+    let (anc, anc_generation) = closest_relative(&info, model.engine_family, rated)?;
+    let gen_delta = match (info.generation, anc_generation) {
         (Some(v_new), Some(v_anc)) if v_new > v_anc => {
             (1.8 * (1.0 + (v_new - v_anc)).ln()).min(3.2)
         }
@@ -859,7 +921,7 @@ fn routing_profile(
         }
         p.supports_local_bridge = spec.supports_local_bridge;
         p.status_current = true;
-        return p;
+        return p.with_cached_price();
     }
     let (inp, out) = if spec.is_local {
         (0.0, 0.0)
@@ -878,7 +940,7 @@ fn routing_profile(
         categories: CapabilityScores::default(),
         context_window_tokens: spec.context_window_tokens.unwrap_or(128_000),
         input_price_per_m: inp,
-        cached_input_price_per_m: inp * 0.1,
+        cached_input_price_per_m: 0.0,
         output_price_per_m: out,
         elo: None,
         tokens_per_sec: None,
@@ -887,12 +949,14 @@ fn routing_profile(
         supports_local_bridge: spec.supports_local_bridge,
         status_current: true,
     }
+    .with_cached_price()
 }
 
 /// Builds profiles for all `specs`, deriving the prior of unrated models per engine family:
 /// median `overall_score` of the matched models of that family minus
-/// [`UNRATED_PRIOR_DISCOUNT`] (or [`UNRATED_PRIOR`] if none matched), and the median matched
-/// prices (or 3.0 / 15.0). Returns the profile and the matched BenchLM slug, if any.
+/// [`UNRATED_PRIOR_DISCOUNT`] (or [`UNRATED_PRIOR`] if none matched). Their prices are those of the
+/// version before them, else the median of the matched ones (or 3.0 / 15.0). Returns the profile and
+/// the matched BenchLM slug, if any.
 pub fn build_routing_profiles(
     specs: &[LiveModelSpec],
     catalog: &[BenchLmModelProfile],
@@ -934,7 +998,14 @@ pub fn build_routing_profiles(
                 .filter(|(i, _)| same_family(*i))
                 .filter_map(|(_, x)| x.map(|p| p.output_price_per_m))
                 .collect();
-            let prices = (median(ins).unwrap_or(3.0), median(outs).unwrap_or(15.0));
+            let relative = || {
+                let info = parse_model_lineage(&spec.slug, &spec.api_model_id, &spec.name);
+                closest_relative(&info, spec.engine_family, catalog.iter())
+            };
+            let prices = match m.is_none().then(relative).flatten() {
+                Some((like, _)) => (like.input_price_per_m, like.output_price_per_m),
+                None => (median(ins).unwrap_or(3.0), median(outs).unwrap_or(15.0)),
+            };
             (
                 routing_profile(spec, *m, prior, prices),
                 m.map(|p| p.slug.clone()),
@@ -973,7 +1044,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_000_000,
             input_price_per_m: 8.00,
-            cached_input_price_per_m: 0.80,
+            cached_input_price_per_m: 0.20,
             output_price_per_m: 40.00,
             elo: Some(1502.18),
             tokens_per_sec: Some(110.0),
@@ -1003,7 +1074,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_000_000,
             input_price_per_m: 3.00,
-            cached_input_price_per_m: 0.45,
+            cached_input_price_per_m: 0.15,
             output_price_per_m: 15.00,
             elo: Some(1512.23),
             tokens_per_sec: Some(97.0),
@@ -1033,7 +1104,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_048_576,
             input_price_per_m: 4.00,
-            cached_input_price_per_m: 0.10,
+            cached_input_price_per_m: 0.20,
             output_price_per_m: 20.00,
             elo: Some(1505.40),
             tokens_per_sec: Some(57.0),
@@ -1063,7 +1134,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_050_000,
             input_price_per_m: 8.00,
-            cached_input_price_per_m: 1.20,
+            cached_input_price_per_m: 0.40,
             output_price_per_m: 40.00,
             elo: Some(1466.66),
             tokens_per_sec: Some(90.0),
@@ -1093,7 +1164,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_050_000,
             input_price_per_m: 2.00,
-            cached_input_price_per_m: 0.30,
+            cached_input_price_per_m: 0.10,
             output_price_per_m: 10.00,
             elo: Some(1463.68),
             tokens_per_sec: Some(125.0),
@@ -1123,7 +1194,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_000_000,
             input_price_per_m: 4.00,
-            cached_input_price_per_m: 0.40,
+            cached_input_price_per_m: 0.20,
             output_price_per_m: 20.00,
             elo: Some(1507.03),
             tokens_per_sec: Some(114.0),
@@ -1153,7 +1224,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_000_000,
             input_price_per_m: 2.00,
-            cached_input_price_per_m: 0.20,
+            cached_input_price_per_m: 0.10,
             output_price_per_m: 10.00,
             elo: Some(1472.97),
             tokens_per_sec: Some(152.0),
@@ -1183,7 +1254,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_000_000,
             input_price_per_m: 1.50,
-            cached_input_price_per_m: 0.22,
+            cached_input_price_per_m: 0.075,
             output_price_per_m: 7.50,
             elo: Some(1490.14),
             tokens_per_sec: Some(164.0),
@@ -1213,7 +1284,7 @@ fn build_embedded_catalog() -> Vec<BenchLmModelProfile> {
             },
             context_window_tokens: 1_050_000,
             input_price_per_m: 1.00,
-            cached_input_price_per_m: 0.15,
+            cached_input_price_per_m: 0.05,
             output_price_per_m: 5.00,
             elo: Some(1473.86),
             tokens_per_sec: Some(145.0),
@@ -2302,7 +2373,7 @@ fn verified_bench_row(
         },
         context_window_tokens,
         input_price_per_m: prices.0,
-        cached_input_price_per_m: (prices.0 * 0.15).max(0.0),
+        cached_input_price_per_m: 0.0,
         output_price_per_m: prices.1,
         elo: None,
         tokens_per_sec: None,
@@ -2314,6 +2385,7 @@ fn verified_bench_row(
         ),
         status_current: true,
     }
+    .with_cached_price()
 }
 
 #[cfg(test)]

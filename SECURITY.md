@@ -14,6 +14,7 @@ the code; where a protection is planned but not implemented it says so.
 | Data | Where | Notes |
 | --- | --- | --- |
 | Chat history, tasks, imported sessions | SQLite database `~/.mirk/mirk.db`. `mirk studio`, `mirk daemon` and `mirkd` use another file when `--db` / `MIRK_DB_PATH` is set. | File permissions are restricted to your user on macOS/Linux (0600/0700); on Windows the file inherits the profile ACLs. Deleted rows are zeroed (`secure_delete`) and the WAL is truncated after deletions. Note: deleting a chat currently removes the chat record but may leave its session/queue/transition rows in the database. |
+| Numbers about your answers | In the same database | Tokens, times, model, effort, kind of work, and whether tests, the Judge or you found something wrong. No text. They stay when a chat is deleted. |
 | Copy of the database from before an update | Next to the database, for example `~/.mirk/mirk.db.backup-v11-20261228T005912Z` | Made when a new version of Mirk changes the form of the database, so that you can go back. It has the same permissions as the database. **Chats that you delete in Mirk after that are still in the copy.** Mirk removes it after 30 days; you can delete it earlier. |
 | WebView data (Windows) | `%LOCALAPPDATA%\MirkStudio\WebView2` | Theme and UI preferences only. |
 | Pages of the *Remote* tab (Windows) | `%LOCALAPPDATA%\MirkStudio\RemotePages` | A browser profile of its own for claude.ai, chatgpt.com and antigravity.google.com: cookies, sign-ins and cache, written by WebView2. Mirk does not read it. Sign out on the page, or delete the folder while Mirk is closed, to remove it. |
@@ -53,6 +54,10 @@ third-party fonts, scripts or images. The outbound connections made by the code 
 - **The AI provider you chose to run a prompt with**, through that provider's own official
   CLI and your own account. Chats with Claude, Codex and Antigravity use only the sign-in of
   their own tool, never an API key. Provider keys you add yourself are stored in `~/.mirk/credentials.json` and sent only to the service they belong to.
+- **The Judge**, a second model that reads an answer, can be one of another company. It gets your
+  message, the task it belongs to with what you added since, the answer before, the new answer, the
+  changed lines and the test results, through its own tool and your sign-in there. *Judge: Off* sends
+  nothing to a second model.
 - **Codex cloud chats**, only when you start or add one: the Codex CLI sends your messages to
   OpenAI with your ChatGPT sign-in, and Codex works on the project's GitHub repository.
 - **Computers you connect** (*Connect*), only after you typed or chose one: Mirk starts your own `ssh`
@@ -72,10 +77,13 @@ third-party fonts, scripts or images. The outbound connections made by the code 
   vendor's own terms, cookies and analytics.
 - **Morse** (`inference.trymorse.ai`), only with a key you add: your prompts, and the project
   text its tools read for them, go directly to its API.
-- **Usage limits** need no request. Claude Code tells them in the chats that Mirk runs, Mirk keeps the last
+- **Usage limits.** Claude Code tells them in the chats that Mirk runs, and Mirk keeps the last
   numbers in `~/.mirk/claude-limits.json` with a fingerprint of the account, so that they are not shown for
-  another one, and Codex writes them into its own files. Only the balance of your
-  Morse key is asked for at Morse; `MIRK_USAGE_CHECKS=off` turns that off.
+  another one. Codex writes them into its own files, and Mirk asks the Codex program for them: after an
+  answer while that program runs, after Codex refused a message, when you press *Verify*, and when they are
+  over 30 minutes old and you look at the models or providers or Codex counts as used up. The program
+  then asks its own service with its own sign-in. Mirk reads no token for this and does not save the
+  numbers. Mirk itself only asks Morse for the balance of your key; `MIRK_USAGE_CHECKS=off` turns that off.
 - **BenchLM.ai** (`benchlm.ai/api/data/leaderboard` and `/pricing`) public benchmark data
   (no user data is sent).
 - **GitHub** (`github.com/wapisocom/mirk`): the local download endpoint for the Windows

@@ -1,5 +1,6 @@
 mod agent_sessions;
 mod agent_turns;
+mod answer_check;
 pub mod auth;
 mod background_work;
 mod cloud;
@@ -20,14 +21,18 @@ mod project_files;
 mod provider_jobs;
 mod remote_sessions;
 mod repeats;
+#[cfg(test)]
+mod replay;
 mod session_sync;
 mod sign_ins;
+mod staying;
 pub mod terminal;
 mod token_use;
 mod tool_setup;
 mod turn_checks;
 
 use crate::agent_turns::{Call, Place, Purpose, Resume, TurnScope};
+use crate::answer_check::{Answer, AnswerCheck, Findings, Worker};
 use crate::history_import::{HistoryImport, ImportScope, ImportSink, ImportTally};
 use crate::session_sync::Reading;
 use anyhow::Result;
@@ -47,6 +52,11 @@ use mirk_adapters::{build_dynamic_schemas_for_selection, BenchLmSyncClient, BENC
 use mirk_bridge::agents::AgentKind;
 use mirk_bridge::session_importer::read_transcript_directory;
 use mirk_bridge::{
+    ask_for_limits, compute_model_limit_status, detect_limit_error, fetch_provider_usage,
+    is_morse_empty, limit_reset_told, refused_slugs, LimitQuestion, ModelLimitStatus,
+    ProviderUsage, Refusal, REFUSAL_HOLDS,
+};
+use mirk_bridge::{
     clear_provider_api_key, compile_handoff_capsule, delete_morse_session_jsonl,
     execute_arbiter_review_turn_with_creds, masked_key_prefix, normalize_morse_base_url,
     normalize_timestamp, open_claude_session_in_desktop, parse_claude_export_bytes,
@@ -54,10 +64,6 @@ use mirk_bridge::{
     save_provider_api_key, validate_api_key_input, verify_morse_api_key, ExternalAgentSource,
     ImportedAgentSession, MorsePersistedTurn, ProviderId, ProviderModelSpec, ProviderProbeReport,
     RealGitDiff, ScanReport,
-};
-use mirk_bridge::{
-    compute_model_limit_status, detect_limit_error, fetch_provider_usage, limited_claude_family,
-    ModelLimitStatus, ProviderUsage, CLAUDE_REFUSAL_HOLDS,
 };
 use mirk_core::state_machine::{ChatTurn, ExecutionApproval};
 use mirk_core::{
@@ -75,9 +81,9 @@ use mirk_core::{
 };
 use mirk_store::NEEDS_CHANGES;
 use mirk_store::{
-    ArbiterVerdictData, ChatMessageRecord, CodeDiffSnippet, HandoffCardData, ImportOutcome,
-    ImportedMessageInput, ImportedThreadInput, MirkStore, PipelineStepSummary, RemoteMark,
-    ThreadCursor, ThreadFilter, ThreadTaskItem,
+    AnswerCourse, ArbiterVerdictData, ChatMessageRecord, CodeDiffSnippet, HandoffCardData,
+    ImportOutcome, ImportedMessageInput, ImportedThreadInput, MirkStore, PipelineStepSummary,
+    RemoteMark, ThreadCursor, ThreadFilter, ThreadTaskItem,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -230,7 +236,7 @@ pub struct AppState {
     /// Last fetched real usage per company (cached; the Claude endpoint rate-limits hard).
     usage_cache: Arc<Mutex<UsageCache>>,
     /// Models whose limit was hit at runtime: `slug -> (exhausted until unix secs, reason)`.
-    exhausted_models: Arc<Mutex<HashMap<String, (i64, String)>>>,
+    exhausted_models: Arc<Mutex<HashMap<String, Refusal>>>,
     /// Live model discovery (cache, background refresh, store/router sync).
     discovery: Arc<discovery::DiscoveryRuntime>,
     /// Providers with an installer / sign-in flow running right now (one at a time each).
@@ -536,12 +542,12 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    fn runtime_exhausted(&self) -> HashMap<String, (i64, String)> {
+    fn refused_models(&self) -> HashMap<String, Refusal> {
         let now = Utc::now().timestamp();
         self.exhausted_models
             .lock()
             .map(|mut m| {
-                m.retain(|_, (until, _)| *until > now);
+                m.retain(|_, refusal| refusal.until > now);
                 m.clone()
             })
             .unwrap_or_default()
@@ -555,7 +561,7 @@ impl AppState {
         compute_model_limit_status(
             reports,
             &self.cached_usage(),
-            &self.runtime_exhausted(),
+            &self.refused_models(),
             Utc::now().timestamp(),
         )
     }
@@ -627,25 +633,18 @@ impl AppState {
                 .any(|u| u.provider_id == ProviderId::ClaudeCode && !u.windows.is_empty())
         };
         if knows_claude(&previous) && !knows_claude(&fresh) {
-            self.forget_claude_refusals();
+            self.forget_refusals(ProviderId::ClaudeCode);
         }
         for u in &mut fresh {
-            // These come from Claude Code itself. When there are none, the account has changed or
-            // their time is over.
-            let is_told = matches!(
-                u.provider_id,
-                ProviderId::ClaudeCode | ProviderId::Antigravity
-            );
-            if !is_told
+            // The others told it themselves. When they have nothing, the account has changed or its
+            // time is over.
+            if u.provider_id == ProviderId::MorseApi
                 && u.windows.is_empty()
-                && u.model_remaining.is_empty()
                 && u.balance_usd.is_none()
                 && !u.unlimited
             {
                 if let Some(prev) = previous.iter().find(|p| p.provider_id == u.provider_id) {
                     u.windows = prev.windows.clone();
-                    u.model_remaining = prev.model_remaining.clone();
-                    u.model_resets = prev.model_resets.clone();
                     u.balance_usd = prev.balance_usd;
                 }
             }
@@ -656,19 +655,52 @@ impl AppState {
         fresh
     }
 
-    /// What Claude said when it refused a message counts for one account, and until the person wants
-    /// to try again.
-    pub(crate) fn forget_claude_refusals(&self) {
+    /// Asks the tools for their limits in the background, because no message may wait for that.
+    pub(crate) fn look_at_limits(&self, reports: &[ProviderProbeReport], why: LimitQuestion) {
+        if self.discovery.creds_override.is_some() || self.computer.is_some() {
+            return;
+        }
+        let (state, reports) = (self.clone(), reports.to_vec());
+        tokio::spawn(async move {
+            let news = ask_for_limits(&reports, why).await;
+            if !news.is_empty() {
+                state.keep_limits(news);
+                state.broadcast_usage_snapshot(&reports);
+            }
+        });
+    }
+
+    /// Replaces only what is new: a whole refresh would ask Morse once more.
+    fn keep_limits(&self, news: Vec<ProviderUsage>) {
+        let mut known = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, usage)) = known.as_mut() {
+            usage.retain(|old| news.iter().all(|new| new.provider_id != old.provider_id));
+            usage.extend(news);
+        }
+    }
+
+    /// A refusal counts for one account, and until the person wants to try again.
+    pub(crate) fn forget_refusals(&self, provider: ProviderId) {
+        let prefix = match provider {
+            ProviderId::ClaudeCode => "claude-",
+            ProviderId::OpenAiCodex => "codex-",
+            ProviderId::GoogleGemini => "gemini-",
+            ProviderId::Antigravity => "agy-",
+            ProviderId::MorseApi => "morse-",
+            ProviderId::OllamaLocal => "ollama-",
+        };
         let mut refused = self
             .exhausted_models
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        refused.retain(|slug, _| !slug.starts_with("claude-") && !slug.starts_with("agy-claude-"));
+        // With an outdated `agy`, Claude Code answers for its Claude models.
+        let is_claude = provider == ProviderId::ClaudeCode;
+        let is_shared = |slug: &str| is_claude && slug.starts_with("agy-claude-");
+        refused.retain(|slug, _| !slug.starts_with(prefix) && !is_shared(slug));
     }
 
-    /// Records a runtime limit hit for a model AND propagates account-wide exhaustion across
-    /// shared underlying runtimes (e.g. Claude Code <-> Antigravity Claude models, or Morse account
-    /// balance) and broadcasts live updated ratios to Studio immediately.
+    /// A model has refused a message because of a limit: notes this for all models that share the
+    /// limit, and tells the pages.
     fn mark_limit_hit(
         &self,
         all_reports: &[ProviderProbeReport],
@@ -677,50 +709,24 @@ impl AppState {
         until: i64,
         text: &str,
     ) {
-        let lower = text.to_lowercase();
-        let is_claude_backend = report.provider_id == ProviderId::ClaudeCode
-            || (report.provider_id == ProviderId::Antigravity
-                && (model.api_model_id.to_lowercase().contains("claude")
-                    || lower.contains("claude")));
-        let is_morse_balance = report.provider_id == ProviderId::MorseApi
-            && (lower.contains("insufficient_balance")
-                || lower.contains("key_spend_limit_reached")
-                || lower.contains("credits"));
-        let until = if is_claude_backend {
-            until.min(Utc::now().timestamp() + CLAUDE_REFUSAL_HOLDS)
-        } else {
-            until
+        let now = Utc::now().timestamp();
+        let until = match AgentKind::from_provider(report.provider_id) {
+            Some(_) => until.min(now + REFUSAL_HOLDS),
+            None => until,
         };
-        let reason = if is_morse_balance {
-            "Insufficient Morse balance".to_string()
-        } else {
-            "Usage limit reached".to_string()
-        };
-
-        if let Ok(mut m) = self.exhausted_models.lock() {
-            if is_claude_backend {
-                let family = limited_claude_family(text);
-                for rep in all_reports {
-                    if matches!(
-                        rep.provider_id,
-                        ProviderId::ClaudeCode | ProviderId::Antigravity
-                    ) {
-                        for sib in &rep.models {
-                            let sib_lower = sib.api_model_id.to_lowercase();
-                            let sib_is_claude = rep.provider_id == ProviderId::ClaudeCode
-                                || sib_lower.contains("claude");
-                            if sib_is_claude && family.is_none_or(|name| sib_lower.contains(name)) {
-                                m.insert(sib.slug.clone(), (until, reason.clone()));
-                            }
-                        }
-                    }
-                }
-            } else if report.provider_id == ProviderId::OpenAiCodex || is_morse_balance {
-                for sib in &report.models {
-                    m.insert(sib.slug.clone(), (until, reason.clone()));
-                }
+        let refusal = Refusal {
+            until,
+            told: limit_reset_told(text, now),
+            reason: match is_morse_empty(report, text) {
+                true => "Insufficient Morse balance",
+                false => "Usage limit reached",
             }
-            m.insert(model.slug.clone(), (until, reason));
+            .to_string(),
+        };
+        if let Ok(mut m) = self.exhausted_models.lock() {
+            for slug in refused_slugs(all_reports, report, model, text) {
+                m.insert(slug, refusal.clone());
+            }
         }
         if let Ok(mut c) = self.usage_cache.lock() {
             if let Some((at, _)) = c.as_mut() {
@@ -731,23 +737,25 @@ impl AppState {
             }
         }
         self.broadcast_usage_snapshot(all_reports);
+        if report.provider_id == ProviderId::OpenAiCodex {
+            self.look_at_limits(all_reports, LimitQuestion::Now);
+        }
     }
 
-    /// Context the next message in this chat brings along, for the router.
-    fn chat_context_tokens(&self, thread_id: Option<&str>) -> usize {
-        let messages = thread_id
-            .and_then(|id| self.store.list_messages(id).ok())
-            .unwrap_or_default();
-        let mut history = 0;
-        for m in messages.iter().rev() {
-            history += mirk_core::estimate_tokens(&m.content);
-            if history >= MAX_HISTORY_TOKENS
-                || m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG)
-            {
-                break;
-            }
-        }
-        BASE_CONTEXT_TOKENS + history.min(MAX_HISTORY_TOKENS)
+    /// The chat's session with a tool, when the next message can go on in it. After "Compact
+    /// context" the old session still holds everything that was compacted, so the tool starts a new
+    /// one from the summary.
+    fn session_that_goes_on(
+        &self,
+        thread: &mirk_store::ChatThreadSummary,
+        earlier: &[ChatMessageRecord],
+        report: &ProviderProbeReport,
+    ) -> Option<(mirk_store::AgentSession, OwnReplies)> {
+        let tool = agent_turns::tool_name(AgentKind::from_provider(report.provider_id)?);
+        let session = self.store.agent_session(&thread.thread_id, tool);
+        let session = session.ok().flatten()?;
+        let own = OwnReplies::of(report, &thread.source_agent, &session);
+        (!own.compacted_since(earlier)).then_some((session, own))
     }
 
     /// These tools continue their own session, so the next turn in this chat reads most of the
@@ -817,32 +825,30 @@ impl AppState {
         }
     }
 
-    /// Teaches the router how a model did on a reviewed turn, and saves it for the next start.
-    fn learn_from_review(
-        &self,
-        worker: &ProviderModelSpec,
-        category: mirk_core::TaskCategory,
-        passed: bool,
-        score: f64,
-    ) {
+    /// Teaches the router how good an answer of a model was and how much that counts, see
+    /// [`mirk_core::outcome`], and saves it for the next start.
+    fn learn(&self, slug: &str, category: mirk_core::TaskCategory, good: f64, weight: f64) {
         // A view has only a copy.
         let learned = self.here().router.lock().ok().and_then(|mut r| {
-            r.record_outcome(
-                worker.provider_id.engine_family(),
-                Some(&worker.slug),
-                category,
-                passed,
-                score,
-            );
-            r.model_outcome(&worker.slug, category)
+            r.record_outcome(slug, category, good, weight);
+            r.model_outcome(slug, category)
         });
         if let Some(outcome) = learned {
-            if let Err(err) = self
-                .store
-                .save_router_outcome(&worker.slug, category, outcome)
-            {
+            if let Err(err) = self.store.save_router_outcome(slug, category, outcome) {
                 warn!("saving what the router learned failed: {err}");
             }
+        }
+    }
+
+    /// The person says that the answer to this task did not repair it.
+    fn learn_that_it_is_wrong(&self, task_id: &str) {
+        match self.store.note_still_wrong(task_id) {
+            // Of several models nobody knows whose fault it is, and an error is no answer.
+            Ok(Some(answer)) if answer.steps == 1 && answer.ended != "failed" => {
+                self.learn(&answer.model, answer.category, 0.0, 1.0);
+            }
+            Ok(_) => {}
+            Err(err) => warn!("Could not note that an answer was wrong: {err:#}"),
         }
     }
 
@@ -2542,12 +2548,15 @@ async fn probe_providers_handler(State(state): State<AppState>) -> impl IntoResp
     let refreshed = state.refresh_providers_forced().await;
     let discovery = discovery_summary(&refreshed.reports);
     if state.discovery.creds_override.is_none() {
-        // "Verify" also asks whether a limit is over, and only Claude itself knows.
+        // "Verify" also asks whether a limit is over, and only the tools themselves know.
         mirk_bridge::try_claude_again();
-        state.forget_claude_refusals();
+        for tool in AgentKind::ALL.map(AgentKind::tool) {
+            state.forget_refusals(tool.provider());
+        }
         state
             .refresh_and_broadcast_usage(&refreshed.reports, true)
             .await;
+        state.look_at_limits(&refreshed.reports, LimitQuestion::Now);
     }
     let usage = state.cached_usage();
     let model_status = state.model_limit_status(&refreshed.reports);
@@ -2620,18 +2629,7 @@ async fn set_provider_api_key_handler(
         return internal_error("Enabling the provider", &err);
     }
     // Clear any prior runtime exhaustion for this provider when a fresh key is saved.
-    if let Ok(mut m) = state.exhausted_models.lock() {
-        let slug_prefix = match pid {
-            ProviderId::MorseApi => "morse-",
-            ProviderId::ClaudeCode => "claude-",
-            ProviderId::OpenAiCodex => "codex-",
-            ProviderId::GoogleGemini => "gemini-",
-            _ => "",
-        };
-        if !slug_prefix.is_empty() {
-            m.retain(|k, _| !k.starts_with(slug_prefix));
-        }
-    }
+    state.forget_refusals(pid);
 
     info!(
         target: "mirk::audit",
@@ -2728,6 +2726,8 @@ async fn delete_provider_api_key_handler(
 #[derive(Deserialize)]
 struct UsageQuery {
     force: Option<u8>,
+    /// 1 = the person looks at the limits, so old ones are worth a question to the tools.
+    look: Option<u8>,
 }
 
 async fn providers_usage_handler(
@@ -2738,6 +2738,9 @@ async fn providers_usage_handler(
     let usage = state
         .refresh_and_broadcast_usage(&refreshed.reports, q.force.unwrap_or(0) == 1)
         .await;
+    if q.look == Some(1) {
+        state.look_at_limits(&refreshed.reports, LimitQuestion::Look);
+    }
     let model_status = state.model_limit_status(&refreshed.reports);
     (
         StatusCode::OK,
@@ -3245,7 +3248,12 @@ async fn route_preview_handler(
     State(state): State<AppState>,
     Json(body): Json<RoutePreviewBody>,
 ) -> impl IntoResponse {
-    let context_tokens = state.chat_context_tokens(body.thread_id.as_deref());
+    let earlier = body
+        .thread_id
+        .as_deref()
+        .and_then(|id| state.store.list_messages(id).ok())
+        .unwrap_or_default();
+    let context_tokens = context_of(&earlier);
     let thread = body
         .thread_id
         .as_deref()
@@ -3259,16 +3267,16 @@ async fn route_preview_handler(
         },
         None => state,
     };
-    let session_id = thread.map_or_else(|| "preview".to_string(), |t| t.session_id);
-    // Read only when a message is so short that the ones before it matter.
-    let earlier = body
-        .thread_id
-        .as_deref()
-        .filter(|_| body.prompt.split_whitespace().count() <= 14)
-        .and_then(|id| state.store.list_messages(id).ok())
-        .unwrap_or_default();
-    let ongoing_task::Ongoing { mut profile, kept } =
-        ongoing_task::look_at(&body.prompt, &earlier, context_tokens);
+    let session_id = thread
+        .as_ref()
+        .map_or("preview", |thread| thread.session_id.as_str());
+    let ongoing_task::Ongoing {
+        mut profile,
+        kept,
+        is_unanswered,
+        stands_for,
+        ..
+    } = ongoing_task::look_at(&body.prompt, &earlier, context_tokens);
     let perm_mode = body
         .permission_mode
         .unwrap_or(mirk_core::PermissionMode::Ask);
@@ -3316,7 +3324,7 @@ async fn route_preview_handler(
     };
     let (mut routing, decomposition) = if !active_models.is_empty() {
         // Enabled + available + router-runnable models; a pinned one is always included.
-        let judge_pool_slugs = state.chat_allowed_slugs(&active_models, None, &is_exhausted);
+        let judge_pool_slugs = state.judge_slugs(&active_models, &is_exhausted);
         let mut allowed_slugs = state.chat_allowed_slugs(
             &active_models,
             body.model_override.as_deref(),
@@ -3335,12 +3343,22 @@ async fn route_preview_handler(
             }
         }
         prefer_requested_effort(&active_models, &mut allowed_slugs, body.effort_override);
+        if !is_pinned_override {
+            allowed_slugs = state.without_recent_failures(allowed_slugs);
+        }
         let kept_effort = kept.as_ref().and_then(|kept| {
             if !is_pinned_override && allowed_slugs.contains(&kept.slug) {
                 allowed_slugs = HashSet::from([kept.slug.clone()]);
             }
             kept.effort.filter(|_| body.effort_override.is_none())
         });
+        let seat = thread
+            .as_ref()
+            .filter(|_| !is_pinned_override && kept.is_none())
+            .and_then(|thread| {
+                let known = (&providers[..], &active_models[..]);
+                state.seat_in(thread, &earlier, known, context_tokens, Utc::now())
+            });
         state
             .router
             .lock()
@@ -3349,7 +3367,7 @@ async fn route_preview_handler(
                 let decomp = if !is_pinned_override && kept.is_none() {
                     plan_task(
                         &r,
-                        &session_id,
+                        session_id,
                         &profile,
                         context_tokens,
                         mode,
@@ -3366,7 +3384,7 @@ async fn route_preview_handler(
                     .map(|d| d.monolithic_routing.clone())
                     .or_else(|| {
                         r.route_with_connections(
-                            &session_id,
+                            session_id,
                             &profile,
                             mode,
                             budget,
@@ -3375,6 +3393,16 @@ async fn route_preview_handler(
                             body.effort_override,
                         )
                     });
+                let next = staying::NextMessage {
+                    prompt: stands_for.as_deref().unwrap_or(&body.prompt),
+                    task: &profile,
+                    models: &active_models,
+                    allowed: &allowed_slugs,
+                    mode,
+                    effort: body.effort_override,
+                    is_unanswered,
+                };
+                let (dec, decomp) = next.settle(&r, seat.as_ref(), dec, decomp);
                 let dec = dec.map(|mut dec| {
                     let chosen = &dec.selected_model_slug;
                     let chosen = active_models.iter().find(|m| m.slug == *chosen);
@@ -3389,7 +3417,6 @@ async fn route_preview_handler(
                     } else {
                         let pool = match &far_judges {
                             Some(judges) => &judges.allowed,
-                            None if judge_pool_slugs.is_empty() => &allowed_slugs,
                             None => &judge_pool_slugs,
                         };
                         let judge_router = far_judges.as_ref().map(|judges| &judges.router);
@@ -3417,10 +3444,18 @@ async fn route_preview_handler(
     };
 
     let multi_agent_active = decomposition.as_ref().is_some_and(|d| d.is_multi_agent);
+    // Morse checks its own work.
+    let is_by_morse = routing.as_ref().is_some_and(|routing| {
+        let slug = &routing.selected_model_slug;
+        let model = active_models.iter().find(|model| model.slug == *slug);
+        model.is_some_and(|model| model.provider_id == ProviderId::MorseApi)
+    });
+    let checks_itself = is_by_morse && !multi_agent_active && arb_mode == ArbiterMode::Auto;
     let arbiter_will_run = routing
         .as_ref()
         .and_then(|r| r.recommended_arbiter.as_ref())
         .is_some()
+        && !checks_itself
         && (should_invoke_arbiter(arb_mode, &profile, false)
             || (multi_agent_active && arb_mode != ArbiterMode::Off));
     if let Some(ref mut rt) = routing {
@@ -5188,6 +5223,7 @@ async fn run_chat_message(
     body: PostThreadMessageBody,
     approval: ExecutionApproval,
 ) -> axum::response::Response {
+    let began = tokio::time::Instant::now();
     let thread_id = thread.thread_id.clone();
     // What was written in a terminal comes before this message.
     state.sync_before_turn(&thread).await;
@@ -5198,7 +5234,9 @@ async fn run_chat_message(
     // A resumed request already has its own prompt and approval card in the transcript.
     let user_id = format!("user-{task_id}");
     let gate_id = format!("gate-{task_id}");
-    let saved = prior_messages.iter().any(|m| m.message_id == user_id);
+    let saved = prior_messages.iter().find(|m| m.message_id == user_id);
+    let written_at = saved.and_then(|m| utc_time(&m.created_at));
+    let saved = saved.is_some();
     prior_messages.retain(|m| m.message_id != user_id && m.message_id != gate_id);
     // The title of a remote session comes from claude.ai.
     let has_no_name = ["New chat", "Yeni Sohbet"].contains(&thread.title.as_str());
@@ -5249,9 +5287,17 @@ async fn run_chat_message(
         }
     }
 
-    let context_tokens = state.chat_context_tokens(Some(&thread_id));
-    let ongoing_task::Ongoing { profile, kept } =
-        ongoing_task::look_at(&body.prompt, &prior_messages, context_tokens);
+    let context_tokens = context_of(&prior_messages);
+    let ongoing_task::Ongoing {
+        profile,
+        kept,
+        still_wrong,
+        is_unanswered,
+        stands_for,
+    } = ongoing_task::look_at(&body.prompt, &prior_messages, context_tokens);
+    if let Some(task) = still_wrong {
+        state.learn_that_it_is_wrong(&task);
+    }
     let kept = kept.filter(|_| !body.handoff);
     let saver = body.token_saver;
     let mode = saver.routing_mode(body.mode);
@@ -5286,10 +5332,11 @@ async fn run_chat_message(
 
     state.ensure_usage_warmed(&providers).await;
     let limit_status = state.model_limit_status(&providers);
+    state.look_at_limits(&providers, LimitQuestion::BeforeTurn);
     let is_exhausted = |slug: &str| limit_status.get(slug).map(|s| s.exhausted).unwrap_or(false);
     // Enabled + available + router-runnable (API-only models are not runnable through the
     // chat path yet); a pinned model is forced in when it is runnable and not exhausted.
-    let mut judge_pool_slugs = state.chat_allowed_slugs(&active_models, None, &is_exhausted);
+    let judge_pool_slugs = state.judge_slugs(&active_models, &is_exhausted);
     let mut allowed_slugs = state.chat_allowed_slugs(
         &active_models,
         body.model_override.as_deref(),
@@ -5301,7 +5348,6 @@ async fn run_chat_message(
     if allowed_slugs.is_empty() && !body.handoff {
         // Every model is at its limit: still try (limits may have reset meanwhile)
         allowed_slugs = state.chat_allowed_slugs(&active_models, None, &|_| false);
-        judge_pool_slugs = allowed_slugs.clone();
     }
     let mut pinned_fallback_note: Option<String> = None;
     if let Some((_, source_provider)) = &source {
@@ -5386,9 +5432,16 @@ async fn run_chat_message(
         && kept
             .as_ref()
             .is_some_and(|kept| allowed_slugs.contains(&kept.slug));
+    let mut may_take_over = allowed_slugs.clone();
     if let Some(kept) = kept.as_ref().filter(|_| has_kept_model) {
         allowed_slugs = HashSet::from([kept.slug.clone()]);
     }
+    let may_stay = !is_pinned_active && !body.handoff && kept.is_none();
+    let seat = may_stay.then_some(&thread).and_then(|thread| {
+        let known = (&providers[..], &active_models[..]);
+        let now = written_at.unwrap_or_else(Utc::now);
+        state.seat_in(thread, &prior_messages, known, context_tokens, now)
+    });
     let kept_effort = kept
         .as_ref()
         .and_then(|kept| kept.effort)
@@ -5432,7 +5485,16 @@ async fn run_chat_message(
                         body.effort_override,
                     )
                 });
-            (rt, decomp)
+            let next = staying::NextMessage {
+                prompt: stands_for.as_deref().unwrap_or(&body.prompt),
+                task: &profile,
+                models: &active_models,
+                allowed: &allowed_slugs,
+                mode,
+                effort: body.effort_override,
+                is_unanswered,
+            };
+            next.settle(&r, seat.as_ref(), rt, decomp)
         })
         .unwrap_or((None, None));
 
@@ -5606,7 +5668,7 @@ async fn run_chat_message(
         // Another model may take over only if it asks as well.
         let askers = active_models.iter().filter(|m| can_ask(m.provider_id));
         let askers: HashSet<String> = askers.map(|m| m.slug.clone()).collect();
-        allowed_slugs.retain(|slug| askers.contains(slug));
+        may_take_over.retain(|slug| askers.contains(slug));
     }
 
     if needs_gate && !ask_during_turn {
@@ -5752,17 +5814,10 @@ async fn run_chat_message(
     let mut final_worker_spec = chosen_spec.clone();
     let mut final_worker_provider = chosen_provider.clone();
     let mut final_worker_effort = chosen_effort.clone();
-    // The chat's session with a tool, and what was said since it last answered here. After
-    // "Compact context" the old session still holds everything that was compacted, so the tool
-    // starts a new one from the summary.
+    // The chat's session with a tool, and what was said since it last answered here.
     let session_with = |report: &ProviderProbeReport| {
-        let kind = AgentKind::from_provider(report.provider_id).filter(|_| !body.handoff)?;
-        let tool = agent_turns::tool_name(kind);
-        let session = state.store.agent_session(&thread_id, tool).ok().flatten()?;
-        let own = OwnReplies::of(report, &thread.source_agent, &session);
-        if own.compacted_since(&prior_messages) {
-            return None;
-        }
+        let goes_on = || state.session_that_goes_on(&thread, &prior_messages, report);
+        let (session, own) = (!body.handoff).then(goes_on).flatten()?;
         Some((session.id, own.turns_since(&prior_messages)))
     };
     let chat_session = session_with(&chosen_provider).filter(|_| !is_multi_agent);
@@ -5811,17 +5866,12 @@ async fn run_chat_message(
         .collect();
     let mut extra_context = String::new();
     // The Judge sees the same live data, so it can check the answer against it.
-    let mut judge_request = if devsly_lookups.is_empty() {
-        body.prompt.clone()
-    } else {
-        format!(
-            "{}\n[User request]\n{}",
-            mirk_bridge::devsly::lookup_context_block(&devsly_lookups),
-            body.prompt
-        )
-    };
+    let mut judged_request = ongoing_task::words_of_the_task(&body.prompt, &prior_messages);
+    if !devsly_lookups.is_empty() {
+        judged_request.lookups = mirk_bridge::devsly::lookup_context_block(&devsly_lookups);
+    }
     if !body.pictures.is_empty() {
-        judge_request.push_str(
+        judged_request.message.push_str(
             "\n[Pictures came with this request. If you cannot see them, do not hold that against \
              the answer.]",
         );
@@ -6018,6 +6068,8 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         said: Mutex::default(),
         pictures,
         pictures_in: Mutex::default(),
+        left_behind: Mutex::default(),
+        times: Mutex::default(),
     };
     // The session this message's own answer ran in: what follows it goes on there.
     let mut pass_session: Option<String> = None;
@@ -6259,7 +6311,8 @@ Write in the exact same human language as the Overarching User Request.\n",
             // Automatic mid-pipeline failover so completed upstream steps are never lost!
             if let Err(ref first_err) = step_outcome {
                 let err_str = first_err.to_string();
-                if let Some(until) = detect_limit_error(&err_str, Utc::now().timestamp()) {
+                let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
+                if let Some(until) = hit_limit {
                     state.mark_limit_hit(&providers, &step_provider, &step_spec, until, &err_str);
                     let fresh_limits = state.model_limit_status(&providers);
                     for (slug, st) in fresh_limits {
@@ -6269,10 +6322,13 @@ Write in the exact same human language as the Overarching User Request.\n",
                     }
                 }
                 runtime_excluded.insert(step_spec.slug.clone());
-                let rem: HashSet<String> = allowed_slugs
+                let mut rem: HashSet<String> = allowed_slugs
                     .difference(&runtime_excluded)
                     .cloned()
                     .collect();
+                if hit_limit.is_some() && step_spec.provider_id == ProviderId::Antigravity {
+                    rem = not_of(step_spec.provider_id, &active_models, rem);
+                }
                 if !rem.is_empty() && !agent_turns::must_stay_here(first_err) {
                     let fallback_rt = state.router.lock().ok().and_then(|r| {
                         r.route_with_connections(
@@ -6578,21 +6634,13 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 || fresh_limits.get(slug).is_some_and(|s| s.exhausted)
                         });
                         if ask_during_turn {
-                            rem.retain(|slug| allowed_slugs.contains(slug));
+                            rem.retain(|slug| may_take_over.contains(slug));
                         }
-                        if hit_limit.is_none() {
-                            // A missing CLI or an expired sign-in affects all of its models.
-                            let elsewhere: HashSet<String> = active_models
-                                .iter()
-                                .filter(|m| {
-                                    m.provider_id != chosen_spec.provider_id
-                                        && rem.contains(&m.slug)
-                                })
-                                .map(|m| m.slug.clone())
-                                .collect();
-                            if !elsewhere.is_empty() {
-                                rem = elsewhere;
-                            }
+                        // A missing CLI or an expired sign-in affects all of its models, and
+                        // Antigravity does not say which of them a limit is for.
+                        let is_antigravity = chosen_spec.provider_id == ProviderId::Antigravity;
+                        if hit_limit.is_none() || is_antigravity {
+                            rem = not_of(chosen_spec.provider_id, &active_models, rem);
                         }
                         if !rem.is_empty() {
                             let fallback_rt = state.router.lock().ok().and_then(|r| {
@@ -6902,9 +6950,10 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
     let mut arbiter_verdict: Option<ArbiterVerdictData> = None;
     // Only what went wrong, without the part of the answer that stays above it.
     let mut error_text: Option<String> = None;
+    let mut found = Findings::default();
 
     let (reply_text, real_diff, task_status, display_model_name) = match turn_execution {
-        Ok((mut current_content, mut current_diff)) => {
+        Ok((current_content, current_diff)) => {
             let worker_attribution = if is_multi_agent && !pipeline_steps_summary.is_empty() {
                 pipeline_steps_summary
                     .iter()
@@ -6915,311 +6964,49 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                 chosen_spec.name.clone()
             };
 
-            let request = scope.with_said(&body.prompt);
-            let judge_request = scope.with_said(&judge_request);
-            let mut external_judge_score: Option<f64> = None;
-            let mut refinement_applied = false;
-            let mut refined_in_session = false;
-            let mut judge_initial_score: Option<f64> = None;
-            let mut ext_verdict_info: Option<(mirk_bridge::ArbiterReviewOutput, String)> = None;
-
-            let skip_redundant_morse_auto_judge = !is_multi_agent
-                && chosen_provider.provider_id == ProviderId::MorseApi
-                && arb_mode == ArbiterMode::Auto;
-            let changed = current_diff.as_ref();
-            let changed_lines = changed.map_or(0, |d| d.additions + d.deletions);
-            let trusts_the_tests = !is_multi_agent
-                && saver.trusts_the_tests(
-                    arb_mode,
-                    profile.category,
-                    changed_lines,
-                    scope.tests_passed(),
-                );
-            let run_external_judge = arb_mode != ArbiterMode::Off
-                && !trusts_the_tests
-                && !skip_redundant_morse_auto_judge
-                && (is_multi_agent
-                    || should_invoke_arbiter(arb_mode, &profile, current_diff.is_some()));
-
-            // The Judge is a model of this computer, also for work that was done on another one.
-            let far_judges = match is_far && run_external_judge {
-                true => Some(state.here().judges().await),
-                false => None,
+            let mut request = judged_request.clone();
+            request.message = scope.with_said(&request.message);
+            let check = AnswerCheck {
+                scope: &scope,
+                worker: Worker {
+                    report: &final_worker_provider,
+                    spec: &final_worker_spec,
+                    effort: &final_worker_effort,
+                    names: &worker_attribution,
+                    is_relay: is_multi_agent,
+                    // An answer of several passes is no single one there.
+                    session: pass_session.as_deref().filter(|_| {
+                        let provider = final_worker_provider.provider_id;
+                        passes == 1
+                            && saver != mirk_core::TokenSaver::Off
+                            && AgentKind::from_provider(provider).is_some()
+                    }),
+                },
+                mode: arb_mode,
+                profile: &profile,
+                request,
+                prompt: scope.with_said(&body.prompt),
+                history: &history_pairs,
+                earlier: &prior_messages,
+                judges: (!is_far).then_some((
+                    &providers[..],
+                    &active_models[..],
+                    &judge_pool_slugs,
+                )),
             };
-            let judge_state = state.here();
-            let (judge_providers, judge_models) = match &far_judges {
-                Some(judges) => (&judges.list.reports, &judges.list.active_models),
-                None => (&providers, &active_models),
+            let mut answer = Answer {
+                text: current_content,
+                diff: current_diff,
             };
-            if run_external_judge {
-                let pool = match &far_judges {
-                    Some(judges) => &judges.allowed,
-                    None if judge_pool_slugs.is_empty() => &allowed_slugs,
-                    None => &judge_pool_slugs,
-                };
-                let candidate = judge_state.router.lock().ok().and_then(|r| {
-                    r.select_arbiter(
-                        &profile,
-                        &final_worker_spec.slug,
-                        Some(pool),
-                        &HashSet::new(),
-                        arb_mode == ArbiterMode::Always,
-                    )
-                });
-                if let Some(judge_cand) = candidate {
-                    if let Some(judge_spec) = judge_models
-                        .iter()
-                        .find(|m| m.slug == judge_cand.slug && router_runnable(m))
-                    {
-                        if let Some(judge_provider) = judge_providers
-                            .iter()
-                            .find(|p| p.provider_id == judge_spec.provider_id && p.ready)
-                        {
-                            let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                                session_id: thread.session_id.clone(),
-                                agent_source: judge_provider.provider_id.as_str().to_string(),
-                                model_name: judge_spec.name.clone(),
-                                phase: "verifying".to_string(),
-                                detail: format!(
-                                    "Judge {} reviewing {} output (target ≥ 95/100)...",
-                                    judge_spec.name, worker_attribution
-                                ),
-                                subagent_label: Some("Mirk Judge (Read-Only)".to_string()),
-                                progress_pct: 86,
-                            });
-
-                            let judge_creds = state.discovery.creds();
-                            let tests = scope.seen_tests(current_diff.is_some());
-                            let review = execute_arbiter_review_turn_with_creds(
-                                judge_provider,
-                                judge_spec,
-                                profile.category.label(),
-                                &judge_request,
-                                &worker_attribution,
-                                &current_content,
-                                current_diff.as_ref(),
-                                tests.as_ref(),
-                                &judge_creds,
-                            );
-                            match state.unless_closing(review).await {
-                                Ok(mut review) => {
-                                    scope.note_use(
-                                        Purpose::Review,
-                                        judge_spec,
-                                        review.usage.as_ref(),
-                                    );
-                                    // The worker's own result, before the Judge's findings helped
-                                    // it: this is what tells the router how good the model is.
-                                    let first_pass = review.score.map(|score| {
-                                        let passed = review.verdict != "needs_changes"
-                                            && score >= mirk_bridge::JUDGE_ADVISORY_MIN_SCORE;
-                                        (passed, score)
-                                    });
-                                    let score_text = review
-                                        .score
-                                        .map_or("no score".to_string(), |s| format!("{s:.0}/100"));
-                                    // Bounded 1-round Self-Healing Refinement when Judge scores < 95.0 (`MIN_ARBITER_SCORE`)
-                                    if review.score.is_none_or(|s| s < MIN_ARBITER_SCORE)
-                                        && (review.verdict == NEEDS_CHANGES
-                                            || !review.issues.is_empty())
-                                        && (tests.as_ref().is_some_and(|t| t.failed().is_some())
-                                            || saver.is_worth_a_rework(
-                                                &review.verdict,
-                                                review.findings.iter().map(|f| f.severity.as_str()),
-                                            ))
-                                    {
-                                        let _ =
-                                            state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                                                session_id: thread.session_id.clone(),
-                                                agent_source: final_worker_provider
-                                                    .provider_id
-                                                    .as_str()
-                                                    .to_string(),
-                                                model_name: final_worker_spec.name.clone(),
-                                                phase: "refining".to_string(),
-                                                detail: format!(
-                                                    "Judge: {score_text} (gate 95) — {} refining Judge findings...",
-                                                    final_worker_spec.name
-                                                ),
-                                                subagent_label: Some("95+ Self-Healing".to_string()),
-                                                progress_pct: 91,
-                                            });
-                                        judge_initial_score = review.score;
-                                        let issues_list = if !review.findings.is_empty() {
-                                            review
-                                                .findings
-                                                .iter()
-                                                .map(|f| match &f.fix {
-                                                    Some(fix) => format!(
-                                                        "- [{}] {} (suggested fix: {fix})",
-                                                        f.severity, f.text
-                                                    ),
-                                                    None => {
-                                                        format!("- [{}] {}", f.severity, f.text)
-                                                    }
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        } else if review.issues.is_empty() {
-                                            format!("- {}", review.summary)
-                                        } else {
-                                            review
-                                                .issues
-                                                .iter()
-                                                .map(|i| format!("- {i}"))
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        };
-                                        let refine_prompt = format!(
-                                            "[MIRK 95+ QUALITY GATE REFINEMENT]\n\
-Original User Request:\n{}\n\n\
-Current Deliverable:\n{}\n\n\
-Judge ({}) Review ({} — target ≥ 95/100):\nSummary: {}\nSpecific Findings to Fix:\n{}\n\n\
-Produce the complete, corrected deliverable addressing every finding above while preserving the user's language and seamless structure. Do NOT mention the Judge in your reply.",
-                                            request,
-                                            current_content,
-                                            judge_spec.name,
-                                            score_text,
-                                            review.summary,
-                                            issues_list
-                                        );
-                                        // The session of the answer knows the request, the
-                                        // files and the answer already. An answer of several
-                                        // passes is no single answer there.
-                                        let same_session = pass_session.as_deref().filter(|_| {
-                                            passes == 1
-                                                && saver != mirk_core::TokenSaver::Off
-                                                && AgentKind::from_provider(
-                                                    final_worker_provider.provider_id,
-                                                )
-                                                .is_some()
-                                        });
-                                        let refine_prompt = match same_session {
-                                            None => refine_prompt,
-                                            Some(_) => format!(
-                                                "[MIRK REVIEW OF YOUR LAST ANSWER]\n\
-{score_text}. {}\nFindings:\n{issues_list}\n\n\
-Fix what is right about these findings, in the files too if they are concerned, and leave the rest as it is. \
-Then give your whole last answer again with the corrections, in the user's language: it takes the place of the last one. \
-Do not mention the review.",
-                                                review.summary
-                                            ),
-                                        };
-                                        // From here on the session may hold a text that the
-                                        // chat does not show.
-                                        refined_in_session = same_session.is_some();
-                                        if refined_in_session {
-                                            state.keep_draft(sid, &task_id, |d| d.is_reworked());
-                                        }
-                                        let mut so_far = history_pairs.clone();
-                                        so_far.push(("user".to_string(), request.clone()));
-                                        so_far.push((
-                                            "assistant".to_string(),
-                                            current_content.clone(),
-                                        ));
-                                        if let Ok(refined_out) = scope
-                                            .run(Call {
-                                                purpose: Purpose::Rework,
-                                                report: &final_worker_provider,
-                                                spec: &final_worker_spec,
-                                                effort: &final_worker_effort,
-                                                // Only read when the session is gone.
-                                                history: match same_session {
-                                                    Some(_) => &so_far,
-                                                    None => &[],
-                                                },
-                                                prompt: &refine_prompt,
-                                                tasks: &[],
-                                                auto_finish: false,
-                                                place: match same_session {
-                                                    Some(session_id) => Place::Chat(Some(Resume {
-                                                        session_id,
-                                                        catch_up: &[],
-                                                        news: None,
-                                                    })),
-                                                    None => Place::Aside,
-                                                },
-                                                progress: None,
-                                            })
-                                            .await
-                                        {
-                                            let mut refined_content = refined_out.content;
-                                            mirk_bridge::take_finished_steps(&mut refined_content);
-                                            // Files the refinement changed are on disk either way.
-                                            RealGitDiff::merge(
-                                                &mut current_diff,
-                                                refined_out.git_diff,
-                                            );
-                                            let tests = scope.seen_tests(current_diff.is_some());
-                                            let re_review = execute_arbiter_review_turn_with_creds(
-                                                judge_provider,
-                                                judge_spec,
-                                                profile.category.label(),
-                                                &judge_request,
-                                                &worker_attribution,
-                                                &refined_content,
-                                                current_diff.as_ref(),
-                                                tests.as_ref(),
-                                                &judge_creds,
-                                            );
-                                            let re_review = state.unless_closing(re_review).await;
-                                            if let Ok(re_review) = re_review {
-                                                scope.note_use(
-                                                    Purpose::Review,
-                                                    judge_spec,
-                                                    re_review.usage.as_ref(),
-                                                );
-                                                // Keep the first answer unless the Judge rates the
-                                                // new one higher; its findings then still apply.
-                                                let improved = match (re_review.score, review.score)
-                                                {
-                                                    (Some(new), Some(old)) => new > old,
-                                                    (Some(_), None) => true,
-                                                    (None, _) => false,
-                                                };
-                                                if improved {
-                                                    current_content = refined_content;
-                                                    review = re_review;
-                                                    refinement_applied = true;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // A relay's score covers several models, so it says nothing
-                                    // certain about the last one.
-                                    if let Some((passed, score)) =
-                                        first_pass.filter(|_| !is_multi_agent)
-                                    {
-                                        state.learn_from_review(
-                                            &final_worker_spec,
-                                            profile.category,
-                                            passed,
-                                            score,
-                                        );
-                                    }
-                                    external_judge_score = review.score;
-                                    ext_verdict_info = Some((review, judge_cand.role_reason));
-                                }
-                                Err(arb_err) => {
-                                    let err_str = arb_err.to_string();
-                                    if let Some(until) =
-                                        detect_limit_error(&err_str, Utc::now().timestamp())
-                                    {
-                                        judge_state.mark_limit_hit(
-                                            judge_providers,
-                                            judge_provider,
-                                            judge_spec,
-                                            until,
-                                            &err_str,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            found = check.run(&mut answer).await;
+            let Answer {
+                text: current_content,
+                diff: current_diff,
+            } = answer;
+            if let Some((good, weight)) = found.lesson {
+                state.learn(&final_worker_spec.slug, profile.category, good, weight);
             }
+            let review = found.review.take();
 
             // Compute Mirk's deterministic 95.0 Self-Evaluation Scorecard across Execution,
             // Specialist Model Routing, and Inter-Agent Relay Data Flow.
@@ -7331,15 +7118,20 @@ Do not mention the review.",
                 upstream_contracts_preserved: contracts_preserved,
                 loaded_skill_schemas: rec_skills.len(),
                 safety_and_path_hygiene_ok: hygiene_findings.is_empty(),
-                external_judge_score,
+                external_judge_score: review.as_ref().and_then(|(review, _)| review.score),
                 tests_failed: failed_test.is_some(),
             });
 
             // Whether the task may close by itself once the tests pass.
             let else_fine = hygiene_findings.is_empty() && state_invariants_intact;
-            let approved = ext_verdict_info
-                .as_ref()
-                .is_none_or(|(review, _)| review.verdict == "approved");
+            let has_only_tests_left = matches!(
+                found.course,
+                Some(AnswerCourse::SettledByTests | AnswerCourse::SentBack)
+            );
+            let approved = has_only_tests_left
+                || review
+                    .as_ref()
+                    .is_none_or(|(review, _)| review.verdict == "approved");
             let only_tests_failed = failed_test.is_some() && else_fine && approved;
 
             let mut run_check_issues: Vec<String> = scorecard
@@ -7355,14 +7147,16 @@ Do not mention the review.",
                 run_check_issues.push(text);
             }
 
-            arbiter_verdict = Some(if let Some((review, role_reason)) = ext_verdict_info {
+            arbiter_verdict = Some(if let Some((review, role_reason)) = review {
                 let judge_unscored = review.score.is_none();
                 let judge_score = review.score.unwrap_or(scorecard.total_score);
                 let mut issues = review.issues;
                 let mut findings = review.findings;
                 // A judge approval cannot hide a failed run check (leaked secret, lost turn).
                 let (verdict, score) = if turn_checks_failed {
-                    if !findings.is_empty() {
+                    // Next to remarks that were worked in, these would look so too.
+                    let is_settled = found.course == Some(AnswerCourse::SettledByTests);
+                    if !findings.is_empty() && !is_settled {
                         findings.extend(run_check_issues.iter().map(|text| {
                             mirk_core::JudgeFinding {
                                 severity: "high".to_string(),
@@ -7395,15 +7189,16 @@ Do not mention the review.",
                     execution_score: Some(scorecard.execution_score),
                     routing_score: Some(scorecard.routing_score),
                     data_flow_score: Some(scorecard.data_flow_score),
-                    refinement_applied,
-                    refined_in_session,
+                    refinement_applied: found.is_corrected,
+                    refined_in_session: found.in_session,
                     pipeline_steps: pipeline_steps_summary,
                     criteria: review.criteria,
                     judge_unscored,
                     findings,
-                    initial_score: judge_initial_score.filter(|_| refinement_applied),
+                    initial_score: found.first_score,
                     tests,
                     only_tests_failed,
+                    course: found.course,
                 }
             } else {
                 ArbiterVerdictData {
@@ -7421,7 +7216,18 @@ Do not mention the review.",
                     score: scorecard.total_score,
                     min_required: MIN_ARBITER_SCORE,
                     summary: if let Some(run) = &failed_test {
-                        format!("The tests fail: {}.", run.command)
+                        let judge = found.no_answer.as_ref();
+                        let judge = judge.map(|why| format!(" The Judge did not answer: {why}"));
+                        format!(
+                            "The tests fail: {}.{}",
+                            run.command,
+                            judge.unwrap_or_default()
+                        )
+                    } else if let Some(why) = &found.no_answer {
+                        format!("The Judge did not answer: {why}")
+                    } else if found.course == Some(AnswerCourse::TestsDecided) {
+                        "The tests pass and the change is small, so no Judge looked at it."
+                            .to_string()
                     } else if is_multi_agent {
                         format!(
                             "No judge model reviewed this {completed_count}-agent relay. Run checks only: execution, model routing, relay data flow, secret hygiene."
@@ -7436,8 +7242,8 @@ Do not mention the review.",
                     execution_score: Some(scorecard.execution_score),
                     routing_score: Some(scorecard.routing_score),
                     data_flow_score: Some(scorecard.data_flow_score),
-                    refinement_applied: false,
-                    refined_in_session: false,
+                    refinement_applied: found.is_corrected,
+                    refined_in_session: found.in_session,
                     pipeline_steps: pipeline_steps_summary,
                     criteria: Vec::new(),
                     judge_unscored: false,
@@ -7445,6 +7251,7 @@ Do not mention the review.",
                     initial_score: None,
                     tests,
                     only_tests_failed,
+                    course: found.course,
                 }
             });
             let is_accepted = arbiter_verdict
@@ -7469,21 +7276,24 @@ Do not mention the review.",
             )
         }
         Err((failed_provider, failed_spec, err_text)) => {
-            let limit_until = detect_limit_error(&err_text, Utc::now().timestamp());
+            let now = Utc::now().timestamp();
+            let limit_until = detect_limit_error(&err_text, now);
             if let Some(until) = limit_until {
                 state.mark_limit_hit(&providers, &failed_provider, &failed_spec, until, &err_text);
             }
             let text = match limit_until {
                 Some(until) => {
-                    let when = chrono::DateTime::from_timestamp(until, 0)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%b %d, %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_else(|| "soon".to_string());
+                    let at = |time: i64, format: &str| {
+                        chrono::DateTime::from_timestamp(time, 0)
+                            .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
+                            .unwrap_or_else(|| "soon".to_string())
+                    };
+                    let when = match limit_reset_told(&err_text, now) {
+                        Some(told) => format!("resets {}", at(told, "%b %d, %H:%M")),
+                        None => format!("Mirk tries it again after {}", at(until, "%H:%M")),
+                    };
                     format!(
-                        "**{} · {} usage limit reached** (resets {when}).\n\nQuota ratios have been updated automatically and exhausted models are marked **Unavailable**. Connect another provider (such as **Morse API**, **OpenAI**, **Gemini**, or **Ollama**) or select an available model to continue.",
+                        "**{} · {} usage limit reached** ({when}).\n\nQuota ratios have been updated automatically and exhausted models are marked **Unavailable**. Connect another provider (such as **Morse API**, **OpenAI**, **Gemini**, or **Ollama**) or select an available model to continue.",
                         failed_provider.company_name,
                         failed_spec.name,
                     )
@@ -7534,6 +7344,7 @@ Do not mention the review.",
         let reps_bg = providers.clone();
         tokio::spawn(async move {
             st_bg.refresh_and_broadcast_usage(&reps_bg, true).await;
+            st_bg.look_at_limits(&reps_bg, LimitQuestion::AfterTurn);
         });
     }
 
@@ -7634,6 +7445,48 @@ Do not mention the review.",
         .token_use_led_to(&task_id, &assistant_msg.message_id)
     {
         warn!("Could not note which answer the tokens belong to: {err:#}");
+    }
+    let times = *scope.times.lock().unwrap_or_else(|e| e.into_inner());
+    let [started_ms, ready_ms, first_ms] = times.since(began);
+    let before = prior_messages.iter().rev().find(|m| {
+        let is_note = |start| m.message_id.starts_with(start);
+        m.role == "assistant" && !["gate-", "error-", "compact-"].into_iter().any(is_note)
+    });
+    let facts = mirk_store::TurnFacts {
+        task_id: task_id.clone(),
+        thread_id: thread_id.clone(),
+        provider: chosen_provider.provider_id.as_str(),
+        model: chosen_spec.slug.clone(),
+        model_name: chosen_spec.name.clone(),
+        effort: chosen_effort.clone(),
+        category: profile.category,
+        chosen: match failover_recoveries {
+            0 if is_pinned_active || body.handoff => "person",
+            0 => "auto",
+            _ => "took_over",
+        },
+        steps: decomposition
+            .as_ref()
+            .filter(|_| is_multi_agent)
+            .map_or(1, |plan| plan.steps.len()),
+        model_before: before.and_then(|m| m.model_slug.clone()),
+        started_ms,
+        ready_ms,
+        first_ms,
+        total_ms: agent_turns::millis(began.elapsed()),
+        check_ms: found.took.map(agent_turns::millis),
+        asked: times.asked,
+        tests: match found.first_tests.map(|tests| tests.status) {
+            Some(mirk_core::TestStatus::Passed) => "passed",
+            Some(mirk_core::TestStatus::Failed) => "failed",
+            _ => "none",
+        },
+        judge: found.first_verdict,
+        rework: found.rework,
+        ended: task_status,
+    };
+    if let Err(err) = state.store.add_turn(&facts) {
+        warn!("Could not note how long the answer took: {err:#}");
     }
     if task_status == "completed" {
         close_fixed_tasks(&state, &thread, &prior_messages, &scope);
@@ -7750,6 +7603,35 @@ const IMPORTED_FROM: &str = "Imported from ";
 /// The `selection_reason` of messages that were read from a tool's own files.
 fn imported_from(source: ExternalAgentSource) -> String {
     format!("{IMPORTED_FROM}{} local history", source.display_name())
+}
+
+/// The models of `slugs` that belong to another provider, or all when there are none.
+fn not_of(
+    provider: ProviderId,
+    models: &[ProviderModelSpec],
+    slugs: HashSet<String>,
+) -> HashSet<String> {
+    let others = models.iter().filter(|model| model.provider_id != provider);
+    let others = others.filter(|model| slugs.contains(&model.slug));
+    let others: HashSet<String> = others.map(|model| model.slug.clone()).collect();
+    if others.is_empty() {
+        slugs
+    } else {
+        others
+    }
+}
+
+/// Tokens that the next message of a chat brings along, for the router.
+fn context_of(messages: &[ChatMessageRecord]) -> usize {
+    let mut history = 0;
+    for m in messages.iter().rev() {
+        history += mirk_core::estimate_tokens(&m.content);
+        if history >= MAX_HISTORY_TOKENS || m.model_slug.as_deref() == Some(COMPACT_CHECKPOINT_SLUG)
+        {
+            break;
+        }
+    }
+    BASE_CONTEXT_TOKENS + history.min(MAX_HISTORY_TOKENS)
 }
 
 fn utc_time(text: &str) -> Option<chrono::DateTime<Utc>> {
@@ -9704,26 +9586,11 @@ mod hardening_tests {
     }
 
     #[test]
-    fn what_a_review_taught_is_there_after_a_restart() {
+    fn what_was_learned_is_there_after_a_restart() {
         let store = MirkStore::open_in_memory().unwrap();
         let first = AppState::new(DaemonMode::Local, store.clone());
-        let model: ProviderModelSpec = serde_json::from_value(serde_json::json!({
-            "slug": "test-model",
-            "api_model_id": "test-model",
-            "name": "Test model",
-            "provider_id": "claude_code",
-            "company": "Anthropic",
-            "overall_score": null,
-            "coding_score": null,
-            "reasoning_score": null,
-            "context_window_tokens": 200_000,
-            "supports_effort": false,
-            "source": "live",
-            "runnable_via": "cli"
-        }))
-        .unwrap();
         let cat = mirk_core::TaskCategory::ComplexCode;
-        first.learn_from_review(&model, cat, true, 90.0);
+        first.learn("test-model", cat, 0.9, 1.0);
         let learned = first
             .router
             .lock()
@@ -9902,6 +9769,141 @@ mod hardening_tests {
         assert_eq!(origin_from_headers(&h), ClientOrigin::Cli);
         h.insert(header::ORIGIN, "http://127.0.0.1:7420".parse().unwrap());
         assert_eq!(origin_from_headers(&h), ClientOrigin::DesktopStudio);
+    }
+}
+
+#[cfg(test)]
+mod usage_limit_tests {
+    use super::*;
+    use mirk_bridge::model_discovery::{DiscoveredModel, ModelSource, RunnableVia};
+    use mirk_bridge::{specs_from_discovered, DiscoveryService, ProviderCredentials};
+
+    fn report(provider_id: ProviderId, models: &[&str]) -> ProviderProbeReport {
+        let model = |id: &&str| DiscoveredModel::new(id, id, ModelSource::Live, RunnableVia::Cli);
+        let models: Vec<_> = models.iter().map(model).collect();
+        ProviderProbeReport {
+            provider_id,
+            company_name: String::new(),
+            sdk_label: String::new(),
+            installed: true,
+            authenticated: true,
+            enabled: true,
+            ready: true,
+            binary_path: None,
+            version: None,
+            auth_detail: String::new(),
+            install_hint: String::new(),
+            login_hint: String::new(),
+            models: specs_from_discovered(provider_id, &models),
+            desktop_app: None,
+            discovery: None,
+            has_api_key: false,
+            api_key_prefix: None,
+        }
+    }
+
+    /// Asks no tool of this computer.
+    fn state() -> AppState {
+        AppState::new(DaemonMode::Local, MirkStore::open_in_memory().unwrap()).with_discovery(
+            DiscoveryService::default(),
+            Some(ProviderCredentials::default()),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_refusal_holds_for_an_hour_and_ends_only_for_its_own_provider() {
+        let s = state();
+        let all = [
+            report(ProviderId::ClaudeCode, &["claude-opus-4-8"]),
+            report(ProviderId::OpenAiCodex, &["gpt-6", "gpt-6-mini"]),
+            report(ProviderId::Antigravity, &["claude-opus-4-8", "gemini-3"]),
+            report(ProviderId::MorseApi, &["carbon"]),
+        ];
+        let now = Utc::now().timestamp();
+        let refuse = |place: usize, text: &str| {
+            let report = &all[place];
+            s.mark_limit_hit(&all, report, &report.models[0], now + 9 * 3600, text);
+        };
+        let used_up = || {
+            let limits = s.model_limit_status(&all).into_values();
+            // No tool has said when its limit ends.
+            let used_up = limits.filter(|limit| limit.exhausted && limit.resets_at.is_none());
+            let refused = s.refused_models();
+            let mut used_up: Vec<_> = used_up
+                .map(|limit| {
+                    let hours = (refused[&limit.slug].until - now + 60) / 3600;
+                    (limit.slug, hours)
+                })
+                .collect();
+            used_up.sort();
+            used_up
+        };
+        let hours = |slug: &str, hours: i64| (slug.to_string(), hours);
+        let mut expected = vec![
+            hours("agy-claude-opus-4-8", 1),
+            hours("claude-opus-4-8", 1),
+            hours("codex-gpt-6", 1),
+            hours("codex-gpt-6-mini", 1),
+            hours("morse-carbon", 9),
+        ];
+        refuse(0, "You've hit your weekly limit");
+        assert_eq!(used_up(), expected[1..2], "Antigravity has its own limits");
+        refuse(1, "You've hit your usage limit.");
+        refuse(2, "RESOURCE_EXHAUSTED: quota");
+        refuse(3, "Morse usage limit reached (insufficient_balance)");
+        assert_eq!(used_up(), expected);
+        for (provider, prefix) in [
+            (ProviderId::ClaudeCode, "claude-"),
+            (ProviderId::OpenAiCodex, "codex-"),
+            (ProviderId::Antigravity, "agy-"),
+        ] {
+            s.forget_refusals(provider);
+            let is_shared = |slug: &str| prefix == "claude-" && slug.starts_with("agy-claude-");
+            expected.retain(|(slug, _)| !slug.starts_with(prefix) && !is_shared(slug));
+            assert_eq!(used_up(), expected);
+        }
+        assert_eq!(expected.len(), 1);
+    }
+
+    #[test]
+    fn another_provider_goes_on_when_there_is_one() {
+        let models = [
+            report(ProviderId::Antigravity, &["gemini-3", "gemini-4"]).models,
+            report(ProviderId::ClaudeCode, &["claude-opus-4-8"]).models,
+        ]
+        .concat();
+        let slugs = |all: &[&str]| all.iter().map(ToString::to_string).collect::<HashSet<_>>();
+        let rest = |all: &[&str]| not_of(ProviderId::Antigravity, &models, slugs(all));
+        let both = ["agy-gemini-4", "claude-opus-4-8"];
+        assert_eq!(rest(&both), slugs(&both[1..]));
+        assert_eq!(rest(&both[..1]), slugs(&both[..1]));
+    }
+
+    #[test]
+    fn new_limits_replace_only_their_own() {
+        let s = state();
+        let usage = |provider: &str, used: f64| -> ProviderUsage {
+            let window = serde_json::json!({"key": "w", "label": "Weekly", "used_percent": used});
+            let usage = serde_json::json!({"provider_id": provider, "windows": [window],
+                "source": "", "unlimited": false, "fetched_at": 1});
+            serde_json::from_value(usage).unwrap()
+        };
+        let used = || -> Vec<(ProviderId, f64)> {
+            let known = s.cached_usage().into_iter();
+            let one = |u: ProviderUsage| (u.provider_id, u.windows[0].used_percent);
+            known.map(one).collect()
+        };
+        s.keep_limits(vec![usage("open_ai_codex", 5.0)]);
+        assert!(used().is_empty(), "the first whole refresh finds them");
+        let known = vec![usage("open_ai_codex", 10.0), usage("claude_code", 20.0)];
+        *s.usage_cache.lock().unwrap() = Some((std::time::Instant::now(), known));
+        s.keep_limits(vec![usage("open_ai_codex", 30.0)]);
+        let expected = [
+            (ProviderId::ClaudeCode, 20.0),
+            (ProviderId::OpenAiCodex, 30.0),
+        ];
+        assert_eq!(used(), expected);
     }
 }
 

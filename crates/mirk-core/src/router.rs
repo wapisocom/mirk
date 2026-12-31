@@ -186,7 +186,8 @@ impl ModelArchetype {
 #[serde(rename_all = "snake_case")]
 pub enum ArbiterMode {
     /// Smart default: invokes the LLM Judge on security audits, algorithms, architecture,
-    /// high-complexity code, or whenever the worker modified files (`git diff` present).
+    /// high-complexity code, or whenever the worker modified files (`git diff` present), unless
+    /// tests prove a small change (see [`TokenSaver::next_check`](crate::TokenSaver::next_check)).
     #[default]
     Auto,
     /// Invokes the read-only LLM Judge on every turn whenever a judge model is connected.
@@ -838,8 +839,10 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
             "panic",
             "error",
             "failing test",
+            "race condition",
             "hata",
             "fix",
+            "repair",
             "debug",
             "regression",
             "crash",
@@ -900,6 +903,12 @@ const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
             "docstring",
             "rename",
             "format",
+            "typo",
+            "typos",
+            "spelling",
+            "yazım hata",
+            "yazım yanlış",
+            "imla",
             "merhaba",
             "selam",
             "nedir",
@@ -984,8 +993,21 @@ fn has_math_expression(text: &str) -> bool {
 /// ordinary code work. They count towards `SecurityAudit` only next to a security-intent keyword.
 const SECURITY_TOPIC_ONLY_KEYWORDS: [&str; 3] = ["auth", "authentication", "authorization"];
 
+/// A slip of the pen. "Fix the typo" is no search for a fault.
+const TYPO_KEYWORDS: [&str; 6] = [
+    "typo",
+    "typos",
+    "spelling",
+    "yazım hata",
+    "yazım yanlış",
+    "imla",
+];
+
 fn category_hits(category: TaskCategory, words: &[&str], kws: &[&str]) -> usize {
     let hits = count_keywords(words, kws);
+    if category == TaskCategory::Debugging && count_keywords(words, &TYPO_KEYWORDS) > 0 {
+        return hits.saturating_sub(count_keywords(words, &["fix", "error", "hata"]));
+    }
     if category == TaskCategory::SecurityAudit
         && hits > 0
         && hits == count_keywords(words, &SECURITY_TOPIC_ONLY_KEYWORDS)
@@ -1065,6 +1087,19 @@ const FAULT_SIGNS_EN: [&str; 25] = [
     "stops",
     "fails",
 ];
+/// "Slow down the animation" is a wish.
+const TOO_SLOW: [&str; 9] = [
+    "so slow",
+    "too slow",
+    "very slow",
+    "is slow",
+    "are slow",
+    "slowly",
+    "cok yavas",
+    "asiri yavas",
+    "neden yavas",
+];
+const WISHES: [&str; 5] = ["make", "yap", "yapin", "olsun", "oynasin"];
 /// Somebody gets at what belongs to others.
 const OTHERS_DATA: [&str; 9] = [
     "baskasinin",
@@ -1078,6 +1113,12 @@ const OTHERS_DATA: [&str; 9] = [
     "other people",
 ];
 
+/// "Kaydediyor", which is what the software does, but not "istiyor".
+pub(crate) fn tells_of_now(word: &str) -> bool {
+    ["yor", "yorlar"].iter().any(|end| word.ends_with(end))
+        && !NO_FAULT_VERBS.iter().any(|verb| word.starts_with(verb))
+}
+
 /// A report of a fault that never says "bug" or "error": "the same order is processed twice",
 /// "ürünler sayfa yenilenince kayboluyor". It tells what the software does; a request tells what to
 /// do.
@@ -1085,10 +1126,6 @@ fn fault_category(prompt: &str, words: &[&str]) -> Option<TaskCategory> {
     if words.len() < 3 {
         return None;
     }
-    let present = |word: &&str| {
-        ["yor", "yorlar"].iter().any(|end| word.ends_with(end))
-            && !NO_FAULT_VERBS.iter().any(|verb| word.starts_with(verb))
-    };
     let past = |word: &&str| {
         word.len() > 4
             && ["di", "du", "ti", "tu", "mis", "mus"]
@@ -1100,9 +1137,10 @@ fn fault_category(prompt: &str, words: &[&str]) -> Option<TaskCategory> {
         || words
             .iter()
             .any(|word| ["nasil", "hangi", "ne", "how", "what", "which"].contains(word));
-    let turkish = words.iter().any(present) && (!asks || sign(&FAULT_SIGNS_TR))
+    let is_slow = sign(&TOO_SLOW) && !words.iter().any(|word| WISHES.contains(word));
+    let turkish = words.iter().any(|word| tells_of_now(word)) && (!asks || sign(&FAULT_SIGNS_TR))
         || words.iter().any(past) && sign(&FAULT_SIGNS_TR);
-    if !turkish && !sign(&FAULT_SIGNS_EN) {
+    if !turkish && !is_slow && !sign(&FAULT_SIGNS_EN) {
         return None;
     }
     Some(if sign(&OTHERS_DATA) {
@@ -1117,6 +1155,18 @@ pub(crate) fn describes_a_fault(prompt: &str) -> bool {
     let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
     category_scores(prompt, &words).is_empty() && fault_category(prompt, &words).is_some()
+}
+
+/// Whether the words name what goes wrong. "Tekrar" alone also asks to do something again.
+pub(crate) fn has_fault_sign(words: &[&str]) -> bool {
+    let has = |signs: &[&str]| signs.iter().any(|sign| has_keyword(words, sign));
+    let signs: Vec<&str> = FAULT_SIGNS_TR
+        .into_iter()
+        .filter(|sign| *sign != "tekrar")
+        .collect();
+    has(&FAULT_SIGNS_EN)
+        || has(&signs)
+        || has(&TOO_SLOW) && !words.iter().any(|word| WISHES.contains(word))
 }
 
 /// Whether the message tells of something that does not work, whatever it is about.
@@ -1237,6 +1287,11 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     }
 }
 
+/// Not a small edit, a text or a look at a log: work that a better model does better.
+pub fn is_real_work(category: TaskCategory) -> bool {
+    category_weight(category) >= 0.36
+}
+
 /// How hard work of this kind is before anything is known about its size.
 fn category_weight(category: TaskCategory) -> f64 {
     match category {
@@ -1246,35 +1301,6 @@ fn category_weight(category: TaskCategory) -> f64 {
         TaskCategory::FrontendUi | TaskCategory::DevOpsNetwork => 0.36,
         TaskCategory::LogAnalysis => 0.30,
         TaskCategory::FastEdit | TaskCategory::Boilerplate => 0.12,
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct BetaPosterior {
-    pub alpha: f64,
-    pub beta: f64,
-}
-
-impl BetaPosterior {
-    pub fn mean(self) -> f64 {
-        let denom = self.alpha + self.beta;
-        if denom <= f64::EPSILON {
-            0.5
-        } else {
-            (self.alpha / denom).clamp(0.0, 1.0)
-        }
-    }
-
-    pub fn update(&mut self, passed: bool, normalized_arbiter: f64) {
-        const DECAY: f64 = 0.98;
-        let s = normalized_arbiter.clamp(0.0, 1.0);
-        if passed {
-            self.alpha = self.alpha * DECAY + s;
-            self.beta = self.beta * DECAY + (1.0 - s);
-        } else {
-            self.alpha *= DECAY;
-            self.beta = self.beta * DECAY + 1.0;
-        }
     }
 }
 
@@ -1316,7 +1342,20 @@ pub struct RoutingDecision {
     pub model_rankings: Vec<RankedModelCandidate>,
 }
 
-fn default_general_archetype() -> ModelArchetype {
+impl RoutingDecision {
+    /// The same decision with another of the ranked models.
+    pub fn with_model(mut self, model: &RankedModelCandidate, effort: EffortLevel) -> Self {
+        self.selected_engine = model.engine_family;
+        self.selected_model_slug.clone_from(&model.slug);
+        self.selected_model_name.clone_from(&model.name);
+        self.selected_model_archetype = model.archetype;
+        self.selected_effort = effort;
+        self.thinking_budget_tokens = effort.thinking_budget_tokens();
+        self
+    }
+}
+
+pub(crate) fn default_general_archetype() -> ModelArchetype {
     ModelArchetype::General
 }
 
@@ -1999,8 +2038,6 @@ pub struct SmartRouter {
     pub benchlm_catalog: Vec<BenchLmModelProfile>,
     #[serde(with = "tuple_map")]
     pub model_outcomes: HashMap<(String, TaskCategory), (f64, f64)>,
-    #[serde(with = "tuple_map")]
-    pub engine_posteriors: HashMap<(EngineId, TaskCategory), BetaPosterior>,
     pub warm_session_engines: HashMap<String, HashSet<EngineId>>,
 }
 
@@ -2013,22 +2050,9 @@ impl Default for SmartRouter {
 impl SmartRouter {
     pub fn new() -> Self {
         let catalog = embedded_benchlm_catalog();
-        let mut engine_posteriors = HashMap::new();
-        for engine in EngineId::ALL {
-            for cat in TaskCategory::ALL {
-                engine_posteriors.insert(
-                    (engine, cat),
-                    BetaPosterior {
-                        alpha: 9.0,
-                        beta: 1.0,
-                    },
-                );
-            }
-        }
         Self {
             benchlm_catalog: catalog,
             model_outcomes: HashMap::new(),
-            engine_posteriors,
             warm_session_engines: HashMap::new(),
         }
     }
@@ -2176,11 +2200,14 @@ impl SmartRouter {
     }
 
     fn is_empirically_proven(&self, slug: &str, category: TaskCategory) -> bool {
-        if let Some(&(succ, fail)) = self.model_outcomes.get(&(slug.to_string(), category)) {
-            let n = succ + fail;
-            return n >= 1.8 && (succ / n) >= 0.90;
-        }
-        false
+        self.learned(slug, category)
+            .is_some_and(|(success, failure)| success / (success + failure) >= 0.90)
+    }
+
+    /// [`Self::model_outcome`], once there is enough to say something about the model.
+    fn learned(&self, slug: &str, category: TaskCategory) -> Option<(f64, f64)> {
+        self.model_outcome(slug, category)
+            .filter(|(success, failure)| success + failure >= MIN_LEARNED)
     }
 
     /// Picks the best available read-only Judge (`Hakem`) model for a turn completed (or about to
@@ -2517,10 +2544,7 @@ impl SmartRouter {
             let eff_bench = (routing_lcb + effort_alignment_lift).clamp(0.0, 0.995);
 
             let n0 = model.prior_strength();
-            let emp_pair = self
-                .model_outcomes
-                .get(&(model.slug.clone(), task.category))
-                .copied();
+            let emp_pair = self.learned(&model.slug, task.category);
             let (emp_succ, emp_fail) = emp_pair.unwrap_or((0.0, 0.0));
             let blended_q = ((n0 * eff_bench) + emp_succ) / (n0 + emp_succ + emp_fail);
 
@@ -2588,6 +2612,9 @@ impl SmartRouter {
             };
 
             model_rankings.push(RankedModelCandidate {
+                archetype: *arch,
+                effort: Some(effort),
+                strength: category_benchmark_strength(model, task, &cal, &ref_pool),
                 slug: model.slug.clone(),
                 name: model.name.clone(),
                 creator: model.creator.clone(),
@@ -2757,7 +2784,8 @@ impl SmartRouter {
         })
     }
 
-    /// What Judge reviews taught the router about one model, as decayed (success, failure) mass.
+    /// What tests, reviews and the person taught the router about one model, as decayed (success,
+    /// failure) mass.
     pub fn model_outcome(&self, slug: &str, category: TaskCategory) -> Option<(f64, f64)> {
         self.model_outcomes
             .get(&(slug.to_string(), category))
@@ -2778,36 +2806,35 @@ impl SmartRouter {
         }
     }
 
-    /// Updates both engine-level and per-model Empirical Bayes posteriors with exponential decay
-    /// (`DECAY = 0.96`) so live 95+ Arbiter feedback continuously revises model selection as
-    /// models improve, degrade, or newly enter the workspace.
-    pub fn record_outcome(
-        &mut self,
-        engine: EngineId,
-        model_slug: Option<&str>,
-        category: TaskCategory,
-        passed: bool,
-        arbiter_score_100: f64,
-    ) {
-        if let Some(post) = self.engine_posteriors.get_mut(&(engine, category)) {
-            post.update(passed, arbiter_score_100 / 100.0);
-        }
-        if let Some(slug) = model_slug {
-            const MODEL_DECAY: f64 = 0.96;
-            let entry = self
-                .model_outcomes
-                .entry((slug.to_string(), category))
-                .or_insert((0.0, 0.0));
-            let s = (arbiter_score_100 / 100.0).clamp(0.0, 1.0);
-            if passed {
-                // The missing part of the score is failure mass: an 80/100 pass is not a perfect one.
-                entry.0 = entry.0 * MODEL_DECAY + s;
-                entry.1 = entry.1 * MODEL_DECAY + (1.0 - s);
-            } else {
-                entry.0 *= MODEL_DECAY;
-                entry.1 = entry.1 * MODEL_DECAY + 1.0;
-            }
-        }
+    /// Counts one more answer of a model, see [`outcome`]. The older ones fade a little.
+    pub fn record_outcome(&mut self, slug: &str, category: TaskCategory, good: f64, weight: f64) {
+        const FADES: f64 = 0.96;
+        let entry = self
+            .model_outcomes
+            .entry((slug.to_string(), category))
+            .or_default();
+        let (good, weight) = (good.clamp(0.0, 1.0), weight.clamp(0.0, 1.0));
+        entry.0 = entry.0 * FADES + weight * good;
+        entry.1 = entry.1 * FADES + weight * (1.0 - good);
+    }
+}
+
+/// Five answers with tests, faded a little. Less says nothing certain about a model.
+const MIN_LEARNED: f64 = 4.6;
+
+/// How good a first answer was, from 0 to 1, and how much that counts. `tests`: whether they passed.
+/// `judge`: whether it approved, and its score of 100. `None`: nothing is known.
+pub fn outcome(tests: Option<bool>, judge: Option<(bool, f64)>) -> Option<(f64, f64)> {
+    // A model can write an answer that pleases another one; tests are harder to please, but they
+    // rarely cover everything.
+    const JUDGE: f64 = 0.5;
+    let tests = tests.map(|passed| if passed { 0.95 } else { 0.0 });
+    let judge = judge.map(|(passed, score)| if passed { score / 100.0 } else { 0.0 });
+    match (tests, judge) {
+        (Some(tests), Some(judge)) => Some(((tests + JUDGE * judge) / (1.0 + JUDGE), 1.0)),
+        (Some(tests), None) => Some((tests, 1.0)),
+        (None, Some(judge)) => Some((judge, JUDGE)),
+        (None, None) => None,
     }
 }
 
@@ -3106,6 +3133,14 @@ mod tests {
             ("Sipariş iki kez kaydedildi", TaskCategory::Debugging),
             ("The same order is processed twice", TaskCategory::Debugging),
             (
+                "Why is the query on the orders table so slow?",
+                TaskCategory::Debugging,
+            ),
+            (
+                "Sayfanın yüklenmesi çok yavaş, nedenini araştır",
+                TaskCategory::Debugging,
+            ),
+            (
                 "Users can see someone else's orders",
                 TaskCategory::SecurityAudit,
             ),
@@ -3122,12 +3157,32 @@ mod tests {
             "hello",
             "bu nasıl oluyor?",
             "başlığı kalın yaz",
+            "slow down the slider",
+            "geçişi çok yavaş yap",
         ] {
             assert_eq!(
                 classify_task(text, 0).category,
                 TaskCategory::FastEdit,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_typo_is_a_quick_edit_and_not_a_fault() {
+        for (text, expected) in [
+            ("Fix the typo in the footer", TaskCategory::Boilerplate),
+            ("Menüdeki yazım hatasını düzelt", TaskCategory::Boilerplate),
+            (
+                "Rename the variable and fix the typo",
+                TaskCategory::Boilerplate,
+            ),
+            (
+                "Fix the login bug and the typo in its text",
+                TaskCategory::Debugging,
+            ),
+        ] {
+            assert_eq!(classify_task(text, 0).category, expected, "{text}");
         }
     }
 
@@ -3151,8 +3206,8 @@ mod tests {
         let cat = TaskCategory::ComplexCode;
         let mut router = SmartRouter::new();
         for _ in 0..6 {
-            router.record_outcome(EngineId::Codex, Some("strong"), cat, true, 98.0);
-            router.record_outcome(EngineId::Codex, Some("weak"), cat, true, 80.0);
+            router.record_outcome("strong", cat, 0.98, 1.0);
+            router.record_outcome("weak", cat, 0.80, 1.0);
         }
         let rate = |r: &SmartRouter, slug: &str| {
             let (s, f) = r.model_outcome(slug, cat).unwrap();
@@ -3266,17 +3321,10 @@ mod tests {
     #[test]
     fn smart_router_round_trips_through_json() {
         let mut router = SmartRouter::new();
-        router.record_outcome(
-            EngineId::Gemini,
-            Some("some-model"),
-            TaskCategory::Debugging,
-            true,
-            97.0,
-        );
+        router.record_outcome("some-model", TaskCategory::Debugging, 0.97, 1.0);
         let json = serde_json::to_string(&router).expect("router must serialize");
         let back: SmartRouter = serde_json::from_str(&json).expect("router must deserialize");
         assert_eq!(back.model_outcomes.len(), router.model_outcomes.len());
-        assert_eq!(back.engine_posteriors.len(), router.engine_posteriors.len());
         let (ok, fail) = back.model_outcomes[&("some-model".to_string(), TaskCategory::Debugging)];
         assert!(ok > 0.9 && fail < 0.1);
     }
@@ -3852,29 +3900,46 @@ mod tests {
             .unwrap();
         assert_eq!(d_initial.selected_model_slug, "claude-sonnet-5-5");
 
-        // User pins `custom-enterprise-v1` for 3 turns and it passes Mirk's 95+ Arbiter gate every time,
-        // while `claude-sonnet-5-5` fails Arbiter checks on this workspace category.
-        for _ in 0..3 {
-            router.record_outcome(
-                EngineId::LocalLlm,
-                Some("custom-enterprise-v1"),
-                task.category,
-                true,
-                98.5,
-            );
-            router.record_outcome(
-                EngineId::ClaudeCode,
-                Some("claude-sonnet-5-5"),
-                task.category,
-                false,
-                55.0,
-            );
+        // The person picks `custom-enterprise-v1` and its tests pass, while those of
+        // `claude-sonnet-5-5` fail. Four times could still be chance.
+        let teach = |router: &mut SmartRouter| {
+            router.record_outcome("custom-enterprise-v1", task.category, 0.95, 1.0);
+            router.record_outcome("claude-sonnet-5-5", task.category, 0.0, 1.0);
+        };
+        for _ in 0..4 {
+            teach(&mut router);
         }
+        assert!(!router.is_empirically_proven("custom-enterprise-v1", task.category));
+        let after_four = router
+            .route("s", &task, RoutingMode::Balanced, 2.0, &HashSet::new())
+            .unwrap();
+        assert_eq!(after_four.selected_model_slug, "claude-sonnet-5-5");
 
+        teach(&mut router);
         assert!(router.is_empirically_proven("custom-enterprise-v1", task.category));
         let d_adapted = router
             .route("s", &task, RoutingMode::Balanced, 2.0, &HashSet::new())
             .unwrap();
         assert_eq!(d_adapted.selected_model_slug, "custom-enterprise-v1");
+    }
+
+    #[test]
+    fn tests_count_more_than_a_review() {
+        assert_eq!(outcome(None, None), None);
+        assert_eq!(outcome(Some(true), None), Some((0.95, 1.0)));
+        assert_eq!(outcome(Some(false), None), Some((0.0, 1.0)));
+        assert_eq!(outcome(None, Some((true, 90.0))), Some((0.9, 0.5)));
+        assert_eq!(outcome(None, Some((false, 90.0))), Some((0.0, 0.5)));
+        let (both, weight) = outcome(Some(true), Some((false, 40.0))).unwrap();
+        assert!(both > 0.5 && both < 0.95 && weight == 1.0, "{both}");
+
+        let cat = TaskCategory::ComplexCode;
+        let mut router = SmartRouter::new();
+        for _ in 0..11 {
+            router.record_outcome("model", cat, 0.98, 0.5);
+        }
+        assert_eq!(router.learned("model", cat), None);
+        router.record_outcome("model", cat, 0.98, 0.5);
+        assert!(router.learned("model", cat).is_some());
     }
 }

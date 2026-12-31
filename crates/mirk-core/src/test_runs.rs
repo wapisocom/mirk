@@ -25,6 +25,9 @@ pub struct TestRunSummary {
     /// What it tested. `command` is only for reading: it may be cut.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TestTarget>,
+    /// Files changed after it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_old: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,9 +43,56 @@ pub struct TestReport {
 impl TestReport {
     /// The first command that failed.
     pub fn failed(&self) -> Option<&TestRunSummary> {
-        self.runs
-            .iter()
-            .find(|run| run.status == TestStatus::Failed)
+        self.failures().next()
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = &TestRunSummary> {
+        let runs = self.runs.iter();
+        runs.filter(|run| run.status == TestStatus::Failed)
+    }
+
+    /// Whether `later` fails here already, in the same way. What passed in one of the `newer`
+    /// reports was repaired in between.
+    fn has_failed_like(&self, later: &TestRunSummary, newer: &[&Self]) -> bool {
+        let is_open = |old: &&TestRunSummary| {
+            let mut newer = newer.iter();
+            !newer.any(|report| report.last_result(old) == Some(true))
+        };
+        let has_failed = |target: &TestTarget| {
+            self.failures().filter(is_open).any(|old| {
+                let codes = old.exit_code.zip(later.exit_code);
+                // A narrower run may have left out what failed then.
+                codes.is_none_or(|(old, new)| old == new)
+                    && old.targets.iter().any(|old| target.covers(old))
+            })
+        };
+        !later.targets.is_empty() && later.targets.iter().all(has_failed)
+    }
+
+    /// Whether what `run` tested was right at the end, by the newest run of it here. `None`: it was
+    /// not tested.
+    pub fn last_result(&self, run: &TestRunSummary) -> Option<bool> {
+        if run.targets.is_empty() {
+            return None;
+        }
+        // What changed after a good run may have broken it.
+        let is_good = |run: &TestRunSummary| {
+            run.status == TestStatus::Passed && !run.is_old && !self.changed_since
+        };
+        let last = |asked: &TestTarget| {
+            let has_result = |run: &&TestRunSummary| run.status != TestStatus::Unverified;
+            let runs = self.runs.iter().filter(has_result);
+            let about: Vec<(&TestTarget, bool)> = runs
+                .flat_map(|run| run.targets.iter().map(move |target| (target, is_good(run))))
+                .filter(|(target, _)| target.covers(asked))
+                .collect();
+            // A later run takes the place of those it covers, so the narrowest is the newest.
+            let is_newest = |one: &TestTarget| about.iter().all(|(other, _)| other.covers(one));
+            let newest = about.iter().find(|(one, _)| is_newest(one));
+            newest.map(|(_, passed)| *passed)
+        };
+        let results: Option<Vec<bool>> = run.targets.iter().map(last).collect();
+        results.map(|results| results.iter().all(|passed| *passed))
     }
 
     /// The facts for the Judge, one line per test command.
@@ -58,7 +108,11 @@ impl TestReport {
                 (TestStatus::Passed, _) => "passed".into(),
                 (TestStatus::Unverified, _) => "ended without a result that Mirk can tell".into(),
             };
-            lines.push(format!("- {}: {end}", run.command));
+            let when = match run.is_old {
+                true => ", before the last change of a file",
+                false => "",
+            };
+            lines.push(format!("- {}: {end}{when}", run.command));
         }
         if self.changed_since {
             lines.push("Files were changed after the last passing run.".into());
@@ -67,12 +121,82 @@ impl TestReport {
     }
 }
 
+/// Whether `run` failed in the same way when it last ran for an earlier answer. `earlier`: what was
+/// tested then, the newest first.
+pub fn had_failed<'a>(
+    run: &TestRunSummary,
+    earlier: impl IntoIterator<Item = &'a TestReport>,
+) -> bool {
+    let mut newer: Vec<&TestReport> = Vec::new();
+    for report in earlier {
+        if report.has_failed_like(run, &newer) {
+            return true;
+        }
+        if report.last_result(run).is_some() {
+            return false;
+        }
+        newer.push(report);
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 struct Run {
     summary: TestRunSummary,
     /// More than one for `npm test && cargo test`.
     what: Vec<TestTarget>,
+    /// Its output names a number of passed tests.
+    counted: bool,
     stale: bool,
+}
+
+/// A file that a turn changed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChangedFile<'a> {
+    /// From the folder of the turn: `src/a.rs`, or `../docs/a.md` beside it.
+    pub path: &'a str,
+    pub added: usize,
+    pub removed: usize,
+    /// Also when nobody can tell whether it is still there.
+    pub is_deleted: bool,
+    /// The lines are all of this turn. Otherwise earlier work that is not committed may be among them.
+    pub is_exact: bool,
+    /// What `git diff` writes from the first `@@` on.
+    pub diff: &'a str,
+}
+
+impl<'a> ChangedFile<'a> {
+    /// The lines that went and came, with their `-` or `+`.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &'a str> {
+        let lines = self.diff.lines();
+        lines.filter(|line| line.starts_with(['-', '+']))
+    }
+
+    /// Whether it takes a test away or keeps one from running.
+    fn weakens_tests(&self, is_test: bool) -> bool {
+        let has = |mark: char, words: &[&str]| {
+            let mut lines = self.lines().filter(|line| line.starts_with(mark));
+            lines.any(|line| {
+                let line = line.to_ascii_lowercase();
+                words.iter().any(|word| line.contains(word))
+            })
+        };
+        if is_test {
+            let off = ["skip", "ignore", "xfail", ".only("];
+            self.removed > 0 || self.is_deleted || has('+', &off)
+        } else {
+            // Tests may stand in the same file as the code.
+            has('-', &["assert", "#[test]"]) || has('+', &["#[ignore"])
+        }
+    }
+}
+
+/// A changed file as a run may have looked at it.
+struct Seen<'a> {
+    file: &'a ChangedFile<'a>,
+    full_path: String,
+    /// What can test it.
+    families: &'static [&'static str],
 }
 
 /// What a test command covers.
@@ -103,6 +227,33 @@ impl TestTarget {
                 others.all(|one| own.iter().any(|wide| is_within(one, wide)))
             })
     }
+
+    /// Where it ran, in a turn that works in `folder`.
+    fn place(&self, folder: &str) -> String {
+        let to = self.limits.get("cd").and_then(|to| to.first());
+        full_path(folder, to.map_or(".", String::as_str))
+    }
+
+    /// Whether it ran all tests that there are for the kind, the folder and the package of the file,
+    /// or those that it names.
+    fn is_about(&self, seen: &Seen<'_>, folder: &str) -> bool {
+        let (folders, ..) = parts_of(seen.file.path);
+        seen.families.contains(&self.family.as_str())
+            && is_within(&seen.full_path, &self.place(folder))
+            && self.limits.iter().all(|(kind, names)| match kind.as_str() {
+                "" | "cd" => true,
+                "--package" => names.iter().any(|name| folders.contains(&name.as_str())),
+                _ => false,
+            })
+    }
+
+    /// Whether this changed test file was part of it.
+    fn includes(&self, test: &Seen<'_>, folder: &str) -> bool {
+        let place = self.place(folder);
+        let is_named = |name: &String| is_within(&test.full_path, &full_path(&place, name));
+        let mut names = self.limits.get("").into_iter().flatten();
+        self.is_about(test, folder) && (!self.limits.contains_key("") || names.any(is_named))
+    }
 }
 
 /// `tests/test_cart.py::test_total` is within `tests/`.
@@ -122,6 +273,8 @@ fn is_within(narrow: &str, wide: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct TestRuns {
     runs: Vec<Run>,
+    /// What failed before any file was changed. `None`: none was changed yet.
+    red_at_first: Option<Vec<TestTarget>>,
 }
 
 const MAX_RUNS_SHOWN: usize = 8;
@@ -138,6 +291,10 @@ impl TestRuns {
         output: &str,
         folder: &str,
     ) -> bool {
+        if !only_reads(command, 0) {
+            // No tool tells which files a command changes.
+            self.first_change();
+        }
         let Some(found) = find_test(command, folder, 0) else {
             return false;
         };
@@ -155,6 +312,8 @@ impl TestRuns {
             None => TestStatus::Unverified,
         };
         let what = found.targets;
+        // Of several in one line, nobody knows whose tests were counted.
+        let counted = what.len() == 1 && read_summary(output) == TestStatus::Passed;
         // A command that never ran says nothing about an earlier one, and one without a result does
         // not repair a failure.
         if exit_code.is_some() {
@@ -174,8 +333,10 @@ impl TestRuns {
                 status,
                 exit_code: exit_code.filter(|_| conclusive),
                 targets: Vec::new(),
+                is_old: false,
             },
             what,
+            counted,
             stale: false,
         });
         true
@@ -183,9 +344,36 @@ impl TestRuns {
 
     /// Files changed and no test ran after it: earlier passes no longer count, failures stay.
     pub fn files_changed(&mut self) {
+        self.first_change();
         for run in &mut self.runs {
             run.stale = true;
         }
+    }
+
+    /// Files were changed, and nobody knows whether before or after a test: its failure may be the
+    /// agent's own.
+    pub fn first_change_unseen(&mut self) {
+        self.red_at_first.get_or_insert_default();
+    }
+
+    fn first_change(&mut self) {
+        if self.red_at_first.is_none() {
+            let failed = self.runs.iter().filter(|run| {
+                let code = run.summary.exit_code;
+                // With these codes the program itself could not be started. And of several in one
+                // line, nobody knows which one failed.
+                run.summary.status == TestStatus::Failed
+                    && !matches!(code, Some(126 | 127 | 9009))
+                    && run.what.len() == 1
+            });
+            self.red_at_first = Some(failed.flat_map(|run| run.what.clone()).collect());
+        }
+    }
+
+    /// Whether a run that came after the last change has failed.
+    pub fn still_fail(&self) -> bool {
+        let mut runs = self.runs.iter();
+        runs.any(|run| !run.stale && run.summary.status == TestStatus::Failed)
     }
 
     /// Whether runs that still count have passed everything that `earlier` tested.
@@ -199,6 +387,52 @@ impl TestRuns {
         !earlier.targets.is_empty() && asked.all(|one| good.iter().any(|run| run.covers(one)))
     }
 
+    /// Whether the tests show that this change does what it is for. That all of them pass only shows
+    /// that nothing else broke: one must have failed before the first change, or be new. `folder` is
+    /// where the turn works. In doubt it is no.
+    pub fn covers_change(&self, changed: &[ChangedFile<'_>], folder: &str) -> bool {
+        if self.report().status != TestStatus::Passed {
+            return false;
+        }
+        let (mut code, mut tests) = (Vec::new(), Vec::new());
+        for file in changed {
+            let seen = Seen {
+                file,
+                full_path: full_path(folder, file.path),
+                families: families_of(file.path),
+            };
+            let is_test = is_test_path(file.path);
+            if is_document(file.path) {
+                continue;
+            }
+            if !file.is_exact
+                || seen.families.is_empty()
+                || is_test_settings(file.path)
+                || file.weakens_tests(is_test)
+            {
+                return false;
+            }
+            match is_test {
+                true => tests.push(seen),
+                false => code.push(seen),
+            }
+        }
+        let shows = |run: &Run, target: &TestTarget, file: &Seen<'_>| {
+            let included = || tests.iter().filter(|test| target.includes(test, folder));
+            let is_new = |test: &Seen<'_>| test.file.added > 0 && holds_tests(test.file.path);
+            let is_narrow = target.limits.contains_key("");
+            let mut red = self.red_at_first.iter().flatten();
+            target.is_about(file, folder)
+                && (!is_narrow || code.len() == 1 && included().next().is_some())
+                && (red.any(|red| target.covers(red)) || run.counted && included().any(is_new))
+        };
+        let is_covered = |file: &Seen<'_>| {
+            let mut runs = self.runs.iter();
+            runs.any(|run| run.what.iter().any(|target| shows(run, target, file)))
+        };
+        !code.is_empty() && code.iter().all(is_covered)
+    }
+
     pub fn len(&self) -> usize {
         self.runs.len()
     }
@@ -210,6 +444,8 @@ impl TestRuns {
     pub fn report(&self) -> TestReport {
         let has = |status| self.runs.iter().any(|run| run.summary.status == status);
         let stale = self.runs.iter().any(|run| run.stale);
+        let is_good = |run: &Run| !run.stale && run.summary.status == TestStatus::Passed;
+        let has_good = self.runs.iter().any(is_good);
         let status = if has(TestStatus::Failed) {
             TestStatus::Failed
         } else if has(TestStatus::Passed) && !has(TestStatus::Unverified) && !stale {
@@ -220,6 +456,7 @@ impl TestRuns {
         // Failures first: they are the reason why a task stays open.
         let summary = |run: &Run| TestRunSummary {
             targets: run.what.clone(),
+            is_old: run.stale,
             ..run.summary.clone()
         };
         let mut runs: Vec<TestRunSummary> = self.runs.iter().map(summary).collect();
@@ -228,7 +465,10 @@ impl TestRuns {
         TestReport {
             status,
             runs,
-            changed_since: status == TestStatus::Unverified && stale && has(TestStatus::Passed),
+            changed_since: status == TestStatus::Unverified
+                && stale
+                && has(TestStatus::Passed)
+                && !has_good,
         }
     }
 }
@@ -414,19 +654,124 @@ fn find_test(line: &str, folder: &str, depth: usize) -> Option<Found> {
     Some(found)
 }
 
-fn same_folder(to: &str, folder: &str) -> bool {
-    let plain = |path: &str| -> String {
-        let path = path.replace('\\', "/").to_ascii_lowercase();
-        let path = path.trim_end_matches('/').to_string();
-        // Git Bash writes `C:\work` as `/c/work`.
-        match path.as_bytes() {
-            [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => {
-                format!("{}:{}", *drive as char, &path[2..])
-            }
-            _ => path,
+/// Whether a command line surely changes no file of the project. In doubt it is no.
+fn only_reads(line: &str, depth: usize) -> bool {
+    const READS: [&str; 36] = [
+        "cd",
+        "pushd",
+        "popd",
+        "set-location",
+        "ls",
+        "dir",
+        "tree",
+        "cat",
+        "type",
+        "head",
+        "tail",
+        "nl",
+        "wc",
+        "stat",
+        "file",
+        "grep",
+        "egrep",
+        "rg",
+        "findstr",
+        "pwd",
+        "echo",
+        "which",
+        "where",
+        "true",
+        "sleep",
+        "printf",
+        "clear",
+        "cls",
+        // Only for the commands after it.
+        "export",
+        "set",
+        "get-content",
+        "get-childitem",
+        "get-location",
+        "select-string",
+        "select-object",
+        "measure-object",
+    ];
+    let (parts, _) = split_line(line);
+    parts.iter().all(|(_, words)| {
+        let to_a_file = |(at, word): (usize, &String)| {
+            let is_stream = word.rsplit_once(">&").is_some_and(|(_, to)| {
+                !to.is_empty() && to.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            });
+            let to = match word.ends_with('>') {
+                true => words.get(at + 1).unwrap_or(word),
+                false => word,
+            };
+            word.contains('>') && !is_stream && !to.ends_with("/dev/null") && !to.ends_with("$null")
+        };
+        if words.iter().enumerate().any(to_a_file) {
+            return false;
         }
+        let words = without_wrappers(words);
+        let Some(program) = words.first().map(|word| program_name(word)) else {
+            return true;
+        };
+        if let Some(script) = shell_script(&program, words) {
+            return depth < 3 && only_reads(&script, depth + 1);
+        }
+        let sub = words.get(1).map(String::as_str).unwrap_or_default();
+        READS.contains(&program.as_str())
+            || match program.as_str() {
+                "git" => matches!(
+                    sub,
+                    "status" | "diff" | "log" | "show" | "blame" | "ls-files"
+                ),
+                "sed" => sub == "-n",
+                // `.venv/bin/activate`
+                "source" | "." => parts_of(sub).1.eq_ignore_ascii_case("activate"),
+                "find" => !words.iter().any(|word| {
+                    ["-delete", "-exec", "-execdir", "-ok", "-fprint"].contains(&word.as_str())
+                }),
+                // It brings what the project already names.
+                "npm" | "pnpm" | "yarn" | "bun" => {
+                    sub == "ci" || matches!(sub, "install" | "i") && words.len() == 2
+                }
+                _ => matches!(sub, "--version" | "-v" | "-V") && words.len() == 2,
+            }
+            || test_of(&program, words).is_some()
+    })
+}
+
+fn same_folder(to: &str, folder: &str) -> bool {
+    to == "." || (!folder.is_empty() && plain_path(to) == plain_path(folder))
+}
+
+fn plain_path(path: &str) -> String {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let path = path.trim_end_matches('/').to_string();
+    // Git Bash writes `C:\work` as `/c/work`.
+    match path.as_bytes() {
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}:{}", *drive as char, &path[2..])
+        }
+        _ => path,
+    }
+}
+
+/// `path` as seen from `folder`, only for comparing: `../app` and `C:\work\app` can be the same.
+fn full_path(folder: &str, path: &str) -> String {
+    let is_full = path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':');
+    let path = match is_full {
+        true => plain_path(path),
+        false => format!("{}/{}", plain_path(folder), plain_path(path)),
     };
-    to == "." || (!folder.is_empty() && plain(to) == plain(folder))
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 fn program_name(word: &str) -> String {
@@ -705,6 +1050,108 @@ fn is_test_file(word: &str) -> bool {
         && stem
             .split(['_', '-', '.'])
             .any(|part| matches!(part.to_ascii_lowercase().as_str(), "test" | "tests"))
+}
+
+/// The words of a name: `CartTest.php` and `test_cart.py` have `test` among them, `latest.ts` has not.
+fn words_of(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut was_small = false;
+    for c in name.chars() {
+        if !c.is_alphanumeric() || c.is_uppercase() && was_small {
+            words.push(String::new());
+        }
+        if let (true, Some(word)) = (c.is_alphanumeric(), words.last_mut()) {
+            word.extend(c.to_lowercase());
+        }
+        was_small = c.is_lowercase();
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// The folders of a path, the name of the file and its ending.
+fn parts_of(path: &str) -> (Vec<&str>, &str, &str) {
+    let mut folders: Vec<&str> = path.split(['/', '\\']).collect();
+    let file = folders.pop().unwrap_or_default();
+    let (name, end) = file.rsplit_once('.').unwrap_or((file, ""));
+    (folders, name, end)
+}
+
+/// The families of the runners that can test this file. Empty: none that is known.
+fn families_of(path: &str) -> &'static [&'static str] {
+    let (_, _, end) = parts_of(path);
+    match end {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" => {
+            let is_browser =
+                |word: &String| ["e2e", "cypress", "playwright"].contains(&word.as_str());
+            match words_of(path).iter().any(is_browser) {
+                true => &[E2E],
+                false => &[JS, E2E],
+            }
+        }
+        "rs" => &["rust"],
+        "py" => &[PYTHON],
+        "go" => &["go"],
+        "cs" => &["dotnet"],
+        "php" => &["php"],
+        "rb" => &["ruby"],
+        "swift" => &["swift"],
+        "dart" => &["dart"],
+        "ex" | "exs" => &["elixir"],
+        "c" | "cc" | "cpp" | "h" | "hpp" => &["cpp"],
+        _ => &[],
+    }
+}
+
+/// Not `.txt`: `requirements.txt` and `CMakeLists.txt` are none.
+fn is_document(path: &str) -> bool {
+    let end = parts_of(path).2.to_ascii_lowercase();
+    matches!(&*end, "md" | "markdown" | "rst" | "adoc")
+}
+
+fn is_test_word(word: Option<&String>) -> bool {
+    word.is_some_and(|word| ["test", "tests", "spec", "specs"].contains(&word.as_str()))
+}
+
+/// `cart_test.go`, `cart.spec.ts`, `CartTests.cs`, `test_cart.py`; but `test_runs.rs` is code.
+fn is_named_as_test(path: &str) -> bool {
+    let (_, name, end) = parts_of(path);
+    let words = words_of(name);
+    let may_begin = ["py", "rb", "js", "mjs", "cjs", "ts"].contains(&end);
+    is_test_word(words.last()) || may_begin && is_test_word(words.first())
+}
+
+/// A test, or what lies beside the tests to help them.
+fn is_test_path(path: &str) -> bool {
+    let (folders, ..) = parts_of(path);
+    let mut folders = folders.into_iter();
+    is_named_as_test(path) || folders.any(|folder| is_test_word(words_of(folder).last()))
+}
+
+/// A file whose tests a runner finds, and not a helper such as `tests/tools.py`.
+fn holds_tests(path: &str) -> bool {
+    let (folders, _, end) = parts_of(path);
+    let folder = folders.last().copied().unwrap_or_default();
+    is_named_as_test(path) || folder == "__tests__" || folder == "tests" && end == "rs"
+}
+
+/// Decides which tests run and how: `conftest.py`, `jest.config.js`, `tests/setup.ts`.
+fn is_test_settings(path: &str) -> bool {
+    const NAMES: [&str; 10] = [
+        "config",
+        "conf",
+        "setup",
+        "conftest",
+        "setuptests",
+        "noxfile",
+        "mix",
+        "test_helper",
+        "spec_helper",
+        "rails_helper",
+    ];
+    let name = parts_of(path).1.to_ascii_lowercase();
+    let last = name.rsplit('.').next().unwrap_or_default();
+    NAMES.contains(&last)
 }
 
 /// The result in the words of the test runner, for a command line that hides its exit code:
@@ -1044,5 +1491,386 @@ mod tests {
         let report = runs.report();
         assert_eq!(report.status, TestStatus::Unverified);
         assert!(report.changed_since);
+    }
+
+    const SHOP: &str = "C:\\work\\shop";
+    const EDIT: (&str, i32, &str) = ("", 0, "");
+    const NEW_TEST: &str = "@@ -4,0 +5,2 @@\n+def test_empty():\n+    assert total([]) == 0";
+
+    fn runs(steps: &[(&str, i32, &str)]) -> TestRuns {
+        let mut runs = TestRuns::default();
+        for step in steps {
+            match *step {
+                EDIT => runs.files_changed(),
+                (command, code, output) => {
+                    assert!(runs.note(command, Some(code), output, SHOP), "{command}");
+                }
+            }
+        }
+        runs
+    }
+
+    fn file<'a>(path: &'a str, diff: &'a str) -> ChangedFile<'a> {
+        let count = |mark: char| diff.lines().filter(|line| line.starts_with(mark)).count();
+        ChangedFile {
+            path,
+            added: count('+'),
+            removed: count('-'),
+            is_deleted: false,
+            is_exact: true,
+            diff,
+        }
+    }
+
+    fn code(path: &str) -> ChangedFile<'_> {
+        file(path, "@@ -1 +1 @@\n-    total = 1\n+    total = 0")
+    }
+
+    #[test]
+    fn a_test_that_was_red_before_the_change_and_passes_now_covers_it() {
+        let covers = |steps: &[(&str, i32, &str)], path: &str| {
+            runs(steps).covers_change(&[code(path)], SHOP)
+        };
+        let red = ("pytest", 1, "");
+        let green = ("pytest", 0, "5 passed in 0.10s");
+        assert!(covers(&[red, EDIT, green], "cart.py"));
+        assert!(covers(&[red, EDIT, EDIT, red, EDIT, green], "cart.py"));
+        let one_red = ("pytest tests/test_cart.py", 1, "");
+        assert!(covers(&[one_red, EDIT, green], "cart.py"));
+
+        for steps in [
+            &[][..],
+            &[green],
+            &[EDIT, green],
+            // The change itself broke it.
+            &[EDIT, red, EDIT, green],
+            &[green, EDIT, red, EDIT, green],
+            // It was right again before anything was changed.
+            &[red, green, EDIT, green],
+            // Not looked at since the last change.
+            &[red, EDIT, green, EDIT],
+            // There was no such program.
+            &[("pytest", 127, ""), EDIT, green],
+            // Another test was red.
+            &[("npm test", 1, ""), EDIT, green, ("npm test", 0, "")],
+            &[
+                ("npm test && pytest", 1, ""),
+                EDIT,
+                ("npm test && pytest", 0, ""),
+            ],
+            &[red, EDIT, green, ("npm test", 1, "")],
+        ] {
+            assert!(!covers(steps, "cart.py"), "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_command_changed_before_the_test_is_not_red_at_first() {
+        let covers = |first: &[&str], unseen: bool| {
+            let mut runs = TestRuns::default();
+            for command in first {
+                runs.note(command, Some(0), "", SHOP);
+            }
+            runs.note("pytest", Some(1), "", SHOP);
+            if unseen {
+                runs.first_change_unseen();
+            }
+            runs.files_changed();
+            runs.note("pytest", Some(0), "5 passed in 0.10s", SHOP);
+            runs.covers_change(&[code("cart.py")], SHOP)
+        };
+        assert!(covers(&[], false));
+        assert!(!covers(&[], true));
+        for command in [
+            "ls -la && cat cart.py | head -20",
+            "cd shop; git status 2>&1",
+            "rg -n total src 2>/dev/null",
+            "bash -lc \"sed -n '1,40p' cart.py\"",
+            "find . -name '*.py'",
+            "npm install",
+            "node --version",
+            "source .venv/bin/activate",
+            "export CI=1",
+            "set -o pipefail; ls | head",
+        ] {
+            assert!(covers(&[command], false), "{command}");
+        }
+        for command in [
+            "sed -i 's/1/2/' cart.py",
+            "cat > cart.py <<'EOF'\ntotal = 1\nEOF",
+            "echo 'total = 1' >> cart.py",
+            "python fix.py",
+            "powershell -Command \"Set-Content cart.py 'total = 1'\"",
+            "git checkout main -- cart.py",
+            "find . -name '*.orig' -delete",
+            "npm install left-pad",
+            "source setup.sh",
+            "printf 'total = 1' > cart.py",
+        ] {
+            assert!(!covers(&[command], false), "{command}");
+        }
+        // Red before the command that changed it.
+        let steps = [("pytest", 1), ("sed -i 's/1/2/' cart.py", 0), ("pytest", 0)];
+        let mut runs = TestRuns::default();
+        for (command, code) in steps {
+            runs.note(command, Some(code), "", SHOP);
+        }
+        runs.first_change_unseen();
+        assert!(runs.covers_change(&[code("cart.py")], SHOP));
+    }
+
+    #[test]
+    fn the_judge_reads_when_a_test_failed() {
+        let steps = [("npm test", 1, ""), EDIT, ("pytest", 2, "")];
+        let text = runs(&steps).report().for_judge();
+        assert_eq!(
+            text,
+            "- npm test: FAILED (exit code 1), before the last change of a file\n\
+             - pytest: FAILED (exit code 2)"
+        );
+        for (code, last) in [(0, "passed"), (1, "FAILED (exit code 1)")] {
+            let report =
+                runs(&[("npm test", 0, ""), EDIT, ("npm test -- cart", code, "")]).report();
+            let text = report.for_judge();
+            assert!(text.contains(&format!("cart: {last}")), "{text}");
+            let old = "npm test: passed, before the last change of a file";
+            assert!(text.contains(old), "{text}");
+            assert!(!text.contains("after the last passing run"), "{text}");
+        }
+        let changed = runs(&[("npm test", 0, ""), EDIT]).report();
+        assert!(changed.for_judge().contains("after the last passing run"));
+    }
+
+    #[test]
+    fn new_lines_in_a_test_that_ran_cover_a_change() {
+        let covers = |command: &str, output: &str, files: &[ChangedFile<'_>]| {
+            runs(&[EDIT, (command, 0, output)]).covers_change(files, SHOP)
+        };
+        let ok = "5 passed in 0.10s";
+        let new_test = file("tests/test_cart.py", NEW_TEST);
+        let both = [code("cart.py"), new_test];
+        assert!(covers("pytest", ok, &both));
+        assert!(covers("pytest tests/", ok, &both));
+        assert!(covers("pytest tests/test_cart.py -q", ok, &both));
+        let readme = file("README.md", "@@ -1 +1 @@\n-old\n+new");
+        assert!(covers("pytest", ok, &[both[0], both[1], readme]));
+        let shipping = code("shipping.py");
+        assert!(covers("pytest", ok, &[both[0], both[1], shipping]));
+
+        for (command, output) in [
+            ("pytest", ""),
+            ("pytest", "no tests ran in 0.01s"),
+            ("pytest -k cart", ok),
+            ("pytest --ignore tests/slow", ok),
+            ("pytest tests/test_shipping.py", ok),
+            ("pytest tests/test_cart.py::test_total", ok),
+            ("cd ui && pytest", ok),
+            ("make test", ok),
+            ("npm test", ok),
+            ("npm test && pytest", ok),
+        ] {
+            assert!(!covers(command, output, &both), "{command} {output}");
+        }
+        let two = [both[0], both[1], shipping];
+        assert!(!covers("pytest tests/test_cart.py", ok, &two));
+
+        let weaker = file("tests/test_cart.py", "@@ -1 +1 @@\n-assert a\n+assert b");
+        let skipped = file("tests/test_cart.py", "@@ -1,0 +2 @@\n+@pytest.mark.skip");
+        for other in [
+            weaker,
+            skipped,
+            file("tests/conftest.py", NEW_TEST),
+            file("tests/tools.py", NEW_TEST),
+            file("package.json", NEW_TEST),
+            ChangedFile {
+                is_exact: false,
+                ..new_test
+            },
+            ChangedFile {
+                is_deleted: true,
+                ..new_test
+            },
+        ] {
+            assert!(!covers("pytest", ok, &[both[0], other]), "{other:?}");
+        }
+        assert!(
+            !covers("pytest", ok, &[new_test, readme]),
+            "no code changed"
+        );
+        assert!(
+            !covers("pytest", ok, &[both[0], readme]),
+            "a green suite alone"
+        );
+        // The name of a test says nothing about what is new in the code.
+        assert!(!covers("pytest tests/test_cart.py", ok, &[both[0]]));
+    }
+
+    #[test]
+    fn a_run_covers_only_the_folder_and_the_package_it_was_for() {
+        let covers = |command: &str, path: &str| {
+            runs(&[(command, 1, ""), EDIT, (command, 0, "")]).covers_change(&[code(path)], SHOP)
+        };
+        for (command, path) in [
+            ("cd app && npm test", "app/src/cart.ts"),
+            ("cd app && npm test", "app\\src\\cart.ts"),
+            ("cd ./app/ && npm test", "app/src/cart.ts"),
+            ("cd C:\\work\\shop\\app; npm test", "app/src/cart.ts"),
+            ("cd /c/Work/shop/app && npm test", "app\\src\\cart.ts"),
+            ("cd .. && npm test", "app/src/cart.ts"),
+            ("cd ../lib && npm test", "../lib/cart.ts"),
+            ("cargo test -p cart", "crates/cart/src/lib.rs"),
+            ("cargo test -p cart -p ship", "crates\\ship\\src\\lib.rs"),
+            ("cargo test --workspace", "crates/ship/src/test_runs.rs"),
+            ("npx playwright test", "src/cart.vue"),
+            ("go test ./...", "cart/cart.go"),
+        ] {
+            assert!(covers(command, path), "{command} {path}");
+        }
+        for (command, path) in [
+            ("cd app && npm test", "application/cart.ts"),
+            ("cd app && npm test", "../app/cart.ts"),
+            ("npm test", "../lib/cart.ts"),
+            ("cd / && npm test", "app/src/cart.ts"),
+            ("npm run test:unit", "src/cart.ts"),
+            ("cargo test -p cart", "crates/ship/src/lib.rs"),
+            // The folder of the project has this name, which says nothing about the package.
+            ("cargo test -p shop", "crates/ship/src/lib.rs"),
+            ("cargo test --exclude ship", "crates/cart/src/lib.rs"),
+            ("make test", "src/cart.c"),
+            ("npm test", "src/cart.css"),
+        ] {
+            assert!(!covers(command, path), "{command} {path}");
+        }
+        // Tests that stand beside the code they test.
+        let rust = |diff: &str| {
+            let steps = [("cargo test", 101, ""), EDIT, ("cargo test", 0, "")];
+            runs(&steps).covers_change(&[file("src/cart.rs", diff)], SHOP)
+        };
+        assert!(rust("@@ -1 +1 @@\n-    a + b\n+    a - b"));
+        assert!(!rust(
+            "@@ -1 +1 @@\n-        assert_eq!(sum(), 3);\n+    a - b"
+        ));
+        assert!(!rust("@@ -1,0 +2 @@\n+    #[ignore]"));
+    }
+
+    #[test]
+    fn test_files_are_known_by_their_name_or_their_folder() {
+        for path in [
+            "tests/tools.py",
+            "src/__tests__/cart.js",
+            "Shop.Tests\\Helper.cs",
+            "test_cart.py",
+            "cart_test.go",
+            "src/cart.spec.ts",
+            "CartTest.php",
+            "src/cart/tests.rs",
+        ] {
+            assert!(is_test_path(path), "{path}");
+        }
+        for path in [
+            "src/latest.ts",
+            "src/contest.py",
+            "src/test_runs.rs",
+            "src/test-runner/run.ts",
+            "src/Testimonials.tsx",
+        ] {
+            assert!(!is_test_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_old_failure_is_told_from_a_new_one() {
+        let ends = |command: &str, code: i32| after(&[(command, code)]);
+        // The newest first.
+        let is_old = |now: &TestReport, earlier: &[TestReport]| {
+            let mut failures = now.failures().peekable();
+            failures.peek().is_some() && failures.all(|run| had_failed(run, earlier))
+        };
+        let red = ends("npm test", 1);
+        // As stored with the answer.
+        let stored = serde_json::to_string(&red).unwrap();
+        let stored: TestReport = serde_json::from_str(&stored).unwrap();
+        for (now, earlier) in [
+            (red.clone(), vec![red.clone()]),
+            (ends("npx jest --silent", 1), vec![red.clone()]),
+            (red.clone(), vec![ends("npm test -- cart", 1)]),
+            (red.clone(), vec![stored]),
+            // The report between them says nothing about it.
+            (red.clone(), vec![ends("npm test -- cart", 0), red.clone()]),
+            (
+                red.clone(),
+                vec![ends("pytest", 0), after(&[]), red.clone()],
+            ),
+        ] {
+            assert!(is_old(&now, &earlier), "{now:?} {earlier:?}");
+        }
+        for (now, earlier) in [
+            (red.clone(), vec![ends("npm test", 0)]),
+            (red.clone(), vec![after(&[])]),
+            (red.clone(), vec![]),
+            (ends("npm test", 0), vec![red.clone()]),
+            (ends("npm test", 2), vec![red.clone()]),
+            (ends("npm test -- cart", 1), vec![red.clone()]),
+            (ends("pytest", 1), vec![red.clone()]),
+            (after(&[("npm test", 1), ("pytest", 1)]), vec![red.clone()]),
+            // It was right again in between.
+            (red.clone(), vec![ends("npm test", 0), red.clone()]),
+            (
+                red.clone(),
+                vec![ends("npm test -- cart", 0), ends("npm test -- cart", 1)],
+            ),
+        ] {
+            assert!(!is_old(&now, &earlier), "{now:?} {earlier:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_report_tells_how_the_same_tests_ended() {
+        let asked = |command: &str| after(&[(command, 1)]).runs.remove(0);
+        let npm = asked("npm test");
+        assert_eq!(after(&[("npm test", 0)]).last_result(&npm), Some(true));
+        assert_eq!(after(&[("npm test", 1)]).last_result(&npm), Some(false));
+        assert_eq!(after(&[("npx vitest", 0)]).last_result(&npm), Some(true));
+        let cart = asked("npm test -- cart");
+        assert_eq!(after(&[("npm test", 0)]).last_result(&cart), Some(true));
+        for (runs, wanted) in [
+            (["npm test", "npm test -- cart"], [Some(false), Some(true)]),
+            (["npm test -- cart", "pytest"], [None, Some(false)]),
+        ] {
+            let report = after(&[(runs[0], 1), (runs[1], 0)]);
+            assert_eq!(report.status, TestStatus::Failed);
+            let results = [&npm, &cart].map(|run| report.last_result(run));
+            assert_eq!(results, wanted, "{runs:?}");
+        }
+        let part = runs(&[("npm test", 0, ""), EDIT, ("npm test -- cart", 0, "")]).report();
+        let results = [&npm, &cart].map(|run| part.last_result(run));
+        assert_eq!(results, [Some(false), Some(true)]);
+        let newer = after(&[("npm test", 0), ("npm test -- cart", 1)]);
+        assert_eq!(newer.last_result(&cart), Some(false));
+        let two = asked("npm test && pytest");
+        assert_eq!(after(&[("npm test", 0)]).last_result(&two), None);
+        let all = after(&[("npm test", 0), ("pytest", 0)]);
+        assert_eq!(all.last_result(&two), Some(true));
+
+        // Nobody can tell.
+        assert_eq!(after(&[]).last_result(&npm), None);
+        assert_eq!(after(&[("pytest", 0)]).last_result(&npm), None);
+        // It was good, and nobody looked again after the last change.
+        for steps in [
+            &[("npm test", 0, ""), EDIT][..],
+            &[("npm test", 0, ""), EDIT, ("pytest", 1, "")],
+        ] {
+            let report = runs(steps).report();
+            assert_eq!(report.last_result(&npm), Some(false), "{steps:?}");
+            let stored = serde_json::to_string(&report).unwrap();
+            let stored: TestReport = serde_json::from_str(&stored).unwrap();
+            assert_eq!(stored, report);
+        }
+        let without_targets = TestRunSummary {
+            targets: Vec::new(),
+            ..npm
+        };
+        let passed = after(&[("npm test", 0)]);
+        assert_eq!(passed.last_result(&without_targets), None);
     }
 }

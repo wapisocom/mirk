@@ -8411,7 +8411,18 @@ label.approval-option:hover {
 
 /* ---------- Test results and open tasks ---------- */
 .tests-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.judge-worked-in {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 .tests-pill.is-pass {
@@ -9088,10 +9099,16 @@ label.approval-option:hover {
   gap: 6px 24px;
 }
 
-.token-lists ul {
+.token-lists ul,
+.token-work ul {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.token-work {
+  font-size: 12px;
+  line-height: 1.7;
 }
 
 .token-lists li {

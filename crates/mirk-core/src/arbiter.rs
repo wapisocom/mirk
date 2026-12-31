@@ -476,6 +476,9 @@ mod tests {
 
     fn ranked(slug: &str, feasible: bool, utility: f64) -> RankedModelCandidate {
         RankedModelCandidate {
+            archetype: crate::router::ModelArchetype::General,
+            effort: None,
+            strength: None,
             slug: slug.to_string(),
             name: slug.to_string(),
             creator: "test".to_string(),

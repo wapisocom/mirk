@@ -7,6 +7,7 @@ pub mod computers;
 pub mod devsly;
 pub mod executor;
 pub mod gentle_reading;
+pub mod judge;
 pub mod known_transcripts;
 pub mod model_discovery;
 pub mod morse_agent;
@@ -36,6 +37,10 @@ pub use executor::{
     discover_installed_clis, execute_bridge_job, execute_bridge_job_with_policy,
     resolve_engine_invocation, resolve_engine_launch, validate_working_dir, verify_cmd_permitted,
     EngineLaunch, ExecPolicy, JobExecutionSummary, StreamLine, TIMEOUT_EXIT_CODE,
+};
+pub use judge::{
+    execute_arbiter_review_turn, execute_arbiter_review_turn_with_creds, parse_arbiter_verdict,
+    ArbiterReviewOutput, JudgedRequest, JUDGE_ADVISORY_MIN_SCORE,
 };
 pub use model_discovery::{
     claude_known_catalog_models, credential_fingerprint, credentials_from_env,
@@ -67,17 +72,15 @@ pub use provider_setup::{
     LoginPollOutcome, NextStep, ProviderAuthStatus, SdkActionDetail,
 };
 pub use providers::{
-    apply_benchlm_scores, build_provider_routing_profiles, execute_arbiter_review_turn,
-    execute_arbiter_review_turn_with_creds, execute_provider_chat_turn,
+    apply_benchlm_scores, build_provider_routing_profiles, execute_provider_chat_turn,
     execute_provider_chat_turn_streaming, execute_provider_chat_turn_streaming_with_perms,
     execute_provider_chat_turn_streaming_with_tasks, execute_provider_chat_turn_with_creds,
     extract_real_git_diff, install_provider_sdk, is_safe_session_id, launch_provider_sdk_login,
-    locate_sdk_binary, open_claude_session_in_desktop, parse_arbiter_verdict, probe_all_providers,
+    locate_sdk_binary, open_claude_session_in_desktop, probe_all_providers,
     probe_all_providers_detailed, probe_all_providers_detailed_with,
     probe_all_providers_with_discovery, specs_from_discovered, take_finished_steps,
-    ArbiterReviewOutput, ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail,
-    ProviderProbeReport, ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
-    JUDGE_ADVISORY_MIN_SCORE,
+    ProviderDiscoveryInfo, ProviderId, ProviderModelSpec, ProviderProbeDetail, ProviderProbeReport,
+    ProviderTurnOutput, RealGitDiff, SdkActionOutcome,
 };
 pub use session_importer::{
     chat_title, compile_handoff_capsule, discover_claude_desktop_sessions,
@@ -95,7 +98,8 @@ pub use tunnel::{
     AGENT_TOKEN_ENV,
 };
 pub use usage::{
-    compute_model_limit_status, detect_limit_error, fetch_provider_usage, forget_claude_limits,
-    keep_claude_limits, limited_claude_family, try_claude_again, ModelLimitStatus, ProviderUsage,
-    UsageWindow, CLAUDE_REFUSAL_HOLDS,
+    ask_for_limits, compute_model_limit_status, detect_limit_error, fetch_provider_usage,
+    forget_claude_limits, is_morse_empty, keep_claude_limits, limit_reset_told, refused_slugs,
+    try_claude_again, LimitQuestion, ModelLimitStatus, ProviderUsage, Refusal, UsageWindow,
+    REFUSAL_HOLDS,
 };

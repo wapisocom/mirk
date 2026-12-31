@@ -66,6 +66,15 @@ pub struct ChatTokens {
     pub messages: HashMap<String, TokenSums>,
 }
 
+/// The newest answer a tool gave in a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastCall {
+    pub at: DateTime<Utc>,
+    pub model: String,
+    /// How much the tool had in mind at the end; 0 when it does not say.
+    pub context: u64,
+}
+
 pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS token_use (
         id INTEGER PRIMARY KEY,
         at TEXT NOT NULL,
@@ -140,6 +149,25 @@ impl MirkStore {
             by_purpose: shares("purpose")?,
             by_model: shares("model")?,
         })
+    }
+
+    pub fn last_call(&self, thread_id: &str, provider: &str) -> Result<Option<LastCall>> {
+        let row = self
+            .lock()
+            .query_row(
+                "SELECT at, model, context FROM token_use WHERE thread_id = ?1 AND provider = ?2
+                    AND purpose IN ('answer', 'rework') ORDER BY context > 0 DESC, id DESC LIMIT 1",
+                [thread_id, provider],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get::<_, i64>(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(at, model, context)| {
+            Some(LastCall {
+                at: DateTime::parse_from_rfc3339(&at).ok()?.with_timezone(&Utc),
+                model,
+                context: context.max(0) as u64,
+            })
+        }))
     }
 
     pub fn chat_tokens(&self, thread_id: &str) -> Result<ChatTokens> {
@@ -222,15 +250,25 @@ mod tests {
         };
         assert_eq!(chat.messages, HashMap::from([("m1".to_string(), sums)]));
         assert_eq!((chat.total.calls, chat.context), (3, 6000));
+        let last = store.last_call("t1", "claude_code").unwrap().unwrap();
+        assert_eq!((last.model.as_str(), last.context), ("opus", 6000));
+        store.add_token_use(&used("step", "haiku", 1, 1)).unwrap();
+        // A correction outside of the chat's own session, too.
+        store.add_token_use(&used("rework", "opus", 2, 0)).unwrap();
+        assert_eq!(store.last_call("t1", "claude_code").unwrap(), Some(last));
+        assert_eq!(store.last_call("t1", "openai_codex").unwrap(), None);
 
         store.delete_thread("t1").unwrap();
         assert_eq!(store.chat_tokens("t1").unwrap(), ChatTokens::default());
         let report = store
             .token_report(Utc::now() - chrono::Duration::days(1))
             .unwrap();
-        assert_eq!((report.total.calls, report.total.fresh), (3, 108));
+        assert_eq!((report.total.calls, report.total.fresh), (5, 111));
         let names = |list: &[TokenShare]| list.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&report.by_purpose), ["answer", "review"]);
+        assert_eq!(
+            names(&report.by_purpose),
+            ["answer", "review", "rework", "step"]
+        );
         assert_eq!(names(&report.by_model), ["opus", "haiku"]);
         let later = store
             .token_report(Utc::now() + chrono::Duration::days(1))

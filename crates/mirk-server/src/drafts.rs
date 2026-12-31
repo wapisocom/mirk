@@ -24,8 +24,8 @@ pub(crate) struct Draft {
     /// Finished steps of a relay, and the one that runs now.
     steps: Vec<PipelineStepSummary>,
     running_step: Option<PipelineStepSummary>,
-    /// See [`Draft::is_reworked`].
-    reworked: bool,
+    /// Why the chat's session at the tool ends with another text, see [`Draft::is_reworked`].
+    reworked: Option<&'static str>,
     text: String,
     /// The tool showed that it has the message: it wrote, did something or asked.
     worked: bool,
@@ -130,7 +130,15 @@ impl Draft {
 
     /// The session of the tool gets another text for the finished answer.
     pub(crate) fn is_reworked(&mut self) {
-        self.reworked = true;
+        self.reworked = Some("The corrections were stopped before they were done.");
+    }
+
+    /// The corrected answer takes the place of the first one. `is_apart`: the chat's session at the
+    /// tool ends with another text.
+    pub(crate) fn was_corrected(&mut self, whole: String, is_apart: bool) {
+        self.finishes(whole, &[]);
+        let why = "This answer was stopped before the Judge had read it.";
+        self.reworked = is_apart.then_some(why);
     }
 
     pub(crate) fn works(&mut self) {
@@ -223,7 +231,7 @@ impl Draft {
             saved_tokens_pct: None,
             code_diff: None,
             handoff: None,
-            arbiter: (self.reworked || !steps.is_empty())
+            arbiter: (self.reworked.is_some() || !steps.is_empty())
                 .then(|| stopped_verdict(steps, self.reworked)),
             pictures: Vec::new(),
             needs_approval: false,
@@ -233,25 +241,26 @@ impl Draft {
 }
 
 /// For a stopped relay or rework. It also tells that no session of the chat holds this answer.
-fn stopped_verdict(pipeline_steps: Vec<PipelineStepSummary>, reworked: bool) -> ArbiterVerdictData {
+fn stopped_verdict(
+    pipeline_steps: Vec<PipelineStepSummary>,
+    reworked: Option<&str>,
+) -> ArbiterVerdictData {
     ArbiterVerdictData {
         judge_model_slug: "mirk-internal-arbiter".to_string(),
         judge_model_name: "Mirk Arbiter".to_string(),
         verdict: "unverified".to_string(),
         score: 0.0,
         min_required: MIN_ARBITER_SCORE,
-        summary: match reworked {
-            true => "The corrections after the Judge were stopped before they were done.",
-            false => "This relay was stopped before it was done.",
-        }
-        .to_string(),
+        summary: reworked
+            .unwrap_or("This relay was stopped before it was done.")
+            .to_string(),
         issues: Vec::new(),
         role_reason: String::new(),
         execution_score: None,
         routing_score: None,
         data_flow_score: None,
         refinement_applied: false,
-        refined_in_session: reworked,
+        refined_in_session: reworked.is_some(),
         pipeline_steps,
         criteria: Vec::new(),
         judge_unscored: true,
@@ -259,6 +268,7 @@ fn stopped_verdict(pipeline_steps: Vec<PipelineStepSummary>, reworked: bool) -> 
         initial_score: None,
         tests: None,
         only_tests_failed: false,
+        course: None,
     }
 }
 

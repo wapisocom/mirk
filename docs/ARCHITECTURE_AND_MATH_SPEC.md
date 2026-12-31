@@ -7,10 +7,10 @@
 > **STATUS NOTICE: this is a design specification, not a description of shipped behavior.**
 > It states targets and formulas. The implementation (v0.3.x) diverges in several places:
 >
-> - **Not implemented / not wired up:** PostgreSQL (SQLite only), Devsly MCP OAuth and the "16 tools" index, mobile/web/voice approval relay, Beta-Binomial online learning and EWMA latency in the running router (the update code exists but is never called in production), federated telemetry, the Phase 4 verification orchestrator, direct provider SDK dispatch, KV-prefix pinning, <450-token capsule bound.
+> - **Not implemented / not wired up:** PostgreSQL (SQLite only), Devsly MCP OAuth and the "16 tools" index, mobile/web/voice approval relay, EWMA latency in the running router, federated telemetry, the Phase 4 verification orchestrator, direct provider SDK dispatch, KV-prefix pinning, <450-token capsule bound.
 > - **Weaker than specified:** "signed human confirmation" (approval is a client-asserted event, no signature); the arbiter rubric (`state_invariants_intact`, `step_budget_satisfied`, `router_feasible_and_optimal`, `safety_and_path_hygiene_ok` and `linter_warnings` are fixed placeholder inputs in the server and in `mirk audit`); AST skeletonization (line-based heuristic); knapsack (greedy); hub mode (no authentication).
 > - **Different constants:** routing-mode weights and skill weights/threshold in code differ from the tables below (e.g. `CriticalCode` is 0.72/0.20/0.04/0.04 in code; skill α/β/γ = 0.68/0.25/0.07 and θ = 0.22, k = 3).
-> - **Known behavioral gaps** (tracked in `MIRK_ANALIZ_RAPORU.md`): FIFO ordering after a `FAILED` terminal, token estimation under-counting CJK text, substring-based approval and category matching.
+> - **Known behavioral gaps:** FIFO ordering after a `FAILED` terminal, token estimation under-counting CJK text, substring-based approval and category matching.
 >
 > Percentages such as "82%-94%" or "75%-90%" token savings and "100% budget compliance" are design goals, not measurements.
 
@@ -117,13 +117,13 @@ where $\sum_{i=1}^4 w_i = 1, \; w_i \ge 0$, and $m^* = \arg\max_{m \in M} U(m, T
 
 ### 3.2 Component Formulations
 
-1. **Bayesian Beta-Binomial Quality Posterior (design; online updates are not wired into the running router) $Q(m, c_T) \in [0, 1]$:**
-   Each $(m, c_T)$ pair maintains calibrated Beta parameters $(\alpha_{m, c_T}, \beta_{m, c_T})$ updated online after every `VERIFYING` phase with exponential forgetting factor $\lambda = 0.98$:
+1. **Bayesian Beta-Binomial Quality Posterior $Q(m, c_T) \in [0, 1]$:**
+   Each $(m, c_T)$ pair maintains Beta parameters $(\alpha_{m, c_T}, \beta_{m, c_T})$, updated online after every answer whose quality is known, with exponential forgetting factor $\lambda = 0.96$:
    $$Q(m, c_T) = \frac{\alpha_{m, c_T}}{\alpha_{m, c_T} + \beta_{m, c_T}}$$
-   - On verification pass with normalized Arbiter score $s \in [0.95, 1.0]$:
-     $$\alpha_{m, c_T} \leftarrow \lambda \alpha_{m, c_T} + s, \qquad \beta_{m, c_T} \leftarrow \lambda \beta_{m, c_T} + (1 - s)$$
-   - On verification failure:
-     $$\alpha_{m, c_T} \leftarrow \lambda \alpha_{m, c_T}, \qquad \beta_{m, c_T} \leftarrow \lambda \beta_{m, c_T} + 1$$
+   - For an answer of quality $g \in [0, 1]$ that counts with weight $w \in (0, 1]$:
+     $$\alpha_{m, c_T} \leftarrow \lambda \alpha_{m, c_T} + w g, \qquad \beta_{m, c_T} \leftarrow \lambda \beta_{m, c_T} + w (1 - g)$$
+   - Tests give $g = 0.95$ when they passed and $g = 0$ when they failed, with $w = 1$. A failure counts only when it came after the last change and when the same tests had passed at the end of an earlier answer of the chat: otherwise it may be an old one, and the tests say nothing. When Mirk sent the failure back to the model, it does not count either if the model answered without correcting a file. Where nothing is sent back (*Judge: Off* or *Always*, *Token saver: Off*, security work), or when the correction ended with an error, the first two conditions decide alone. A review alone gives $g = s / 100$ for its score $s$, or $g = 0$ when it did not pass, with $w = 1/2$; together with tests it is a third of the mean. The person's word that something still does not work gives $g = 0$ with $w = 1$.
+   - The pair is used only when $\alpha_{m, c_T} + \beta_{m, c_T} \ge 4.6$, that is from five answers with $w = 1$ on.
 
 2. **Context & Cache Warmth Affinity $F_{\text{ctx}}(m, T) \in [0, 1]$:**
    - $1.0$ if $R_{\text{local}}(T) = 1$ and $m$ runs through an attached local `mirk-bridge` with warm workspace access (e.g., `ClaudeCode`), OR if $m$ holds an active KV-prefix cache for `session_id`.
@@ -232,13 +232,13 @@ Design: every architecture plan, routing decision, context package, and verifica
 
 The previous revision of this section contained a "Self-Scored Arbiter Audit" with a composite
 score of 97.6/100. That score was self-assigned, was not produced by running the arbiter against the
-implementation and has been withdrawn. An independent review (`MIRK_ANALIZ_RAPORU.md`) scored the
+implementation and has been withdrawn. An independent review (not in this repository) scored the
 implementation at 44/100 under its own rubric and found that the code does not meet the >= 95 target.
 
 | Subsystem | Status in v0.3.x |
 | :--- | :--- |
 | Session State Machine & FIFO Lock | Implemented. `EXECUTING -> COMPLETED` is forbidden in the FSM and in a DB `CHECK`. Known gaps: FIFO ordering after `FAILED`, client-supplied events can bypass the verification/approval gates. |
-| Smart Router $U(m, T)$ | Implemented as a heuristic using BenchLM data. Online learning, EWMA latency and skill telemetry are not wired in. |
+| Smart Router $U(m, T)$ | Implemented as a heuristic using BenchLM data. It learns from tests, reviews and what the person reports (section 3.2). EWMA latency and skill telemetry are not wired in. |
 | Devsly MCP Skill Scorer | Scoring code exists; the Devsly catalog/OAuth client is a stub and not used by the running app. |
 | Ultra Token Engine | Partial: heuristic token estimation, line-based skeletonizer, greedy packing. |
 | Cross-Platform Bridge | Implemented for path normalization and importers. The tunnel is experimental and unauthenticated. |
