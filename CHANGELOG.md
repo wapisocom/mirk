@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-31
+
 ### Added
 - **Name a file with @.** Type `@` in the message box and a few letters, and Mirk lists the files and folders of the
   project; what you worked on last comes first. Enter puts the path into the message, Tab goes into a folder.
@@ -373,7 +375,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/wapisocom/mirk/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/wapisocom/mirk/compare/v0.8.6...v0.9.0
 [0.8.6]: https://github.com/wapisocom/mirk/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/wapisocom/mirk/compare/v0.8.4...v0.8.5
