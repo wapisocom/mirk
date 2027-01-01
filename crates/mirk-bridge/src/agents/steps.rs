@@ -166,9 +166,9 @@ mod tests {
 
     #[test]
     fn a_key_whose_beginning_was_cut_away_is_not_shown() {
-        let key = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n".repeat(MAX_RAW / 20);
+        let body = "MIIEabcdefghijklmnop0123456789AB\n".repeat(MAX_RAW / 20);
         let raw =
-            format!("-----BEGIN PRIVATE KEY-----\n{key}-----END PRIVATE KEY-----\nall done\n");
+            format!("-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\nall done\n");
         let shown = shown_output(&raw).unwrap();
         assert_eq!(shown, "… (The beginning is left out) …\nall done");
     }

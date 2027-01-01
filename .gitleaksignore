@@ -1,0 +1,3 @@
+# Single findings that were looked at and are no secrets: commit:file:rule:line
+# The public beginning of every RSA key, repeated, in a test of what is hidden.
+e8703f91c837c3759aad673e066d95ffc3c5bbb4:crates/mirk-bridge/src/agents/steps.rs:generic-api-key:169
