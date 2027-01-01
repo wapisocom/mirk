@@ -431,6 +431,9 @@ async fn stop_ends_at_once_when_claude_has_not_begun_with_a_message() {
         ],
     ]);
     let (handle, mut events, turn) = start_turn(request(&fake)).await.unwrap();
+    // Before that Claude may just be done, and then the answer is not a stopped one.
+    let answer = AgentEvent::Text("A helper looks at it.".to_string());
+    while events.recv().await.expect("the answer") != answer {}
     assert!(handle.say(a_message("t-2")).await);
     handle.stop().await;
     let began = Instant::now();
