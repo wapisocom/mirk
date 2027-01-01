@@ -1525,6 +1525,7 @@ function toggleDrawer() {
   setDrawerOpen(!drawerIsOpen());
   if (!smallWindow.matches) localStorage.setItem("mirk-drawer", drawerIsOpen() ? "open" : "closed");
   paintPreview();
+  seeChanges();
 }
 
 /** An open preview stays open when the window becomes wider or smaller. */
@@ -1534,6 +1535,7 @@ function moveDrawer() {
   root.classList.remove("drawer-over");
   if (isShown) setDrawerOpen(true);
   paintPreview();
+  seeChanges();
 }
 
 function withBootTimeout(promise, ms = 4500) {
@@ -6781,7 +6783,7 @@ function withoutOldQueue(data, told, taskId) {
 
 function withoutOldState(data, told) {
   if (told === toldOfTurn || !data?.session) return data;
-  return { ...data, session: { ...data.session, state: state.sessionState } };
+  return { ...data, live_work: null, session: { ...data.session, state: state.sessionState } };
 }
 
 /** Shows the open chat as the answer to a change tells it. One that took long, or came only when it was asked for
@@ -6815,6 +6817,9 @@ function messageOnItsWay(messages, queue) {
   return isThere ? null : own;
 }
 
+/** Those of a stopped answer come a moment later, while the next message runs already. */
+const filesOf = (messages) => messages.map(({ work }) => (work ? `${work.files}${work.sight}` : "")).join();
+
 function applyThreadPayload(data) {
   if (!data || !data.thread) return;
   const prevThreadId = state.activeThreadId;
@@ -6822,7 +6827,7 @@ function applyThreadPayload(data) {
   const nextMsgs = data.messages || [];
   const nextQueue = data.session?.pending_queue || [];
   const lastM = nextMsgs[nextMsgs.length - 1];
-  const nextFp = `${data.thread.thread_id}:${nextMsgs.length}:${lastM?.message_id || ""}:${lastM?.needs_approval ? 1 : 0}:${nextQueue.length}:${nextQueue[0]?.queue_id || ""}`;
+  const nextFp = `${data.thread.thread_id}:${nextMsgs.length}:${lastM?.message_id || ""}:${lastM?.needs_approval ? 1 : 0}:${nextQueue.length}:${nextQueue[0]?.queue_id || ""}:${filesOf(nextMsgs)}`;
   applyThreadPayload._fp = nextFp;
 
   state.activeThread = tidyThreadRecord(data.thread);
@@ -6838,6 +6843,8 @@ function applyThreadPayload(data) {
     state.liveStageDetail = null;
     state.liveStageModel = null;
     state.liveStageSource = null;
+    state.liveWork = null;
+    openWork.clear();
     state.turnBeganAt = 0;
     stageSwitchChat(prevThreadId, data.thread.thread_id, data.session?.state || "IDLE");
   }
@@ -6851,9 +6858,11 @@ function applyThreadPayload(data) {
       state.liveStageDetail = null;
       state.liveStageModel = null;
       state.liveStageSource = null;
+      state.liveWork = null;
       stageOnSessionState(data.session.state);
     } else if (!data.isDraftOld && task && applyThreadPayload._task && task !== applyThreadPayload._task) {
       state.liveStreamDraft = null;
+      state.liveWork = null;
     }
   }
   applyThreadPayload._task = task;
@@ -6864,6 +6873,7 @@ function applyThreadPayload(data) {
     state.liveStreamDraft = data.draft.text || null;
     state.liveStageModel ||= data.draft.model_name || null;
   }
+  if (data.live_work) noteLiveWork(data.live_work);
   state.activeFolder = data.thread.folder;
   state.activeSessionId = data.thread.session_id;
   try {
@@ -6948,6 +6958,7 @@ function applyThreadPayload(data) {
   showPlanInWork();
   // Another chat, or something new was said or made in this one.
   if (prevThreadId !== data.thread.thread_id || prevMsgFp !== nextFp) previewsSoon();
+  noteChanges();
   ensureSessionWatchdog();
   refreshRemoteChat();
   if (prevMsgFp !== nextFp) loadChatTokens();
@@ -7137,6 +7148,7 @@ function closeOpenChat() {
   state.pendingQueue = [];
   state.liveStreamDraft = null;
   loadPreviews();
+  noteChanges();
   fillComposer(drafts.get(""));
   stageLive.turn = null;
   stageLive.lastTurn = null;
@@ -7470,7 +7482,7 @@ function messageHtml(m, idx) {
     return `
       <div class="msg-user-wrap">
         ${picturesHtml(m.pictures)}
-        <div class="msg-user-bubble">${escapeHtml(m.content)}</div>
+        <div class="msg-user-bubble">${userTextHtml(m.content)}</div>
         ${m.selection_reason === READ_DURING_ANSWER ? '<div class="msg-user-note">Read during the answer</div>' : ""}
         <div class="msg-actions is-user">
           <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
@@ -7510,6 +7522,10 @@ function messageHtml(m, idx) {
   // The card gets the first lines of a large change.
   const diffLines = m.code_diff?.lines || [];
   const unseen = (Number(m.code_diff?.additions) || 0) + (Number(m.code_diff?.deletions) || 0) - diffLines.filter((ln) => /^[+-]/.test(ln)).length;
+  const more = unseen > 0 ? plural(unseen, "more changed line") : "";
+  const moreHtml = m.work?.files
+    ? `<button type="button" class="diff-more" data-changes-task="${escapeHtml(m.work.task)}">${joined(more, "Open in Changes")}</button>`
+    : more && `<div class="diff-more">${more}</div>`;
   const diffHtml = m.code_diff
     ? `
       <div class="diff-card">
@@ -7531,8 +7547,7 @@ function messageHtml(m, idx) {
               return `<div class="diff-line ${cls}">${escapeHtml(ln)}</div>`;
             })
             .join("")}
-        </div>${unseen > 0 ? `
-        <div class="diff-more">${unseen} more changed ${unseen === 1 ? "line" : "lines"}</div>` : ""}
+        </div>${moreHtml}
       </div>`
     : "";
 
@@ -7580,6 +7595,7 @@ function messageHtml(m, idx) {
       }
       ${pipelineBarHtml}
       <div class="ai-prose">${formattedText}</div>
+      ${workLineHtml(m.work)}
       ${needSdkBtn}
       ${m.model_name === "Mirk" && m.selection_reason === "Project directory unavailable"
         ? '<button type="button" class="selector-pill inline-action" data-reconnect-chat>Choose project directory</button>'
@@ -7695,6 +7711,7 @@ function drawOlder(upTo = chatPart.from - OLDER_AT_ONCE) {
   const moved = below.getBoundingClientRect().top - place;
   if (Math.abs(moved) >= 1) scroller.scrollTop += moved;
   restBlocks();
+  placeOpenWork();
   showEarlierButton();
   showChatTokens();
   markPreviewNames();
@@ -7949,6 +7966,7 @@ function renderMessages() {
   if (!col) return;
   renderQueue();
   const place = placeOfReader();
+  const held = heldInWork();
   const isAnew = fitChatPart();
   if (isFindOpen()) {
     if (isAnew) closeFind();
@@ -8112,6 +8130,7 @@ function renderMessages() {
     });
   });
 
+  placeOpenWork(held);
   // A refresh in the background must not pull someone away from what they are reading.
   // One that was written here has no id yet; one from a terminal has.
   const ownNewMessage = state.messages.length > freshFrom && lastMsg?.role === "user" && !lastMsg.message_id;
@@ -9068,6 +9087,7 @@ function syncWorkingChrome() {
   if (syncWorkingChrome._mark !== mark) {
     syncWorkingChrome._mark = mark;
     paintAttention();
+    paintChanges();
   }
 }
 
@@ -9338,7 +9358,7 @@ function pendingReplyHtml() {
       <div class="ai-meta-row"><span id="live-pending-chip" class="ai-provider-chip">${meta.svg}<span>${escapeHtml(meta.chipLabel)}</span></span></div>
       ${thoughtHtml}
       <div id="live-pending-prose" class="ai-prose" style="${proseHtml ? "" : "display:none;"}">${proseHtml}</div>
-      ${renderLiveStepBarHtml(meta.step)}
+      ${liveWorkHtml(meta.step)}
     </div>`;
 }
 
@@ -9387,6 +9407,7 @@ function updateLivePendingDom() {
     const node = tmp.firstElementChild;
     if (!node) return;
     col.appendChild(node);
+    placeOpenWork();
     if (chatEnd.isFollowed && scroller) goToChatEnd(scroller);
     return;
   }
@@ -9461,8 +9482,314 @@ function updateLivePendingDom() {
       dirEl.style.display = "none";
     }
   }
+  paintLiveWork();
 
   if (chatEnd.isFollowed && !chatEnd.isHeld && scroller) goToChatEnd(scroller);
+}
+
+/* ---------- The steps of an answer ---------- */
+/** So many steps of an answer have a row (LISTED_STEPS in mirk-core), and so many rows are drawn in a frame. */
+const LISTED_STEPS = 2000;
+const STEPS_AT_ONCE = 200;
+const STEP_KINDS = { command: "Run", read: "Read", edit: "Edit", delete: "Delete", search: "Search", web: "Web", helper: "Helper", tool: "Tool" };
+const STEP_ENDS = { failed: "failed", refused: "not allowed", background: "in the background", unfinished: "not finished" };
+const UNSEEN_STEPS = "This tool does not report its steps.";
+
+/** The open lists by the task of their answer. `rows` are the drawn ones by their key: { html, el }, `opened` the
+    steps whose output is shown, `late` the news that came while the list was asked for. */
+const openWork = new Map();
+
+/** "14 steps, 3 commands, 1 failed" */
+function workNumbersHtml({ steps, commands, failed, unseen }) {
+  return [
+    `${unseen ? "At least " : ""}${plural(steps, "step")}`,
+    commands ? plural(commands, "command") : "",
+    failed ? `<span class="work-failed">${failed.toLocaleString("en-US")} failed</span>` : "",
+  ].filter(Boolean).join(", ");
+}
+
+/** The line at a finished answer. Nothing, where Mirk knows of no work. */
+function workLineHtml(work) {
+  const { task, steps = 0, unseen, files = 0, sight } = work || {};
+  if (!task) return "";
+  // Some may be older than the answer: then their number would say too much.
+  const changed = sight === "unsure" ? "Changed files" : `${sight === "partly" ? "At least " : ""}${plural(files, "file")} changed`;
+  const parts = [
+    steps ? `<button type="button" class="work-toggle" aria-expanded="false" data-work-toggle>${workNumbersHtml(work)}</button>` : "",
+    !steps && unseen ? `<span class="work-note">${UNSEEN_STEPS}</span>` : "",
+    files ? `<button type="button" class="work-files" data-changes-task="${escapeHtml(task)}">${changed}</button>` : "",
+  ].join("");
+  return parts && `<div class="work-line" data-work="${escapeHtml(task)}">${parts}</div>`;
+}
+
+const workSay = (text) => `<p class="work-say">${text}</p>`;
+
+/** What stands in place of an output that is not there. */
+function noOutputText({ kind, state: how }) {
+  if (how === "running") return "The output comes when this step ends.";
+  if (how === "background") return "It went on in the background. Mirk does not keep what it printed there.";
+  if (how === "unfinished") return "Mirk did not see its end, so there is no output.";
+  if (how === "refused") return "It was not allowed, so it did not run.";
+  if (["read", "search", "web"].includes(kind)) return "Mirk does not keep what was read.";
+  if (kind === "command") return "It printed nothing.";
+  return ["tool", "helper"].includes(kind) ? "Mirk has no text of what it returned." : "";
+}
+
+function stepMoreHtml(step, detail, task) {
+  if (detail.isLoading) return workSay("Loading…");
+  if (detail.isLost) return workSay("This step could not be loaded. Close it and open it again.");
+  const { title, output } = detail;
+  const act = (what, name) => `<button type="button" class="code-act" data-work-copy="${what}">${ICON_COPY}<span>${name}</span></button>`;
+  const without = output ? "" : noOutputText(step);
+  const acts = [
+    step.kind === "command" ? act("title", "Copy command") : "",
+    output ? act("output", "Copy output") : "",
+    // While the answer runs, nobody knows its files yet.
+    task && step.path ? `<button type="button" class="code-act" data-changes-task="${escapeHtml(task)}" data-changes-path="${escapeHtml(step.path)}">Show the changes</button>` : "",
+  ].join("");
+  return [
+    `<pre class="work-text" dir="auto">${escapeHtml(title)}</pre>`,
+    output ? `<pre class="work-output" tabindex="0" role="region" aria-label="Output">${escapeHtml(output)}</pre>` : "",
+    without && workSay(without),
+    acts && `<div class="work-acts">${acts}</div>`,
+  ].join("");
+}
+
+/** One row. Without white space between the tags, because `patchNode` counts texts too. */
+function stepHtml(step, depth, detail, task) {
+  const { seq, kind, title, state: how, exit_code: code, ms } = step;
+  const isUnknown = kind === "command" && how === "done" && code === null;
+  const ends = [STEP_ENDS[how], code ? `exit ${code}` : "", isUnknown ? "exit code not known" : "", ms >= 1000 ? roughTime(ms) : ""];
+  const end = how === "running"
+    ? '<span class="live-step-spinner" aria-hidden="true"></span><span class="sr-only">running</span>'
+    : ends.filter(Boolean).join(" · ");
+  return [
+    `<div class="work-step${how === "failed" ? " is-failed" : ""}" data-step="${seq}" style="--depth:${depth}">`,
+    `<button type="button" class="work-row" aria-expanded="${Boolean(detail)}" data-work-step>`,
+    `<span class="work-kind">${depth ? '<span class="sr-only">By the helper: </span>' : ""}${STEP_KINDS[kind] || "Tool"}</span>`,
+    `<bdi class="work-title">${escapeHtml(title)}</bdi><span class="work-end">${end}</span></button>`,
+    detail ? `<div class="work-more">${stepMoreHtml(step, detail, task)}</div>` : "",
+    "</div>",
+  ].join("");
+}
+
+/** The rows of a list as [key, html]. The steps of a helper stand below its name. */
+function workRows({ task, steps, total, opened, isLive }) {
+  const all = [...steps.values()].sort((a, b) => a.seq - b.seq);
+  const below = new Map([[0, []], ...all.map(({ seq }) => [seq, []])]);
+  for (const step of all) (below.get(step.parent) || below.get(0)).push(step);
+  // Whose step it was is only said where there was more than one.
+  const isShared = new Set(all.map(({ who }) => who)).size > 1;
+  const rows = [];
+  let last = {};
+  const add = (step, depth) => {
+    if (isShared && step.who !== last.who) rows.push([`who-${step.seq}`, `<div class="work-who">${escapeHtml(step.who)}</div>`]);
+    if (step.kind !== "unseen") rows.push([step.seq, stepHtml(step, Math.min(depth, 4), opened.get(step.seq), isLive ? "" : task)]);
+    else if (last.kind !== "unseen" || last.who !== step.who) rows.push([step.seq, workSay(UNSEEN_STEPS)]);
+    last = step;
+    for (const inner of below.get(step.seq)) add(inner, depth + 1);
+  };
+  for (const step of below.get(0)) add(step, 0);
+  const left = total - all.filter(({ kind }) => kind !== "unseen").length;
+  if (steps.has(LISTED_STEPS) && left > 0) rows.push(["left", workSay(`${plural(left, "more step")} ${left === 1 ? "is" : "are"} not listed.`)]);
+  return rows;
+}
+
+/** Draws the rows that differ from the last time, not too many in one frame. A row keeps its element, so its focus,
+    its place and what is selected in it stay. */
+function drawWork(list) {
+  if (openWork.get(list.task) !== list) return;
+  const { el, rows } = list;
+  const wanted = list.say ? [["say", list.say]] : workRows(list);
+  // Whoever is at the end of a running list stays there, but not while an open step is being read. Under a pressed
+  // mouse it stands still until later, unless the mouse moved it.
+  const isAtEnd = list.isLive && !list.opened.size && (list.heldAt === el.scrollTop || el.scrollHeight - el.scrollTop - el.clientHeight < 24);
+  list.heldAt = isAtEnd && chatEnd.isHeld ? el.scrollTop : null;
+  let left = STEPS_AT_ONCE;
+  let at = el.firstElementChild;
+  for (const [key, html] of wanted) {
+    let row = rows.get(key);
+    if (row?.html !== html) {
+      if (!left--) break;
+      const [next] = elementsFromHtml(html);
+      if (row) patchNode(row.el, next);
+      else rows.set(key, (row = { el: next }));
+      row.html = html;
+    }
+    if (row.el === at) at = at.nextElementSibling;
+    else el.insertBefore(row.el, at);
+  }
+  if (left < 0) {
+    // `frame`: the next part is on its way.
+    list.frame ||= requestAnimationFrame(() => {
+      list.frame = 0;
+      drawWork(list);
+    });
+  } else {
+    const keys = new Set(wanted.map(([key]) => key));
+    for (const [key, { el: old }] of rows) {
+      if (keys.has(key)) continue;
+      old.remove();
+      rows.delete(key);
+    }
+  }
+  if (isAtEnd && !chatEnd.isHeld) el.scrollTop = el.scrollHeight;
+  if (list.isLive && chatEnd.isFollowed && !chatEnd.isHeld) goToChatEnd(document.getElementById("chat-scroller"));
+  if (list.isNew && !list.say) {
+    list.isNew = false;
+    el.scrollIntoView({ block: "nearest" });
+  }
+}
+
+const stepsAddress = (rest) => `/api/v1/threads/${encodeURIComponent(state.activeThreadId)}/steps${rest}`;
+
+async function askForSteps(rest) {
+  try {
+    const res = await api(stepsAddress(rest), {}, { patient: true });
+    return res.ok ? await res.json() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Takes news of steps into a list. An open one gets its output when it ends. */
+function takeSteps(list, steps) {
+  for (const step of steps) {
+    const before = list.steps.get(step.seq);
+    list.steps.set(step.seq, step);
+    if (before && before.state !== step.state && list.opened.has(step.seq)) loadStep(list, step.seq);
+  }
+}
+
+async function loadWork(list) {
+  // What comes meanwhile is newer than the answer.
+  const late = (list.late = []);
+  const news = await askForSteps(`?task=${encodeURIComponent(list.task)}`);
+  if (list.late !== late) return;
+  list.late = null;
+  if (news) {
+    takeSteps(list, [...news.steps, ...late]);
+    list.total = Math.max(list.total, news.count);
+  }
+  if (list.steps.size) list.say = "";
+  else if (news) list.say = workSay("Mirk knows no steps of this answer.");
+  else list.say = workSay('The steps could not be loaded. <button type="button" class="quiet-btn" data-work-again>Try again</button>');
+  drawWork(list);
+}
+
+async function loadStep(list, seq) {
+  const detail = { isLoading: true };
+  list.opened.set(seq, detail);
+  drawWork(list);
+  const news = await askForSteps(`/${encodeURIComponent(list.task)}/${seq}`);
+  if (list.opened.get(seq) !== detail) return;
+  list.opened.set(seq, news || { isLost: true });
+  drawWork(list);
+}
+
+function toggleWork(task) {
+  const had = openWork.get(task);
+  if (had) {
+    openWork.delete(task);
+    had.el.remove();
+    placeOpenWork();
+    return;
+  }
+  const [el] = elementsFromHtml('<div class="work-list" role="group" aria-label="Steps of this answer" aria-live="off"></div>');
+  const isLive = task === state.liveWork?.task;
+  const list = { task, el, isLive, isNew: true, steps: new Map(), total: 0, opened: new Map(), rows: new Map(), say: workSay("Loading…") };
+  // Whatever moves to another place in the page loses how far it was scrolled.
+  el.addEventListener("scroll", ({ target }) => (target._top = target.scrollTop), { capture: true, passive: true });
+  openWork.set(task, list);
+  drawWork(list);
+  placeOpenWork();
+  // A finished answer is opened to be read. The running one grows above its list, so the end is the place for both.
+  if (!isLive) chatEnd.isFollowed = false;
+  loadWork(list);
+}
+
+/** Puts the open lists to their answers, which may have been drawn anew. `held`: what had the focus. */
+function placeOpenWork(held) {
+  for (const line of document.querySelectorAll("#chat-scroller .work-line")) {
+    const list = openWork.get(line.dataset.work);
+    line.querySelector("[data-work-toggle]")?.setAttribute("aria-expanded", String(Boolean(list)));
+    if (!list) continue;
+    if (line.nextElementSibling !== list.el) {
+      line.after(list.el);
+      for (const one of [list.el, ...list.el.querySelectorAll("pre")]) if (one._top) one.scrollTop = one._top;
+    }
+    if (list.isLive && line.id !== "live-work") {
+      // The answer is done, and the last states are in the database.
+      list.isLive = false;
+      loadWork(list);
+    }
+  }
+  if (held?.isConnected && document.activeElement !== held) held.focus({ preventScroll: true });
+}
+
+/** What has the focus inside of an open list. */
+const heldInWork = () => (document.activeElement?.closest?.(".work-list") ? document.activeElement : null);
+
+/** The numbers of a running answer only grow: smaller ones were asked for before the last event. */
+function noteLiveWork(work) {
+  const had = state.liveWork;
+  const isOlder = had?.task === work.task && had.steps + had.failed > work.steps + work.failed;
+  if (!isOlder) state.liveWork = work;
+}
+
+/** Steps of the running answer of the open chat have begun, gone on or ended. */
+function noteSteps({ task_id: task, steps, work }) {
+  noteLiveWork(work);
+  const list = openWork.get(task);
+  if (list) {
+    list.total = Math.max(list.total, work.steps);
+    list.late?.push(...steps);
+    takeSteps(list, steps);
+    drawWork(list);
+  }
+  scheduleLivePendingDom();
+}
+
+function liveWorkHtml(step) {
+  const { task = "", steps } = state.liveWork || {};
+  return `<div id="live-work" class="work-line is-live" data-work="${escapeHtml(task)}">${renderLiveStepBarHtml(step)}
+      <button type="button" id="live-work-toggle" class="work-toggle" aria-expanded="false" aria-live="off" data-work-toggle${steps ? "" : " hidden"}>${steps ? workNumbersHtml(state.liveWork) : ""}</button>
+    </div>`;
+}
+
+function paintLiveWork() {
+  const line = document.getElementById("live-work");
+  if (!line) return;
+  const toggle = document.getElementById("live-work-toggle");
+  const { task = "", steps } = state.liveWork || {};
+  const html = steps ? workNumbersHtml(state.liveWork) : "";
+  if (toggle._lastHtml === html && line.dataset.work === task) return;
+  line.dataset.work = task;
+  toggle.hidden = !steps;
+  toggle.innerHTML = toggle._lastHtml = html;
+}
+
+/** Clicks in the lines and the lists of steps, also of the earlier messages. */
+async function onWorkClick(target) {
+  const line = target.closest("[data-work-toggle]")?.closest(".work-line");
+  if (line) return toggleWork(line.dataset.work);
+  const el = target.closest(".work-list");
+  const list = el && [...openWork.values()].find((one) => one.el === el);
+  if (!list) return;
+  if (target.closest("[data-work-again]")) return loadWork(list);
+  const seq = Number(target.closest(".work-step")?.dataset.step);
+  const copy = target.closest("[data-work-copy]");
+  if (copy) return flashCopied(copy, await copyTextToClipboard(list.opened.get(seq)?.[copy.dataset.workCopy] || ""));
+  if (!target.closest("[data-work-step]")) return;
+  // Whoever opens a step wants to read it.
+  list.heldAt = null;
+  if (list.opened.delete(seq)) return drawWork(list);
+  await loadStep(list, seq);
+  const row = list.rows.get(seq)?.el;
+  const output = row?.querySelector(".work-output");
+  // Why it failed stands at the end.
+  if (output && list.steps.get(seq)?.state === "failed") output.scrollTop = output.scrollHeight;
+  row?.scrollIntoView({ block: "nearest" });
 }
 
 /** The waiting messages, below the running answer and its questions. */
@@ -9849,6 +10176,7 @@ function textWithReturned(threadId, { at, prompt }, written = "") {
     button comes only into an empty box. `mayHaveArrived`: the next look at the chat tells whether it is
     there. */
 function giveBack(threadId, message, { mayHaveArrived = false, isBelow = false } = {}) {
+  if (message.comments) return giveCommentsBack(threadId, message, mayHaveArrived);
   const isOpen = threadId === (state.activeThreadId || "");
   // What is written for the chat that is about to open does not become a part of this one.
   const next = isOpen && leaving?.from === threadId ? leaving : null;
@@ -9887,6 +10215,7 @@ function withoutPart(text, part) {
 
 /** The chat was loaded: a message that is in it need not be sent again. */
 function noteArrival(threadId, { messages = [], session }, isOpen) {
+  noteCommentsArrival(threadId, { messages, session });
   if (!drafts.get(threadId)?.unsent) return;
   if (isOpen) keepDraft(threadId);
   const { unsent, ...rest } = drafts.get(threadId) || {};
@@ -9910,6 +10239,7 @@ function moveDraft(from, to) {
   if (open === from || open === to) keepDraft(open);
   if (from === to) return;
   movePictures(from, to);
+  moveComments(from, to);
   const moved = drafts.get(from);
   if (!moved) return;
   drafts.set(to, drafts.has(to) ? joinedDraft(moved, drafts.get(to)) : moved);
@@ -9925,7 +10255,7 @@ const unlistedDrafts = new Set();
     out of reach. */
 async function moveDraftsOfCopies() {
   const listed = new Set(state.threads.map((t) => t.thread_id));
-  for (const id of new Set([...drafts.keys(), ...boxPictures.keys()])) {
+  for (const id of new Set([...drafts.keys(), ...boxPictures.keys(), ...comments.keys()])) {
     if (listed.has(id)) unlistedDrafts.delete(id);
     if (!id || listed.has(id) || unlistedDrafts.has(id) || id === state.activeThreadId) continue;
     unlistedDrafts.add(id);
@@ -10643,6 +10973,886 @@ function canSeePictures() {
   return false;
 }
 
+/* ---------- Changes: what the answers did to the files, line by line ---------- */
+const changes = {
+  isOn: false,
+  threadId: null,
+  /** The whole chat instead of one answer. */
+  isWhole: false,
+  /** The task of an earlier answer that was picked in the chat, or that is being read. Null: the last one with changes. */
+  picked: null,
+  /** The answer that `files` belongs to, "" for the whole chat, null before anything was loaded. */
+  of: null,
+  files: [],
+  /** How many files there are, also when not all are listed, and how much of them Mirk has seen. */
+  count: 0,
+  sight: "all",
+  /** What the service says about the list, and what went wrong. */
+  notes: [],
+  failed: "",
+  isLoading: false,
+  /** Something happened since the list was loaded. `mark`: what the answers said of their changes then. */
+  isOld: true,
+  mark: "",
+  /** A file to open as soon as the list is there. "": the only one, if there is only one. */
+  wish: null,
+  /** The open file: { path, file, rows, notes, failed, isLoading, answer, digits, sides, empty, comments }. */
+  open: null,
+  /** The rows that the next comment is about: the one where it began, and the one that was reached. */
+  at: { from: 0, to: 0 },
+  shown: 0,
+  turn: 0,
+};
+/** Rows of a file that are drawn together, and files of a list that are drawn at first. */
+const CHANGE_ROWS = 50;
+const CHANGE_FILES = 300;
+const CHANGE_KINDS = { new: "new", deleted: "deleted", moved: "moved" };
+
+const plural = (n, word) => `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
+const isChangesSeen = () => changes.isOn && drawerIsOpen();
+const answersWithChanges = () => state.messages.filter((m) => m.role === "assistant" && m.work?.files > 0);
+
+const latestChange = () => answersWithChanges().at(-1)?.work.task || "";
+/** The task that "This answer" is about, and its message, if it is there already. */
+const meantTask = () => changes.picked || latestChange();
+const meantAnswer = () => state.messages.find((m) => m.work && m.work.task === meantTask());
+
+/** Files with their lines and pages need room, so the drawer grows as long as one is open. */
+function widenDrawer() {
+  const isWide = (isPreviewSeen() && preview.open) || (isChangesSeen() && changes.open);
+  document.getElementById("ide-root").classList.toggle("is-previewing", Boolean(isWide));
+}
+
+/** The open chat was loaded. Whoever reads a file stays with its answer when a newer one comes. */
+function noteChanges() {
+  const isOther = changes.threadId !== state.activeThreadId;
+  const mark = state.messages.flatMap(({ work }) => (work ? [`${work.task} ${work.files} ${work.sight}`] : [])).join("\n");
+  if (!isOther && changes.mark === mark) return paintChanges();
+  if (isOther) {
+    Object.assign(changes, { threadId: state.activeThreadId, isWhole: false, picked: null, of: null, wish: null, open: null });
+    emptyChanges();
+  } else if ((changes.open || changes.wish !== null) && !changes.isWhole && changes.of !== latestChange()) {
+    changes.picked = changes.of || null;
+  }
+  Object.assign(changes, { mark, isOld: true });
+  seeChanges();
+}
+
+const emptyChanges = () =>
+  Object.assign(changes, { files: [], count: 0, sight: "all", notes: [], failed: "", isLoading: false, shown: CHANGE_FILES });
+
+/** The tab came into sight, or went out of it. */
+function seeChanges() {
+  if (isChangesSeen() && changes.isOld) loadChanges();
+  else paintChanges();
+  if (!isChangesSeen() || !changes.open) return;
+  // Nothing has a height while it is not shown, and comments can have come or gone since.
+  drawNear();
+  placeComments();
+}
+
+const changesAddress = (what, task, more = {}) =>
+  `/api/v1/threads/${encodeURIComponent(changes.threadId)}/${what}?${new URLSearchParams({ ...(task && { task }), ...more })}`;
+
+/** The answer to a request as { ...json } or { failed }. */
+async function askForChanges(address) {
+  try {
+    const res = await api(address, {}, { patient: true });
+    if (res.ok) return await res.json();
+    return { failed: await responseErrorText(res, "Could not load the changes") };
+  } catch (_) {
+    return { failed: "Could not reach the Mirk service." };
+  }
+}
+
+async function loadChanges() {
+  const turn = ++changes.turn;
+  const task = changes.isWhole ? "" : meantTask();
+  if (changes.of !== task) emptyChanges();
+  // A new chat needs no request to say that there is nothing.
+  const isAsked = Boolean(state.activeThread) && (state.messages.some((m) => m.role === "assistant") || isRemoteChat(state.activeThread));
+  Object.assign(changes, { of: task, isLoading: isAsked, failed: "", isOld: false });
+  paintChanges();
+  if (!isAsked) return;
+  const news = await askForChanges(changesAddress("changes", task));
+  if (turn !== changes.turn) return;
+  Object.assign(changes, { isLoading: false, failed: news.failed || "" });
+  // What was wished for is still wished for when somebody tries again.
+  if (news.failed) return paintChanges();
+  const { files = [], count = 0, sight = "all", notes = [] } = news;
+  const { wish, open } = changes;
+  const find = (path) => files.find((file) => file.path === path);
+  const wished = wish === "" ? files.length === 1 && files[0] : wish && (find(wish) || files.find((file) => file.from === wish));
+  if (wish && !wished) notes.unshift(`${wish} is not in this list.`);
+  Object.assign(changes, { files, count, sight, notes, wish: null });
+  if (wished) return void openChange(wished.path);
+  if (!open) return paintChanges();
+  open.file = find(open.path);
+  loadChange();
+}
+
+/** Shows the tab for one answer, wherever the click was. */
+function openChanges(task, path = "") {
+  if (state.stageTakeover) toggleImmersiveStage(false);
+  setDrawerOpen(true);
+  showDrawerTab.chosen = true;
+  // The last one is not picked: the list goes on with the next answer.
+  Object.assign(changes, { isWhole: false, picked: task === latestChange() ? null : task, open: null, wish: path, isOld: true });
+  if (changes.isOn) loadChanges();
+  else showDrawerTab("changes");
+}
+
+function openChange(path) {
+  const file = changes.files.find((one) => one.path === path);
+  changes.open = { path, file, rows: [], notes: [], failed: "", isLoading: true };
+  // First it is shown: what is hidden takes no focus and has no height.
+  paintChanges();
+  document.getElementById("chg-view").focus({ preventScroll: true });
+  drawChange();
+  return loadChange();
+}
+
+/** Asks for the lines of the open file. What is on screen stays until they are there, and if they are the same. */
+async function loadChange() {
+  const { path, file } = changes.open;
+  const open = (changes.open = { ...changes.open, isLoading: true });
+  paintChanges();
+  const news = file ? await askForChanges(changesAddress("changes/file", changes.of, { path, ...(file.from && { from: file.from }) })) : {};
+  if (changes.open !== open) return;
+  Object.assign(open, { isLoading: false, failed: news.failed || "" });
+  const answer = JSON.stringify(news);
+  if (!news.failed && open.answer !== answer) {
+    const stays = placeInChange();
+    const { notes = [], parts = [] } = news;
+    open.answer = answer;
+    open.rows = changeRows(parts);
+    open.notes = [...notes, ...(parts.length === 1 ? parts[0].notes || [] : [])];
+    drawChange(stays);
+  }
+  paintChanges();
+}
+
+function closeChange() {
+  const { path } = changes.open;
+  changes.open = null;
+  paintChanges();
+  [...document.querySelectorAll("[data-change]")].find((row) => row.dataset.change === path)?.focus();
+}
+
+/** The next or the previous file of the list. */
+function stepFile(by) {
+  const at = changes.files.findIndex(({ path }) => path === changes.open?.path);
+  const next = changes.files[at + by];
+  if (next) openChange(next.path);
+}
+
+/* ---------- The lines of a file ---------- */
+/** The lines of a file as rows: { kind, text, old, new } as the service gives them ("head" is no line), and
+    `piece`: lines of the same piece stand below each other in the file. */
+function changeRows(parts) {
+  let piece = 0;
+  const head = (text) => ({ kind: "head", text, piece: ++piece });
+  return parts.flatMap(({ at, notes = [], lines = [] }, i) => [
+    ...(parts.length > 1 ? [head(`Answer ${i + 1} of ${parts.length}, ${relTime(at)}`), ...notes.map(head)] : []),
+    ...lines.map((line) => {
+      if (line.kind === "gap") return head(plural(line.skipped, "unchanged line"));
+      if (line.kind === "cut") return head(`${plural(line.skipped, "line")} left out`);
+      return { ...line, text: line.text || "", piece };
+    }),
+  ]);
+}
+
+/** A line that one can comment on. Behind lines that were left out the numbers are not known. */
+const isLine = (row) => Boolean(row?.old || row?.new);
+const SIGNS = { add: "+", del: "-" };
+
+/** How many places of a fixed-width font a text takes. */
+function widthOf(text) {
+  if (!/[^\x20-\x7e]/.test(text)) return text.length;
+  let width = 0;
+  for (const sign of text) {
+    if (sign === "\t") width += 4 - (width % 4);
+    else width += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Extended_Pictographic}/u.test(sign) ? 2 : 1;
+  }
+  return width;
+}
+
+function rowHtml(row, at, digits) {
+  const number = (n) => String(n ?? "").padStart(digits);
+  const numbers = row.kind === "head" ? "" : ` data-no="${number(row.old)} ${number(row.new)} ${SIGNS[row.kind] || " "}"`;
+  return `<div class="chg-row is-${row.kind}" data-row="${at}"${numbers}>${escapeHtml(row.text)}</div>`;
+}
+
+/** The one "+". It goes from row to row, so thousands of rows need no button of their own. */
+let plusButton = null;
+const PLUS_ICON =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+
+/** Where the reader is and what is being written: a redraw must not take it away. */
+function placeInChange() {
+  const view = document.getElementById("chg-view");
+  return {
+    top: view.scrollTop,
+    lines: isLine(changes.open.rows[changes.at.to]) ? linesAt(changes.at) : null,
+    hasFocus: [view, plusButton].includes(document.activeElement),
+    writing: writingNow(),
+  };
+}
+
+/** All rows have the same height, so a place that is not drawn yet is exactly as high as it will be. */
+function drawChange({ top = 0, lines = null, hasFocus = false, writing = null } = {}) {
+  const { rows } = changes.open;
+  const box = document.getElementById("chg-lines");
+  const digits = String(rows.reduce((most, row) => Math.max(most, row.old || 0, row.new || 0), 1)).length;
+  const chars = rows.reduce((most, row) => Math.max(most, widthOf(row.text)), 0);
+  Object.assign(changes.open, { digits, sides: {}, empty: new Set() });
+  box.style.setProperty("--chg-chars", chars);
+  // Tabs count from the start of the row, so the numbers and the gap behind them take a multiple of four.
+  box.style.setProperty("--chg-no", 4 * Math.ceil((2 * digits + 5) / 4) - 1);
+  let html = "";
+  for (let at = 0; at < rows.length; at += CHANGE_ROWS) {
+    changes.open.empty.add(at / CHANGE_ROWS);
+    html += `<div class="chg-block" style="--rows:${Math.min(CHANGE_ROWS, rows.length - at)}"></div>`;
+  }
+  box.innerHTML = html;
+  placeComments(null);
+  document.getElementById("chg-view").scrollTop = top;
+  drawNear();
+  const at = (lines && placeOf(lines)?.to) ?? rows.findIndex((row) => isLine(row) && row.kind !== "same");
+  if (at >= 0) pointAt(at, { isFocused: hasFocus, isSeen: hasFocus && !lines });
+  else changes.at = { from: 0, to: 0 };
+  goOnWriting(writing);
+}
+
+function drawBlock(block) {
+  const { rows, digits, empty } = changes.open;
+  const box = document.getElementById("chg-lines").children[block];
+  if (!empty.delete(block)) return box;
+  const from = block * CHANGE_ROWS;
+  box.innerHTML = rows.slice(from, from + CHANGE_ROWS).map((row, i) => rowHtml(row, from + i, digits)).join("");
+  box.classList.add("is-drawn");
+  drawComments(block);
+  return box;
+}
+
+/** Draws what is in view, and one view above and below it. */
+function drawNear() {
+  const { empty } = changes.open || {};
+  if (!empty?.size) return;
+  const view = document.getElementById("chg-view");
+  const blocks = document.getElementById("chg-lines").children;
+  const [top, bottom] = [view.scrollTop - view.clientHeight, view.scrollTop + 2 * view.clientHeight];
+  // First all places are read, then it is written: so the page is laid out once.
+  const near = [...empty].filter((at) => blocks[at].offsetTop < bottom && blocks[at].offsetTop + blocks[at].offsetHeight > top);
+  near.forEach(drawBlock);
+}
+
+const rowElement = (at) => drawBlock(Math.floor(at / CHANGE_ROWS)).querySelector(`[data-row="${at}"]`);
+
+/* ---------- Comments at lines, kept until they are sent ---------- */
+const COMMENTS_KEY = "mirk-comments";
+/** `count` in a message, `chars` of one text about up to `lines` lines, `quoted` of them with `quotedChars` each. The
+    service takes 200,000 characters. `chats` and `stored` characters are kept over a restart. */
+const COMMENTS = { count: 50, chars: 4000, lines: 200, quoted: 12, quotedChars: 200, message: 195000, chats: 50, stored: 1000000 };
+/** crates/mirk-core/src/comments.rs knows a message of comments by this line. */
+const COMMENTS_HEAD = "Comments on the changes (if a line has moved, go by the quoted code):";
+
+function storedComments() {
+  try {
+    return readDrafts(localStorage.getItem(COMMENTS_KEY));
+  } catch (_) {
+    return new Map();
+  }
+}
+
+/** Chat id -> { items, note, sent }. An item is { key, path, side, from, to, quote, row, text }: `side` is "old" for
+    deleted lines, `from` and `to` are their numbers. `sent` is a message of them that may have arrived although no
+    answer came: { prompt, id, to, isHandOver, comments }. */
+const comments = storedComments();
+/** Chats whose comments are on their way. */
+const commentsGoing = new Set();
+
+const commentsOf = (threadId = state.activeThreadId || "") => ({ items: [], note: "", sent: null, ...comments.get(threadId) });
+const writtenComments = (threadId) => commentsOf(threadId).items.filter(({ text }) => text.trim());
+
+/** Changes the comments of a chat and writes them down. Another window may have written others since. */
+function keepComments(threadId, change = {}) {
+  const now = { ...commentsOf(threadId), ...change };
+  comments.delete(threadId);
+  if (now.items.length || now.note.trim()) comments.set(threadId, now);
+  const all = storedComments();
+  all.delete(threadId);
+  const items = now.items.filter(({ text }) => text.trim());
+  if (items.length || now.note.trim()) all.set(threadId, { ...now, items });
+  let room = COMMENTS.stored;
+  const kept = [...all].slice(-COMMENTS.chats).reverse().filter(([, one]) => (room -= JSON.stringify(one).length) >= 0);
+  try {
+    localStorage.setItem(COMMENTS_KEY, JSON.stringify(kept.reverse()));
+  } catch (_) {}
+}
+
+/** Another window changed them. Only a comment without a text yet is not known there. */
+function followComments(text) {
+  const open = state.activeThreadId || "";
+  const begun = commentsOf(open).items.filter((one) => !one.text.trim());
+  comments.clear();
+  readDrafts(text).forEach((theirs, threadId) => comments.set(threadId, theirs));
+  if (begun.length) comments.set(open, { ...commentsOf(open), items: [...commentsOf(open).items, ...begun] });
+  paintComments();
+}
+
+/** The chat `from` turned out to be `to`. */
+function moveComments(from, to) {
+  if (!to || !comments.has(from)) return;
+  const [one, two] = [commentsOf(from), commentsOf(to)];
+  const note = [one.note, two.note].filter((text) => text.trim()).join("\n\n");
+  keepComments(to, { items: [...one.items, ...two.items], note, sent: one.sent || two.sent });
+  dropComments(from);
+}
+
+const dropComments = (threadId) => keepComments(threadId, { items: [], note: "", sent: null });
+
+const quotedLine = (text) => (text.length > COMMENTS.quotedChars ? `${text.slice(0, COMMENTS.quotedChars)}…` : text);
+const linesName = ({ from, to }) => (from === to ? `line ${from}` : `lines ${from}-${to}`);
+
+/** The one message that all comments make. Only quoted lines begin with ">". */
+function commentsMessage({ items, note }) {
+  const own = (text) => text.trim().replace(/\r\n?/g, "\n").replace(/^>/gm, " >");
+  const inOrder = [...items].sort((a, b) => (a.path === b.path ? a.from - b.from : a.path < b.path ? -1 : 1));
+  const parts = inOrder.map((one, i) => {
+    const place = `${i + 1}. ${one.path}, ${linesName(one)}${one.side === "old" ? " before the change (deleted)" : ""}`;
+    const quote = one.quote.map((line) => `> ${line}`.trimEnd());
+    const more = one.to - one.from + 1 - quote.length;
+    if (more > 0) quote.push(`> [${plural(more, "more line")}]`);
+    return [place, ...quote, own(one.text)].join("\n");
+  });
+  return [COMMENTS_HEAD, own(note), ...parts].filter(Boolean).join("\n\n");
+}
+
+/** A message of comments in the chat: the same text, with its places and quoted lines set apart. */
+function userTextHtml(text) {
+  if (!text?.startsWith(COMMENTS_HEAD)) return escapeHtml(text);
+  const lines = text.split("\n");
+  return lines
+    .map((line, i) => {
+      const isPlace = lines[i + 1]?.startsWith(">") && /^\d+\. .+, lines? \d/.test(line);
+      const look = line.startsWith(">") ? "is-quote" : isPlace ? "is-place" : "";
+      return look ? `<span class="${look}">${escapeHtml(line)}</span>` : escapeHtml(line);
+    })
+    .join("\n");
+}
+
+/** The numbers and the text of some rows. A piece with both is about the new lines. `row`: where it begins. */
+function linesAt({ from, to }) {
+  const first = Math.min(from, to);
+  const rows = changes.open.rows.slice(first, Math.max(from, to) + 1);
+  const side = rows.some((row) => row.new) ? "new" : "old";
+  const own = rows.filter((row) => row[side]);
+  const quote = own.slice(0, COMMENTS.quoted).map(({ text }) => quotedLine(text));
+  return { side, from: own[0][side], to: own.at(-1)[side], quote, row: first + rows.indexOf(own[0]) };
+}
+
+/** The rows that a comment is about now, as { from, to }, or null: the lines are looked for near their old
+    place, because the file may have changed since. The same line can stand there twice, once for each answer: then
+    it is the one where the comment was written. */
+function placeOf({ side, from, to, quote, row: old }) {
+  const { rows } = changes.open;
+  const { sides } = changes.open;
+  sides[side] ||= rows.flatMap((row, at) => (row[side] ? [{ at, number: row[side], text: quotedLine(row.text) }] : []));
+  const lines = sides[side];
+  // Lines such as "}" or "end" stand everywhere. They say nothing at another number.
+  const words = quote.join("\n").match(/[\p{L}\p{N}_]{2,}/gu) || [];
+  const isTelling = words.some((word) => !/^(begin|break|continue|do|done|else|end|esac|fi|pass|return|then)$/.test(word));
+  let best = -1;
+  lines.forEach((line, i) => {
+    if (!isTelling && line.number !== from) return;
+    if (line.text !== quote[0] || !quote.every((text, k) => lines[i + k]?.text === text)) return;
+    const nearer = best < 0 ? -1 : Math.abs(line.number - from) - Math.abs(lines[best].number - from);
+    if (nearer < 0 || (nearer === 0 && Math.abs(line.at - old) < Math.abs(lines[best].at - old))) best = i;
+  });
+  if (best < 0) return null;
+  return { from: lines[best].at, to: lines[Math.min(best + to - from, lines.length - 1)].at };
+}
+
+/** The end of a range from one row to another: lines of two different places are no piece of code. */
+function endOfRange(from, to) {
+  const { rows } = changes.open;
+  const step = Math.sign(to - from);
+  const goesOn = (row) => isLine(row) && row.piece === rows[from].piece;
+  let end = from;
+  while (end !== to && Math.abs(end + step - from) < COMMENTS.lines && goesOn(rows[end + step])) end += step;
+  return end;
+}
+
+/** Puts "+" at a row. `isMore`: the lines from where it began up to this one. */
+function pointAt(to, { isMore = false, isFocused = false, isSeen = isFocused } = {}) {
+  const { rows } = changes.open;
+  const from = isMore ? changes.at.from : to;
+  const end = endOfRange(from, to);
+  changes.at = { from, to: end };
+  const row = rowElement(end);
+  if (!plusButton) {
+    plusButton = document.createElement("button");
+    plusButton.type = "button";
+    plusButton.className = "chg-plus";
+    plusButton.innerHTML = PLUS_ICON;
+    plusButton.title = "Comment (Enter)";
+  }
+  const lines = linesAt(changes.at);
+  const kind = { add: "added", del: "deleted", same: "" }[rows[end].kind];
+  const said = from === end ? [kind, rows[end].text.trim() || "empty"].filter(Boolean).join(": ") : "";
+  plusButton.setAttribute("aria-label", [`Comment on ${linesName(lines)}`, said].filter(Boolean).join(", "));
+  const hadFocus = document.activeElement === plusButton;
+  row.prepend(plusButton);
+  document.querySelectorAll(".chg-row.is-in").forEach((one) => one.classList.remove("is-in"));
+  for (let at = Math.min(from, end); from !== end && at <= Math.max(from, end); at++) rowElement(at).classList.add("is-in");
+  if (!isFocused && !hadFocus) return;
+  plusButton.focus({ preventScroll: true });
+  if (isSeen) row.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+/** The next row with a line, `by` rows further, or the last one there is. */
+function lineFrom(at, by) {
+  const { rows } = changes.open;
+  const step = Math.sign(by);
+  let to = Math.max(0, Math.min(rows.length - 1, at + by));
+  while (rows[to] && !isLine(rows[to])) to += step;
+  if (rows[to]) return to;
+  do to -= step;
+  while (!isLine(rows[to]));
+  return to;
+}
+
+const commentName = (one) => `${linesName(one)}${one.side === "old" ? " (deleted)" : ""}`;
+
+function commentHtml(one, isLost) {
+  const name = commentName(one);
+  const place = isLost
+    ? `<p class="chg-note-place">${escapeHtml(name[0].toUpperCase() + name.slice(1))}, not in this version of the file</p>
+       <pre class="chg-note-quote">${escapeHtml(one.quote.join("\n"))}</pre>`
+    : "";
+  const frozen = commentsGoing.has(state.activeThreadId || "") ? "readonly" : "";
+  return `<div class="chg-note" data-comment="${escapeHtml(one.key)}">${place}
+    <textarea class="chg-field" rows="1" maxlength="${COMMENTS.chars}" ${frozen} aria-label="Comment on ${escapeHtml(name)}" title="${escapeHtml(name)}" placeholder="Comment on ${escapeHtml(name)}…">${escapeHtml(one.text)}</textarea>
+    <button type="button" class="tb-icon-btn" data-comment-delete title="Delete this comment" aria-label="Delete the comment on ${escapeHtml(name)}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>`;
+}
+
+/** Browsers without `field-sizing` get the height of a field from here. All are read, then all are written. */
+function growFields(fields) {
+  if (CSS.supports?.("field-sizing", "content")) return;
+  fields.forEach((field) => (field.style.height = "auto"));
+  const heights = fields.map((field) => field.scrollHeight + 2);
+  fields.forEach((field, i) => (field.style.height = `${heights[i]}px`));
+}
+
+/** The comment that somebody is writing, so that the field can come back after a redraw. */
+function writingNow() {
+  const field = document.activeElement;
+  const key = field?.matches?.(".chg-field") && field.closest(".chg-note")?.dataset.comment;
+  return key ? { key, caret: [field.selectionStart, field.selectionEnd] } : null;
+}
+
+function goOnWriting(writing) {
+  const field = writing && commentField(writing.key);
+  if (!field) return;
+  field.focus({ preventScroll: !field.closest("#chg-lost") });
+  field.setSelectionRange(...writing.caret);
+}
+
+/** Puts the comments of the open file below their lines, and those without a line to the top. */
+function placeComments(writing = writingNow()) {
+  const { open } = changes;
+  if (!open) return;
+  document.querySelectorAll(".chg-note").forEach((box) => box.remove());
+  const lost = [];
+  open.comments = new Map();
+  // Before the lines are there nobody knows whether a comment has lost its line.
+  for (const one of open.answer ? commentsOf().items.filter(({ path }) => path === open.path) : []) {
+    const place = placeOf(one);
+    const block = place && Math.floor(place.to / CHANGE_ROWS);
+    if (!place) lost.push(one);
+    else open.comments.set(block, [...(open.comments.get(block) || []), { at: place.to, one }]);
+  }
+  [...document.getElementById("chg-lines").children].forEach((box, block) => {
+    box.style.setProperty("--notes", open.comments.get(block)?.length || 0);
+    if (!open.empty.has(block)) drawComments(block);
+  });
+  const top = document.getElementById("chg-lost");
+  top.innerHTML = lost.map((one) => commentHtml(one, true)).join("");
+  growFields([...top.querySelectorAll(".chg-field")]);
+  goOnWriting(writing);
+}
+
+/** Draws the comments of a block whose rows are there. */
+function drawComments(block) {
+  const box = document.getElementById("chg-lines").children[block];
+  // From the last one on, so that two at the same line keep their order.
+  for (const { at, one } of [...(changes.open.comments.get(block) || [])].reverse()) {
+    box.querySelector(`[data-row="${at}"]`).insertAdjacentHTML("afterend", commentHtml(one));
+  }
+  growFields([...box.querySelectorAll(".chg-field")]);
+}
+
+const commentField = (key) =>
+  [...document.querySelectorAll(".chg-note")].find((box) => box.dataset.comment === key)?.querySelector(".chg-field");
+const commentOfField = (field) => commentsOf().items.find(({ key }) => key === field?.closest?.(".chg-note")?.dataset.comment);
+
+/** Opens a field for the marked lines, or goes to the one that is there. */
+function writeComment() {
+  const threadId = state.activeThreadId || "";
+  if (commentsGoing.has(threadId)) return;
+  const lines = linesAt(changes.at);
+  const items = commentsOf().items.filter(({ text }) => text.trim());
+  const isSame = (one) =>
+    one.path === changes.open.path && ["side", "from", "to"].every((name) => one[name] === lines[name]) && placeOf(one)?.from === lines.row;
+  let one = items.find(isSame);
+  if (!one && items.length >= COMMENTS.count) {
+    return showToast(`One message can have up to ${COMMENTS.count} comments. Send these first.`, true);
+  }
+  if (!one) items.push((one = { key: newRequestId(), path: changes.open.path, ...lines, text: "" }));
+  keepComments(threadId, { items });
+  placeComments();
+  const place = placeOf(one);
+  if (place) rowElement(place.to);
+  const field = commentField(one.key);
+  field.focus({ preventScroll: true });
+  field.closest(".chg-note").scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+/** The comment that is being written is about all lines up to this row. */
+function stretchComment(one, to) {
+  changes.at = placeOf(one) || changes.at;
+  pointAt(to, { isMore: true });
+  Object.assign(one, linesAt(changes.at));
+  keepComments(state.activeThreadId || "");
+  placeComments();
+}
+
+/** Ends writing: an empty comment goes, a written one is kept already. */
+function endComment(field, { isDeleted = false } = {}) {
+  const one = commentOfField(field);
+  if (!one || commentsGoing.has(state.activeThreadId || "")) return;
+  const place = placeOf(one);
+  const items = commentsOf().items.filter((other) => other.text.trim() && !(isDeleted && other === one));
+  keepComments(state.activeThreadId || "", { items });
+  field.blur();
+  paintComments();
+  if (place) pointAt(place.to, { isFocused: true });
+  else document.getElementById("chg-view").focus({ preventScroll: true });
+}
+
+/** All places that show comments: at the lines, in the list, in the bar and above the message box. */
+function paintComments() {
+  if (isChangesSeen()) placeComments();
+  paintChanges();
+}
+
+function paintCommentBar() {
+  const threadId = state.activeThreadId || "";
+  const count = writtenComments(threadId).length;
+  const { note } = commentsOf(threadId);
+  const isGoing = commentsGoing.has(threadId);
+  const el = (id) => document.getElementById(id);
+  el("chg-send").hidden = !count && !note.trim();
+  el("chg-hint").hidden = Boolean(count || note.trim()) || !changes.open?.rows.length;
+  if (el("chg-general").value !== note) {
+    el("chg-general").value = note;
+    growFields([el("chg-general")]);
+  }
+  el("chg-general").readOnly = isGoing;
+  el("chg-count").textContent = count ? plural(count, "comment") : "No comments yet";
+  const button = el("chg-send-btn");
+  const isBusy = isSessionWorking() || state.sessionState === "WAITING_APPROVAL";
+  const tool = isBusy ? toolThatListens() : "";
+  button.disabled = !count || isGoing;
+  button.textContent = isGoing ? "Sending…" : "Send";
+  button.title = tool ? `Send to ${tool} while it works` : isBusy ? "Send after this answer" : "Send all comments as one message";
+  el("comments-note").hidden = !count || isChangesSeen();
+  el("comments-note-text").textContent = `${plural(count, "comment")} not sent`;
+}
+
+/** Sends all comments of the open chat as one message. They stay where they are until the service has them. */
+async function sendComments({ isLater = false } = {}) {
+  const threadId = state.activeThreadId || "";
+  const items = writtenComments(threadId);
+  const { note } = commentsOf(threadId);
+  if (!items.length || commentsGoing.has(threadId)) return;
+  const prompt = commentsMessage({ items, note });
+  if (prompt.length > COMMENTS.message) {
+    return showToast("These comments are too long for one message. Shorten or delete some.", true);
+  }
+  commentsGoing.add(threadId);
+  paintComments();
+  try {
+    await sendPrompt({ prompt, isLater, comments: [...items.map(({ key, text }) => [key, text]), ["", note]] });
+  } finally {
+    commentsGoing.delete(threadId);
+    paintComments();
+  }
+  if (writtenComments(threadId).length) return;
+  announce("Comments sent.");
+  const hadFocus = document.activeElement === document.body || document.getElementById("chg-send").contains(document.activeElement);
+  if (hadFocus && isChangesSeen() && changes.open) document.getElementById("chg-view").focus({ preventScroll: true });
+}
+
+/** The message leaves the page now. Should the page end before the answer comes, its id tells the next time whether
+    it arrived. */
+function noteCommentsLeave(threadId, { prompt, id, to, isHandOver, comments: parts }) {
+  keepComments(threadId, { sent: { prompt, id, to, isHandOver, comments: parts } });
+}
+
+/** The service has them. What was changed or written since stays. */
+function dropSentComments(threadId, parts) {
+  const sent = new Map(parts);
+  const { items, note } = commentsOf(threadId);
+  keepComments(threadId, {
+    items: items.filter(({ key, text }) => sent.get(key) !== text),
+    note: sent.get("") === note ? "" : note,
+    sent: null,
+  });
+  paintComments();
+}
+
+/** A message of comments did not go out. They never left their lines, so there is only its id to remember. */
+function giveCommentsBack(threadId, message, mayHaveArrived) {
+  if (mayHaveArrived) noteCommentsLeave(threadId, message);
+  else keepComments(threadId, { sent: null });
+  paintComments();
+}
+
+/** The chat was loaded: a message of comments that is in it need not be sent again. */
+function noteCommentsArrival(threadId, { messages = [], session }) {
+  const { sent } = commentsOf(threadId);
+  if (!sent || !messageArrived(sent.id, messages, session?.pending_queue, session?.active_task?.task_id)) return;
+  dropSentComments(threadId, sent.comments);
+}
+
+/* ---------- The tab ---------- */
+function changeNumbersHtml({ additions, deletions }) {
+  const number = (n, sign, name) => (Number(n) > 0 ? `<span class="${name}">${sign}${Number(n).toLocaleString("en-US")}</span>` : "");
+  return [number(additions, "+", "is-add"), number(deletions, "−", "is-del")].filter(Boolean).join(" ");
+}
+
+function changeRowHtml(file) {
+  // Another repository in the folder is named like a folder.
+  const at = file.path.replace(/\/$/, "").lastIndexOf("/");
+  const count = writtenComments().filter(({ path }) => path === file.path).length;
+  const kind = CHANGE_KINDS[file.kind];
+  const under = file.from ? `from ${file.from}` : at > 0 ? file.path.slice(0, at) : "";
+  return `<button type="button" class="preview-row chg-file" data-change="${escapeHtml(file.path)}" title="${escapeHtml(file.path)}">
+    <span class="chg-file-name">${escapeHtml(file.path.slice(at + 1))}</span>
+    <span class="chg-numbers">${kind ? `<span class="chg-kind">${kind}</span> ` : ""}${changeNumbersHtml(file)}</span>
+    <span class="chg-file-folder">${escapeHtml(under)}</span>
+    <span class="chg-file-count">${count ? plural(count, "comment") : ""}</span>
+  </button>`;
+}
+
+function changeListHtml() {
+  const { files, count, notes, failed, isLoading } = changes;
+  const say = (text, more = "") => `<p class="preview-empty">${escapeHtml(text)}</p>${more}`;
+  if (!changes.threadId) return say("Open a chat to see what it changed.");
+  if (failed) return say(failed, '<button type="button" class="quiet-btn chg-again" data-changes-again>Try again</button>');
+  if (isLoading && !files.length) return say("Loading…");
+  const known = new Set(files.map(({ path }) => path));
+  const others = [...new Set(writtenComments().map(({ path }) => path))].filter((path) => !known.has(path));
+  const isAwaited = isSessionWorking() && !isRemoteChat(state.activeThread);
+  // One number that is not known makes the sum unknown too.
+  const sum = (name) => (files.length < count || files.some((file) => file[name] == null) ? null : files.reduce((all, file) => all + file[name], 0));
+  const hidden = files.length - changes.shown;
+  return [
+    isAwaited ? say("Mirk looks for changes when the running answer ends.") : "",
+    files.length ? `<p class="chg-sum">${plural(count, "file")} <span class="chg-numbers">${changeNumbersHtml({ additions: sum("additions"), deletions: sum("deletions") })}</span></p>` : "",
+    notes.map((note) => say(note)).join(""),
+    files.length || notes.length || isAwaited ? "" : say("No changes yet. Files that an answer creates, edits or deletes appear here if the project folder uses Git."),
+    files.slice(0, changes.shown).map(changeRowHtml).join(""),
+    hidden > 0 ? `<button type="button" class="quiet-btn chg-again" data-changes-more>Show ${plural(hidden, "more file")}</button>` : "",
+    others.length ? `<h3 class="preview-group">Comments on other files</h3>${others.map((path) => changeRowHtml({ path })).join("")}` : "",
+  ].join("");
+}
+
+/** Says so when "This answer" is not the newest one. */
+function changesWhenHtml() {
+  const answer = changes.isWhole ? null : meantAnswer();
+  // A question for an approval and the note about a compacted chat are no answers.
+  const newest = state.messages.findLast((m) => m.role === "assistant" && !/^(gate|compact)-/.test(m.message_id));
+  if (!answer || answer === newest) return "";
+  if (answer.work.task !== latestChange()) {
+    return '<span>This is an earlier answer.</span><button type="button" class="quiet-btn" data-changes-latest>Go to the latest</button>';
+  }
+  const why = newest?.work?.sight === "all" ? "Git shows no changes of the newest answer." : "Mirk does not know what the newest answer changed.";
+  return `<span>${why} This is an earlier one.</span>`;
+}
+
+function paintChanges() {
+  const el = (id) => document.getElementById(id);
+  const { open, files } = changes;
+  widenDrawer();
+  const { files: count = 0, sight } = changes.isWhole ? { files: changes.count, sight: changes.sight } : meantAnswer()?.work || {};
+  // Some of them may be older, or there may be more: then it is no number to rely on.
+  const number = !count || sight === "unsure" ? "" : ` ${count}${sight === "partly" ? "+" : ""}`;
+  el("drawer-tab-changes").textContent = `Changes${number}`;
+  paintCommentBar();
+  if (!isChangesSeen()) return;
+  el("chg-all").hidden = Boolean(open);
+  el("chg-stage").hidden = !open;
+  el("chg-scope").hidden = !answersWithChanges().length;
+  document.querySelectorAll("[data-changes-scope]").forEach((button) => {
+    const isOn = (button.dataset.changesScope === "chat") === changes.isWhole;
+    button.classList.toggle("is-active", isOn);
+    button.setAttribute("aria-pressed", String(isOn));
+  });
+  const when = changesWhenHtml();
+  el("chg-when").hidden = !when;
+  if (paintChanges.when !== when) el("chg-when").innerHTML = paintChanges.when = when;
+  if (!open) {
+    const html = changeListHtml();
+    if (paintChanges.list !== html) el("chg-list").innerHTML = paintChanges.list = html;
+    return;
+  }
+  const at = files.findIndex(({ path }) => path === open.path);
+  const file = open.file;
+  el("chg-name").textContent = open.path;
+  el("chg-name").title = file?.from ? `${file.from} → ${open.path}` : open.path;
+  el("chg-numbers").innerHTML = file ? changeNumbersHtml(file) : "";
+  el("chg-place").textContent = at >= 0 && files.length > 1 ? `${at + 1} of ${files.length}` : "";
+  el("chg-prev-btn").disabled = at <= 0;
+  el("chg-next-btn").disabled = at < 0 || at >= files.length - 1;
+  el("chg-copy-btn").disabled = !open.rows.length;
+  const say = open.failed
+    || (open.isLoading && !open.rows.length ? "Loading…" : "")
+    || (!file ? "This file has no changes here." : "")
+    || open.notes.join(" ");
+  el("chg-say").hidden = !say;
+  el("chg-say").textContent = say;
+}
+
+/** The open file as text, also the lines that are not drawn. */
+const changedText = () =>
+  changes.open.rows.map((row) => (row.kind === "head" ? `… ${row.text}` : `${SIGNS[row.kind] || " "}${row.text}`)).join("\n");
+
+function changesKey(ev) {
+  const field = ev.target.closest?.(".chg-field");
+  if (field) {
+    const isGeneral = field.id === "chg-general";
+    if (ev.key !== "Escape" && (ev.key !== "Enter" || ev.shiftKey)) return;
+    // The page would close the drawer.
+    ev.stopPropagation();
+    // Then the key belongs to the window that offers signs. Safari says so only with the number.
+    if (ev.isComposing || ev.keyCode === 229) return;
+    ev.preventDefault();
+    if (!isGeneral) endComment(field);
+    else if (ev.key === "Enter") sendComments({ isLater: ev.altKey });
+    else field.blur();
+    return;
+  }
+  if (!changes.open || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const { at } = changes;
+  const by = { ArrowDown: 1, ArrowUp: -1, PageDown: 20, PageUp: -20, Home: -Infinity, End: Infinity }[ev.key];
+  if (ev.key === "Escape") {
+    ev.stopPropagation();
+    if (at.from !== at.to) pointAt(at.to, { isFocused: true });
+    else closeChange();
+  } else if (ev.key.toLowerCase() === "n") stepFile(1);
+  else if (ev.key.toLowerCase() === "p") stepFile(-1);
+  else if (by && ev.target === plusButton) {
+    ev.preventDefault();
+    pointAt(lineFrom(at.to, by), { isMore: ev.shiftKey, isFocused: true });
+  }
+}
+
+function initChanges() {
+  const el = (id) => document.getElementById(id);
+  const pane = el("drawer-pane-changes");
+  const view = el("chg-view");
+  document.addEventListener("click", (ev) => {
+    const more = ev.target.closest?.("[data-changes-task]");
+    if (more) openChanges(more.dataset.changesTask, more.dataset.changesPath);
+  });
+  pane.addEventListener("click", async (ev) => {
+    const on = (what) => ev.target.closest?.(what);
+    const row = on("[data-change]");
+    const scope = on("[data-changes-scope]");
+    if (row) openChange(row.dataset.change);
+    else if (scope || on("[data-changes-latest]")) {
+      Object.assign(changes, { isWhole: scope?.dataset.changesScope === "chat", picked: null, open: null, wish: null });
+      loadChanges();
+    } else if (on("[data-changes-again]")) loadChanges();
+    else if (on("[data-changes-more]")) {
+      changes.shown = Infinity;
+      paintChanges();
+    }
+  });
+  el("chg-back-btn").addEventListener("click", closeChange);
+  el("chg-prev-btn").addEventListener("click", () => stepFile(-1));
+  el("chg-next-btn").addEventListener("click", () => stepFile(1));
+  el("chg-copy-btn").addEventListener("click", async () => {
+    flashCopied(el("chg-copy-btn"), await copyTextToClipboard(changedText()));
+  });
+  pane.addEventListener("keydown", changesKey);
+  let frame = 0;
+  view.addEventListener("scroll", () => {
+    frame ||= requestAnimationFrame(() => {
+      frame = 0;
+      drawNear();
+    });
+  }, { passive: true });
+  new ResizeObserver(() => drawNear()).observe(view);
+  /** The line under the mouse or the finger, or null. */
+  const lineOf = (ev) => {
+    const at = Number(ev.target.closest?.(".chg-row")?.dataset.row);
+    return isLine(changes.open?.rows[at]) ? at : null;
+  };
+  view.addEventListener("pointermove", (ev) => {
+    const at = lineOf(ev);
+    // Scrolling under a mouse that stands still is no pointing.
+    if (at === null || ev.pointerType === "touch" || ev.buttons || !(ev.movementX || ev.movementY)) return;
+    if (changes.at.from === changes.at.to && at !== changes.at.to) pointAt(at);
+  });
+  view.addEventListener("mousedown", (ev) => {
+    // The comment that is being written keeps the focus, and no text is marked.
+    if (ev.shiftKey && lineOf(ev) !== null && writingNow()) ev.preventDefault();
+  });
+  view.addEventListener("click", (ev) => {
+    if (ev.target.closest?.("[data-comment-delete]")) {
+      endComment(ev.target.closest(".chg-note").querySelector(".chg-field"), { isDeleted: true });
+      return;
+    }
+    const at = lineOf(ev);
+    if (at === null) return;
+    const writing = commentOfField(document.activeElement);
+    if (ev.shiftKey && writing) stretchComment(writing, at);
+    else if (ev.target.closest(".chg-plus")) writeComment();
+    // Marking text to copy it ends in a click too.
+    else if (String(window.getSelection?.() || "") === "") pointAt(at);
+  });
+  pane.addEventListener("input", (ev) => {
+    const field = ev.target.closest(".chg-field");
+    if (!field) return;
+    const threadId = state.activeThreadId || "";
+    const one = commentOfField(field);
+    // Another window may have sent the comment meanwhile.
+    if (!one && field.id !== "chg-general") return;
+    if (one) one.text = field.value;
+    keepComments(threadId, one ? {} : { note: field.value });
+    growFields([field]);
+    paintCommentBar();
+  });
+  el("chg-send").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    sendComments();
+  });
+  el("comments-note-btn").addEventListener("click", () => {
+    if (state.stageTakeover) toggleImmersiveStage(false);
+    setDrawerOpen(true);
+    showDrawerTab.chosen = true;
+    showDrawerTab("changes");
+    // It may have been the chosen tab of a closed drawer.
+    seeChanges();
+  });
+  paintChanges();
+}
+
 /* ---------- Send Message ---------- */
 /** Whether the daemon has the message that was sent with this id: said, at work or in the queue. */
 function messageArrived(id, messages = state.messages, queue = state.pendingQueue, working = applyThreadPayload._task) {
@@ -10740,7 +11950,8 @@ async function sendPrompt(opts = {}) {
 
   // A message that came back, because nobody could tell whether it arrived, keeps its id: so it cannot run
   // twice.
-  const before = fromBox && unsentOf(drafts.get(key)).find((one) => one.prompt === prompt);
+  const mayBeThere = opts.comments ? [commentsOf(key).sent].filter(Boolean) : fromBox ? unsentOf(drafts.get(key)) : [];
+  const before = mayBeThere.find((one) => one.prompt === prompt);
   const unsent = {
     ...(before || { isHandOver: false }),
     prompt,
@@ -10748,6 +11959,7 @@ async function sendPrompt(opts = {}) {
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
     pictures: [],
     isFromButton: !fromBox,
+    comments: opts.comments,
     at: ++messagesSent,
   };
   const shownNow = () => ({
@@ -10818,6 +12030,7 @@ async function sendPrompt(opts = {}) {
       // An id is good for one address.
       const to = `${targetThreadId}/${path}`;
       if (unsent.to !== to) Object.assign(unsent, { id: newRequestId(), to });
+      if (unsent.comments) noteCommentsLeave(targetThreadId, unsent);
       // The events tell how it goes on. A request that waits for the reply would keep one of the few
       // connections that a browser has, and a few chats at work would block the whole page.
       return api(
@@ -10934,6 +12147,7 @@ async function sendPrompt(opts = {}) {
   } finally {
     answered();
     underWay.delete(way);
+    if (unsent.comments && (requestOk || turnOver)) dropSentComments(targetThreadId, unsent.comments);
     track(key, -1);
     // The first message of another chat may still wait for its chat, stopped.
     if (isFirst) endStopping("");
@@ -11068,8 +12282,12 @@ function showDrawerTab(target) {
     tab.setAttribute("aria-selected", String(isOn));
     tab.tabIndex = isOn ? 0 : -1;
   });
-  for (const name of ["tasks", "workflow", "preview"]) {
+  for (const name of ["tasks", "workflow", "changes", "preview"]) {
     document.getElementById(`drawer-pane-${name}`).style.display = name === target ? "flex" : "none";
+  }
+  if (changes.isOn !== (target === "changes")) {
+    changes.isOn = target === "changes";
+    seeChanges();
   }
   if (preview.isOn === (target === "preview")) return;
   preview.isOn = target === "preview";
@@ -11187,7 +12405,7 @@ const isPreviewSeen = () => preview.isOn && drawerIsOpen();
 function paintPreview() {
   const seen = isPreviewSeen();
   const open = seen ? preview.open : null;
-  document.getElementById("ide-root").classList.toggle("is-previewing", Boolean(open));
+  widenDrawer();
   const count = preview.servers.length + preview.items.filter((item) => item.in_chat).length;
   document.getElementById("drawer-tab-preview").textContent = count ? `Preview ${count}` : "Preview";
   document.getElementById("preview-all").hidden = Boolean(preview.open);
@@ -13016,6 +14234,7 @@ function resyncAfterLostEvents() {
     resyncTimer = null;
     chatsChangedSoon();
     if (state.activeSessionId) refreshActiveChat(state.activeSessionId);
+    openWork.forEach(loadWork);
     loadOpenApprovals();
     loadToolSessions();
     loadRemoteSessions();
@@ -13233,6 +14452,7 @@ function connectWebSocket() {
         toldOfWork += 1;
         showBackgroundWork(msg.tasks || []);
       }
+      if (msg.event === "steps_updated" && msg.thread_id === state.activeThreadId) noteSteps(msg);
       if (msg.event === "plan_updated" && msg.thread_id === state.activeThreadId) {
         toldOfWork += 1;
         state.plan = msg.plan;
@@ -13271,6 +14491,7 @@ function connectWebSocket() {
           state.liveStageDetail = null;
           state.liveStageModel = null;
           state.liveStageSource = null;
+          state.liveWork = null;
           endStopping(state.activeThreadId);
         }
         updateSessionPill(msg.state);
@@ -13738,7 +14959,7 @@ function renderThoughtDetailsInner(joined) {
 
   const metaParts = [];
   if (totalRawSteps > 0) {
-    metaParts.push(`${totalRawSteps} step${totalRawSteps === 1 ? "" : "s"}`);
+    metaParts.push(plural(totalRawSteps, "tool call"));
   }
   if (reasoningText) {
     metaParts.push("Reasoning");
@@ -13817,6 +15038,7 @@ function bindChatCopyControls() {
   if (!scroller || scroller.dataset.copyBound) return;
   scroller.dataset.copyBound = "1";
   scroller.addEventListener("click", async (ev) => {
+    onWorkClick(ev.target);
     if (ev.target.closest("[data-msg-open-sdk]")) {
       openBrainModal("companies");
       return;
@@ -14133,6 +15355,7 @@ function bindEvents() {
   document.getElementById("toggle-right-btn")?.addEventListener("click", toggleDrawer);
   smallWindow.addEventListener("change", moveDrawer);
   initPreview();
+  initChanges();
 
   window.addEventListener("keydown", (ev) => {
     if (trapModalTab(ev)) return;
@@ -14349,6 +15572,7 @@ function bindEvents() {
         // First the text: a chat that only closes hands it on.
         dropDraft(gone);
         setBoxPictures(gone, []);
+        dropComments(gone);
         if (state.activeThreadId === gone) closeOpenChat();
         stageLive.byChat.delete(gone);
         openApprovals.delete(gone);
@@ -14563,6 +15787,7 @@ function bindEvents() {
   window.addEventListener("storage", (ev) => {
     if (ev.key === DRAFTS_KEY) followDrafts(ev.oldValue, ev.newValue);
     if (ev.key === PICTURES_KEY) followPictures(ev.oldValue, ev.newValue);
+    if (ev.key === COMMENTS_KEY) followComments(ev.newValue);
   });
   keepChatAtEnd();
   initPictures();

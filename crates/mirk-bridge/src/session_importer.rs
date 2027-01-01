@@ -172,6 +172,31 @@ pub fn redact_sensitive_text(input: &str) -> String {
     redact_token_literals(&text)
 }
 
+/// Text from a tool for showing: no colour codes, no secrets, and nothing that could hide what it
+/// really says.
+pub(crate) fn plain(text: &str) -> String {
+    let text = crate::provider_setup::strip_ansi(text).replace("\r\n", "\n");
+    redact_sensitive_text(&visible(&text))
+}
+
+/// Makes signs visible that are invisible or turn the reading direction around.
+pub(crate) fn visible(text: &str) -> String {
+    let sign = |c: char| match c {
+        '\n' | '\t' => c,
+        // Not U+200C and U+200D: Persian words and many emoji need them.
+        '\u{200b}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{feff}'
+        | '\u{e0000}'..='\u{e007f}' => '\u{fffd}',
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    };
+    text.chars().map(sign).collect()
+}
+
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }

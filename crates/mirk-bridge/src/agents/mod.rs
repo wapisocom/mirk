@@ -18,10 +18,12 @@ mod last_list;
 mod remote;
 pub mod rpc;
 pub mod session_watch;
+mod steps;
 
 pub(crate) use claude::usage_of_print as usage_of_claude_print;
 pub(crate) use remote::{add_claude_bridges, antigravity_chat_of};
 pub use remote::{is_remote_antigravity_transcript, remote_sessions, running_claude_bridges};
+pub use steps::{StepNews, StepWhat};
 
 use crate::morse_agent::MorseUsage;
 use crate::providers::ProviderId;
@@ -136,6 +138,8 @@ pub enum AgentEvent {
     Command(EndedCommand),
     /// A file was changed. What was tested before may no longer hold.
     Edited,
+    /// A step has begun, has more to tell, or is over.
+    Step(StepNews),
     /// The tool's own task list has changed.
     Plan(mirk_core::PlanNews),
     Approval(ApprovalRequest),

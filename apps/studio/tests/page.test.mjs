@@ -7477,3 +7477,523 @@ test("before there is a chat the files are those of the project, and a cloud cha
   assert.equal(page.requests.slice(before).filter(({ path }) => path.startsWith("/api/v1/files")).length, 0);
   assert.equal(page.menu.hidden, true);
 });
+
+/** A page whose lists of steps are not drawn: the stand-in has no layout. */
+function openSteps(answer = () => undefined) {
+  const page = openPage(answer);
+  page.run(`drawWork = () => {}; placeOpenWork = () => {}; elementsFromHtml = () => [document.createElement("div")]; state.activeThreadId = "a"; state.activeSessionId = "s-a"`);
+  return page;
+}
+const step = (seq, more) => ({ seq, parent: null, who: "Opus", kind: "read", title: `f${seq}`, path: null, state: "done", exit_code: null, ms: 5, ...more });
+const lineOf = (page, work) => page.run(`workLineHtml(${JSON.stringify(work)})`);
+const wordsOf = (html) => html.replace(/<[^>]*>/g, "|").replace(/\|+/g, "|");
+
+test("an answer says what was done for it, and nothing that Mirk does not know", () => {
+  const page = openSteps();
+  const words = (work) => wordsOf(lineOf(page, { task: "t", ...work }));
+  assert.equal(words({ steps: 1204, commands: 3, failed: 1 }), "|1,204 steps, 3 commands, |1 failed|");
+  assert.equal(words({ steps: 1, commands: 1, failed: 0 }), "|1 step, 1 command|");
+  assert.equal(words({ steps: 2, commands: 0, failed: 0, unseen: true, files: 1, sight: "partly" }), "|At least 2 steps|At least 1 file changed|");
+  assert.equal(words({ steps: 0, unseen: true }), "|This tool does not report its steps.|");
+  assert.equal(words({ steps: 0, files: 4, sight: "unsure" }), "|Changed files|");
+  assert.equal(words({ steps: 0, files: 0, sight: "none" }), "");
+  assert.equal(page.run("workLineHtml(undefined) + workLineHtml(null)"), "");
+  assert.ok(!lineOf(page, { task: '"><img src=x>', steps: 1 }).includes("<img"));
+});
+
+test("the steps of a helper stand below its name, and whose step it was is said only for more than one", () => {
+  const page = openSteps();
+  const rows = (steps, more = {}) => {
+    page.run(`list = ${JSON.stringify({ task: "t", total: steps.length, isLive: false, ...more, steps })};
+      list.steps = new Map(list.steps.map((one) => [one.seq, one])); list.opened = new Map()`);
+    return page.run("workRows(list)").map(([key, html]) => `${key}:${/--depth:(\d)/.exec(html)?.[1] ?? ""}`).join(" ");
+  };
+  const two = [step(1, { kind: "helper" }), step(2, { kind: "helper" }), step(3, { parent: 2 }), step(4, { parent: 1 }), step(5, { parent: 3 }), step(6, { parent: 77 })];
+  assert.equal(rows(two), "1:0 4:1 2:0 3:1 5:2 6:0");
+  assert.equal(rows([step(1), step(2, { who: "Correction · Opus" })]), "who-1: 1:0 who-2: 2:0");
+  // A tool that tells nothing is named once, however often it was started.
+  assert.equal(rows([step(1), step(2, { kind: "unseen" }), step(3, { kind: "unseen" })]), "1:0 2:");
+  const many = Array.from({ length: 2000 }, (_, i) => step(i + 1));
+  assert.match(rows(many, { total: 3204 }), / 2000:0 left:$/);
+  assert.match(page.run("workRows(list).at(-1)[1]"), /1,204 more steps are not listed\./);
+  // News that are still on their way are none that are left out.
+  assert.equal(rows([step(1)], { total: 9 }), "1:0");
+});
+
+test("a row says how its step ended, and an opened one why there is no output", () => {
+  // A picture, or a helper of Codex, leaves no text. That is not the same as nothing.
+  const page = openSteps();
+  const row = (more, detail) => wordsOf(page.run(`stepHtml(${JSON.stringify(step(1, more))}, 0, ${JSON.stringify(detail)}, "t")`));
+  assert.equal(row({ kind: "command", title: "ls <b>", state: "failed", exit_code: 1, ms: 3200 }), "|Run|ls &lt;b&gt;|failed · exit 1 · 3.2 s|");
+  assert.match(row({ kind: "command" }), /exit code not known/);
+  assert.match(row({ kind: "command", exit_code: 0 }, { title: "x", output: null }), /It printed nothing\./);
+  assert.match(row({}, { title: "x", output: null }), /Mirk does not keep what was read\./);
+  for (const kind of ["tool", "helper"]) assert.match(row({ kind }, { title: "x", output: null }), /Mirk has no text of what it returned\./);
+  assert.match(row({ kind: "command", state: "refused" }, { title: "x", output: null }), /It was not allowed, so it did not run\./);
+  assert.match(page.run(`stepHtml(${JSON.stringify(step(1, { kind: "edit", path: "a&b.rs" }))}, 0, { title: "x" }, "t")`), /data-changes-path="a&amp;b\.rs">Show the changes/);
+  assert.ok(!row({ kind: "edit", path: "a.rs" }, { title: "x" }).includes("undefined"));
+});
+
+test("a running list of steps stands still under a pressed mouse, and goes on following after it", () => {
+  const page = openPage();
+  /** Every drawing makes the list 100 pixels higher. */
+  const draw = (isHeld) => {
+    page.run(`chatEnd.isHeld = ${isHeld}; drawWork(list)`);
+    return page.run("list.el.scrollTop");
+  };
+  page.run(`list = { task: "t", isLive: true, say: "", steps: new Map(), total: 0, opened: new Map(), rows: new Map(),
+    el: { scrollHeight: 500, scrollTop: 400, clientHeight: 100, get firstElementChild() { this.scrollHeight += 100; return null; } } };
+    openWork.set("t", list)`);
+  assert.equal(draw(false), 600);
+  page.run("list.el.scrollTop = 500");
+  assert.deepEqual([draw(true), draw(true), draw(false)], [500, 500, 900]);
+  draw(true);
+  page.run("list.el.scrollTop = 300");
+  assert.deepEqual([draw(true), draw(false)], [300, 300], "the scroll bar was moved with that mouse");
+  page.run("list.el.scrollTop = 100");
+  assert.equal(draw(false), 100, "whoever scrolled up stays there");
+});
+
+test("news that come before the list are newer than the list, and older numbers do not come back", async () => {
+  let give;
+  const page = openSteps((_, path) => (path.includes("/steps?task=t") ? new Promise((done) => (give = done)) : undefined));
+  const work = (steps, failed = 0) => ({ task: "t", steps, commands: 0, failed });
+  const told = JSON.stringify({ task_id: "t", steps: [step(1), step(2, { state: "running" })], work: work(2) });
+  page.run(`noteSteps(${told}); toggleWork("t"); noteSteps(${told})`);
+  await settled();
+  give({ count: 1, steps: [step(1, { state: "running" })] });
+  await settled();
+  assert.equal(page.run(`[...openWork.get("t").steps.values()].map((one) => one.state).join()`), "done,running");
+  assert.equal(page.run(`openWork.get("t").isLive`), true);
+  assert.equal(page.run(`noteLiveWork(${JSON.stringify(work(1))}); state.liveWork.steps`), 2);
+  assert.equal(page.run(`noteLiveWork(${JSON.stringify({ ...work(1), task: "next" })}); state.liveWork.task`), "next");
+  page.run(`toggleWork("t")`);
+  assert.equal(page.run("openWork.size"), 0);
+});
+
+
+/* ---------- Changes and comments ---------- */
+const changed = (more = {}) => ({ task: "t2", steps: 3, commands: 1, failed: 0, files: 2, sight: "all", ...more });
+const answered = (...works) => ({
+  ...chat("a", "IDLE"),
+  messages: works.map((work, i) => ({ message_id: `m-${i}`, role: "assistant", content: "Done.", created_at: "2026-12-31T10:00:00Z", ...(work && { work }) })),
+});
+const CODE = [
+  { kind: "gap", skipped: 9 },
+  { kind: "same", old: 10, new: 10, text: "fn sum() {" },
+  { kind: "del", old: 11, text: "  `old`" },
+  { kind: "add", new: 11, text: "  `new`" },
+  { kind: "add", new: 12, text: "  two" },
+  { kind: "cut", skipped: 1 },
+  { kind: "add", new: 40, text: "far" },
+];
+/** A page with a chat whose last answer changed two files. `more` answers other requests. */
+async function openChangesPage(more = () => null, options = {}) {
+  const page = openPage((method, path, body) => {
+    const other = more(method, path, body);
+    if (other) return other;
+    if (path.includes("/changes/file")) return { notes: [], parts: [{ at: "2026-12-31T10:00:00Z", notes: [], lines: CODE }] };
+    if (path.includes("/changes")) return { count: 2, sight: "all", notes: [], files: [{ path: "a.rs", kind: "changed", additions: 3, deletions: 1 }, { path: "b.png", kind: "new", additions: null, deletions: null }] };
+  }, options);
+  // The fake page has no layout and finds no rows; what is drawn is looked at in the HTML.
+  if (!options.keepsLines) page.run("drawChange = () => {}");
+  page.run("placeComments = () => {}; pointAt = () => {};");
+  page.run(`applyThreadPayload(${JSON.stringify(answered(changed({ task: "t1", files: 1 }), changed()))}); showDrawerTab("changes")`);
+  await settle();
+  return page;
+}
+const settle = () => new Promise((done) => setImmediate(() => setImmediate(done)));
+const comment = (page, from, to, text) =>
+  page.run(`(() => {
+    changes.open = { path: "a.rs", rows: changeRows([{ lines: ${JSON.stringify(CODE)} }]), sides: {} };
+    changes.at = { from: ${from}, to: ${to} };
+    const items = [...commentsOf("a").items, { key: "k" + commentsOf("a").items.length, path: "a.rs", ...linesAt(changes.at), text: ${JSON.stringify(text)} }];
+    keepComments("a", { items });
+  })()`);
+
+test("the tab Changes names how many files the last answer changed, and asks nothing before it is seen", async () => {
+  const page = openPage();
+  page.run(`applyThreadPayload(${JSON.stringify(answered(changed(), null))})`);
+  assert.equal(page.element("drawer-tab-changes").textContent, "Changes 2");
+  assert.equal(page.requests.filter(({ path }) => path.includes("/changes")).length, 0);
+  const label = (sight) => {
+    page.run(`applyThreadPayload(${JSON.stringify(answered(changed({ sight })))})`);
+    return page.element("drawer-tab-changes").textContent;
+  };
+  assert.deepEqual([label("partly"), label("unsure")], ["Changes 2+", "Changes"], "never a number that may be wrong");
+});
+
+test("a click in the chat opens the named file, or the only one, or else the list", async () => {
+  const page = await openChangesPage((_, path) => path.endsWith("/changes?task=t1") && { count: 1, notes: [], files: [{ path: "a.rs", kind: "changed", additions: 1, deletions: 1 }] });
+  const opened = async (...where) => {
+    page.run(`openChanges(${where.map((one) => JSON.stringify(one)).join(", ")})`);
+    await settle();
+    return page.run("changes.open?.path");
+  };
+  assert.equal(await opened("t2", "b.png"), "b.png");
+  assert.equal(await opened("t2"), undefined);
+  assert.equal(await opened("t1"), "a.rs");
+  assert.equal(await opened("t1", ".env"), undefined, "never another file than the one of the click");
+  assert.match(page.element("chg-list").innerHTML, /\.env is not in this list\./);
+});
+
+test("a click at an answer without changes asks for that answer and not for another one", async () => {
+  const says = "Mirk could not see what this answer changed.";
+  const page = await openChangesPage((_, path) => path.endsWith("/changes?task=t3") && { count: 0, sight: "none", notes: [says], files: [] });
+  page.run(`applyThreadPayload(${JSON.stringify(answered(changed(), changed({ task: "t3", files: 0, sight: "none" })))})`);
+  page.run('openChanges("t3", "a.rs")');
+  await settle();
+  assert.equal(page.run("changes.open"), null);
+  assert.ok(page.element("chg-list").innerHTML.includes(says));
+  assert.equal(page.element("chg-when").innerHTML, "");
+  assert.equal(page.element("drawer-tab-changes").textContent, "Changes");
+});
+
+test("the list goes on with the next answer, also after a click at the last one, and stays at an earlier one", async () => {
+  const page = await openChangesPage();
+  const after = async (task) => {
+    page.run(`applyThreadPayload(${JSON.stringify(answered(changed({ task: "t1" }), changed()))})`);
+    page.run(`openChanges("${task}")`);
+    await settle();
+    page.run(`applyThreadPayload(${JSON.stringify(answered(changed({ task: "t1" }), changed(), changed({ task: "t3" })))})`);
+    await settle();
+    return page.run("changes.of");
+  };
+  assert.equal(await after("t2"), "t3");
+  assert.equal(await after("t1"), "t1");
+});
+
+test("the list of changes shows files, numbers only where they are known, and what the service says", async () => {
+  const page = await openChangesPage((_, path) => path.endsWith("/changes?task=t2") && {
+    count: 2, notes: ["There may be more <b>."], files: [{ path: "src/a.rs", kind: "changed", additions: 1200, deletions: 0 }, { path: "b.png", from: "c.png", kind: "moved", additions: null, deletions: null }],
+  });
+  const html = page.element("chg-list").innerHTML;
+  assert.match(html, /2 files[^]*There may be more &lt;b&gt;\.[^]*a\.rs[^]*\+1,200[^]*b\.png[^]*moved[^]*from c\.png/);
+  assert.doesNotMatch(html, /−0|\+0|null|NaN/);
+  assert.doesNotMatch(html.slice(0, html.indexOf("data-change")), /\+1,200/, "a sum without one of its numbers would be wrong");
+});
+
+test("a failed request for the changes says so and offers to try again", async () => {
+  const page = await openChangesPage((_, path) => path.includes("/changes") && [500, { error: "The disk is full" }]);
+  assert.match(page.element("chg-list").innerHTML, /The disk is full[^]*data-changes-again/);
+});
+
+test("the file of the click opens when the second try works", async () => {
+  let isBroken = true;
+  const page = await openChangesPage((_, path) => isBroken && path.includes("/changes?") && [500, { error: "The disk is full" }]);
+  page.run('openChanges("t2", "a.rs")');
+  await settle();
+  isBroken = false;
+  page.run("loadChanges()");
+  await settle();
+  assert.equal(page.run("changes.open.path"), "a.rs");
+});
+
+test("only a chat whose answers Mirk watches says that changes come at the end", async () => {
+  const page = await openChangesPage();
+  const says = () => /when the running answer ends/.test(page.element("chg-list").innerHTML);
+  page.run("isSessionWorking = () => true; paintChanges()");
+  assert.equal(says(), true);
+  page.run("isRemoteChat = () => true; paintChanges()");
+  assert.equal(says(), false);
+});
+
+test("the open file of the whole chat is loaded again, and until then the old lines stay", async () => {
+  let lines = CODE;
+  let answer = null;
+  let files = [{ path: "a.rs", kind: "changed", additions: 3, deletions: 1 }];
+  const page = await openChangesPage((_, path) => {
+    if (path.includes("/changes/file")) {
+      const news = { notes: [], parts: [{ at: "2026-12-31T10:00:00Z", notes: [], lines }] };
+      return answer === null ? news : new Promise((done) => (answer = () => done(news)));
+    }
+    return path.endsWith("/changes?") && { count: files.length, sight: "all", notes: [], files };
+  });
+  let works = 2;
+  const next = async () => {
+    works += 1;
+    page.run(`applyThreadPayload(${JSON.stringify(answered(...Array.from({ length: works }, (_, i) => changed({ task: `t${i}` }))))})`);
+    await settle();
+  };
+  page.run('drawn = 0; drawChange = () => void drawn++; Object.assign(changes, { isWhole: true }); loadChanges()');
+  await settle();
+  await page.run('openChange("a.rs")');
+  const before = page.run("drawn");
+  await next();
+  assert.equal(page.run("drawn"), before, "the same lines are not drawn again");
+  [lines, answer] = [CODE.slice(0, 3), false];
+  await next();
+  assert.equal(page.run("changes.open.rows.length"), CODE.length);
+  answer();
+  await settle();
+  assert.equal(page.run("changes.open.rows.length"), 3);
+  [files, answer] = [[], null];
+  await next();
+  assert.equal(page.run("changes.open.rows.length"), 0);
+  assert.equal(page.element("chg-say").textContent, "This file has no changes here.");
+});
+
+test("a comment at a line that two answers show stands where it was written", async () => {
+  const page = await openChangesPage();
+  const lines = JSON.stringify([{ kind: "same", old: 10, new: 10, text: "fn sum() {" }]);
+  const placed = (at) => page.run(`changes.open = { path: "a.rs", rows: changeRows([{ lines: ${lines} }, { lines: ${lines} }]), sides: {} };
+    placeOf(linesAt({ from: ${at}, to: ${at} })).from`);
+  assert.deepEqual([placed(1), placed(3)], [1, 3]);
+  // One that was written down by an older version has no row.
+  assert.equal(page.run('placeOf({ side: "new", from: 10, to: 10, quote: ["fn sum() {"] }).from'), 1);
+});
+
+test("another file begins without marked lines, and a leftover field writes nothing", async () => {
+  const page = await openChangesPage(() => null, { keepsLines: true });
+  page.run("changes.at = { from: 5, to: 8 }; changes.open = { path: 'b.png', rows: [] }; drawChange()");
+  assert.equal(page.run("changes.at.from - changes.at.to"), 0);
+  page.run('keepComments("a", { note: "General" })');
+  const leftover = page.element("leftover");
+  Object.assign(leftover, { value: "typed", matches: () => true, closest: (what) => (what === ".chg-field" ? leftover : null) });
+  await page.element("drawer-pane-changes").fire("input", leftover);
+  assert.equal(page.run('commentsOf("a").note'), "General");
+});
+
+test("comments that went while the tab was hidden are gone when it is shown again", async () => {
+  const page = await openChangesPage();
+  await page.run('openChange("a.rs")');
+  page.run('placed = 0; placeComments = () => void placed++; showDrawerTab("tasks"); placed = 0; changes.isOld = true; showDrawerTab("changes")');
+  assert.ok(page.run("placed") > 0);
+});
+
+test("the answer to a request for another chat is dropped", async () => {
+  let answer;
+  const page = await openChangesPage((_, path) => path.includes("/a/changes") && new Promise((done) => (answer = done)));
+  page.run(`applyThreadPayload(${JSON.stringify(chat("b", "IDLE"))})`);
+  answer({ count: 1, notes: [], files: [{ path: "of-a.rs", kind: "new", additions: 1, deletions: 0 }] });
+  await settle();
+  assert.doesNotMatch(page.element("chg-list").innerHTML, /of-a/);
+});
+
+test("whoever reads a file stays with its answer when a newer one comes", async () => {
+  const page = await openChangesPage();
+  await page.run('openChange("a.rs")');
+  page.run(`applyThreadPayload(${JSON.stringify(answered(changed(), changed({ task: "t3" })))})`);
+  await settle();
+  assert.equal(page.run("changes.open.path"), "a.rs");
+  assert.equal(page.run("changes.of"), "t2");
+  assert.match(page.element("chg-when").innerHTML, /This is an earlier answer[^]*data-changes-latest/);
+});
+
+test("an answer without changes after it is named, and so is one that Mirk knows nothing of", async () => {
+  const page = await openChangesPage();
+  page.run(`applyThreadPayload(${JSON.stringify(answered(changed(), changed({ task: "t3", files: 0 })))})`);
+  assert.match(page.element("chg-when").innerHTML, /Git shows no changes of the newest answer\./);
+  page.run(`applyThreadPayload(${JSON.stringify(answered(changed(), changed({ task: "t4", files: 0, sight: "none" })))})`);
+  assert.match(page.element("chg-when").innerHTML, /Mirk does not know what the newest answer changed\./);
+  const asked = answered(changed(), null);
+  asked.messages[1].message_id = "gate-t5";
+  page.run(`applyThreadPayload(${JSON.stringify(asked)})`);
+  assert.equal(page.element("chg-when").innerHTML, "", "a question for an approval is no answer");
+});
+
+test("an open file makes the drawer wide, and a hidden one does not", async () => {
+  const page = await openChangesPage();
+  const isWide = () => page.element("ide-root").classList.contains("is-previewing");
+  assert.equal(isWide(), false);
+  await page.run('openChange("a.rs")');
+  assert.equal(isWide(), true);
+  page.run('showDrawerTab("tasks")');
+  assert.equal(isWide(), false);
+});
+
+test("the lines of a file become rows with both numbers, and parts of two answers stay apart", () => {
+  const page = openPage();
+  const rows = page.run(`changeRows([{ lines: ${JSON.stringify(CODE)} }])`);
+  assert.deepEqual(JSON.parse(JSON.stringify(rows.map(({ kind, text, old, new: now }) => [kind, old ?? 0, now ?? 0, text]))), [
+    ["head", 0, 0, "9 unchanged lines"], ["same", 10, 10, "fn sum() {"], ["del", 11, 0, "  `old`"], ["add", 0, 11, "  `new`"],
+    ["add", 0, 12, "  two"], ["head", 0, 0, "1 line left out"], ["add", 0, 40, "far"],
+  ]);
+  const two = page.run(`changeRows([{ at: null, lines: [] }, { at: null, notes: ["n"], lines: ${JSON.stringify(CODE)} }]).map(({ text }) => text)`);
+  assert.deepEqual([...two].slice(0, 3).map((text) => text.replace(/, .*/, "")), ["Answer 1 of 2", "Answer 2 of 2", "n"]);
+});
+
+test("a row shows code as text, with its numbers beside it", () => {
+  const page = openPage();
+  assert.equal(page.run('rowHtml({ kind: "add", text: "<b>", new: 7 }, 3, 2)'), '<div class="chg-row is-add" data-row="3" data-no="    7 +">&lt;b&gt;</div>');
+  assert.match(page.run('rowHtml({ kind: "del", text: "x" }, 3, 2)'), /data-no="      -"/, "the sign is there without a number too");
+  assert.equal(page.run('widthOf("a\\tb")'), 5);
+  assert.equal(page.run('widthOf("日本")'), 4);
+});
+
+test("the keys find the last line before a piece that was left out, and a range stays in one piece", async () => {
+  const page = await openChangesPage();
+  const at = (code, call) => page.run(`changes.open = { rows: changeRows([{ lines: ${JSON.stringify(code)} }]) }; ${call}`);
+  assert.equal(at(CODE.slice(0, 6), "lineFrom(1, Infinity)"), 4);
+  assert.equal(at(CODE, "lineFrom(4, 1)"), 6);
+  assert.equal(at(CODE, "lineFrom(1, -Infinity)"), 1);
+  assert.equal(at(CODE, "endOfRange(1, 6)"), 4);
+  assert.equal(at(CODE, "endOfRange(6, 1)"), 6);
+  const long = Array.from({ length: 1000 }, (_, i) => ({ kind: "add", new: i + 1, text: "" }));
+  assert.equal(at(long, "endOfRange(10, 999)"), 209, "not more lines than one comment can be about");
+});
+
+test("all comments make one message in the order of the lines, and only quoted lines begin with >", async () => {
+  const page = await openChangesPage();
+  comment(page, 3, 4, "Use the helper.\n> not a quote");
+  comment(page, 2, 2, "Why?");
+  assert.equal(page.run('commentsMessage({ ...commentsOf("a"), note: " Thanks. " })'), [
+    "Comments on the changes (if a line has moved, go by the quoted code):", "", "Thanks.", "",
+    "1. a.rs, lines 11-12", ">   `new`", ">   two", "Use the helper.", " > not a quote", "",
+    "2. a.rs, line 11 before the change (deleted)", ">   `old`", "Why?",
+  ].join("\n"));
+});
+
+test("a piece with deleted and added lines is about the new ones, and a long one is quoted in part", async () => {
+  const page = await openChangesPage();
+  comment(page, 2, 4, "x");
+  assert.deepEqual(JSON.parse(page.run('JSON.stringify(commentsOf("a").items[0])')), { key: "k0", path: "a.rs", side: "new", from: 11, to: 12, quote: ["  `new`", "  two"], row: 3, text: "x" });
+  const long = page.run(`(() => {
+    changes.open = { rows: Array.from({ length: 30 }, (_, i) => ({ kind: "add", new: i + 1, text: "y".repeat(300), piece: 0 })) };
+    return commentsMessage({ items: [{ path: "a.rs", ...linesAt({ from: 0, to: 29 }), text: "z" }], note: "" });
+  })()`);
+  assert.equal(long.split("\n").filter((line) => line.startsWith("> yyy")).length, 12);
+  assert.match(long, /^> \[18 more lines\]$/m);
+  assert.ok(long.length < 3000);
+});
+
+test("a comment is found again at its line, near its line, and never at a wrong one", async () => {
+  const page = await openChangesPage();
+  comment(page, 3, 3, "x");
+  const place = (rows) => JSON.parse(page.run(`changes.open = { path: "a.rs", rows: ${JSON.stringify(rows)}, sides: {} }; JSON.stringify(placeOf(commentsOf("a").items[0]))`));
+  const row = (number, text) => ({ kind: "add", new: number, text });
+  assert.deepEqual(place([row(1, "  `new`"), row(11, "  `new`")]), { from: 1, to: 1 });
+  assert.deepEqual(place([row(1, "  `new`"), row(20, "  `new`"), row(90, "  `new`")]), { from: 1, to: 1 });
+  assert.equal(place([row(11, "something else")]), null);
+  page.run(`changes.at = { from: 0, to: 0 }; keepComments("a", { items: [] })`);
+  const brace = (rows, text = "}") => page.run(`changes.open = { path: "a.rs", rows: ${JSON.stringify(rows)}, sides: {} }; placeOf({ side: "new", from: 11, to: 11, row: 0, quote: [${JSON.stringify(text)}] })?.from`);
+  assert.equal(brace([row(9, "}"), row(11, "}")]), 1);
+  assert.equal(brace([row(9, "}"), row(11, "x")]), undefined, "such a line stands everywhere");
+  assert.equal(brace([row(9, "  end")], "  end"), undefined);
+  assert.equal(brace([row(9, "  end_of(x)")], "  end_of(x)"), 0);
+});
+
+test("without a chat nothing asks for changes, and the button at the message box loads what is old", async () => {
+  const page = openPage();
+  page.run('state.activeThread = null; state.activeThreadId = ""; state.messages = [{ role: "assistant" }]; showDrawerTab("changes")');
+  await settle();
+  assert.equal(page.requests.filter(({ path }) => path.includes("/changes")).length, 0);
+  const other = await openChangesPage();
+  const asked = () => other.requests.filter(({ path }) => path.includes("/changes")).length;
+  other.run("initChanges(); setDrawerOpen(false); changes.isOld = true");
+  const before = asked();
+  await other.element("comments-note-btn").fire("click", other.element("comments-note-btn"));
+  await settle();
+  assert.equal(asked(), before + 1);
+});
+
+test("sent comments are gone when the service has them, and the message box stays as it is", async () => {
+  const page = await openChangesPage((method, path) => method === "POST" && path.endsWith("/messages") && { ...chat("a", "IDLE"), status: "completed" });
+  comment(page, 3, 3, "Use the helper.");
+  page.element("composer-input").value = "my own text";
+  await page.run("sendComments()");
+  const [message] = page.asked("/api/v1/threads/a/messages");
+  assert.match(message.body.prompt, /^Comments on the changes[^]*Use the helper\.$/);
+  assert.equal(message.body.now, true, "the same rule as Enter");
+  assert.equal(page.run('commentsOf("a").items.length'), 0);
+  assert.equal(page.element("composer-input").value, "my own text");
+});
+
+test("comments that were refused are all still there, and do not go into the message box", async () => {
+  const page = await openChangesPage((method, path) => method === "POST" && path.endsWith("/messages") && [503, { error: "The queue is full" }]);
+  comment(page, 3, 3, "Use the helper.");
+  await page.run("sendComments()");
+  assert.equal(page.run('commentsOf("a").items[0].text'), "Use the helper.");
+  assert.equal(page.run('commentsOf("a").sent'), null);
+  assert.equal(page.element("composer-input").value || "", "");
+});
+
+test("comments without an answer keep the id of their message, and are gone once it is in the chat", async () => {
+  const stored = new Map();
+  const page = await openChangesPage((method, path) => {
+    if (method === "POST" && path.endsWith("/messages")) throw new TypeError("no connection");
+  }, { stored });
+  comment(page, 3, 3, "Use the helper.");
+  const sending = page.run("sendComments()");
+  await settle();
+  const { id } = JSON.parse(stored.get("mirk-comments"))[0][1].sent;
+  assert.match(id, /^\w{32}$/, "written down before the answer is there, for a page that ends now");
+  void sending;
+  const next = openPage(undefined, { stored });
+  assert.equal(next.run('writtenComments("a").length'), 1, "over a restart");
+  const mine = { message_id: `user-t-${id}`, role: "user", content: "x" };
+  next.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", "IDLE"), messages: [mine] })})`);
+  assert.equal(next.run('writtenComments("a").length'), 0);
+});
+
+test("what was changed since the comments were sent stays", async () => {
+  const page = await openChangesPage();
+  comment(page, 3, 3, "one");
+  comment(page, 4, 4, "two");
+  page.run('commentsOf("a").items[1].text = "two, and more"; dropSentComments("a", [["k0", "one"], ["k1", "two"], ["", ""]])');
+  assert.deepEqual([...page.run('commentsOf("a").items.map(({ text }) => text)')], ["two, and more"]);
+});
+
+test("two windows on one chat keep the comments of both, also while somebody writes in one", async () => {
+  const page = await openChangesPage();
+  comment(page, 3, 3, "here");
+  comment(page, 4, 4, "");
+  const theirs = JSON.parse(page.window.localStorage.getItem("mirk-comments"));
+  theirs[0][1].items.push({ ...theirs[0][1].items[0], key: "other", text: "there" });
+  page.run(`followComments(${JSON.stringify(JSON.stringify(theirs))}); keepComments("a")`);
+  assert.deepEqual([...page.run('commentsOf("a").items.map(({ text }) => text)')], ["here", "there", ""]);
+  assert.match(page.window.localStorage.getItem("mirk-comments"), /there/);
+  page.run('followComments("[]")');
+  assert.equal(page.run('writtenComments("a").length'), 0, "they were sent or deleted there");
+});
+
+test("a deleted chat takes its comments along, a copy hands them on", async () => {
+  const page = await openChangesPage();
+  comment(page, 3, 3, "one");
+  page.run('moveComments("a", "b")');
+  assert.equal(page.run('writtenComments("b").length'), 1);
+  page.run('dropComments("b")');
+  assert.equal(page.window.localStorage.getItem("mirk-comments"), "[]");
+});
+
+test("too many characters are not sent, and nothing is lost", async () => {
+  const page = await openChangesPage();
+  comment(page, 3, 3, "x".repeat(200000));
+  await page.run("sendComments()");
+  assert.equal(page.asked("/api/v1/threads/a/messages").length, 0);
+  assert.equal(page.run('writtenComments("a").length'), 1);
+});
+
+test("a message of comments looks like its text, with places and quotes set apart", () => {
+  const page = openPage();
+  const text = `${page.run("COMMENTS_HEAD")}\n\n1. a.rs, line 3\n> <b>\nWhy?`;
+  const html = page.run(`userTextHtml(${JSON.stringify(text)})`);
+  assert.match(html, /<span class="is-place">1\. a\.rs, line 3<\/span>\n<span class="is-quote">&gt; &lt;b&gt;<\/span>\nWhy\?$/);
+  assert.equal(page.run('userTextHtml("1. a, line 3\\n> x")'), "1. a, line 3\n&gt; x", "any other message stays plain");
+});
+
+test("the card of an answer leads to all its changes, one from an older version does not", () => {
+  const page = openPage();
+  const card = (more) => page.run(`messageHtml(${JSON.stringify({ role: "assistant", content: "x", code_diff: { file_path: "a", additions: 1000, deletions: 16, lines: ["+x"] }, ...more })}, 0)`);
+  assert.match(card({ work: changed() }), /<button type="button" class="diff-more" data-changes-task="t2">1,015 more changed lines · Open in Changes<\/button>/);
+  assert.match(card({}), /<div class="diff-more">1,015 more changed lines<\/div>/);
+});
+
+test("Escape in a comment closes the comment and not the drawer", async () => {
+  const page = await openChangesPage();
+  page.run("endComment = () => {}");
+  let stopped = 0;
+  const field = { id: "", closest: () => field };
+  page.window.ev = { key: "Escape", target: field, preventDefault() {}, stopPropagation: () => stopped++ };
+  page.run("changesKey(ev)");
+  assert.equal(stopped, 1);
+  page.run('ended = 0; endComment = () => ended++; ev.isComposing = true; changesKey(ev)');
+  assert.deepEqual([stopped, page.run("ended")], [2, 0], "a key for the window with the signs does neither");
+});
+
+test("the markup of the tab Changes has everything that the page looks for", () => {
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const ids = new Set(fs.readFileSync(SCRIPT, "utf8").match(/(?<=(?:getElementById|\bel)\(")(?:chg-|comments-note|drawer-tab-changes)[\w-]*(?=")/g));
+  assert.ok(ids.size > 15);
+  ids.forEach((id) => assert.match(html, new RegExp(`id="${id}"`), id));
+});

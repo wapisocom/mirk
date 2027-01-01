@@ -75,6 +75,14 @@ async fn codex_starts_and_continues_a_cloud_chat() {
     assert_eq!(detail["thread"]["origin"], "cloud");
     assert_eq!(app.ask(&chat, "Fix the test").await, "I look.\n\nDone.");
     assert!(app.drafts().contains(&"I look.".to_string()));
+    // Mirk does not see what was done there, and claims nothing.
+    let detail = app.get(&format!("/threads/{chat}")).await;
+    assert!(detail["messages"][1].get("work").is_none(), "{detail}");
+    let changes = app.get(&format!("/threads/{chat}/changes")).await;
+    assert_eq!(
+        (&changes["count"], &changes["sight"]),
+        (&json!(0), &json!("none"))
+    );
 
     // Stopped here, it goes on there: what had arrived stays, with a note.
     let path = format!("{}/threads/{chat}/messages", app.base);

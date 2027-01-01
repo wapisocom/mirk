@@ -234,6 +234,7 @@ impl Draft {
             arbiter: (self.reworked.is_some() || !steps.is_empty())
                 .then(|| stopped_verdict(steps, self.reworked)),
             pictures: Vec::new(),
+            work: Some(AnswerWork::of(&self.task_id)),
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         })

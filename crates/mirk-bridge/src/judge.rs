@@ -996,7 +996,7 @@ pub(crate) mod tests {
             deletions: 0,
             text: text.into(),
             is_whole: true,
-            texts: None,
+            ..Default::default()
         };
         let files = vec![
             file("src/auth.rs", &text),

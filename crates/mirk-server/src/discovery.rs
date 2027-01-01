@@ -607,7 +607,7 @@ impl AppState {
                 }
             });
         }
-        let store = self.store.clone();
+        let (state, store) = (self.clone(), self.store.clone());
         let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
             loop {
@@ -619,12 +619,21 @@ impl AppState {
                     Ok(_) => {}
                     Err(err) => warn!("pruning stale models failed: {err}"),
                 }
+                if let Err(err) = store.clear_old_outputs(&cutoff) {
+                    warn!("clearing old outputs failed: {err:#}");
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(PRUNE_EVERY) => {}
                     _ = stop.wait_for(|s| *s) => return,
                 }
                 // Not at the start: it has done so by a time that a wrong clock cannot change.
                 store.remove_old_copies();
+                let tidied = state.clone();
+                drop(tokio::task::spawn_blocking(move || {
+                    if let Err(err) = tidied.tidy_changes() {
+                        warn!("tidying the copies of changed files failed: {err:#}");
+                    }
+                }));
             }
         });
     }

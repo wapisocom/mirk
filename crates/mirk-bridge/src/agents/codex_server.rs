@@ -373,6 +373,11 @@ impl Server {
         Ok(server)
     }
 
+    /// The thread that started this helper.
+    pub(super) fn parent_of(&self, thread: &str) -> Option<String> {
+        lock(&self.routes).helpers.get(thread).cloned()
+    }
+
     /// Messages of `thread` and of its helpers from now on; `None` when a turn has them already.
     pub(super) fn follow(&self, thread: &str) -> Option<mpsc::UnboundedReceiver<Incoming>> {
         let mut routes = lock(&self.routes);

@@ -1,8 +1,8 @@
 //! What Mirk shows of Claude's work: the answer, one line per step, and why a turn failed.
 
-use super::super::{AgentError, AgentEvent, LiveText};
-use crate::provider_setup::strip_ansi;
-use crate::session_importer::redact_sensitive_text;
+use super::super::{AgentError, AgentEvent, LiveText, StepWhat};
+use crate::session_importer::plain;
+use mirk_core::steps::StepKind;
 use mirk_core::{PlanNews, PlanStep, StepStatus};
 use serde_json::Value;
 use std::path::Path;
@@ -12,31 +12,8 @@ const MAX_LINE: usize = 140;
 /// Longest part of an error text that Claude Code wrote.
 const MAX_ERROR: usize = 400;
 
-/// Text from the tool for showing: no colour codes, no secrets, and nothing that is invisible or
-/// turns the reading direction around, because it could hide what a command really does.
-pub(super) fn plain(text: &str) -> String {
-    let visible: String = strip_ansi(text)
-        .replace("\r\n", "\n")
-        .chars()
-        .map(|c| match c {
-            '\n' | '\t' => c,
-            // Not U+200C and U+200D: Persian words and many emoji need them.
-            '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}' => '\u{fffd}',
-            c if c.is_control() => '\u{fffd}',
-            c => c,
-        })
-        .collect();
-    redact_sensitive_text(&visible)
-}
-
 /// Cuts a long text and says how much is missing.
-pub(super) fn cut(text: &str, max: usize) -> String {
+pub(in crate::agents) fn cut(text: &str, max: usize) -> String {
     let more = text.chars().count().saturating_sub(max);
     if more == 0 {
         return text.to_string();
@@ -58,7 +35,7 @@ pub(in crate::agents) fn one_line(text: &str, max: usize) -> String {
 }
 
 /// `path` as the person knows it: inside the project without the project's own path.
-pub(super) fn short_path(path: &str, cwd: &Path) -> String {
+pub(in crate::agents) fn short_path(path: &str, cwd: &Path) -> String {
     let inside = Path::new(path).strip_prefix(cwd).ok();
     inside
         .filter(|rest| !rest.as_os_str().is_empty())
@@ -85,12 +62,53 @@ pub(super) fn command_result(result: &Value) -> (Option<i32>, String) {
         let first = text.lines().next().unwrap_or_default();
         let number = first.trim().strip_prefix("Exit code ");
         number.and_then(|number| number.trim().parse().ok())
-    } else if text.starts_with("Command running in background") {
+    } else if goes_on(&text) {
         None
     } else {
         Some(0)
     };
     (code, text)
+}
+
+/// Whether the result says that its step goes on in the background. What a command printed until then stands
+/// before that line.
+pub(super) fn goes_on(text: &str) -> bool {
+    // Each begins with the first of these and has the others. A command can print something like it.
+    const NOTES: [&[&str]; 5] = [
+        &["Command running in background with ID: "],
+        &["Command ", "background", "ID: ", "Output is being written "],
+        &["Workflow launched in ", "Task ID: "],
+        &["MCP tool \"", "background as task "],
+        &["Skill \"", "launched (", "running in the background"],
+    ];
+    let is_note = |line: &str| {
+        NOTES.iter().any(|words| {
+            line.starts_with(words[0]) && words[1..].iter().all(|word| line.contains(word))
+        })
+    };
+    let helper = ["Async agent launched", "The agent has not finished"];
+    let is_task = text.starts_with("{\"resultType\":\"task\"");
+    helper.iter().any(|start| text.starts_with(start))
+        || is_task && text.contains("\"status\":\"working\"")
+        || text.lines().any(is_note)
+}
+
+/// Whether an error only says that the call did not come to its end, and not that it failed.
+pub(super) fn was_cut_off(text: &str) -> bool {
+    let starts = [
+        "[Tool call ",
+        "[Agent call interrupted",
+        "[Request interrupted",
+    ];
+    starts.iter().any(|start| text.starts_with(start))
+}
+
+/// The exit code in `Background command "Build" completed (exit code 0)`.
+pub(super) fn code_in_summary(summary: &str) -> Option<i32> {
+    let rest = summary.strip_prefix("Background command ")?;
+    let (_, code) = rest.rsplit_once("exit code ")?;
+    let end = code.find(|c: char| !c.is_ascii_digit() && c != '-');
+    code[..end.unwrap_or(code.len())].parse().ok()
 }
 
 /// What a step says about Claude's own task list. A new task gets its id with the result.
@@ -146,6 +164,49 @@ pub(in crate::agents) fn created_task(result: &Value, title: String) -> Option<P
     }))
 }
 
+/// `create_issue (github)` for a tool of an MCP server.
+fn tool_name(tool: &str) -> String {
+    mcp_tool(tool).map_or(tool.to_string(), |(server, tool)| {
+        format!("{tool} ({server})")
+    })
+}
+
+/// What a step is. `None`: it belongs to the task list, to a card, or to Claude's own notes.
+pub(in crate::agents) fn step(tool: &str, input: &Value, cwd: &Path) -> Option<StepWhat> {
+    let text = |field: &str| input[field].as_str().unwrap_or_default();
+    let file = |kind, field| {
+        let path = text(field);
+        (!is_own_note(path)).then(|| StepWhat::on_file(kind, path, cwd))
+    };
+    let (kind, title) = match tool {
+        "Read" => return file(StepKind::Read, "file_path"),
+        "Edit" | "MultiEdit" | "Write" => return file(StepKind::Edit, "file_path"),
+        "NotebookEdit" => return file(StepKind::Edit, "notebook_path"),
+        "Bash" | "PowerShell" => (StepKind::Command, text("command")),
+        "Glob" | "Grep" => (StepKind::Search, text("pattern")),
+        "WebFetch" => (StepKind::Web, text("url")),
+        "WebSearch" => (StepKind::Web, text("query")),
+        "Task" | "Agent" => (StepKind::Helper, text("description")),
+        "Skill" => {
+            let title = format!("Skill: {}", text("skill"));
+            return Some(StepWhat::new(StepKind::Tool, &title));
+        }
+        "ToolSearch"
+        | "AskUserQuestion"
+        | "ExitPlanMode"
+        | "EnterPlanMode"
+        | "TodoWrite"
+        | "TaskCreate"
+        | "TaskUpdate"
+        | "TaskList"
+        | "TaskGet"
+        | "mcp__ccd_turn__update_plan"
+        | "mcp__ccd_turn__wrap_up" => return None,
+        _ => return Some(StepWhat::new(StepKind::Tool, &tool_name(tool))),
+    };
+    Some(StepWhat::new(kind, title))
+}
+
 /// One short line for a step, e.g. "Running: npm test".
 pub(in crate::agents) fn activity(tool: &str, input: &Value, cwd: &Path) -> Option<String> {
     let text = |field: &str| input[field].as_str().unwrap_or_default();
@@ -170,12 +231,7 @@ pub(in crate::agents) fn activity(tool: &str, input: &Value, cwd: &Path) -> Opti
         | "TaskUpdate"
         | "mcp__ccd_turn__update_plan"
         | "mcp__ccd_turn__wrap_up" => return Some("Updating the task list".into()),
-        _ => {
-            let name = mcp_tool(tool).map_or(tool.to_string(), |(server, tool)| {
-                format!("{tool} ({server})")
-            });
-            ("Using", name)
-        }
+        _ => ("Using", tool_name(tool)),
     };
     let what = one_line(&what, MAX_LINE);
     Some(if what.is_empty() {
@@ -402,6 +458,16 @@ mod tests {
         assert_eq!(result(true, json!("The user doesn't want to run it")), None);
         let running = json!("Command running in background with ID: x");
         assert_eq!(result(false, running), None);
+        let elsewhere = "Command running in the background on devbox with ID: x. Output is being \
+                         written there to: /tmp/x.";
+        assert_eq!(result(false, json!(elsewhere)), None);
+        // What a command prints can look like it.
+        for printed in [
+            "Workflow launched in 12 ms\n31 passed",
+            "Command handlers registered for background jobs, ID: 42",
+        ] {
+            assert_eq!(result(false, json!(printed)), Some(0), "{printed}");
+        }
     }
 
     #[test]

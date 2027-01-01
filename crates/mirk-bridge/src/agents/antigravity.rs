@@ -16,14 +16,14 @@ use super::child::find_program;
 use super::last_list::{self, FolderStamp};
 use super::rpc::{Incoming, RpcError};
 use super::{
-    Access, AgentError, AgentEvent, AgentKind, Decision, LiveText, SessionInfo, SessionState, Turn,
-    TurnCommand, TurnHandle, TurnOutcome, TurnRequest, TurnStatus, EVENT_BUFFER,
+    Access, AgentError, AgentEvent, AgentKind, Decision, LiveText, SessionInfo, SessionState,
+    StepNews, Turn, TurnCommand, TurnHandle, TurnOutcome, TurnRequest, TurnStatus, EVENT_BUFFER,
 };
 use crate::morse_agent::MorseUsage;
 use crate::providers::is_safe_session_id;
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,6 +83,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         new_paragraph: false,
         activity: String::new(),
         tools: HashMap::new(),
+        refused: HashSet::new(),
         open: Vec::new(),
         stopping: false,
         server_gone: false,
@@ -280,6 +281,8 @@ struct RunningTurn {
     /// The last one, so that none is told twice.
     activity: String,
     tools: HashMap<String, ToolCall>,
+    /// The uses of a tool that were not allowed.
+    refused: HashSet<String>,
     open: Vec<Open>,
     stopping: bool,
     server_gone: bool,
@@ -447,10 +450,13 @@ impl RunningTurn {
                 };
                 let tool = self.tools.entry(id.to_string()).or_default();
                 tool.update(update);
+                let begins = tool.begins(id, Path::new(&self.cwd));
                 if matches!(update["status"].as_str(), Some("completed" | "failed")) {
                     let ended = tool.ended_command(update);
                     let edited = update["status"] == "completed" && tool.changes_files();
+                    let end = tool.step_end(id, update, self.refused.contains(id));
                     self.tools.remove(id);
+                    self.tell_step(begins).await;
                     if let Some(ended) = ended {
                         self.flush().await;
                         let _ = self.events.send(AgentEvent::Command(ended)).await;
@@ -458,11 +464,13 @@ impl RunningTurn {
                     if edited {
                         let _ = self.events.send(AgentEvent::Edited).await;
                     }
+                    self.tell_step(Some(end)).await;
                     self.withdraw(|open| open.tool_call.as_deref() == Some(id))
                         .await;
                 } else {
                     let activity = tool.activity();
                     self.tell(activity).await;
+                    self.tell_step(begins).await;
                 }
             }
             _ => {}
@@ -496,6 +504,7 @@ impl RunningTurn {
         };
         if let Some(decision) = decided.filter(|_| open.is_permission()) {
             if let Ok(answer) = open.answer(&decision) {
+                self.note_refusal(&open, &decision);
                 return rpc.respond(rpc_id, answer);
             }
         }
@@ -512,6 +521,7 @@ impl RunningTurn {
             Err(why) => return Some(Err(why)),
         };
         let open = self.open.remove(place);
+        self.note_refusal(&open, decision);
         self.session.server.rpc.respond(open.rpc_id, answer);
         let _ = self.events.send(AgentEvent::ApprovalGone(open.id)).await;
         Some(Ok(()))
@@ -531,6 +541,19 @@ impl RunningTurn {
 
     async fn withdraw_all(&mut self) {
         self.withdraw(|_| true).await;
+    }
+
+    fn note_refusal(&mut self, open: &Open, decision: &Decision) {
+        if *decision == Decision::Deny {
+            self.refused.extend(open.tool_call.clone());
+        }
+    }
+
+    async fn tell_step(&mut self, news: Option<StepNews>) {
+        if let Some(news) = news {
+            self.flush().await;
+            let _ = self.events.send(AgentEvent::Step(news)).await;
+        }
     }
 
     async fn tell(&mut self, activity: Option<String>) {

@@ -1,10 +1,14 @@
 //! What `agy acp` asks during a turn, permissions and questions, and what it says about its tools.
 
 use super::super::rpc::Rpc;
-use super::super::{AgentError, ApprovalRequest, Decision, EndedCommand, Question};
+use super::super::{
+    AgentError, ApprovalRequest, Decision, EndedCommand, Question, StepNews, StepWhat,
+};
 use crate::session_importer::redact_sensitive_text;
+use mirk_core::steps::{StepKind, StepState};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub(super) const PERMISSION: &str = "session/request_permission";
 pub(super) const QUESTION: &str = "elicitation/create";
@@ -52,9 +56,47 @@ pub(super) struct ToolCall {
     command: Option<String>,
     paths: Vec<String>,
     changes: Vec<String>,
+    /// `content` and `rawOutput` as they were last told. The update that ends the call may have none.
+    result: Value,
+    /// What was last told about it as a step.
+    told: Option<StepWhat>,
+}
+
+/// A call that failed can have told 0 in an earlier update, while it still ran.
+fn code_at_end(code: Option<i32>, update: &Value) -> Option<i32> {
+    code.filter(|code| *code != 0 || update["status"] == "completed")
+}
+
+/// The exit code and the output of a call that is over. The protocol has no place for an exit code,
+/// so it is only known when agy adds it to its own output.
+fn result_of(result: &Value) -> (Option<i32>, String) {
+    let raw = &result["rawOutput"];
+    let code = ["exitCode", "exit_code", "ExitCode"]
+        .iter()
+        .find_map(|name| raw[*name].as_i64())
+        .and_then(|code| i32::try_from(code).ok());
+    let parts = result["content"].as_array().into_iter().flatten();
+    let texts: Vec<&str> = parts
+        .filter_map(|part| part["content"]["text"].as_str())
+        .collect();
+    (code, texts.join("\n"))
 }
 
 impl ToolCall {
+    /// How the step of a call that is over ended.
+    pub(super) fn step_end(&self, id: &str, update: &Value, is_refused: bool) -> StepNews {
+        let (code, output) = result_of(&self.result);
+        let state = match (update["status"].as_str(), code) {
+            (Some("failed"), _) if is_refused => {
+                return StepNews::ends(id, StepState::Refused, None, "")
+            }
+            (Some("completed"), None | Some(0)) => StepState::Done,
+            _ => StepState::Failed,
+        };
+        let code = code_at_end(code, update);
+        StepNews::ends(id, state, code, &output)
+    }
+
     pub(super) fn update(&mut self, call: &Value) {
         let text = |value: &Value| {
             let text = value.as_str().map(str::trim).unwrap_or_default();
@@ -82,6 +124,10 @@ impl ToolCall {
                 .filter(|part| part["type"] == "diff")
                 .map(describe_change)
                 .collect();
+            self.result["content"] = call["content"].clone();
+        }
+        if !call["rawOutput"].is_null() {
+            self.result["rawOutput"] = call["rawOutput"].clone();
         }
     }
 
@@ -89,20 +135,43 @@ impl ToolCall {
         matches!(self.kind.as_str(), "edit" | "delete" | "move")
     }
 
-    /// The command of a call that is over. The protocol has no place for an exit code, so it is only
-    /// known when agy adds it to its own output; "completed" alone does not mean success.
+    /// What the step is, when that is news. Every piece of an output comes as an update too.
+    pub(super) fn begins(&mut self, id: &str, project: &Path) -> Option<StepNews> {
+        let what = self.step(project)?;
+        if self.told.as_ref() == Some(&what) {
+            return None;
+        }
+        self.told = Some(what.clone());
+        Some(StepNews::begins(id, None, what))
+    }
+
+    fn step(&self, project: &Path) -> Option<StepWhat> {
+        let on_file = |kind| match self.paths.first() {
+            Some(path) => StepWhat::on_file(kind, path, project),
+            None => StepWhat::new(kind, &self.title),
+        };
+        let what = match self.kind.as_str() {
+            "execute" => {
+                let command = self.command.as_ref().unwrap_or(&self.title);
+                StepWhat::new(StepKind::Command, command)
+            }
+            "edit" | "move" => on_file(StepKind::Edit),
+            "delete" => on_file(StepKind::Delete),
+            "read" => on_file(StepKind::Read),
+            "search" => StepWhat::new(StepKind::Search, &self.title),
+            "fetch" => StepWhat::new(StepKind::Web, &self.title),
+            "think" | "switch_mode" => return None,
+            _ => StepWhat::new(StepKind::Tool, &self.title),
+        };
+        (!what.title.is_empty()).then_some(what)
+    }
+
+    /// The command of a call that is over; "completed" alone does not mean success.
     pub(super) fn ended_command(&self, update: &Value) -> Option<EndedCommand> {
         let command = self.command.as_ref().filter(|_| self.kind == "execute")?;
-        let raw = &update["rawOutput"];
-        let code = ["exitCode", "exit_code", "ExitCode"]
-            .iter()
-            .find_map(|name| raw[*name].as_i64())
-            .and_then(|code| i32::try_from(code).ok());
-        let parts = update["content"].as_array().into_iter().flatten();
-        let texts: Vec<&str> = parts
-            .filter_map(|part| part["content"]["text"].as_str())
-            .collect();
-        Some(EndedCommand::new(command, code, &texts.join("\n")))
+        let (code, output) = result_of(&self.result);
+        let code = code_at_end(code, update);
+        Some(EndedCommand::new(command, code, &output))
     }
 
     /// One short line, e.g. "Running: npm test".

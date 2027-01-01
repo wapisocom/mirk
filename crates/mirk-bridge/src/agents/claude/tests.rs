@@ -1,5 +1,6 @@
 use super::super::fake_agent::FakeAgent;
 use super::*;
+use mirk_core::steps::StepKind;
 
 /// An id of its own for each test: Mirk's open sessions are known to the whole process.
 fn new_id() -> String {
@@ -2185,4 +2186,297 @@ fn a_replaced_message_leaves_the_answer() {
     assert_eq!(answer.finish("New."), "First.\n\nNew.");
     assert_eq!(answer.finish("Extra."), "First.\n\nNew.\n\nExtra.");
     assert_eq!(Answer::default().finish(" Only. "), "Only.");
+}
+
+#[test]
+fn every_tool_of_claude_has_its_step() {
+    let cwd = std::env::temp_dir().join("shop");
+    let file = cwd.join("src").join("main.rs");
+    let step = |tool: &str, input: Value| {
+        let what = words::step(tool, &input, &cwd)?;
+        Some((what.kind, what.title, what.path))
+    };
+    let of = |kind, title: &str| Some((kind, title.to_string(), None));
+    let name = Path::new("src").join("main.rs").display().to_string();
+    let inside = Some("src/main.rs".to_string());
+    let edited = Some((StepKind::Edit, name.clone(), inside));
+    let path = json!({"file_path": file, "notebook_path": file});
+    for tool in ["Edit", "MultiEdit", "Write", "NotebookEdit"] {
+        assert_eq!(step(tool, path.clone()), edited, "{tool}");
+    }
+    assert_eq!(step("Read", path), of(StepKind::Read, &name));
+    let input = json!({"command": "npm test\necho done", "pattern": "fn .*", "url": "https://a.dev",
+        "query": "rust", "description": "Look at it", "skill": "pdf"});
+    for (tool, kind, title) in [
+        ("Bash", StepKind::Command, "npm test\necho done"),
+        ("PowerShell", StepKind::Command, "npm test\necho done"),
+        ("Glob", StepKind::Search, "fn .*"),
+        ("Grep", StepKind::Search, "fn .*"),
+        ("WebFetch", StepKind::Web, "https://a.dev"),
+        ("WebSearch", StepKind::Web, "rust"),
+        ("Task", StepKind::Helper, "Look at it"),
+        ("Agent", StepKind::Helper, "Look at it"),
+        ("Skill", StepKind::Tool, "Skill: pdf"),
+        (
+            "mcp__github__create_issue",
+            StepKind::Tool,
+            "create_issue (github)",
+        ),
+        ("SomethingNew", StepKind::Tool, "SomethingNew"),
+    ] {
+        assert_eq!(step(tool, input.clone()), of(kind, title), "{tool}");
+    }
+}
+
+#[test]
+fn own_notes_and_lists_are_no_steps() {
+    let cwd = Path::new("/work/shop");
+    let note = json!({"file_path": "/home/me/.claude/plans/a.md"});
+    for tool in [
+        "Write",
+        "Read",
+        "TodoWrite",
+        "TaskCreate",
+        "TaskUpdate",
+        "ToolSearch",
+        "AskUserQuestion",
+        "ExitPlanMode",
+        "mcp__ccd_turn__update_plan",
+    ] {
+        assert_eq!(words::step(tool, &note, cwd), None, "{tool}");
+    }
+}
+
+fn uses(id: &str, tool: &str, input: Value) -> Value {
+    assistant(json!({"type": "tool_use", "id": id, "name": tool, "input": input}))
+}
+
+fn gives(id: &str, is_error: bool, text: &str) -> Value {
+    json!({"send": {"type": "user", "message": {"content": [{"type": "tool_result",
+        "tool_use_id": id, "is_error": is_error, "content": text}]}}})
+}
+
+fn by_helper(helper: &str, message: Value) -> Value {
+    let mut message = message;
+    message["send"]["parent_tool_use_id"] = helper.into();
+    message
+}
+
+/// The news of the steps in a turn with these messages.
+async fn steps_of(messages: Vec<Value>) -> Vec<String> {
+    let fake = script(&[
+        greeting(),
+        begin(&new_id()),
+        messages,
+        vec![said("Done."), result("Done.")],
+    ]);
+    let (events, outcome) = play(request(&fake)).await;
+    outcome.unwrap();
+    super::super::steps::told_steps(&events)
+}
+
+#[tokio::test]
+async fn steps_begin_and_end_with_their_results() {
+    let told = steps_of(vec![
+        uses("1", "Bash", json!({"command": "npm test"})),
+        gives("1", true, "Exit code 101\n1 failed"),
+        uses("2", "Bash", json!({"command": "ls"})),
+        uses("3", "mcp__shop__order", json!({})),
+        gives("3", false, "ordered"),
+        gives("2", false, "a.rs"),
+        uses("4", "Edit", json!({"file_path": "a.rs"})),
+        gives("4", true, "<tool_use_error>File not found</tool_use_error>"),
+        uses("5", "TodoWrite", json!({"todos": []})),
+    ])
+    .await;
+    let expected = [
+        r#"1 Command "npm test" Running"#,
+        r#"1 Failed 101 "1 failed""#,
+        r#"2 Command "ls" Running"#,
+        r#"3 Tool "order (shop)" Running"#,
+        r#"3 Done "ordered""#,
+        r#"2 Done 0 "a.rs""#,
+        r#"4 Edit "a.rs" at a.rs Running"#,
+        r#"4 Failed "File not found""#,
+    ];
+    assert_eq!(told, expected);
+}
+
+fn system(subtype: &str, more: Value) -> Value {
+    let mut message = json!({"type": "system", "subtype": subtype});
+    let more = more.as_object().unwrap().clone();
+    message.as_object_mut().unwrap().extend(more);
+    json!({"send": message})
+}
+
+/// Claude tells of every task that takes a while when it begins and ends, also when it waits for it.
+fn task(step: &str) -> Value {
+    system(
+        "task_started",
+        json!({"task_id": format!("t{step}"), "tool_use_id": step}),
+    )
+}
+
+fn task_ended(step: &str, status: &str) -> Value {
+    system(
+        "task_notification",
+        json!({"task_id": format!("t{step}"), "tool_use_id": step, "status": status,
+            "summary": "Run the tests"}),
+    )
+}
+
+#[tokio::test]
+async fn a_task_that_claude_waits_for_ends_with_its_result() {
+    let told = steps_of(vec![
+        uses("1", "Bash", json!({"command": "npm test"})),
+        task("1"),
+        task_ended("1", "failed"),
+        gives("1", true, "Exit code 1\n2 failed"),
+        uses("2", "Bash", json!({"command": "npm run build"})),
+        task("2"),
+        task_ended("2", "completed"),
+        gives("2", false, "built"),
+        uses("3", "Agent", json!({"description": "Look"})),
+        task("3"),
+        task_ended("3", "completed"),
+        gives("3", false, "It is in a.rs."),
+    ])
+    .await;
+    let expected = [
+        r#"1 Command "npm test" Running"#,
+        r#"1 Failed 1 "2 failed""#,
+        r#"2 Command "npm run build" Running"#,
+        r#"2 Done 0 "built""#,
+        r#"3 Helper "Look" Running"#,
+        r#"3 Done "It is in a.rs.""#,
+    ];
+    assert_eq!(told, expected);
+}
+
+#[tokio::test]
+async fn a_command_that_claude_moves_to_the_background_is_not_over() {
+    let moved = "Command did not complete within its 120s timeout and was moved to the background \
+                 (ID: b1). Output is being written to: /tmp/b1.";
+    let told = steps_of(vec![
+        uses("1", "Bash", json!({"command": "npm test"})),
+        task("1"),
+        gives("1", false, &format!("1 passed\n{moved}")),
+        task_ended("1", "failed"),
+        // This one is over before its result comes.
+        uses(
+            "2",
+            "Bash",
+            json!({"command": "ls", "run_in_background": true}),
+        ),
+        task("2"),
+        system(
+            "task_notification",
+            json!({"task_id": "t2", "tool_use_id": "2", "status": "failed",
+                "summary": "Background command 'List exit code 7' failed with exit code 3"}),
+        ),
+        gives("2", false, "Command running in background with ID: b2."),
+        uses("3", "Workflow", json!({"name": "review"})),
+        gives(
+            "3",
+            false,
+            "Workflow launched in background. Task ID: w1\nIt tells when it is over.",
+        ),
+    ])
+    .await;
+    let expected = [
+        r#"1 Command "npm test" Running"#,
+        "1 Background",
+        r#"1 Failed "Run the tests""#,
+        r#"2 Command "ls" Running"#,
+        r#"2 Failed 3 "Background command 'List exit code 7' failed with exit code 3""#,
+        r#"3 Tool "Workflow" Running"#,
+        "3 Background",
+    ];
+    assert_eq!(told, expected);
+}
+
+#[tokio::test]
+async fn a_call_that_was_cut_off_has_not_failed() {
+    let told = steps_of(vec![
+        uses("1", "Bash", json!({"command": "npm test"})),
+        gives("1", true, "[Request interrupted by user for tool use]"),
+    ])
+    .await;
+    assert_eq!(told, [r#"1 Command "npm test" Running"#, "1 Unfinished"]);
+}
+
+#[tokio::test]
+async fn a_helper_ends_with_its_news() {
+    let told = steps_of(vec![
+        uses("h", "Agent", json!({"description": "Look"})),
+        system("task_started", json!({"task_id": "t", "tool_use_id": "h"})),
+        gives("h", false, "Async agent launched successfully"),
+        by_helper("h", uses("1", "Grep", json!({"pattern": "x"}))),
+        gives("1", false, "a.rs"),
+        system(
+            "task_notification",
+            json!({"task_id": "t", "status": "completed", "summary": "All fine"}),
+        ),
+        system(
+            "task_notification",
+            json!({"task_id": "u", "tool_use_id": "g", "status": "killed"}),
+        ),
+        // Of an earlier answer.
+        system(
+            "task_notification",
+            json!({"task_id": "old", "status": "completed"}),
+        ),
+    ])
+    .await;
+    let expected = [
+        r#"h Helper "Look" Running"#,
+        "h Background",
+        r#"1<h Search "x" Running"#,
+        r#"1 Done "a.rs""#,
+        r#"h Done "All fine""#,
+        "g Unfinished",
+    ];
+    assert_eq!(told, expected);
+}
+
+#[tokio::test]
+async fn a_command_in_the_background_is_no_failure() {
+    let told = steps_of(vec![
+        uses(
+            "1",
+            "Bash",
+            json!({"command": "npm start", "run_in_background": true}),
+        ),
+        gives("1", false, "It runs with the ID b1"),
+        uses("2", "Bash", json!({"command": "sleep 99"})),
+        gives("2", false, "Command running in background with ID: b2"),
+    ])
+    .await;
+    let expected = [
+        r#"1 Command "npm start" Running"#,
+        "1 Background",
+        r#"2 Command "sleep 99" Running"#,
+        "2 Background",
+    ];
+    assert_eq!(told, expected);
+}
+
+#[tokio::test]
+async fn what_was_not_allowed_is_refused() {
+    let told = steps_of(vec![
+        uses("1", "Bash", json!({"command": "rm -r a"})),
+        gives("1", true, ask::NOT_ALLOWED),
+        uses("2", "Bash", json!({"command": "rm -r b"})),
+        json!({"send": {"type": "system", "subtype": "permission_denied", "tool_name": "Bash",
+            "tool_use_id": "2"}}),
+        gives("2", true, "The checker said no"),
+    ])
+    .await;
+    let expected = [
+        r#"1 Command "rm -r a" Running"#,
+        "1 Refused",
+        r#"2 Command "rm -r b" Running"#,
+        "2 Refused",
+    ];
+    assert_eq!(told, expected);
 }

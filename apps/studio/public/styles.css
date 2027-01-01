@@ -5068,6 +5068,171 @@ html.theme-switching *::after {
   max-width: 220px;
 }
 
+/* ---------- Steps of an answer ---------- */
+.work-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+  /* The text of the buttons stands below the text of the answer. */
+  margin-inline-start: -6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.work-line.is-live {
+  margin-inline-start: 0;
+}
+.work-toggle,
+.work-files {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.work-toggle[hidden] {
+  display: none;
+}
+.work-toggle::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 8px 1px 2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 140ms var(--ease-apple);
+}
+.work-toggle[aria-expanded="true"]::before {
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+.work-toggle:hover,
+.work-files:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+:is(.work-toggle, .work-files, .work-row, .work-output):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.work-note {
+  padding: 3px 6px;
+}
+.work-failed {
+  color: var(--status-err);
+}
+.work-list {
+  max-height: min(420px, 60vh);
+  padding: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: rgba(127, 127, 138, 0.04);
+  font-size: 12px;
+  line-height: 18px;
+}
+.work-who {
+  padding: 8px 8px 4px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+/* Rows outside the view cost nothing. A closed one is always this high. */
+.work-step {
+  padding-inline-start: calc(var(--depth) * 16px);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 26px;
+}
+.work-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.work-row:hover {
+  background: var(--bg-hover);
+}
+.work-kind,
+.work-end {
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.work-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+.work-end .live-step-spinner {
+  display: inline-block;
+  vertical-align: middle;
+}
+.work-step.is-failed .work-end {
+  color: var(--status-err);
+}
+.work-more {
+  padding: 2px 8px 8px 60px;
+}
+.work-text,
+.work-output {
+  max-height: 200px;
+  margin: 0 0 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font: 11.5px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  color: var(--text-secondary);
+}
+.work-text {
+  max-height: 108px;
+}
+.work-output {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  /* Each line in its own direction. */
+  unicode-bidi: plaintext;
+}
+.work-say {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text-muted);
+}
+.work-more .work-say {
+  padding-inline: 0;
+}
+.work-acts {
+  display: flex;
+  flex-wrap: wrap;
+  margin-inline-start: -8px;
+}
+@media (max-width: 640px) {
+  .work-more {
+    padding-inline-start: 8px;
+  }
+}
+
 .thought-steps-list {
   display: flex;
   flex-direction: column;
@@ -9381,4 +9546,368 @@ label.approval-option:hover {
   .ide-shell.left-collapsed.is-previewing .ide-layout {
     grid-template-columns: minmax(0, 1fr) 0px;
   }
+}
+
+/* ---------- Changes in the right drawer ---------- */
+/* Four names have to fit into 316 px. */
+.drawer-top .seg-btn {
+  flex: 1 1 auto;
+  padding: 4px 5px;
+  white-space: nowrap;
+}
+
+.changes-pane {
+  padding: 0;
+  gap: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.changes-pane [hidden] {
+  display: none;
+}
+
+.chg-all {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 13px;
+}
+
+.chg-scope {
+  margin-bottom: 11px;
+}
+
+.chg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chg-when {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 38px;
+  padding: 4px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.chg-sum {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 2px 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.chg-again {
+  align-self: flex-start;
+}
+
+.chg-numbers {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.chg-numbers .is-add {
+  color: var(--diff-add-fg);
+}
+
+.chg-numbers .is-del {
+  color: var(--diff-del-fg);
+}
+
+.chg-kind {
+  font-weight: 500;
+}
+
+.chg-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+}
+
+.chg-file-name,
+.chg-file-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chg-file-folder,
+.chg-file-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.chg-file-folder:empty {
+  display: none;
+}
+
+.chg-file-count {
+  grid-column: 2;
+  text-align: right;
+}
+
+.chg-file .chg-numbers {
+  text-align: right;
+}
+
+.chg-place {
+  padding: 0 4px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.changes-pane .tb-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.chg-say,
+.chg-hint {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 8px 13px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.chg-hint {
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+/* Every row is 20 px high and no line is broken: so the height of rows that are not drawn is known. */
+.chg-view {
+  position: relative;
+  container-type: inline-size;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  outline: none;
+  background-color: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  tab-size: 4;
+  direction: ltr;
+}
+
+.chg-lines {
+  width: max(100%, calc((var(--chg-chars, 0) + var(--chg-no, 0) + 4) * 1ch));
+  padding-bottom: 12px;
+}
+
+/* A comment of one line is 51 px high. */
+.chg-block {
+  --high: calc(var(--rows) * 20px + var(--notes, 0) * 51px);
+  height: var(--high);
+}
+
+.chg-block.is-drawn {
+  height: auto;
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--high);
+}
+
+.chg-row {
+  height: 20px;
+  line-height: 20px;
+  color: var(--text-primary);
+  white-space: pre;
+  unicode-bidi: isolate;
+}
+
+/* The numbers are no text, so they are not copied with the lines. */
+.chg-row::before {
+  content: attr(data-no);
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: inline-block;
+  box-sizing: border-box;
+  width: calc(var(--chg-no) * 1ch);
+  height: 20px;
+  margin-right: 1ch;
+  text-align: right;
+  vertical-align: top;
+  background-color: var(--bg-canvas);
+  color: var(--text-muted);
+}
+
+.chg-row.is-add {
+  background-color: var(--diff-add-bg);
+  color: var(--diff-add-fg);
+}
+
+.chg-row.is-del {
+  background-color: var(--diff-del-bg);
+  color: var(--diff-del-fg);
+}
+
+.chg-row.is-add::before {
+  background-image: linear-gradient(var(--diff-add-bg), var(--diff-add-bg));
+}
+
+.chg-row.is-del::before {
+  background-image: linear-gradient(var(--diff-del-bg), var(--diff-del-bg));
+}
+
+.chg-row.is-head {
+  background-color: var(--bg-elevated);
+  color: var(--text-muted);
+}
+
+.chg-row.is-head::before {
+  content: "";
+  background-color: var(--bg-elevated);
+}
+
+.chg-row.is-in {
+  box-shadow: inset 0 0 0 100vmax var(--bg-active);
+}
+
+.chg-row.is-in::before {
+  color: var(--text-primary);
+}
+
+/* It lies over the sign of its row and takes no room. */
+.chg-plus {
+  position: sticky;
+  left: calc((var(--chg-no) + 1) * 1ch - 25px);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin: 0 5px 0 -25px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  vertical-align: top;
+  background-color: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.chg-row:is(:hover, .is-in) > .chg-plus,
+.chg-plus:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .chg-plus {
+    opacity: 1;
+  }
+  /* A finger needs more than 20 px. */
+  .chg-plus::after {
+    content: "";
+    position: absolute;
+    inset: -12px;
+  }
+}
+
+.chg-note {
+  position: sticky;
+  left: 0;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px;
+  width: 100cqw;
+  padding: 8px 8px 8px 13px;
+  border-block: 1px solid var(--border-subtle);
+  background-color: var(--bg-drawer);
+}
+
+.chg-note-place,
+.chg-note-quote {
+  grid-column: 1 / -1;
+  margin: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.chg-field {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 640px;
+  max-height: 200px;
+  /* As high as its text. Browsers without this are helped by growFields(). */
+  field-sizing: content;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  resize: none;
+}
+
+.chg-send {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 13px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.chg-send .chg-field {
+  max-width: none;
+}
+
+.chg-send-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* The last line of the card in the chat leads to the tab. */
+button.diff-more {
+  display: block;
+  width: 100%;
+  border-width: 1px 0 0;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.diff-more:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.msg-user-bubble .is-place {
+  font-weight: 600;
+}
+
+.msg-user-bubble .is-quote {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-secondary);
 }

@@ -6,17 +6,19 @@
 //! such a protocol, and tools that are too old for it, take the one-shot way behind the same door.
 
 use super::*;
+use crate::changes::Keeper;
 use crate::session_sync::OwnTurns;
+use crate::step_log::StepLog;
 use mirk_bridge::agents::{
     self, Access, AgentError, AgentEvent, AgentKind, ApprovalRequest, Decision, EndedCommand, Said,
     Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use mirk_bridge::morse_agent::{MorseProgressCallback, MorseTaskStep};
-use mirk_bridge::providers::{self, ClaudeResume, WorkingTreeSnapshot};
+use mirk_bridge::providers::{self, ClaudeResume, Seen, WorkingTreeSnapshot};
 use mirk_bridge::{MorseLiveProgress, ProviderTurnOutput};
+use mirk_core::file_changes::Sight;
 use mirk_core::state_machine::PendingCommand;
 use mirk_core::{PlanNews, TestReport, TestRuns, TestStatus};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::SystemTime;
@@ -29,6 +31,8 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60 * 60);
 const ENDING_LIMIT: Duration = Duration::from_secs(60);
 /// How long a closing Mirk waits until the tools have stopped.
 const CLOSING_LIMIT: Duration = Duration::from_secs(3);
+/// How long Mirk looks at what a stopped turn has changed: the next message waits for it.
+const LOOKING_LIMIT: Duration = Duration::from_secs(20);
 
 /// The running turns of this Mirk and what they ask the person.
 #[derive(Default)]
@@ -59,7 +63,7 @@ struct OpenApproval {
     turn: TurnHandle,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -194,9 +198,13 @@ pub(crate) struct TurnScope<'a> {
     pub pictures: Vec<PathBuf>,
     /// The session that has them already.
     pub pictures_in: Mutex<Option<String>>,
-    /// What a correction changed before it ended with an error. `None`: nobody could look.
-    pub left_behind: Mutex<Option<Option<RealGitDiff>>>,
+    /// What the last call changed, also one that ended with an error. `None`: it never started, or
+    /// nobody waited for its end.
+    pub left_behind: Mutex<Option<Seen>>,
     pub times: Mutex<TurnTimes>,
+    pub steps: Arc<StepLog>,
+    /// What all of them changed.
+    pub changes: Keeper,
 }
 
 /// When the last test of a call ended. `None`: none ran.
@@ -298,6 +306,7 @@ impl TurnScope<'_> {
         let tested = Tested::default();
         *locked(&self.left_behind) = None;
         let out = self.run_call(call, &tested).await;
+        self.steps.call_ends();
         if let Ok(out) = &out {
             let mut usage = out.usage.clone();
             // A side turn says nothing about how much the chat's own session holds.
@@ -307,13 +316,15 @@ impl TurnScope<'_> {
             self.note_use(call.purpose, call.spec, usage.as_ref());
         }
         let left_behind = locked(&self.left_behind);
-        let seen = match &out {
-            Ok(out) => Some(&out.git_diff),
-            Err(_) => left_behind.as_ref(),
+        // A call that failed may have changed files as well. `None`: nobody could look yet.
+        let (has_changed, diff) = match (&out, &*left_behind) {
+            (Ok(out), _) => (out.git_diff.is_some(), out.git_diff.as_ref()),
+            (Err(_), Some(seen)) => {
+                let is_unknown = seen.sight == Sight::None;
+                (seen.diff.is_some() || is_unknown, seen.diff.as_ref())
+            }
+            (Err(_), None) => (true, None),
         };
-        // A call that failed may have changed files as well.
-        let has_changed = seen.is_none_or(Option::is_some);
-        let diff = seen.and_then(Option::as_ref);
         let tested_at = *locked(&tested);
         let is_stale = tested_at.is_none_or(|at| diff.is_some_and(|diff| self.is_newer(diff, at)));
         if has_changed {
@@ -384,10 +395,6 @@ impl TurnScope<'_> {
         (has_changed || !checks.is_empty()).then(|| checks.report())
     }
 
-    pub(crate) fn take_left_behind(&self) -> Option<RealGitDiff> {
-        locked(&self.left_behind).take().flatten()
-    }
-
     pub(crate) fn tests_passed(&self) -> bool {
         locked(&self.checks).report().status == TestStatus::Passed
     }
@@ -425,6 +432,10 @@ impl TurnScope<'_> {
     }
 
     async fn run_call(&self, call: Call<'_>, tested: &Tested) -> Result<ProviderTurnOutput> {
+        // Until then a stopped answer can change files, and those are not the work of this one.
+        self.state
+            .wait_for_free_chat(&self.thread.thread_id)
+            .await?;
         let turns = &self.state.agent_turns;
         let Some(kind) = AgentKind::from_provider(call.report.provider_id) else {
             return self.run_once(call, tested).await;
@@ -477,7 +488,11 @@ impl TurnScope<'_> {
         );
         // The programs that Mirk only starts tell nothing about their commands.
         let printed: Mutex<HashMap<String, String>> = Mutex::default();
+        let steps = self.steps.call(call.purpose, &call.spec.name);
         let watch = |news: MorseLiveProgress| {
+            if let MorseLiveProgress::Step(step) = &news {
+                return steps.note(step);
+            }
             // A stage can be Mirk's own, from before the model was asked.
             if !matches!(news, MorseLiveProgress::Stage { .. }) {
                 self.time(call, TurnTimes::worked);
@@ -529,12 +544,20 @@ impl TurnScope<'_> {
         if let (Some(own), Some(resume)) = (&own, resume) {
             own.runs_in(resume.session_id);
         }
+        let tells_steps = [ProviderId::MorseApi, ProviderId::OllamaLocal];
+        if !tells_steps.contains(&call.report.provider_id) {
+            steps.tells_nothing();
+        }
         self.time(call, TurnTimes::started);
+        let before = WorkingTreeSnapshot::take(self.working_dir).await;
+        self.changes
+            .begins(before.as_ref().and_then(WorkingTreeSnapshot::commit));
         let out = mirk_bridge::execute_provider_chat_turn_streaming_with_perms(
             call.report,
             call.spec,
             call.effort,
             self.working_dir,
+            before.as_ref(),
             call.history,
             call.prompt,
             resume,
@@ -544,7 +567,17 @@ impl TurnScope<'_> {
             self.permission,
             Some(&watch),
         )
-        .await?;
+        .await;
+        let seen = match &out {
+            Ok(out) => Seen {
+                diff: out.git_diff.clone(),
+                sight: out.sight,
+            },
+            Err(_) => providers::changes_of_turn(before.as_ref(), self.working_dir).await,
+        };
+        self.changes.add(seen.clone()).await;
+        *locked(&self.left_behind) = Some(seen);
+        let out = out?;
         if let (true, Some(id)) = (claude, &out.provider_session_id) {
             let new = resume.is_none_or(|r| r.session_id != id);
             self.link(AgentKind::Claude, call.place).save(id, new);
@@ -572,12 +605,18 @@ impl TurnScope<'_> {
     ) -> Result<ProviderTurnOutput> {
         let dir = self.working_dir;
         let there = self.state.computer.as_deref();
-        let there = there.map(|computer| (computer.host.as_str(), dir.to_string_lossy()));
+        let place = match there {
+            Some(computer) => Folder::There {
+                host: computer.host.clone(),
+                folder: dir.to_string_lossy().into_owned(),
+            },
+            None => Folder::Here(dir.to_path_buf()),
+        };
         let effort = providers::native_effort(call.spec, call.effort)?;
-        let before = match &there {
+        let before = match &place {
             // This also tells whether the computer and the folder can be reached.
-            Some((host, dir)) => WorkingTreeSnapshot::take_there(host, dir).await?,
-            None => {
+            Folder::There { host, folder } => WorkingTreeSnapshot::take_there(host, folder).await?,
+            Folder::Here(dir) => {
                 anyhow::ensure!(
                     dir.is_absolute() && dir.is_dir(),
                     "The project directory is unavailable: {}",
@@ -586,6 +625,7 @@ impl TurnScope<'_> {
                 WorkingTreeSnapshot::take(dir).await
             }
         };
+        let before = before.map(Arc::new);
         let mut request = TurnRequest {
             program: call.report.binary_path.as_ref().map(PathBuf::from),
             cwd: dir.to_path_buf(),
@@ -617,7 +657,12 @@ impl TurnScope<'_> {
                 true => Vec::new(),
                 false => self.pictures.clone(),
             };
-            match self.play(kind, call, request.clone(), tested).await {
+            let look = Look {
+                keeper: self.changes.clone(),
+                before: before.clone(),
+                place: place.clone(),
+            };
+            match self.play(kind, call, request.clone(), look, tested).await {
                 // The session is new to the tool, so it gets the whole conversation.
                 Err(err) if resume.is_some() && is_gone(&err) => {
                     resume = None;
@@ -639,28 +684,18 @@ impl TurnScope<'_> {
                 done => break done.map_err(anyhow::Error::from),
             }
         };
-        let outcome = match outcome.and_then(|outcome| finished(kind, outcome)) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                if call.purpose == Purpose::Rework {
-                    let can_tell = before.is_some();
-                    let changes = self.changes_since(before, there, call).await;
-                    let seen = (can_tell || changes.is_some()).then_some(changes);
-                    *locked(&self.left_behind) = seen;
-                }
-                return Err(err);
-            }
-        };
+        let outcome = outcome.and_then(|outcome| finished(kind, outcome))?;
         if matches!(call.place, Place::Chat(_)) {
             locked(&self.pictures_in).clone_from(&outcome.session_id);
         }
-        let git_diff = self.changes_since(before, there, call).await;
+        let seen = locked(&self.left_behind).clone().unwrap_or_default();
         Ok(ProviderTurnOutput {
             content: outcome.reply,
             provider_id: call.report.provider_id,
             model_slug: call.spec.slug.clone(),
             model_name: call.spec.name.clone(),
-            git_diff,
+            git_diff: seen.diff,
+            sight: seen.sight,
             provider_session_id: outcome.session_id,
             hit_round_limit: false,
             is_stopped: outcome.status == TurnStatus::Stopped,
@@ -668,25 +703,19 @@ impl TurnScope<'_> {
         })
     }
 
-    /// What a call has changed, in the folder here or `there`.
-    async fn changes_since(
-        &self,
-        before: Option<WorkingTreeSnapshot>,
-        there: Option<(&str, Cow<'_, str>)>,
-        call: Call<'_>,
-    ) -> Option<RealGitDiff> {
-        let Some((host, dir)) = there else {
-            return providers::changes_of_turn(before, self.working_dir).await;
-        };
-        let changes = providers::changes_of_turn_there(before, host, &dir).await;
-        changes.unwrap_or_else(|why| {
+    /// Remembers what a call changed. An error: the other computer could not be asked.
+    fn seen(&self, call: Call<'_>, seen: Result<Seen, AgentError>) {
+        let seen = seen.unwrap_or_else(|why| {
             // Files may have changed since the last test.
             locked(&self.checks).files_changed();
+            let computer = self.state.computer.as_deref();
+            let host = computer.map_or("this computer", |computer| computer.host.as_str());
             let note = format!("Mirk could not look at what changed on {host}: {why}");
             call.show("thinking", note.clone());
             *locked(&self.note) = Some(note);
-            None
-        })
+            Seen::default()
+        });
+        *locked(&self.left_behind) = Some(seen);
     }
 
     /// `request` with what the person added while the tool worked on it.
@@ -851,6 +880,7 @@ impl TurnScope<'_> {
         kind: AgentKind,
         call: Call<'_>,
         request: TurnRequest,
+        look: Look,
         tested: &Tested,
     ) -> Result<TurnOutcome, AgentError> {
         self.state
@@ -865,14 +895,26 @@ impl TurnScope<'_> {
             own.runs_in(id);
         }
         self.time(call, TurnTimes::started);
-        let turn = agents::start_turn(kind, request).await.inspect_err(|err| {
-            if let (Some(own), false) = (&own, matches!(err, AgentError::MaybeSent(_))) {
-                own.nothing_was_sent();
+        let turn = match agents::start_turn(kind, request).await {
+            Ok(turn) => turn,
+            Err(err) => {
+                if matches!(err, AgentError::MaybeSent(_)) {
+                    look.begins();
+                    self.seen(call, look.now(false).await);
+                } else if let Some(own) = &own {
+                    own.nothing_was_sent();
+                }
+                return Err(err);
             }
-        })?;
+        };
+        look.begins();
         self.time(call, TurnTimes::is_ready);
         let link = self.link(kind, call.place);
+        let steps = self.steps.call(call.purpose, &call.spec.name);
         let save = move |event: &AgentEvent| {
+            if let AgentEvent::Step(step) = event {
+                return steps.note(step);
+            }
             if let AgentEvent::Session { id, forked } = event {
                 link.save(id, new || *forked);
                 if let Some(own) = &own {
@@ -884,6 +926,7 @@ impl TurnScope<'_> {
         let aside = matches!(call.place, Place::Aside);
         let provider = call.report.provider_id;
         let mut live = LiveTurn::new(self.state, self.thread, self.task_id, provider, turn, save);
+        live.looks(look);
         let mut draft = Draft::default();
         let mut silent_until = Clock::now() + SILENCE_LIMIT;
         let mut worked = false;
@@ -928,6 +971,8 @@ impl TurnScope<'_> {
                     self.note_command(tested, &folder, &ended);
                 }
                 AgentEvent::Edited => locked(&self.checks).files_changed(),
+                // Noted above. A text that waits can go on waiting.
+                AgentEvent::Step(_) => {}
                 AgentEvent::Read(id) => {
                     locked(&self.said).extend(locked(&handed).get(&id).cloned());
                 }
@@ -956,6 +1001,7 @@ impl TurnScope<'_> {
                         | AgentEvent::Command(_)
                         | AgentEvent::Edited
                         | AgentEvent::Read(_)
+                        | AgentEvent::Step(_)
                         | AgentEvent::Plan(_) => {}
                     }
                 }
@@ -964,7 +1010,11 @@ impl TurnScope<'_> {
         if let Some(text) = draft.take() {
             show_draft(call, &text);
         }
-        live.outcome().await.map_err(|err| match err {
+        let (outcome, seen) = live.outcome().await;
+        if let Some(seen) = seen {
+            self.seen(call, seen);
+        }
+        outcome.map_err(|err| match err {
             // The same text, so that a usage limit in it is still recognized.
             AgentError::Failed(why) | AgentError::NotSignedIn(why) if worked => {
                 AgentError::MaybeSent(why)
@@ -991,12 +1041,12 @@ fn shows_work(event: &AgentEvent) -> bool {
         | AgentEvent::Command(_)
         | AgentEvent::Edited
         | AgentEvent::Read(_)
+        | AgentEvent::Step(_)
         | AgentEvent::Plan(_) => true,
         AgentEvent::Session { .. } | AgentEvent::ApprovalGone(_) => false,
     }
 }
 
-/// The tools say it in different ways.
 /// `outcome` with a text for the chat. An error: the turn is over, and nobody knows what it did.
 fn finished(kind: AgentKind, mut outcome: TurnOutcome) -> Result<TurnOutcome> {
     let mut reply = redact_sensitive_text(&outcome.reply);
@@ -1018,6 +1068,7 @@ fn finished(kind: AgentKind, mut outcome: TurnOutcome) -> Result<TurnOutcome> {
     Ok(outcome)
 }
 
+/// The tools say it in different ways.
 fn is_gone(err: &AgentError) -> bool {
     match err {
         AgentError::SessionGone(_) => true,
@@ -1113,6 +1164,46 @@ impl SessionLink {
     }
 }
 
+/// Looks at the folder once the tool is done, and saves what it changed.
+struct Look {
+    keeper: Keeper,
+    before: Option<Arc<WorkingTreeSnapshot>>,
+    place: Folder,
+}
+
+#[derive(Clone)]
+enum Folder {
+    Here(PathBuf),
+    There { host: String, folder: String },
+}
+
+impl Look {
+    fn begins(&self) {
+        let before = self.before.as_deref();
+        self.keeper
+            .begins(before.and_then(WorkingTreeSnapshot::commit));
+    }
+
+    /// `has_ended`: the tool is really done. Otherwise it may change more.
+    async fn now(&self, has_ended: bool) -> Result<Seen, AgentError> {
+        let before = self.before.as_deref();
+        let seen = match &self.place {
+            Folder::Here(dir) => Ok(providers::changes_of_turn(before, dir).await),
+            Folder::There { host, folder } => {
+                providers::changes_of_turn_there(before, host, folder).await
+            }
+        };
+        let seen = seen.map(|seen| if has_ended { seen } else { seen.or_more() });
+        let known = seen.as_ref().cloned().unwrap_or_default();
+        self.keeper.add(known).await;
+        seen
+    }
+}
+
+fn has_ended(outcome: &Result<TurnOutcome, AgentError>) -> bool {
+    !matches!(outcome, Err(AgentError::MaybeSent(_)))
+}
+
 /// A running turn. However it is left, the tool is told to stop, its session stays linked, its
 /// questions disappear, and the chat is free again only when the tool is really done.
 pub(crate) struct LiveTurn {
@@ -1130,6 +1221,7 @@ struct Rest {
     handle: TurnHandle,
     result: Option<tokio::task::JoinHandle<Result<TurnOutcome, AgentError>>>,
     save: Box<dyn Fn(&AgentEvent) + Send + Sync>,
+    look: Option<Look>,
 }
 
 impl LiveTurn {
@@ -1164,7 +1256,15 @@ impl LiveTurn {
                 handle,
                 result: Some(result),
                 save: Box::new(save),
+                look: None,
             }),
+        }
+    }
+
+    /// The turn works in a folder, and `look` sees what it has changed there at its end.
+    fn looks(&mut self, look: Look) {
+        if let Some(rest) = &mut self.rest {
+            rest.look = Some(look);
         }
     }
 
@@ -1189,23 +1289,31 @@ impl LiveTurn {
         }
     }
 
-    pub(crate) async fn outcome(mut self) -> Result<TurnOutcome, AgentError> {
+    /// How the turn ended, and what it changed if somebody looks.
+    pub(crate) async fn outcome(
+        mut self,
+    ) -> (
+        Result<TurnOutcome, AgentError>,
+        Option<Result<Seen, AgentError>>,
+    ) {
         let Some(result) = self.rest.as_mut().and_then(|r| r.result.as_mut()) else {
-            return Err(AgentError::Failed("The turn is over.".to_string()));
+            let over = AgentError::Failed("The turn is over.".to_string());
+            return (Err(over), None);
         };
-        let outcome = result.await;
-        // Nothing is left to stop.
-        if let Some(rest) = self.rest.take() {
-            rest.end();
-        }
-        outcome.unwrap_or_else(|err| {
+        let outcome = result.await.unwrap_or_else(|err| {
             warn!("a turn broke off: {err}");
             Err(AgentError::MaybeSent(
                 "The answer broke off. Your message may have arrived, so Mirk does not send it \
                  again."
                     .to_string(),
             ))
-        })
+        });
+        // Nothing is left to stop. The look goes on when nobody waits for it any more.
+        let Some(rest) = self.rest.take() else {
+            return (outcome, None);
+        };
+        let seen = tokio::spawn(rest.finish(has_ended(&outcome))).await;
+        (outcome, seen.ok().flatten())
     }
 }
 
@@ -1215,7 +1323,7 @@ impl Drop for LiveTurn {
             return;
         };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            rest.end();
+            rest.let_go();
             return;
         };
         let (_, nothing) = mpsc::channel(1);
@@ -1228,10 +1336,12 @@ impl Drop for LiveTurn {
                     rest.note(&event);
                 }
             }
-            if let Some(result) = rest.result.take() {
-                let _ = result.await;
-            }
-            rest.end();
+            let ended = match rest.result.take() {
+                Some(result) => result.await.is_ok_and(|outcome| has_ended(&outcome)),
+                None => false,
+            };
+            // Out of time, the answer goes on saying that nobody knows.
+            let _ = tokio::time::timeout(LOOKING_LIMIT, rest.finish(ended)).await;
         });
     }
 }
@@ -1281,13 +1391,29 @@ impl Rest {
         }
     }
 
-    fn end(&self) {
+    /// The turn is over. Here the chat becomes free, once somebody has looked at the folder.
+    async fn finish(mut self, has_ended: bool) -> Option<Result<Seen, AgentError>> {
+        self.let_go();
+        match self.look.take() {
+            Some(look) => Some(look.now(has_ended).await),
+            None => None,
+        }
+    }
+
+    /// Takes its questions off the screen, and messages back that it has not read.
+    fn let_go(&self) {
         self.state.close_approvals(self.number, None);
         match self.state.store.take_back_handed(&self.session_id) {
             Ok(Some(machine)) => self.state.broadcast_session_snapshot(&machine),
             Ok(None) => {}
             Err(err) => warn!("taking back messages that were not read failed: {err:#}"),
         }
+    }
+}
+
+/// However a turn is left, also by an error in Mirk itself, the chat becomes free.
+impl Drop for Rest {
+    fn drop(&mut self) {
         let turns = &self.state.agent_turns;
         locked(&turns.running).retain(|r| r.number != self.number);
         turns.ended.notify_waiters();

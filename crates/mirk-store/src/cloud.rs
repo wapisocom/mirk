@@ -216,6 +216,7 @@ mod tests {
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };

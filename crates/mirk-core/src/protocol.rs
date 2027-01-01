@@ -161,6 +161,16 @@ pub enum ServerWsEvent {
         thread_id: String,
         plan: crate::agent_plan::AgentPlan,
     },
+    /// Steps of the running answer have begun, gone on or ended.
+    StepsUpdated {
+        session_id: String,
+        thread_id: String,
+        task_id: String,
+        /// Only those that changed since the last time.
+        steps: Vec<crate::steps::TurnStep>,
+        /// The numbers of the whole answer.
+        work: crate::steps::AnswerWork,
+    },
     /// An agent works in the session of a chat, or no longer does, outside of Mirk.
     OutsideWork {
         session_id: String,

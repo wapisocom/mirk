@@ -321,7 +321,8 @@ pub async fn watch_session(
                             | mirk_core::protocol::ServerWsEvent::UsageUpdated { .. }
                             | mirk_core::protocol::ServerWsEvent::TerminalEvent { .. }
                             | mirk_core::protocol::ServerWsEvent::TasksUpdated { .. }
-                            | mirk_core::protocol::ServerWsEvent::PlanUpdated { .. })
+                            | mirk_core::protocol::ServerWsEvent::PlanUpdated { .. }
+                            | mirk_core::protocol::ServerWsEvent::StepsUpdated { .. })
                     ) {
                         continue;
                     }

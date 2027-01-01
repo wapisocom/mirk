@@ -2,13 +2,16 @@ pub mod agent_plan;
 pub mod arbiter;
 pub mod benchlm;
 pub mod circuit_breaker;
+pub mod comments;
 pub mod decomposition;
+pub mod file_changes;
 pub mod followup;
 pub mod protocol;
 pub mod router;
 pub mod saver;
 pub mod skills;
 pub mod state_machine;
+pub mod steps;
 pub mod test_runs;
 pub mod token_engine;
 pub mod workflow;
@@ -27,6 +30,7 @@ pub use benchlm::{
     UNRATED_PRIOR_DISCOUNT,
 };
 pub use circuit_breaker::{BreakerDecision, CircuitBreaker};
+pub use comments::{is_comments, own_words, COMMENTS_HEAD};
 pub use decomposition::{
     compile_relay_baton, decompose_and_plan, extract_completed_step_relay, plan_task,
     synthesize_multi_agent_reply, CompiledRelayBaton, CompletedStepRelay, DecomposedSubTask,

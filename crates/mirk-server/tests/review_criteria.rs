@@ -1,106 +1,17 @@
 //! What a person relies on when Mirk says that something is done: the same model goes on with a
 //! task, a failed test keeps it open, and questions from before are no steps.
 
+#[path = "support/claude_work.rs"]
+mod claude_work;
 #[path = "../../mirk-bridge/tests/support/fake_agent.rs"]
 mod fake_agent;
 #[path = "support/tools_app.rs"]
 mod tools_app;
 
-use mirk_bridge::ProviderId;
+use claude_work::*;
 use reqwest::Method;
 use serde_json::{json, Value};
-use tools_app::{claude_menu, codex, new_id, says, until, App};
-
-const CLAUDE: &[ProviderId] = &[ProviderId::ClaudeCode];
-const OPUS: &str = "claude-opus-4-8";
-const SONNET: &str = "claude-sonnet-4-6";
-
-/// The next part of the script: one program that takes `turns` messages.
-fn program(once: bool, turns: &[Vec<Value>]) -> Vec<Value> {
-    let start = vec![
-        json!({"args": ["--permission-prompt-tool"], "once": once}),
-        json!({"expect": {"type": "control_request", "request": {"subtype": "initialize"}}}),
-        json!({"send": {"type": "control_response", "response": {
-            "subtype": "success", "request_id": "$last/request_id",
-            "response": {"account": {"tokenSource": "claude.ai"}},
-        }}}),
-    ];
-    [&[start], turns].concat().concat()
-}
-
-fn block(role: &str, content: Value) -> Value {
-    json!({"send": {"type": role, "uuid": new_id(), "parent_tool_use_id": null,
-        "message": {"content": [content]}}})
-}
-
-/// Claude uses a tool and gets what it gives.
-fn uses(tool: &str, input: Value, is_error: bool, output: &str) -> Vec<Value> {
-    let id = new_id();
-    vec![
-        block(
-            "assistant",
-            json!({"type": "tool_use", "id": id, "name": tool, "input": input}),
-        ),
-        block(
-            "user",
-            json!({"type": "tool_result", "tool_use_id": id, "is_error": is_error,
-                "content": output}),
-        ),
-    ]
-}
-
-/// A turn that runs `command`, gets its result and then says `text`.
-fn turn(session: &str, command: Option<(&str, bool, &str)>, text: &str) -> Vec<Value> {
-    let run = command.map(|(command, is_error, output)| {
-        let input = json!({ "command": command });
-        uses("Bash", input, is_error, output)
-    });
-    work(session, &run.unwrap_or_default(), text)
-}
-
-/// A turn that plays `steps` and then says `text`.
-fn work(session: &str, steps: &[Value], text: &str) -> Vec<Value> {
-    let mut steps = [
-        &[
-            json!({"expect": {"type": "user"}, "as": "message"}),
-            json!({"send": {"type": "system", "subtype": "init", "session_id": session}}),
-        ],
-        steps,
-    ]
-    .concat();
-    steps.push(block("assistant", json!({"type": "text", "text": text})));
-    steps.push(json!({"send": {
-        "type": "result", "subtype": "success", "is_error": false, "result": text,
-        "terminal_reason": "completed", "num_turns": 1, "user_message_uuids": ["$message/uuid"],
-        "usage": {"input_tokens": 3, "output_tokens": 7},
-    }}));
-    steps
-}
-
-/// A turn that ends without an answer, because of `why`.
-fn refused(session: &str, why: &str) -> Vec<Value> {
-    let mut steps = work(session, &[], "");
-    steps.truncate(2);
-    steps.push(
-        json!({"send": {"type": "result", "subtype": "success", "is_error": true,
-        "terminal_reason": "api_error", "result": why}}),
-    );
-    steps
-}
-
-async fn app(models: &[&str], programs: &[Vec<Value>]) -> App {
-    let parts = [&[says(&["agents"], "[]")], programs].concat();
-    let model = |id: &&str| {
-        json!({"value": id, "displayName": id, "supportsEffort": true,
-            "supportedEffortLevels": ["low", "medium", "high", "max"]})
-    };
-    let models = models.iter().map(model).collect();
-    App::start(claude_menu(models, &parts), codex(&[]), CLAUDE).await
-}
-
-fn last(reply: &Value) -> &Value {
-    reply["messages"].as_array().unwrap().last().unwrap()
-}
+use tools_app::{new_id, until};
 
 fn statuses(reply: &Value) -> Vec<&str> {
     let tasks = reply["tasks"].as_array().unwrap().iter();
@@ -413,89 +324,6 @@ async fn earlier_questions_are_no_steps() {
 // ---------------------------------------------------------------------------------------------
 // Tests, the Judge and the correction
 
-const FABLE: &str = "claude-fable-5-2";
-const RED: bool = true;
-const GREEN: bool = false;
-
-fn npm_test(is_red: bool) -> Vec<Value> {
-    let output = match is_red {
-        true => "Exit code 1\n1 failed, 3 passed",
-        false => "4 passed",
-    };
-    uses("Bash", json!({"command": "npm test"}), is_red, output)
-}
-
-fn edit(path: &str, text: &str) -> Vec<Value> {
-    let input = json!({"file_path": path, "old_string": "a", "new_string": "b"});
-    let write = json!({"write": {"path": path, "text": text}});
-    [vec![write], uses("Edit", input, false, "Edited")].concat()
-}
-
-/// One look of the Judge, as `claude -p --output-format json` prints it.
-fn judge(score: u32, safety: u32) -> Vec<Value> {
-    let review = json!({"score": score, "summary": "One thing.",
-        "criteria": {"correctness": score, "completeness": score, "safety": safety, "clarity": 98},
-        "verdict": if score < 80 { "needs_changes" } else { "advisory" },
-        "issues": [{"severity": "medium", "text": "The name is wrong"}]});
-    let printed = json!({"type": "result", "is_error": false, "result": review.to_string(),
-        "usage": {"input_tokens": 40, "output_tokens": 5}});
-    vec![
-        json!({"args": ["--output-format", "json"], "once": true}),
-        json!({"raw": printed.to_string()}),
-        json!({"exit": 0}),
-    ]
-}
-
-/// A project with a shop, and Claude that plays `turns` in one session. The Judge has the words of
-/// `reviews`, one after the other.
-async fn shop(turns: &[Vec<Value>], reviews: &[Vec<Value>]) -> (App, String) {
-    shop_with(&[&[program(false, turns)], reviews].concat()).await
-}
-
-async fn shop_with(programs: &[Vec<Value>]) -> (App, String) {
-    let app = app(&[OPUS, FABLE], programs).await;
-    let folder = app.root.join("demo");
-    for file in ["cart.js", "login.js"] {
-        std::fs::write(folder.join(file), "let total = 0;\n").unwrap();
-    }
-    let git = |args: &[&str]| {
-        let person = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-        let mut git = std::process::Command::new("git");
-        let done = git.current_dir(&folder).args(person).args(args).output();
-        assert!(done.unwrap().status.success(), "{args:?}");
-    };
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    git(&["commit", "-qm", "first"]);
-    let chat = app.chat().await;
-    (app, chat)
-}
-
-/// Sends the message with the Judge on Auto, and gives the answer.
-async fn fix(app: &App, chat: &str, prompt: &str) -> Value {
-    let body = json!({"prompt": prompt, "model_override": OPUS, "effort_override": "high",
-        "auto_finish": false});
-    let (status, reply) = app.send(chat, body).await;
-    assert_eq!(status, 200, "{reply}\n{}", app.what_happened());
-    last(&reply).clone()
-}
-
-fn reviews(app: &App) -> usize {
-    let starts = app.claude.starts().into_iter();
-    starts
-        .filter(|start| start.args.contains(&"json".to_string()))
-        .count()
-}
-
-/// What the tool was told, the messages of the person included.
-fn told(app: &App) -> Vec<String> {
-    let lines = app.claude.received().into_iter();
-    lines
-        .filter(|line| line["type"] == "user")
-        .map(|line| line["message"]["content"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 #[tokio::test]
 async fn tests_that_prove_a_small_change_take_the_place_of_the_judge() {
     let id = new_id();
@@ -800,19 +628,6 @@ async fn a_failure_that_was_not_its_fault_teaches_nothing_bad() {
     assert!(!learned.is_empty());
     let bad: f64 = learned.iter().map(|(_, _, _, bad)| bad).sum();
     assert!(bad < 0.2, "{learned:?}");
-}
-
-/// Sends a message, stops it when it `is_time` and gives what stays in the chat.
-async fn stop_when(app: &App, chat: &str, is_time: impl Fn(&App) -> bool) -> Value {
-    let path = format!("{}/threads/{chat}/messages", app.base);
-    let body = json!({"prompt": "Fix the sum of the cart", "model_override": OPUS,
-        "effort_override": "high", "auto_finish": false});
-    let sending = tokio::spawn(app.http.post(path).json(&body).send());
-    until("the time to stop", || is_time(app)).await;
-    app.stop(chat).await;
-    let _ = sending.await;
-    let detail = app.get(&format!("/threads/{chat}")).await;
-    last(&detail).clone()
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+use crate::comments::is_comments;
 use crate::router::{
     classify_task, count_prompt_keywords, fold_text, score_task_categories, ArbiterCandidate,
     EffortLevel, EngineId, RoutingDecision, RoutingMode, SmartRouter, TaskCategory, TaskProfile,
@@ -742,6 +743,12 @@ pub fn plan_task(
             rationale: why,
         }
     };
+
+    if is_comments(prompt) {
+        return Some(single_step_fallback(
+            "Comments on the changes: one model answers all of them.".to_string(),
+        ));
+    }
 
     // Fast exit: if <= 1 connected candidate model is feasible, multi-agent split is impossible.
     if monolithic_routing.connected_candidate_count <= 1 {
@@ -1619,5 +1626,38 @@ mod tests {
         assert!(long.prompt_for_agent.contains("PathResult"));
         assert!(long.budget_satisfied);
         assert!(baton.prompt_for_agent.contains("src/graph.rs"));
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+
+    #[test]
+    fn comments_are_answered_by_one_model() {
+        let connected: HashSet<String> = ["claude-opus-5-5", "gemini-4-neon"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parts = "1. a.js, line 3\n> x\nWrite a fast Dijkstra shortest path algorithm\n\n2. b.css, line 4\n> y\nDraw an interactive SVG canvas chart\n\n3. c.rs, line 5\n> z\nAudit it for XSS vulnerabilities";
+        let plan = |prompt: &str| {
+            decompose_and_plan(
+                &SmartRouter::new(),
+                "s",
+                prompt,
+                4_000,
+                RoutingMode::Balanced,
+                4.0,
+                &HashSet::new(),
+                Some(&connected),
+                None,
+            )
+            .expect("plan must succeed")
+        };
+        assert!(plan(parts).steps.len() > 1);
+        let message = format!("{}\n\n{parts}", crate::comments::COMMENTS_HEAD);
+        let one = plan(&message);
+        assert_eq!((one.steps.len(), one.is_multi_agent), (1, false));
+        assert_eq!(one.steps[0].subtask.objective, message);
     }
 }

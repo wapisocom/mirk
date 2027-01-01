@@ -2,7 +2,8 @@
 //! want (the tool `AskUserQuestion`, which comes the same way).
 
 use super::super::{ApprovalRequest, Decision, Question};
-use super::words::{cut, mcp_tool, one_line, plain, short_path};
+use super::words::{cut, mcp_tool, one_line, short_path};
+use crate::session_importer::plain;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,6 +12,11 @@ use std::path::Path;
 const MAX_DETAIL: usize = 12_000;
 /// What does not fit next to a button is not offered there.
 const MAX_SCOPE: usize = 600;
+
+/// What Claude hears when the person says no. It stands in the result of the step then.
+pub(super) const NOT_ALLOWED: &str = "The person did not allow this.";
+pub(super) const CLOSED: &str =
+    "The person closed the question without an answer. Go on without it, or stop here.";
 
 /// An open question.
 pub(super) struct Ask {
@@ -99,11 +105,8 @@ impl Ask {
     pub(super) fn answer(&self, decision: Decision) -> Result<Value, &'static str> {
         let asks = !self.questions.is_empty();
         match decision {
-            Decision::Deny if asks => Ok(self.deny(
-                "The person closed the question without an answer. Go on without it, or stop here.",
-                false,
-            )),
-            Decision::Deny => Ok(self.deny("The person did not allow this.", false)),
+            Decision::Deny if asks => Ok(self.deny(CLOSED, false)),
+            Decision::Deny => Ok(self.deny(NOT_ALLOWED, false)),
             Decision::Answers(answers) if asks => self.with_answers(&answers),
             Decision::Answers(_) => Err("This needs a yes or a no."),
             _ if asks => Err("Answer the question first."),

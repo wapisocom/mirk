@@ -8,6 +8,7 @@ mod tools_app;
 
 use fake_agent::FakeAgent;
 use mirk_bridge::ProviderId;
+use mirk_store::MirkStore;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -151,7 +152,12 @@ async fn start(turns: &[Vec<Value>], work: &str) -> Option<(App, Far)> {
         json!({"send": {"type": "result", "is_error": false, "result": verdict.to_string()}}),
         json!({"exit": 0}),
     ];
-    let app = App::start(claude(&[judge]), codex(&[]), &[ProviderId::ClaudeCode]).await;
+    // The lines of changed files are kept beside it.
+    let data = std::env::temp_dir().join(format!("mirk-data-{}", new_id()));
+    std::fs::create_dir_all(&data).unwrap();
+    let store = MirkStore::open(data.join("mirk.db")).unwrap();
+    let on = [ProviderId::ClaudeCode];
+    let app = App::start_with(store, claude(&[judge]), codex(&[]), &on).await;
     let parts = [&[says(&["agents"], "[]")], turns].concat();
     let far = Far::new(&app, &shell, claude_with(&[FAR_MODEL], &parts), work);
     let (status, computer) = connect(&app).await;
@@ -230,6 +236,25 @@ async fn a_chat_works_with_the_tools_of_a_connected_computer() {
     );
     assert!(diff.contains("new.txt"), "{answer}");
 
+    let list = app.get(&format!("/threads/{chat}/changes")).await;
+    let told = |list: &Value| -> Vec<String> {
+        let files = list["files"].as_array().unwrap().iter();
+        let name = |file: &Value| {
+            let word = |field: &str| file[field].as_str().unwrap().to_string();
+            let numbers = (&file["additions"], &file["deletions"]);
+            format!(
+                "{} {} +{} -{}",
+                word("kind"),
+                word("path"),
+                numbers.0,
+                numbers.1
+            )
+        };
+        files.map(name).collect()
+    };
+    assert_eq!(told(&list), ["changed app.txt +1 -0", "new new.txt +1 -0"]);
+    assert_eq!(list["sight"], "all");
+
     // The Judge of this computer gets to see what was changed there.
     let mut again = say("Add another line");
     again["arbiter_mode"] = json!("always");
@@ -262,6 +287,257 @@ async fn a_chat_works_with_the_tools_of_a_connected_computer() {
         let has = |word: &str| start.args.iter().any(|a| a == word);
         assert!(has("BatchMode=yes") && has(HOST), "{:?}", start.args);
     }
+}
+
+/// The changes of the only answer of a chat there, in which Claude did `work`, and how much
+/// of them Mirk has seen.
+async fn changes_after(prepare: impl Fn(&Path), work: &str) -> Option<(Vec<String>, Value)> {
+    let id = new_id();
+    let (app, far) = start(&[turn(&id, "Done.")], work).await?;
+    prepare(&far.project);
+    let chat = far_chat(&app, &far).await;
+    let (status, reply) = app.send(&chat, say("Go")).await;
+    assert_eq!(status, 200, "{reply}\n{:?}", far.claude.off_script());
+    let list = app.get(&format!("/threads/{chat}/changes")).await;
+    assert!(!list["notes"].to_string().contains("are gone"), "{list}");
+    let files = list["files"].as_array().unwrap().iter();
+    let files = files.map(|file| {
+        let word = |field: &str| file[field].as_str().unwrap();
+        format!("{} {} +{}", word("kind"), word("path"), file["additions"])
+    });
+    Some((files.collect(), list["sight"].clone()))
+}
+
+const COMMIT: &str = "git -c user.name=t -c user.email=t@example.com commit -qam x";
+
+#[tokio::test]
+async fn work_that_is_committed_there_is_seen() {
+    let work =
+        format!("echo two >>app.txt; echo new >new.txt; git add .; {COMMIT}; echo three >>app.txt");
+    let Some((files, sight)) = changes_after(|_| {}, &work).await else {
+        return;
+    };
+    assert_eq!(files, ["changed app.txt +2", "new new.txt +1"]);
+    assert_eq!(sight, "all");
+}
+
+#[tokio::test]
+async fn what_the_person_loses_there_is_named() {
+    let prepare = |project: &Path| {
+        std::fs::write(project.join("app.txt"), "one\nmine\n").unwrap();
+        std::fs::write(project.join("notes.txt"), "mine\n").unwrap();
+    };
+    let work = "git checkout -q -- .; rm notes.txt";
+    let Some((files, sight)) = changes_after(prepare, work).await else {
+        return;
+    };
+    assert_eq!(files, ["changed app.txt +null", "deleted notes.txt +null"]);
+    assert_eq!(sight, "all");
+}
+
+/// So that a file is older than the turn by a clock that counts seconds.
+fn wait_a_second() {
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+}
+
+#[tokio::test]
+async fn a_file_that_git_only_forgets_there_is_not_called_deleted() {
+    let cases = [
+        ("git rm -q --cached app.txt", vec![]),
+        (
+            "git rm -q --cached app.txt; echo app.txt >.gitignore",
+            vec!["new .gitignore +1"],
+        ),
+        (
+            "git rm -q --cached app.txt; echo two >>app.txt",
+            vec!["changed app.txt +1"],
+        ),
+    ];
+    for (work, expected) in cases {
+        let Some((files, sight)) = changes_after(|_| wait_a_second(), work).await else {
+            return;
+        };
+        assert_eq!(files, expected, "{work}");
+        assert_eq!(sight, "all", "{work}");
+    }
+}
+
+#[tokio::test]
+async fn what_lay_there_before_is_not_called_new_or_deleted() {
+    let prepare = |project: &Path| {
+        std::fs::write(project.join(".gitignore"), "*.log\n").unwrap();
+        git(project, &["add", "."]);
+        git(project, &["commit", "-qm", "rules"]);
+        std::fs::write(project.join("old.log"), "mine\n").unwrap();
+        std::fs::write(project.join("notes.txt"), "mine\n").unwrap();
+        let old = project.parent().unwrap().join("old");
+        std::fs::create_dir_all(old.join("src")).unwrap();
+        std::fs::write(old.join(".gitignore"), "dist/\n").unwrap();
+        std::fs::write(old.join("src/main.js"), "one\n").unwrap();
+        wait_a_second();
+    };
+    let commit = format!("git add .; {COMMIT}");
+    let cases = [
+        // Committing the work of the person changes no file.
+        (commit.as_str(), vec![]),
+        // With other rules git names a file that it had left out, and leaves one out that it had named.
+        ("echo notes.txt >.gitignore", vec!["changed .gitignore +1"]),
+        // Its files are as old as they were, but not here.
+        (
+            "mkdir app; mv ../old/src ../old/.gitignore app",
+            vec!["new app/.gitignore +1", "new app/src/main.js +1"],
+        ),
+    ];
+    for (work, expected) in cases {
+        let Some((files, sight)) = changes_after(prepare, work).await else {
+            return;
+        };
+        assert_eq!(files, expected, "{work}");
+        assert_eq!(sight, "all", "{work}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_that_is_taken_back_there_is_no_work_of_others() {
+    let prepare = |project: &Path| {
+        std::fs::write(project.join("app.txt"), "one\ntwo\n").unwrap();
+        git(project, &["commit", "-qam", "second"]);
+    };
+    let cases = [
+        ("git reset -q --soft HEAD^", vec![]),
+        ("git reset -q --hard HEAD^", vec!["changed app.txt +0"]),
+    ];
+    for (work, expected) in cases {
+        let Some((files, sight)) = changes_after(prepare, work).await else {
+            return;
+        };
+        assert_eq!(files, expected, "{work}");
+        assert_eq!(sight, "all", "{work}");
+    }
+}
+
+#[tokio::test]
+async fn large_deleted_files_there_do_not_push_out_the_others() {
+    let prepare = |project: &Path| {
+        let large: String = (0..60_000).map(|n| format!("line {n}\n")).collect();
+        for name in ["lock.txt", "old.txt"] {
+            std::fs::write(project.join(name), &large).unwrap();
+        }
+        std::fs::write(project.join("aa.txt"), large.repeat(5)).unwrap();
+        git(project, &["add", "."]);
+        git(project, &["commit", "-qm", "large"]);
+    };
+    let forget = "git rm -q --cached aa.txt; echo aa.txt >.gitignore; echo two >>app.txt";
+    let cases = [
+        // More than Mirk reads.
+        (
+            forget,
+            vec!["new .gitignore +1", "changed app.txt +1"],
+            "partly",
+        ),
+        (
+            "rm lock.txt old.txt",
+            vec!["deleted lock.txt +0", "deleted old.txt +0"],
+            "all",
+        ),
+    ];
+    for (work, expected, expected_sight) in cases {
+        let Some((files, sight)) = changes_after(prepare, work).await else {
+            return;
+        };
+        assert_eq!(files, expected, "{work}");
+        assert_eq!(sight, expected_sight, "{work}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_file_there_is_named_whatever_else_is_like_it() {
+    let prepare = |project: &Path| {
+        for folder in ["pkg", "tests"] {
+            std::fs::create_dir_all(project.join(folder)).unwrap();
+            std::fs::write(project.join(folder).join("__init__.py"), "").unwrap();
+        }
+    };
+    let commit = format!("rm -r tests; git add -A; {COMMIT}");
+    let cases = [
+        (commit.as_str(), vec!["deleted tests/__init__.py +null"]),
+        // Also where capital letters make no other name.
+        (
+            "git mv app.txt App.txt",
+            vec!["new App.txt +1", "deleted app.txt +0"],
+        ),
+    ];
+    for (work, expected) in cases {
+        let Some((mut files, sight)) = changes_after(prepare, work).await else {
+            return;
+        };
+        files.sort_by_key(|file| !file.starts_with("new"));
+        assert_eq!(files, expected, "{work}");
+        assert_eq!(sight, "all", "{work}");
+    }
+}
+
+#[tokio::test]
+async fn a_rebase_there_that_stops_shows_only_the_conflict() {
+    let prepare = |project: &Path| {
+        let commit = |text: &str| {
+            std::fs::write(project.join("app.txt"), text).unwrap();
+            git(project, &["add", "."]);
+            git(project, &["commit", "-qm", text.trim()]);
+        };
+        git(project, &["checkout", "-qb", "up"]);
+        commit("theirs\n");
+        git(project, &["checkout", "-q", "-"]);
+        std::fs::write(project.join("mine.txt"), "mine\n").unwrap();
+        commit("mine\n");
+    };
+    let work = "git -c user.name=t -c user.email=t@example.com rebase up >/dev/null 2>&1";
+    let Some((files, sight)) = changes_after(prepare, work).await else {
+        return;
+    };
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].starts_with("changed app.txt"), "{files:?}");
+    assert_eq!(sight, "partly");
+}
+
+/// Work of others on a branch of its own, from long ago.
+fn prepare_theirs(project: &Path) {
+    git(project, &["checkout", "-qb", "theirs"]);
+    std::fs::write(project.join("theirs.txt"), "theirs\n").unwrap();
+    git(project, &["add", "."]);
+    let mut commit = std::process::Command::new("git");
+    let own = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let commit = commit.current_dir(project).args(own);
+    let commit = commit.env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z");
+    let ran = commit.args(["commit", "-qm", "theirs"]).status().unwrap();
+    assert!(ran.success());
+    git(project, &["checkout", "-q", "-"]);
+}
+
+#[tokio::test]
+async fn a_merge_there_that_is_not_finished_is_not_called_the_agents() {
+    let work =
+        "git -c user.name=t -c user.email=t@example.com merge -q --no-commit --no-ff theirs; \
+                echo two >>app.txt";
+    let Some((files, sight)) = changes_after(prepare_theirs, work).await else {
+        return;
+    };
+    assert_eq!(
+        (files, sight),
+        (vec!["changed app.txt +1".to_string()], json!("partly"))
+    );
+}
+
+#[tokio::test]
+async fn work_of_others_that_comes_in_there_is_not_called_the_agents() {
+    let work = "git merge -q theirs; echo two >>app.txt";
+    let Some((files, sight)) = changes_after(prepare_theirs, work).await else {
+        return;
+    };
+    assert_eq!(
+        (files, sight),
+        (vec!["changed app.txt +1".to_string()], json!("partly"))
+    );
 }
 
 #[tokio::test]

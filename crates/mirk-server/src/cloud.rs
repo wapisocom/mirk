@@ -105,6 +105,7 @@ pub(crate) fn reply_message(
         handoff: None,
         arbiter: None,
         pictures: Vec::new(),
+        work: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }
@@ -295,7 +296,7 @@ pub(crate) async fn run_codex_message(
             _ => {}
         }
     }
-    let outcome = live.outcome().await;
+    let (outcome, _) = live.outcome().await;
     let draft = match state.end_cloud_run(&thread.thread_id, &task_id) {
         Some(progress) => progress.draft,
         None => return refuse(StatusCode::CONFLICT, "This message was stopped."),

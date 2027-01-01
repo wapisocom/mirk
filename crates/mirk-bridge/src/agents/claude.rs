@@ -18,14 +18,15 @@ pub(super) mod words;
 use super::child::find_program;
 use super::{
     file_stamp, Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, FileStamp, Said,
-    SessionInfo, SessionState, Turn, TurnCommand, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
-    EVENT_BUFFER,
+    SessionInfo, SessionState, StepNews, Turn, TurnCommand, TurnHandle, TurnOutcome, TurnRequest,
+    TurnStatus, EVENT_BUFFER,
 };
 use crate::auth_detect::{parse_claude_auth_status, AuthState};
 use crate::morse_agent::MorseUsage;
 use crate::providers::{ensure_safe_model_id, is_safe_session_id};
 use ask::Ask;
 use base64::Engine;
+use mirk_core::steps::StepState;
 use pool::{Hold, Kept, Taken};
 use process::Process;
 use serde_json::{json, Value};
@@ -178,6 +179,11 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         error_kind: String::new(),
         commands: BTreeMap::new(),
         edits: BTreeSet::new(),
+        begun: BTreeSet::new(),
+        ended: BTreeMap::new(),
+        background: BTreeSet::new(),
+        tasks: BTreeMap::new(),
+        refused: BTreeSet::new(),
         new_tasks: BTreeMap::new(),
         arrived: false,
         stopping: None,
@@ -765,6 +771,15 @@ struct Running {
     commands: BTreeMap<String, String>,
     /// Steps without a result yet that change a file.
     edits: BTreeSet<String>,
+    /// Steps without a result yet, and how those of them ended whose task is over already.
+    begun: BTreeSet<String>,
+    ended: BTreeMap<String, StepNews>,
+    /// Steps that go on in the background after their result.
+    background: BTreeSet<String>,
+    /// The steps of tasks in the background, by the id of the task.
+    tasks: BTreeMap<String, String>,
+    /// Steps that were not allowed.
+    refused: BTreeSet<String>,
     /// Titles of new tasks whose id is not known yet, by the id of their step.
     new_tasks: BTreeMap<String, String>,
     /// Claude has shown that it got the message.
@@ -1016,6 +1031,9 @@ impl Running {
     }
 
     async fn on_system(&mut self, message: &Value) {
+        if message["subtype"] == "task_notification" {
+            self.task_ends(message).await;
+        }
         match message["subtype"].as_str().unwrap_or_default() {
             "init" => {
                 self.arrived = true;
@@ -1034,6 +1052,12 @@ impl Running {
                     let forked = self.continued.as_deref().is_some_and(|old| old != id);
                     let id = id.to_string();
                     self.emit(AgentEvent::Session { id, forked }).await;
+                }
+            }
+            "task_started" => {
+                let id = |field: &str| message[field].as_str().map(str::to_string);
+                if let (Some(task), Some(step)) = (id("task_id"), id("tool_use_id")) {
+                    self.tasks.insert(task, step);
                 }
             }
             "task_progress" if self.is_helper(message) => {
@@ -1069,6 +1093,8 @@ impl Running {
                 self.emit(AgentEvent::Activity(line)).await;
             }
             "permission_denied" => {
+                let step = message["tool_use_id"].as_str();
+                self.refused.extend(step.map(str::to_string));
                 let tool = one_line(message["tool_name"].as_str().unwrap_or_default(), 80);
                 self.emit(AgentEvent::Activity(format!("Not allowed: {tool}")))
                     .await;
@@ -1150,14 +1176,81 @@ impl Running {
             if let Some(line) = activity(tool, &step["input"], &self.launch.cwd) {
                 self.emit(AgentEvent::Activity(line)).await;
             }
+            let what = words::step(tool, &step["input"], &self.launch.cwd);
+            if let (Some(id), Some(what)) = (step["id"].as_str(), what) {
+                self.begun.insert(id.to_string());
+                if step["input"]["run_in_background"] == true {
+                    self.background.insert(id.to_string());
+                }
+                let parent = message["parent_tool_use_id"].as_str();
+                let news = StepNews::begins(id, parent, what);
+                self.emit(AgentEvent::Step(news)).await;
+            }
         }
     }
 
-    /// What Claude's tools answered. Of interest are the ends of commands and the ids of new tasks.
+    /// How a step ended, by its result.
+    fn end_of(&mut self, id: &str, result: &Value, is_command: bool) -> StepNews {
+        self.begun.remove(id);
+        let ended = self.ended.remove(id);
+        let (code, text) = words::command_result(result);
+        let code_of_command = code.filter(|_| is_command);
+        if result["is_error"] == true {
+            let is_refusal = text.contains(ask::NOT_ALLOWED) || text.contains(ask::CLOSED);
+            if is_refusal || self.refused.contains(id) {
+                return StepNews::ends(id, StepState::Refused, None, "");
+            }
+            if self.stopping.is_some() || words::was_cut_off(&text) {
+                return StepNews::ends(id, StepState::Unfinished, None, "");
+            }
+            let text = match code {
+                // The first line says the same.
+                Some(_) => text
+                    .split_once('\n')
+                    .map_or("", |(_, rest)| rest)
+                    .to_string(),
+                None => text
+                    .replace("<tool_use_error>", "")
+                    .replace("</tool_use_error>", ""),
+            };
+            return StepNews::ends(id, StepState::Failed, code_of_command, &text);
+        }
+        if self.background.contains(id) || words::goes_on(&text) {
+            // It can be over before Claude tells that it goes on.
+            return ended.unwrap_or_else(|| StepNews::ends(id, StepState::Background, None, ""));
+        }
+        StepNews::ends(id, StepState::Done, code_of_command, &text)
+    }
+
+    /// A task is over. Claude tells this of what goes on in the background, but also of every command and
+    /// helper that it waited for: then the result with the output comes after it.
+    async fn task_ends(&mut self, message: &Value) {
+        let task = message["task_id"].as_str().unwrap_or_default();
+        let step = message["tool_use_id"].as_str();
+        let Some(step) = step.or(self.tasks.get(task).map(String::as_str)) else {
+            return;
+        };
+        let state = match message["status"].as_str() {
+            Some("completed") => StepState::Done,
+            Some("failed") => StepState::Failed,
+            _ => StepState::Unfinished,
+        };
+        let said = message["summary"].as_str().unwrap_or_default();
+        let news = StepNews::ends(step, state, words::code_in_summary(said), said);
+        if self.begun.contains(step) {
+            self.ended.insert(step.to_string(), news);
+        } else {
+            self.emit(AgentEvent::Step(news)).await;
+        }
+    }
+
+    /// What Claude's tools answered. Of interest are the ends of the steps and the ids of new tasks.
     async fn on_results(&mut self, message: &Value) {
         for result in blocks(message, "tool_result") {
             let id = result["tool_use_id"].as_str().unwrap_or_default();
-            if let Some(command) = self.commands.remove(id) {
+            let command = self.commands.remove(id);
+            let is_command = command.is_some();
+            if let Some(command) = command {
                 let (exit_code, output) = words::command_result(result);
                 let ended = EndedCommand::new(&command, exit_code, &output);
                 self.emit(AgentEvent::Command(ended)).await;
@@ -1170,6 +1263,8 @@ impl Running {
                     self.emit(AgentEvent::Plan(news)).await;
                 }
             }
+            let news = self.end_of(id, result, is_command);
+            self.emit(AgentEvent::Step(news)).await;
         }
     }
 

@@ -271,6 +271,14 @@
 
               <div id="background-work" class="background-work" role="group" aria-label="Running in the background" hidden></div>
 
+              <div id="comments-note" class="background-work" role="group" aria-label="Comments on the changes" hidden>
+                <div class="background-row">
+                  <span id="comments-note-text" class="background-title"></span>
+                  <span class="background-note"></span>
+                  <button id="comments-note-btn" type="button" class="quiet-btn">Show</button>
+                </div>
+              </div>
+
               <div class="composer-box">
                 <div id="composer-pictures" class="pictures" role="group" aria-label="Pictures of this message" hidden></div>
                 <div id="file-menu-place" class="file-menu-place">
@@ -468,11 +476,12 @@
       </main>
 
       <!-- Right drawer: tasks -->
-      <aside id="drawer-right" class="drawer-right" aria-label="Tasks, workflow and preview">
+      <aside id="drawer-right" class="drawer-right" aria-label="Tasks, workflow, changes and preview">
         <div class="drawer-top">
           <div class="segmented-switch" role="tablist" aria-label="Task panel sections">
             <button id="drawer-tab-tasks" type="button" role="tab" aria-selected="true" aria-controls="drawer-pane-tasks" class="seg-btn is-active" data-dtab="tasks">Tasks</button>
             <button id="drawer-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-workflow" tabindex="-1" class="seg-btn" data-dtab="workflow">Workflow</button>
+            <button id="drawer-tab-changes" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-changes" tabindex="-1" class="seg-btn" data-dtab="changes">Changes</button>
             <button id="drawer-tab-preview" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-preview" tabindex="-1" class="seg-btn" data-dtab="preview">Preview</button>
           </div>
         </div>
@@ -528,6 +537,41 @@
           <div id="workflow-steps-container" style="display:flex;flex-direction:column;gap:4px;"></div>
           </div>
           <button id="run-folder-workflow-btn" type="button" class="solid-action-btn">Run workflow in this folder</button>
+        </div>
+
+        <div id="drawer-pane-changes" class="drawer-body changes-pane" role="tabpanel" aria-labelledby="drawer-tab-changes" style="display:none;">
+          <div id="chg-when" class="chg-when" role="status" hidden></div>
+          <div id="chg-all" class="chg-all">
+            <div id="chg-scope" class="segmented-switch chg-scope" role="group" aria-label="Changes of" hidden>
+              <button type="button" class="seg-btn is-active" data-changes-scope="answer" aria-pressed="true">This answer</button>
+              <button type="button" class="seg-btn" data-changes-scope="chat" aria-pressed="false">Whole chat</button>
+            </div>
+            <div id="chg-list" class="chg-list"></div>
+          </div>
+          <section id="chg-stage" class="preview-stage" aria-label="Changes of a file" hidden>
+            <div class="preview-bar">
+              <button id="chg-back-btn" type="button" class="tb-icon-btn" title="All files (Esc)" aria-label="All files"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
+              <span id="chg-name" class="preview-name"></span>
+              <span id="chg-numbers" class="chg-numbers"></span>
+              <span id="chg-place" class="chg-place"></span>
+              <button id="chg-prev-btn" type="button" class="tb-icon-btn" title="Previous file (P)" aria-label="Previous file"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+              <button id="chg-next-btn" type="button" class="tb-icon-btn" title="Next file (N)" aria-label="Next file"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+              <button id="chg-copy-btn" type="button" class="tb-icon-btn" title="Copy these changes" aria-label="Copy these changes"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+            </div>
+            <p id="chg-say" class="chg-say" role="status" hidden></p>
+            <div id="chg-view" class="chg-view" tabindex="-1" role="region" aria-label="Changed lines">
+              <div id="chg-lost"></div>
+              <div id="chg-lines" class="chg-lines"></div>
+            </div>
+          </section>
+          <p id="chg-hint" class="chg-hint" hidden>Press + at a line to comment on it, then Shift+click another line to include all up to there. All comments go out as one message.</p>
+          <form id="chg-send" class="chg-send" hidden>
+            <textarea id="chg-general" class="chg-field" rows="1" maxlength="4000" aria-label="General note for the message" placeholder="Anything else? (optional)"></textarea>
+            <div class="chg-send-row">
+              <span id="chg-count" role="status"></span>
+              <button id="chg-send-btn" type="submit" class="quiet-btn is-solid">Send</button>
+            </div>
+          </form>
         </div>
 
         <div id="drawer-pane-preview" class="drawer-body preview-pane" role="tabpanel" aria-labelledby="drawer-tab-preview" style="display:none;">

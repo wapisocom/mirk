@@ -336,6 +336,35 @@ async fn morse_api_key_connects_discovers_models_and_executes_agentic_workspace_
     let disk_content = std::fs::read_to_string(project_dir.join("note.txt")).unwrap();
     assert_eq!(disk_content, "Morse agent works natively in Mirk!");
 
+    // The answer has its step and the file, also in a folder without Git.
+    let work = &msgs.last().unwrap()["work"];
+    assert_eq!(
+        (&work["steps"], &work["files"]),
+        (&json!(1), &json!(1)),
+        "{work}"
+    );
+    let ask = |path: String| {
+        let http = http.clone();
+        let url = format!("{base}/api/v1/threads/{tid}/{path}");
+        async move {
+            let answer = ok_or_explain(http.get(url).send().await.unwrap()).await;
+            answer.json::<Value>().await.unwrap()
+        }
+    };
+    let task = work["task"].as_str().unwrap();
+    let steps = ask(format!("steps?task={task}")).await;
+    let step = &steps["steps"][0];
+    assert_eq!(
+        (&step["kind"], &step["path"], &step["state"]),
+        (&json!("edit"), &json!("note.txt"), &json!("done"))
+    );
+    let changes = ask(format!("changes?task={task}")).await;
+    let file = &changes["files"][0];
+    assert_eq!(
+        (&file["path"], &file["kind"], &file["additions"]),
+        (&json!("note.txt"), &json!("new"), &json!(1))
+    );
+
     // Verify durable local JSONL session backup was persisted to `<home>/.mirk/morse_sessions/<tid>.jsonl`
     let vault_dir = mirk_bridge::morse_sessions_dir(&home);
     assert!(vault_dir.join(format!("{tid}.jsonl")).is_file());

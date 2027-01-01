@@ -7,14 +7,16 @@
 //! direct questions AND reading, searching, creating, editing files, and running commands inside
 //! the active project workspace without needing any external CLI or Python setup.
 
+use crate::agents::{StepNews, StepWhat};
 use crate::providers::{ProviderId, ProviderModelSpec, RealGitDiff};
 use crate::sdk_bin::apply_no_window_tokio;
 use crate::session_importer::{
     redact_sensitive_text, ExternalAgentSource, ImportedAgentSession, ImportedTurn,
 };
-use crate::turn_diff::{FileChange, Texts};
+use crate::turn_diff::{FileChange, Texts, CHANGED_UNSEEN, GONE_UNSEEN};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use mirk_core::steps::{StepKind, StepState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -851,13 +853,16 @@ pub struct MorseTaskStep {
 struct WorkspaceEditTracker {
     file_order: Vec<String>,
     before_by_file: HashMap<String, Option<String>>,
-    after_by_file: HashMap<String, String>,
+    /// `None`: it was deleted.
+    after_by_file: HashMap<String, Option<String>>,
     write_attempts: usize,
     last_write_error: Option<String>,
     read_or_search_count: usize,
     tasks: Vec<MorseTaskStep>,
     /// "Ask First" without an approval: nothing on this computer may change.
     read_only: bool,
+    /// A command can change files that nobody here has seen.
+    ran_command: bool,
 }
 
 impl WorkspaceEditTracker {
@@ -871,11 +876,15 @@ impl WorkspaceEditTracker {
     }
 
     fn record_verified_write(&mut self, rel_path: &str, verified_content: String) {
+        self.record(rel_path, Some(verified_content));
+    }
+
+    /// `after: None`: the file was deleted.
+    fn record(&mut self, rel_path: &str, after: Option<String>) {
         if !self.after_by_file.contains_key(rel_path) {
             self.file_order.push(rel_path.to_string());
         }
-        self.after_by_file
-            .insert(rel_path.to_string(), verified_content);
+        self.after_by_file.insert(rel_path.to_string(), after);
     }
 
     fn verified_changed_files(&self) -> Vec<String> {
@@ -886,8 +895,10 @@ impl WorkspaceEditTracker {
                     .before_by_file
                     .get(rel.as_str())
                     .and_then(|v| v.as_deref());
-                let after = self.after_by_file.get(rel.as_str()).map(String::as_str);
-                before != after
+                let after = self.after_by_file.get(rel.as_str());
+                let after = after.and_then(Option::as_deref);
+                // A new file that is deleted again was saved too.
+                before != after || after.is_none()
             })
             .cloned()
             .collect()
@@ -903,11 +914,20 @@ impl WorkspaceEditTracker {
         for rel in &changed {
             let texts = Texts {
                 before: self.before_by_file.get(rel.as_str()).cloned().flatten(),
-                after: self.after_by_file.get(rel.as_str()).cloned(),
+                after: self.after_by_file.get(rel.as_str()).cloned().flatten(),
             };
-            let file = FileChange::of_texts(rel, texts);
-            let file = file.unwrap_or_else(|| FileChange::new(rel, false));
-            files.push(file);
+            let is_binary = |text: &Option<String>| {
+                let text = text.as_deref();
+                text.is_some_and(|text| text.contains('\0'))
+            };
+            files.push(match (&texts.before, &texts.after) {
+                (None, None) => continue,
+                (before, None) if is_binary(before) => FileChange::noted(rel, GONE_UNSEEN),
+                (before, _) if is_binary(before) => FileChange::noted(rel, CHANGED_UNSEEN),
+                _ => {
+                    FileChange::of_texts(rel, texts).unwrap_or_else(|| FileChange::new(rel, false))
+                }
+            });
         }
         RealGitDiff::of(files)
     }
@@ -1410,6 +1430,80 @@ fn redaction_would_be_saved(file: &Path, new_content: &str) -> Option<String> {
         })
 }
 
+/// The names under which models give the path of a file.
+const PATH_ARGS: [&str; 5] = ["path", "file_path", "file", "filename", "target_file"];
+
+/// Whether a tool changes nothing on this computer.
+fn only_reads(name: &str) -> bool {
+    matches!(
+        name,
+        "list_dir" | "read_file" | "search_files" | "plan_tasks" | "set_tasks" | "update_task"
+    )
+}
+
+/// What a tool does as a step of the answer. `None`: it only keeps the list of tasks.
+fn step_of(name: &str, args: &Value, root: &Path) -> Option<StepWhat> {
+    let text = |names: &[&str]| arg_str_any(args, names).unwrap_or_default();
+    let file = |kind| {
+        let path = text(&PATH_ARGS).trim();
+        StepWhat::on_file(kind, path.trim_start_matches("./"), root)
+    };
+    Some(match name {
+        "run_command" => StepWhat::new(StepKind::Command, text(&["command", "cmd"])),
+        "list_dir" => {
+            let folder = arg_str_any(args, &["path", "dir", "directory"]);
+            StepWhat::new(StepKind::Read, folder.unwrap_or("."))
+        }
+        "read_file" => file(StepKind::Read),
+        "write_file" | "create_file" | "edit_file" | "replace_in_file" | "patch_file" => {
+            file(StepKind::Edit)
+        }
+        "delete_file" | "remove_file" => file(StepKind::Delete),
+        "search_files" => {
+            let what = text(&["query", "pattern", "search", "text"]);
+            StepWhat::new(StepKind::Search, what)
+        }
+        "plan_tasks" | "set_tasks" | "update_task" | "complete_task" => return None,
+        _ => StepWhat::new(StepKind::Tool, name),
+    })
+}
+
+/// How a tool ended, by its result.
+fn step_end(id: &str, result: &Value, is_refused: bool) -> StepNews {
+    if is_refused {
+        return StepNews::ends(id, StepState::Refused, None, "");
+    }
+    let state = match result["ok"] == true {
+        true => StepState::Done,
+        false => StepState::Failed,
+    };
+    let code = result["exit_code"].as_i64().filter(|code| *code >= 0);
+    let code = code.and_then(|code| i32::try_from(code).ok());
+    let parts = ["error", "stdout", "stderr"].iter();
+    let parts = parts.filter_map(|part| result[*part].as_str());
+    let parts: Vec<&str> = parts.filter(|part| !part.trim().is_empty()).collect();
+    StepNews::ends(id, state, code, &parts.join("\n\n"))
+}
+
+/// Runs a tool and tells about it as a step of the answer.
+async fn run_tool(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    tracker: &mut WorkspaceEditTracker,
+    on_progress: Option<MorseProgressCallback<'_>>,
+) -> Value {
+    let (Some(tell), Some(what)) = (on_progress, step_of(name, args, root)) else {
+        return execute_workspace_tool(root, name, args, tracker, on_progress).await;
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let is_refused = tracker.read_only && !only_reads(name);
+    tell(MorseLiveProgress::Step(StepNews::begins(&id, None, what)));
+    let result = execute_workspace_tool(root, name, args, tracker, on_progress).await;
+    tell(MorseLiveProgress::Step(step_end(&id, &result, is_refused)));
+    result
+}
+
 async fn execute_workspace_tool(
     workspace_root: &Path,
     name: &str,
@@ -1417,12 +1511,7 @@ async fn execute_workspace_tool(
     tracker: &mut WorkspaceEditTracker,
     on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Value {
-    if tracker.read_only
-        && !matches!(
-            name,
-            "list_dir" | "read_file" | "search_files" | "plan_tasks" | "set_tasks" | "update_task"
-        )
-    {
+    if tracker.read_only && !only_reads(name) {
         return json!({
             "ok": false,
             "error": "Ask First is on: this request may only read. Say what you would change and that the user can ask for it directly to approve it."
@@ -1461,12 +1550,10 @@ async fn execute_workspace_tool(
         }
         "read_file" => {
             tracker.read_or_search_count += 1;
-            let Some(rel) = arg_str_any(
-                args,
-                &["path", "file_path", "file", "filename", "target_file"],
-            )
-            .map(str::trim)
-            .filter(|s| !s.is_empty()) else {
+            let Some(rel) = arg_str_any(args, &PATH_ARGS)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return json!({ "ok": false, "error": "Missing `path`" });
             };
             let file = match resolve_workspace_path(workspace_root, rel) {
@@ -1545,12 +1632,10 @@ async fn execute_workspace_tool(
         }
         "write_file" | "create_file" => {
             tracker.write_attempts += 1;
-            let Some(rel) = arg_str_any(
-                args,
-                &["path", "file_path", "file", "filename", "target_file"],
-            )
-            .map(str::trim)
-            .filter(|s| !s.is_empty()) else {
+            let Some(rel) = arg_str_any(args, &PATH_ARGS)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 let err = "Missing `path` in write_file".to_string();
                 tracker.last_write_error = Some(err.clone());
                 return json!({ "ok": false, "error": err });
@@ -1605,12 +1690,10 @@ async fn execute_workspace_tool(
         }
         "edit_file" | "replace_in_file" | "patch_file" => {
             tracker.write_attempts += 1;
-            let Some(rel) = arg_str_any(
-                args,
-                &["path", "file_path", "file", "filename", "target_file"],
-            )
-            .map(str::trim)
-            .filter(|s| !s.is_empty()) else {
+            let Some(rel) = arg_str_any(args, &PATH_ARGS)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 let err = "Missing `path` in edit_file".to_string();
                 tracker.last_write_error = Some(err.clone());
                 return json!({ "ok": false, "error": err });
@@ -1724,6 +1807,7 @@ async fn execute_workspace_tool(
             else {
                 return json!({ "ok": false, "error": "Missing `command`" });
             };
+            tracker.ran_command = true;
             let cmd_id = format!("ai-cmd-{}", uuid::Uuid::new_v4());
             let cwd_str = workspace_root.display().to_string();
             let safe_cmd_display = redact_sensitive_text(cmd_str);
@@ -2091,10 +2175,7 @@ async fn execute_workspace_tool(
         }
         "delete_file" | "remove_file" => {
             tracker.write_attempts += 1;
-            let Some(rel) = arg_str_any(
-                args,
-                &["path", "file_path", "file", "filename", "target_file"],
-            ) else {
+            let Some(rel) = arg_str_any(args, &PATH_ARGS) else {
                 let err = "Missing `path` in delete_file".to_string();
                 tracker.last_write_error = Some(err.clone());
                 return json!({ "ok": false, "error": err });
@@ -2124,7 +2205,7 @@ async fn execute_workspace_tool(
             tracker.snapshot_before(&rel_disp, &file);
             match std::fs::remove_file(&file) {
                 Ok(()) => {
-                    tracker.record_verified_write(&rel_disp, String::new());
+                    tracker.record(&rel_disp, None);
                     if let Some(cb) = on_progress {
                         cb(MorseLiveProgress::Edited);
                     }
@@ -2261,6 +2342,8 @@ pub enum MorseLiveProgress {
     },
     /// A file was changed.
     Edited,
+    /// A step has begun or is over.
+    Step(StepNews),
 }
 
 pub type MorseProgressCallback<'a> = &'a (dyn Fn(MorseLiveProgress) + Send + Sync);
@@ -2559,6 +2642,8 @@ impl MorseUsage {
 pub struct MorseTurnOutcome {
     pub content: String,
     pub verified_diff: Option<RealGitDiff>,
+    /// More files than those of `verified_diff` may be different.
+    pub ran_command: bool,
     pub tasks: Vec<MorseTaskStep>,
     pub hit_round_limit: bool,
     pub usage: MorseUsage,
@@ -2617,7 +2702,14 @@ pub async fn execute_morse_agent_turn_streaming(
 }
 
 fn prompt_requests_file_edit(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
+    // Of comments on changes only the words of the person count, not the places and the quoted code.
+    let request = match prompt.rsplit_once("[USER REQUEST]\n") {
+        Some((_, own)) if mirk_core::is_comments(own) => own,
+        _ => prompt,
+    };
+    let request = mirk_core::own_words(request);
+    let own = request.lines().filter(|line| !line.starts_with('>'));
+    let lower = own.collect::<Vec<_>>().join("\n").to_lowercase();
     let read_only_guards = [
         "değiştirme",
         "degistirme",
@@ -2772,6 +2864,7 @@ fn finalize_answer_with_save_audit(
     MorseTurnOutcome {
         content: attach_thought_header(&final_body, thoughts, steps),
         verified_diff,
+        ran_command: tracker.ran_command,
         tasks: tracker.tasks.clone(),
         hit_round_limit,
         usage: usage.clone(),
@@ -3161,7 +3254,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                         ),
                     });
                 }
-                let tool_result = execute_workspace_tool(
+                let tool_result = run_tool(
                     workspace_dir,
                     fn_name,
                     &parsed_args,
@@ -3204,7 +3297,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                         ),
                     });
                 }
-                let tool_result = execute_workspace_tool(
+                let tool_result = run_tool(
                     workspace_dir,
                     fn_name,
                     &parsed_args,
@@ -4573,6 +4666,7 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
+    use mirk_core::file_changes::FileKind;
     use std::sync::{Arc, Mutex};
 
     fn dummy_morse_spec(api_id: &str) -> ProviderModelSpec {
@@ -4688,6 +4782,123 @@ mod tests {
             "hello\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn after_a_command_morse_may_have_changed_more() {
+        let dir = std::env::temp_dir().join(format!("mirk-more-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tracker = WorkspaceEditTracker::default();
+        let write = json!({ "path": "a.txt", "content": "hello\n" });
+        execute_workspace_tool(&dir, "write_file", &write, &mut tracker, None).await;
+        let end = |tracker: &WorkspaceEditTracker| {
+            finalize_answer_with_save_audit(
+                "Done.",
+                &[],
+                &[],
+                tracker,
+                false,
+                &MorseUsage::default(),
+            )
+        };
+        let done = end(&tracker);
+        assert_eq!(
+            (done.verified_diff.is_some(), done.ran_command),
+            (true, false)
+        );
+        let command = json!({ "command": "echo hi" });
+        execute_workspace_tool(&dir, "run_command", &command, &mut tracker, None).await;
+        assert!(end(&tracker).ran_command);
+        // What it deletes is gone, not empty; what it made itself was never there.
+        std::fs::write(dir.join("old.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("old.png"), b"\x89PNG\0\0").unwrap();
+        for path in ["old.txt", "old.png", "a.txt"] {
+            let args = json!({ "path": path });
+            execute_workspace_tool(&dir, "delete_file", &args, &mut tracker, None).await;
+        }
+        let done = end(&tracker);
+        assert_eq!(done.content, "Done.");
+        let files = done.verified_diff.unwrap().files.into_iter();
+        let files: Vec<_> = files
+            .map(|file| (file.path, file.kind, file.deletions))
+            .collect();
+        let expected = [
+            ("old.txt".to_string(), FileKind::Deleted, 2),
+            ("old.png".to_string(), FileKind::Deleted, 0),
+        ];
+        assert_eq!(files, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn morse_tells_its_steps() {
+        let dir = std::env::temp_dir().join(format!("mirk-steps-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let told = Mutex::new(Vec::new());
+        let tell = |news: MorseLiveProgress| {
+            if let MorseLiveProgress::Step(news) = news {
+                told.lock().unwrap().push(news);
+            }
+        };
+        let mut tracker = WorkspaceEditTracker::default();
+        for (is_read_only, tool, args) in [
+            (false, "run_command", json!({ "command": "echo hi" })),
+            (
+                false,
+                "edit_file",
+                json!({ "path": "./a.txt", "old_text": "nowhere", "new_text": "x" }),
+            ),
+            (false, "plan_tasks", json!({ "steps": ["One"] })),
+            (true, "delete_file", json!({ "path": "a.txt" })),
+            (true, "list_dir", json!({})),
+        ] {
+            tracker.read_only = is_read_only;
+            run_tool(&dir, tool, &args, &mut tracker, Some(&tell)).await;
+        }
+        let told = told.into_inner().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let begins = told.iter().filter_map(|news| news.what.as_ref());
+        let begins: Vec<_> = begins
+            .map(|what| (what.kind, what.title.as_str(), what.path.as_deref()))
+            .collect();
+        let expected = [
+            (StepKind::Command, "echo hi", None),
+            (StepKind::Edit, "a.txt", Some("a.txt")),
+            (StepKind::Delete, "a.txt", Some("a.txt")),
+            (StepKind::Read, ".", None),
+        ];
+        assert_eq!(begins, expected);
+        let ends: Vec<_> = told.iter().filter(|news| news.what.is_none()).collect();
+        let states: Vec<_> = ends
+            .iter()
+            .map(|news| (news.state, news.exit_code))
+            .collect();
+        let expected = [
+            (StepState::Done, Some(0)),
+            (StepState::Failed, None),
+            (StepState::Refused, None),
+            (StepState::Done, None),
+        ];
+        assert_eq!(states, expected);
+        assert_eq!(ends[0].output.as_deref(), Some("hi"));
+        assert!(ends[1].output.is_some() && ends[2].output.is_none());
+    }
+
+    #[test]
+    fn quoted_lines_do_not_ask_for_an_edit() {
+        assert!(prompt_requests_file_edit("> do not edit\nFix this line."));
+        assert!(!prompt_requests_file_edit("> fix me\nWhy is it so?"));
+        let comment = |place: &str, text: &str| {
+            let head = mirk_core::COMMENTS_HEAD;
+            format!("{head}\n\n1. {place}, line 3\n> x\n{text}")
+        };
+        let why = comment("src/update.rs", "Why is it so?");
+        assert!(!prompt_requests_file_edit(&why));
+        let with_context = format!("Update the docs.\n[USER REQUEST]\n{why}");
+        assert!(!prompt_requests_file_edit(&with_context));
+        let fix = comment("docs/read-only.md", "Fix this.");
+        assert!(prompt_requests_file_edit(&fix));
     }
 
     /// Used to fill the pipe, hang until the time limit and return nothing.

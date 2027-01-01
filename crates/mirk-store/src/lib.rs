@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
+use mirk_core::steps::AnswerWork;
 use mirk_core::{
     embedded_benchlm_catalog, AgentPlan, ArbiterReport, ChatTurn, ClientOrigin, DispatchOutcome,
     PendingCommand, SessionEvent, SessionMachine, SessionState, TaskCategory, TransitionRecord,
@@ -22,6 +23,8 @@ mod remote_chats;
 mod session_sync;
 mod token_use;
 mod turn_facts;
+mod turn_files;
+mod turn_steps;
 pub use agent_sessions::{AgentSession, RemoteMark};
 pub use chat_parts::{AppSession, ChatPart};
 pub use cloud::CloudThread;
@@ -30,6 +33,8 @@ pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
 pub use token_use::{ChatTokens, LastCall, TokenReport, TokenShare, TokenSums, TokenUse};
 pub use turn_facts::{JudgeWork, ModelTimes, StillWrong, TurnFacts, WorkReport};
+pub use turn_files::TurnChanges;
+pub use turn_steps::StepRow;
 
 use backup::Copies;
 use chat_parts::ARCHIVED_SQL;
@@ -42,7 +47,7 @@ const BUSY_LIMIT: Duration = Duration::from_secs(5);
 const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 15;
+pub const LATEST_SCHEMA_VERSION: i64 = 16;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -703,6 +708,9 @@ pub struct ChatMessageRecord {
     /// The names of the pictures that go with the message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<String>,
+    /// What was done for this answer. `None`: Mirk does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<AnswerWork>,
     pub needs_approval: bool,
     pub created_at: String,
 }
@@ -981,6 +989,13 @@ fn apply_migration(tx: &Transaction<'_>, version: i64) -> Result<()> {
             }
         }
         15 => tx.execute_batch(turn_facts::TABLE)?,
+        16 => {
+            if !column_exists(tx, "chat_messages", "work_json")? {
+                tx.execute_batch("ALTER TABLE chat_messages ADD COLUMN work_json TEXT NULL")?;
+            }
+            tx.execute_batch(turn_steps::TABLE)?;
+            tx.execute_batch(turn_files::TABLES)?;
+        }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
     Ok(tx.pragma_update(None, "user_version", version)?)
@@ -3719,6 +3734,11 @@ impl MirkStore {
         let pictures_json = pictures
             .transpose()
             .context("failed to serialize pictures")?;
+        // Whoever saves an answer only names its task. The numbers are counted here.
+        let work = msg.work.as_ref();
+        let work = work.map(|work| turn_steps::count(tx, &msg.thread_id, &work.task));
+        let work = work.transpose()?;
+        let work_json = work.as_ref().map(serde_json::to_string).transpose()?;
 
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
@@ -3729,8 +3749,8 @@ impl MirkStore {
             "INSERT INTO chat_messages (
                 message_id, thread_id, seq, role, content, model_slug, model_name,
                 effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                arbiter_json, needs_approval, created_at, pictures_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                arbiter_json, needs_approval, created_at, pictures_json, work_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 msg.message_id,
                 msg.thread_id,
@@ -3748,8 +3768,12 @@ impl MirkStore {
                 i32::from(msg.needs_approval),
                 msg.created_at,
                 pictures_json,
+                work_json,
             ],
         )?;
+        if let Some(work) = &work {
+            turn_files::tell_answer(tx, &msg.thread_id, &work.task)?;
+        }
         tx.execute(
             "UPDATE chat_threads SET updated_at = ?2, handoff_from = COALESCE(?3, handoff_from)
              WHERE thread_id = ?1",
@@ -3817,7 +3841,7 @@ impl MirkStore {
             "SELECT * FROM (
                 SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
                     effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                    arbiter_json, needs_approval, created_at, pictures_json
+                    arbiter_json, needs_approval, created_at, pictures_json, work_json
                 FROM chat_messages
                 WHERE thread_id = ?1
                 ORDER BY seq DESC LIMIT ?2
@@ -3843,6 +3867,8 @@ impl MirkStore {
                 .map_err(|e| json_column_error(12, e))?;
             let pictures = row.get::<_, Option<String>>(15)?;
             let pictures = pictures.map(|s| serde_json::from_str(&s)).transpose();
+            let work = row.get::<_, Option<String>>(16)?;
+            let work = work.map(|s| serde_json::from_str(&s)).transpose();
             Ok(ChatMessageRecord {
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -3860,6 +3886,7 @@ impl MirkStore {
                 pictures: pictures
                     .map_err(|e| json_column_error(15, e))?
                     .unwrap_or_default(),
+                work: work.map_err(|e| json_column_error(16, e))?,
                 needs_approval: row.get::<_, i32>(13)? != 0,
                 created_at: row.get(14)?,
             })
@@ -4060,6 +4087,7 @@ impl MirkStore {
             let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             mapped.collect::<rusqlite::Result<_>>()?
         };
+        turn_steps::end_lost(&tx)?;
 
         let mut recovered = 0usize;
         for (session_id, json) in rows {
@@ -4140,7 +4168,8 @@ impl MirkStore {
                 // Taken from the queue while Mirk was closing, but not started.
                 let never_started = machine.state == SessionState::Planning && !chat.claimed;
                 // A turn that had begun may not have come to saving the message either.
-                if !Self::has_prompt_of(tx, &task.task_id)? {
+                let has_begun = Self::has_prompt_of(tx, &task.task_id)?;
+                if !has_begun {
                     let id = format!("restart-{}", task.task_id);
                     note(Self::prompt_of(chat, id, &task.prompt))?;
                 }
@@ -4162,6 +4191,10 @@ impl MirkStore {
                     .filter(|_| !handoff);
                 let is_remote = Self::get_thread_in(tx, &chat.thread_id)?
                     .is_some_and(|thread| thread.source_agent == CLAUDE_REMOTE);
+                let may_have_work = has_begun
+                    && !never_started
+                    && cloud_has_it.is_none()
+                    && machine.state != SessionState::WaitingApproval;
                 let text = if never_started {
                     "Mirk was closed before this message was started, so it did not run. Send it again to run it."
                 } else if machine.state == SessionState::WaitingApproval {
@@ -4178,12 +4211,15 @@ impl MirkStore {
                 match unsaved {
                     // It says itself that Mirk was closed.
                     Some(answer) => Self::insert_message(tx, &answer)?,
-                    None => note(Self::note_of(
-                        &chat.thread_id,
-                        format!("error-restart-{}", task.task_id),
-                        "assistant",
-                        text.to_string(),
-                    ))?,
+                    None => note(ChatMessageRecord {
+                        work: may_have_work.then(|| AnswerWork::of(&task.task_id)),
+                        ..Self::note_of(
+                            &chat.thread_id,
+                            format!("error-restart-{}", task.task_id),
+                            "assistant",
+                            text.to_string(),
+                        )
+                    })?,
                 }
             }
         }
@@ -4240,6 +4276,7 @@ impl MirkStore {
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         }
@@ -5728,6 +5765,7 @@ mod tests {
                     handoff: None,
                     arbiter: None,
                     pictures: Vec::new(),
+                    work: None,
                     needs_approval: false,
                     created_at: "2024-01-01T00:00:00+00:00".into(),
                 })
@@ -5775,6 +5813,7 @@ mod tests {
                 handoff: None,
                 arbiter: None,
                 pictures: Vec::new(),
+                work: None,
                 needs_approval: false,
                 created_at: at.to_string(),
             };
@@ -6369,6 +6408,7 @@ mod tests {
                 handoff: None,
                 arbiter: None,
                 pictures: Vec::new(),
+                work: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -6419,6 +6459,7 @@ mod tests {
                 handoff: None,
                 arbiter: None,
                 pictures: Vec::new(),
+                work: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -6475,6 +6516,7 @@ mod tests {
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         }
@@ -6854,6 +6896,7 @@ mod tests {
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -7856,6 +7899,7 @@ mod tests {
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };

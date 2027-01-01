@@ -595,3 +595,95 @@ async fn images_go_along_with_the_message() {
     let error = start_turn(wanted).await.unwrap_err();
     assert!(matches!(error, AgentError::Failed(why) if why.starts_with("script.jsonl is not")));
 }
+
+#[tokio::test]
+async fn the_tools_of_agy_become_steps() {
+    let call = |id: &str, more: Value| {
+        let mut call = json!({"sessionUpdate": "tool_call_update", "toolCallId": id});
+        let more = more.as_object().unwrap().clone();
+        call.as_object_mut().unwrap().extend(more);
+        update("s1", call)
+    };
+    let printed = |text: &str| json!([{"type": "content", "content": {"text": text}}]);
+    let command = json!({"kind": "execute", "title": "Run", "rawInput": {"command": "npm test"}});
+    let fake = script(&[
+        greeting("1.6.2"),
+        begin("s1"),
+        vec![
+            call("1", command.clone()),
+            call("1", json!({"content": printed("1 of 2")})),
+            call("1", json!({"content": printed("2 of 2")})),
+            call(
+                "1",
+                json!({"status": "completed", "content": printed("all passed")}),
+            ),
+            call("2", command),
+            call(
+                "2",
+                json!({"status": "completed", "rawOutput": {"exitCode": 3}}),
+            ),
+            call("3", json!({"kind": "think", "title": "Hm"})),
+            call("3", json!({"status": "completed"})),
+            call(
+                "4",
+                json!({"kind": "edit", "title": "Edit", "locations": [{"path": "a.rs"}]}),
+            ),
+            may_i(901, "s1", json!({"toolCallId": "4"})),
+            json!({"expect": {"id": 901}, "skip_others": true}),
+            call("4", json!({"status": "failed"})),
+            call(
+                "5",
+                json!({"kind": "execute", "title": "ls", "rawInput": {"command": "ls"},
+                    "content": printed("a.rs"), "rawOutput": {"exitCode": 0}}),
+            ),
+            call("5", json!({"status": "completed", "content": []})),
+            // It said 0 before it failed.
+            call(
+                "6",
+                json!({"kind": "execute", "title": "ls", "rawInput": {"command": "ls"},
+                    "rawOutput": {"exitCode": 0}}),
+            ),
+            call("6", json!({"status": "failed"})),
+            end("end_turn"),
+        ],
+    ]);
+    let (handle, mut events, result) = start_turn(request(&fake)).await.unwrap();
+    let mut all = Vec::new();
+    while let Some(event) = events.recv().await {
+        if let AgentEvent::Approval(approval) = &event {
+            handle.decide(&approval.id, Decision::Deny).await.unwrap();
+        }
+        all.push(event);
+    }
+    result.await.unwrap().unwrap();
+    let expected = [
+        r#"1 Command "npm test" Running"#,
+        // Nobody knows its exit code.
+        r#"1 Done "all passed""#,
+        r#"2 Command "npm test" Running"#,
+        "2 Failed 3",
+        "3 Done",
+        r#"4 Edit "a.rs" at a.rs Running"#,
+        "4 Refused",
+        r#"5 Command "ls" Running"#,
+        // The last update does not repeat what it printed.
+        r#"5 Done 0 "a.rs""#,
+        r#"6 Command "ls" Running"#,
+        "6 Failed",
+    ];
+    assert_eq!(super::super::steps::told_steps(&all), expected);
+    let commands = all.iter().filter_map(|event| match event {
+        AgentEvent::Command(ended) => Some((ended.exit_code, ended.output.as_str())),
+        _ => None,
+    });
+    let commands: Vec<_> = commands.collect();
+    assert_eq!(
+        commands,
+        [
+            (None, "all passed"),
+            (Some(3), ""),
+            (Some(0), "a.rs"),
+            (None, "")
+        ]
+    );
+}

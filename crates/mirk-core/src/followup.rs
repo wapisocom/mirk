@@ -3,6 +3,7 @@
 //! "Apply it now" has no topic of its own: judged by its words alone it looks like a quick edit, and
 //! the task it belongs to would go on with less effort than it was planned with.
 
+use crate::comments::is_comments;
 use crate::router::{
     classify_task, describes_a_fault, fold_text, has_fault_sign, has_keyword,
     score_task_categories, tells_of_a_fault, tells_of_now, tokenize_words, TaskProfile,
@@ -352,6 +353,9 @@ fn polite_request<'a>(words: &[&'a str]) -> Option<Vec<&'a str>> {
 }
 
 pub fn message_kind(prompt: &str) -> MessageKind {
+    if is_comments(prompt) {
+        return MessageKind::Unclear;
+    }
     let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
     // "iş" looks the same as "is" when it is folded.
@@ -786,6 +790,9 @@ fn names_a_need(words: &[&str]) -> bool {
 
 /// "Tekrar dene", "try again": the same once more, and nothing about what.
 pub fn asks_to_try_again(prompt: &str) -> bool {
+    if is_comments(prompt) {
+        return false;
+    }
     const AGAIN: [&str; 14] = [
         "try again",
         "try it again",
@@ -846,6 +853,9 @@ const COMPLAINTS: [&str; 14] = [
 
 /// "The button is still dead", "olmadı", "not like that": the last try did not do it.
 pub fn still_fails(prompt: &str) -> bool {
+    if is_comments(prompt) {
+        return false;
+    }
     let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
     if is_solved(&lower) {
@@ -882,6 +892,9 @@ pub fn still_fails(prompt: &str) -> bool {
 /// The person says that the last try did not repair it. Strict, because it counts against a model:
 /// next to a word like "still" there is a fault, or nothing but words about the state of the work.
 pub fn says_still_wrong(prompt: &str) -> bool {
+    if is_comments(prompt) {
+        return false;
+    }
     let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
     let only_still = words.iter().any(|word| ONLY_STILL.contains(word));
@@ -1261,5 +1274,37 @@ mod tests {
         assert_eq!(message_kind(unclear), MessageKind::Unclear);
         assert!(classify_in_chat("hâlâ çalışmıyor", &[unclear], 0).is_second_try);
         assert!(!classify_in_chat("hâlâ çalışmıyor", &["thanks"], 0).is_second_try);
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+    use crate::comments::COMMENTS_HEAD;
+
+    #[test]
+    fn comments_go_on_with_the_work_of_the_chat() {
+        let task = "Fix the SQL injection vulnerability in src/db.rs and audit the authentication";
+        let message =
+            format!("{COMMENTS_HEAD}\n\n1. src/db.rs, line 3\n> color: red;\nUse the helper here.");
+        assert_eq!(message_kind(&message), MessageKind::Unclear);
+        let (before, now) = (
+            classify_task(task, 1000),
+            classify_in_chat(&message, &[task], 1000),
+        );
+        assert_eq!(now.category, before.category);
+        assert!(now.complexity >= before.complexity);
+        assert!(!now.is_second_try);
+    }
+
+    #[test]
+    fn quoted_words_are_no_complaint() {
+        let message = format!(
+            "{COMMENTS_HEAD}\n\n1. a.md, line 3\n> it is still wrong, try again\nShorter, please."
+        );
+        assert!(
+            !asks_to_try_again(&message) && !still_fails(&message) && !says_still_wrong(&message)
+        );
+        assert!(!is_fault_report(&message));
     }
 }

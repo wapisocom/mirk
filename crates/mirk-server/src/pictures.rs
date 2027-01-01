@@ -42,7 +42,7 @@ fn is_name(name: &str) -> bool {
 }
 
 /// The name of a chat is also the name of its folder.
-fn is_folder_name(id: &str) -> bool {
+pub(crate) fn is_folder_name(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()

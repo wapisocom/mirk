@@ -3,6 +3,7 @@ mod agent_turns;
 mod answer_check;
 pub mod auth;
 mod background_work;
+mod changes;
 mod cloud;
 mod computers;
 mod discovery;
@@ -26,6 +27,7 @@ mod replay;
 mod session_sync;
 mod sign_ins;
 mod staying;
+mod step_log;
 pub mod terminal;
 mod token_use;
 mod tool_setup;
@@ -66,6 +68,7 @@ use mirk_bridge::{
     RealGitDiff, ScanReport,
 };
 use mirk_core::state_machine::{ChatTurn, ExecutionApproval};
+use mirk_core::steps::AnswerWork;
 use mirk_core::{
     arbiter::{
         measure_routing_choice, RoutingChoiceCheck, MIN_ARBITER_SCORE, TURN_HYGIENE_FINDING,
@@ -265,6 +268,8 @@ pub struct AppState {
     remote_sessions: Arc<remote_sessions::RemoteSessions>,
     /// What the running answers have shown so far.
     drafts: Arc<drafts::Drafts>,
+    /// What the tools do for the running answers, step by step.
+    steps: Arc<step_log::StepLogs>,
     session_sync: Arc<session_sync::SessionSync>,
     live_chats: Arc<live_chat::LiveChats>,
     history: Arc<HistoryImport>,
@@ -385,6 +390,7 @@ impl AppState {
             agent_sessions: Arc::default(),
             remote_sessions: Arc::default(),
             drafts: Arc::default(),
+            steps: Arc::default(),
             session_sync: Arc::default(),
             live_chats: Arc::default(),
             history,
@@ -1870,6 +1876,22 @@ pub fn build_router(state: AppState) -> Router {
             get(pictures::show),
         )
         .route(
+            "/api/v1/threads/:thread_id/changes",
+            get(changes::list_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/changes/file",
+            get(changes::file_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/steps",
+            get(step_log::list_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/steps/:task/:seq",
+            get(step_log::step_handler),
+        )
+        .route(
             "/api/v1/threads/:thread_id/tasks",
             post(add_thread_task_handler),
         )
@@ -2241,6 +2263,9 @@ where
     drop(tokio::task::spawn_blocking(move || {
         if let Err(err) = tidied.tidy_pictures() {
             warn!("tidying the pictures failed: {err:#}");
+        }
+        if let Err(err) = tidied.tidy_changes() {
+            warn!("tidying the copies of changed files failed: {err:#}");
         }
     }));
     let mut watcher = state.shutdown_tx.subscribe();
@@ -2813,6 +2838,7 @@ async fn delete_provider_history_handler(
             state.forget_copies(copies);
             for (thread_id, _) in &chats {
                 state.forget_pictures(thread_id);
+                state.forget_changes(thread_id);
             }
             let reader = state.clone();
             let _ = tokio::task::spawn_blocking(move || reader.save_known()).await;
@@ -4072,7 +4098,10 @@ async fn get_thread_detail_handler(
         .filter(|s| !s.state.is_terminal_cycle_end());
     let task = at_work.and_then(|s| s.active_task.as_ref());
     let draft = state.drafts.get(&thread.session_id);
-    let draft = draft.filter(|draft| task.is_some_and(|task| task.task_id == draft.task_id()));
+    let is_at_work = |id: &str| task.is_some_and(|task| task.task_id == id);
+    let draft = draft.filter(|draft| is_at_work(draft.task_id()));
+    let live_work = state.steps.live(&thread.session_id);
+    let live_work = live_work.filter(|work| is_at_work(&work.task));
 
     (
         StatusCode::OK,
@@ -4086,6 +4115,7 @@ async fn get_thread_detail_handler(
             "plan": state.store.agent_plan(&thread_id).ok().flatten(),
             "session": session,
             "draft": draft.map(|draft| draft.live()),
+            "live_work": live_work,
         })),
     )
         .into_response()
@@ -4124,6 +4154,7 @@ async fn delete_thread_handler(
     for id in &ids {
         state.terminals.remove_thread(id);
         state.forget_pictures(id);
+        state.forget_changes(id);
         delete_morse_session_jsonl(&state.discovery.home(), id);
     }
     state.tell_chats_changed();
@@ -4430,6 +4461,8 @@ async fn cancel_thread_turn_handler(
     let before = state.drafts.get(&thread.session_id);
     state.stop_running_turn(&thread.session_id, false);
     let draft = state.drafts.get(&thread.session_id).or(before);
+    // The message below counts them.
+    state.steps.end(&thread.session_id, None);
     let task_id = draft.as_ref().map(|d| d.task_id().to_string());
     let answer = draft.and_then(drafts::Draft::stopped);
 
@@ -4630,6 +4663,7 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
         handoff: None,
         arbiter: None,
         pictures: Vec::new(),
+        work: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -4830,6 +4864,7 @@ struct ChatTurnExecutionGuard {
 
 impl Drop for ChatTurnExecutionGuard {
     fn drop(&mut self) {
+        self.state.steps.end(&self.session_id, Some(&self.task_id));
         let draft = self.state.drafts.remove(&self.session_id, &self.task_id);
         if let Some(draft) = &draft {
             let events = &self.state.events_tx;
@@ -4894,6 +4929,7 @@ impl AppState {
     /// A turn ended without saying so: Mirk itself failed. The chat keeps what was written and tells
     /// what happened, because nobody waits for the reply to the request.
     fn end_broken_turn(&self, session_id: &str, task_id: &str, draft: Option<drafts::Draft>) {
+        self.steps.end(session_id, Some(task_id));
         let Ok(machine) = self.store.get_or_create_session(session_id) else {
             return;
         };
@@ -4916,8 +4952,10 @@ impl AppState {
         let thread = thread.and_then(|id| self.store.get_thread(id).ok()?);
         if let Some(thread) = thread {
             let kept = draft.and_then(|draft| draft.broken_by(reason));
-            let message = kept.unwrap_or_else(|| {
-                failed_turn_message(&thread, task_id, StatusCode::INTERNAL_SERVER_ERROR, reason)
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            let message = kept.unwrap_or_else(|| ChatMessageRecord {
+                work: Some(AnswerWork::of(task_id)),
+                ..failed_turn_message(&thread, task_id, status, reason)
             });
             let item = failed_turn_item(&thread, task_id, &task.prompt);
             if self
@@ -5168,6 +5206,7 @@ fn failed_turn_message(
         handoff: None,
         arbiter: None,
         pictures: Vec::new(),
+        work: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }
@@ -5262,6 +5301,7 @@ async fn run_chat_message(
             handoff: None,
             arbiter: None,
             pictures: body.pictures.clone(),
+            work: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -5701,6 +5741,7 @@ async fn run_chat_message(
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: true,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -5940,6 +5981,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
 
     let sid = thread.session_id.as_str();
     state.drafts.begin(sid, &task_id, &thread_id);
+    let steps = state.steps.begin(&state, &thread, &task_id);
 
     // Live progress of one provider call, labelled with the model that really runs. A relay step
     // must not replace the relay's own task list with the step's private checklist.
@@ -6009,7 +6051,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                     &stream_tx,
                 );
             }
-            mirk_bridge::MorseLiveProgress::Edited => {}
+            mirk_bridge::MorseLiveProgress::Edited | mirk_bridge::MorseLiveProgress::Step(_) => {}
             mirk_bridge::MorseLiveProgress::TasksChanged { .. } if !owns_checklist => {}
             mirk_bridge::MorseLiveProgress::TasksChanged { tasks } => {
                 let step = |task: &mirk_bridge::MorseTaskStep| {
@@ -6070,267 +6112,69 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         pictures_in: Mutex::default(),
         left_behind: Mutex::default(),
         times: Mutex::default(),
+        steps,
+        changes: changes::Keeper::new(&state, &thread, &task_id, &working_dir),
     };
     // The session this message's own answer ran in: what follows it goes on there.
     let mut pass_session: Option<String> = None;
     let mut passes = 0;
     // Finished steps of a relay that failed later: their files are on disk, so the user sees them.
-    let mut partial_relay: Option<(String, Option<RealGitDiff>)> = None;
+    let mut partial_relay: Option<String> = None;
 
-    let turn_execution: Result<
-        (String, Option<RealGitDiff>),
-        (ProviderProbeReport, ProviderModelSpec, String),
-    > = if is_multi_agent {
-        let plan = decomposition.as_ref().expect("checked is_multi_agent");
-        let total_steps = plan.steps.len();
+    let turn_execution: Result<String, (ProviderProbeReport, ProviderModelSpec, String)> =
+        if is_multi_agent {
+            let plan = decomposition.as_ref().expect("checked is_multi_agent");
+            let total_steps = plan.steps.len();
 
-        // Pre-populate planned specialist steps in the thread's Tasks drawer.
-        for step in &plan.steps {
-            let sub_item = ThreadTaskItem {
-                task_id: format!("{task_id}-step-{}", step.subtask.step_index),
-                thread_id: thread_id.clone(),
-                step_index: step.subtask.step_index,
-                title: format!(
-                    "[{}/{}] {}",
-                    step.subtask.step_index, total_steps, step.subtask.title
-                ),
-                status: "pending".to_string(),
-                model_name: step.routing.selected_model_name.clone(),
-                effort: step.routing.selected_effort.label().to_string(),
-            };
-            let _ = state.store.upsert_chat_task(&sub_item);
-        }
+            // Pre-populate planned specialist steps in the thread's Tasks drawer.
+            for step in &plan.steps {
+                let sub_item = ThreadTaskItem {
+                    task_id: format!("{task_id}-step-{}", step.subtask.step_index),
+                    thread_id: thread_id.clone(),
+                    step_index: step.subtask.step_index,
+                    title: format!(
+                        "[{}/{}] {}",
+                        step.subtask.step_index, total_steps, step.subtask.title
+                    ),
+                    status: "pending".to_string(),
+                    model_name: step.routing.selected_model_name.clone(),
+                    effort: step.routing.selected_effort.label().to_string(),
+                };
+                let _ = state.store.upsert_chat_task(&sub_item);
+            }
 
-        let mut completed_relays: Vec<CompletedStepRelay> = Vec::with_capacity(total_steps);
-        let mut step_outputs: Vec<(CompletedStepRelay, String)> = Vec::with_capacity(total_steps);
-        let mut turn_diff: Option<RealGitDiff> = None;
-        let mut runtime_excluded: HashSet<String> = HashSet::new();
-        let mut pipeline_failure: Option<(ProviderProbeReport, ProviderModelSpec, String)> = None;
+            let mut completed_relays: Vec<CompletedStepRelay> = Vec::with_capacity(total_steps);
+            let mut step_outputs: Vec<(CompletedStepRelay, String)> =
+                Vec::with_capacity(total_steps);
+            let mut runtime_excluded: HashSet<String> = HashSet::new();
+            let mut pipeline_failure: Option<(ProviderProbeReport, ProviderModelSpec, String)> =
+                None;
 
-        for (idx, step) in plan.steps.iter().enumerate() {
-            let sub_task_id = format!("{task_id}-step-{}", step.subtask.step_index);
+            for (idx, step) in plan.steps.iter().enumerate() {
+                let sub_task_id = format!("{task_id}-step-{}", step.subtask.step_index);
 
-            // Resolve active specialist for this step (re-routing if an earlier step marked it exhausted).
-            let mut resolved = if !runtime_excluded.contains(&step.routing.selected_model_slug) {
-                active_models
-                    .iter()
-                    .find(|m| m.slug == step.routing.selected_model_slug && router_runnable(m))
-                    .and_then(|spec| {
-                        providers
-                            .iter()
-                            .find(|p| p.provider_id == spec.provider_id && p.ready)
-                            .map(|prov| (spec.clone(), prov.clone()))
-                    })
-            } else {
-                None
-            };
-
-            if resolved.is_none() {
-                let rem: HashSet<String> = allowed_slugs
-                    .difference(&runtime_excluded)
-                    .cloned()
-                    .collect();
-                let rerouted = state.router.lock().ok().and_then(|r| {
-                    r.route_with_connections(
-                        &thread.session_id,
-                        &step.subtask.profile,
-                        mode,
-                        2.0,
-                        &HashSet::new(),
-                        Some(&rem),
-                        body.effort_override,
-                    )
-                });
-                if let Some(rt) = rerouted {
-                    resolved = active_models
+                // Resolve active specialist for this step (re-routing if an earlier step marked it exhausted).
+                let mut resolved = if !runtime_excluded.contains(&step.routing.selected_model_slug)
+                {
+                    active_models
                         .iter()
-                        .find(|m| m.slug == rt.selected_model_slug && router_runnable(m))
+                        .find(|m| m.slug == step.routing.selected_model_slug && router_runnable(m))
                         .and_then(|spec| {
                             providers
                                 .iter()
                                 .find(|p| p.provider_id == spec.provider_id && p.ready)
                                 .map(|prov| (spec.clone(), prov.clone()))
-                        });
-                }
-            }
+                        })
+                } else {
+                    None
+                };
 
-            let Some((mut step_spec, mut step_provider)) = resolved else {
-                let _ = state.store.update_task_status(&sub_task_id, "failed");
-                pipeline_failure = Some((
-                    chosen_provider.clone(),
-                    chosen_spec.clone(),
-                    format!(
-                        "No connected specialist available for step {}/{} ({})",
-                        idx + 1,
-                        total_steps,
-                        step.subtask.title
-                    ),
-                ));
-                break;
-            };
-
-            let mut step_effort = step_spec
-                .chat_effort(body.effort_override, Some(step.routing.selected_effort))
-                .ok()
-                .flatten()
-                .map_or(PROVIDER_DEFAULT, EffortLevel::label)
-                .to_string();
-
-            let _ = state.store.upsert_chat_task(&ThreadTaskItem {
-                task_id: sub_task_id.clone(),
-                thread_id: thread_id.clone(),
-                step_index: step.subtask.step_index,
-                title: format!(
-                    "[{}/{}] {}",
-                    step.subtask.step_index, total_steps, step.subtask.title
-                ),
-                status: "in_progress".to_string(),
-                model_name: step_spec.name.clone(),
-                effort: step_effort.clone(),
-            });
-
-            let downstream_titles: Vec<String> = plan.steps[idx + 1..]
-                .iter()
-                .map(|s| {
-                    format!(
-                        "{} ({})",
-                        s.subtask.title,
-                        s.subtask.profile.category.label()
-                    )
-                })
-                .collect();
-
-            let (step_prompt, step_relay_tokens) = if idx == 0 {
-                let mut p = format!(
-                    "[MIRK SEAMLESS MULTI-AGENT PIPELINE — STEP 1/{total_steps}]\n\
-Role: {} ({})\n\
-Overarching User Request:\n{}\n",
-                    step.subtask.title,
-                    step.subtask.profile.category.label(),
-                    body.prompt
-                );
-                if !downstream_titles.is_empty() {
-                    p.push_str(&format!(
-                            "\nUpcoming Downstream Specialists (establish clean interfaces/types for them; focus strictly on your step): {}\n",
-                            downstream_titles.join(" -> ")
-                        ));
-                }
-                p.push_str(&format!(
-                    "\n[YOUR ASSIGNED SUB-TASK — STEP 1/{total_steps}]\n{}\n\n\
-Write in the exact same human language as the Overarching User Request.\n",
-                    step.subtask.objective
-                ));
-                if let Some(ref term_ctx) = terminal_context_capsule {
-                    p.push('\n');
-                    p.push_str(term_ctx);
-                }
-                (p, 0usize)
-            } else {
-                let baton = compile_relay_baton(
-                    &body.prompt,
-                    step,
-                    total_steps,
-                    &completed_relays,
-                    &downstream_titles,
-                );
-                let mut relay_prompt = baton.prompt_for_agent;
-                if let Some(ref context) = terminal_context_capsule {
-                    relay_prompt.push('\n');
-                    relay_prompt.push_str(context);
-                }
-                all_relay_budgets_satisfied &= baton.budget_satisfied;
-                contracts_preserved &= baton.contracts_preserved;
-                let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                    session_id: thread.session_id.clone(),
-                    agent_source: step_provider.provider_id.as_str().to_string(),
-                    model_name: step_spec.name.clone(),
-                    phase: "relaying".to_string(),
-                    detail: format!(
-                        "Step {}/{total_steps} · Relaying {} tokens -> {} ({})...",
-                        idx + 1,
-                        baton.baton_tokens,
-                        step_spec.name,
-                        step.subtask.profile.category.label()
-                    ),
-                    subagent_label: Some(format!("Step {}/{total_steps}", idx + 1)),
-                    progress_pct: (20 + (idx * 55 / total_steps)) as u8,
-                });
-                (relay_prompt, baton.baton_tokens)
-            };
-
-            let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                session_id: thread.session_id.clone(),
-                agent_source: step_provider.provider_id.as_str().to_string(),
-                model_name: step_spec.name.clone(),
-                phase: "writing".to_string(),
-                detail: format!(
-                    "Step {}/{total_steps} · {} executing {}...",
-                    idx + 1,
-                    step_spec.name,
-                    step.subtask.title
-                ),
-                subagent_label: Some(step.subtask.profile.category.label().to_string()),
-                progress_pct: (30 + (idx * 55 / total_steps)) as u8,
-            });
-
-            state.drafts.change(sid, &task_id, |d| {
-                d.runs_step(PipelineStepSummary {
-                    step_index: idx + 1,
-                    title: step.subtask.title.clone(),
-                    category: step.subtask.profile.category.label().to_string(),
-                    model_slug: String::new(),
-                    model_name: String::new(),
-                    effort: String::new(),
-                    relay_tokens: step_relay_tokens,
-                    touched_files: Vec::new(),
-                    failover_from: None,
-                });
-            });
-            let step_history: &[(String, String)] = if idx == 0 { &history_pairs } else { &[] };
-            let mut failover_from: Option<String> = None;
-            let mut step_outcome = scope
-                .run(Call {
-                    purpose: Purpose::Step,
-                    report: &step_provider,
-                    spec: &step_spec,
-                    effort: &step_effort,
-                    history: step_history,
-                    prompt: &step_prompt,
-                    tasks: &[],
-                    auto_finish: false,
-                    place: Place::Aside,
-                    progress: Some(&progress_for(
-                        &step_provider,
-                        &step_spec,
-                        &step_effort,
-                        false,
-                    )),
-                })
-                .await;
-
-            // Automatic mid-pipeline failover so completed upstream steps are never lost!
-            if let Err(ref first_err) = step_outcome {
-                let err_str = first_err.to_string();
-                let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
-                if let Some(until) = hit_limit {
-                    state.mark_limit_hit(&providers, &step_provider, &step_spec, until, &err_str);
-                    let fresh_limits = state.model_limit_status(&providers);
-                    for (slug, st) in fresh_limits {
-                        if st.exhausted {
-                            runtime_excluded.insert(slug);
-                        }
-                    }
-                }
-                runtime_excluded.insert(step_spec.slug.clone());
-                let mut rem: HashSet<String> = allowed_slugs
-                    .difference(&runtime_excluded)
-                    .cloned()
-                    .collect();
-                if hit_limit.is_some() && step_spec.provider_id == ProviderId::Antigravity {
-                    rem = not_of(step_spec.provider_id, &active_models, rem);
-                }
-                if !rem.is_empty() && !agent_turns::must_stay_here(first_err) {
-                    let fallback_rt = state.router.lock().ok().and_then(|r| {
+                if resolved.is_none() {
+                    let rem: HashSet<String> = allowed_slugs
+                        .difference(&runtime_excluded)
+                        .cloned()
+                        .collect();
+                    let rerouted = state.router.lock().ok().and_then(|r| {
                         r.route_with_connections(
                             &thread.session_id,
                             &step.subtask.profile,
@@ -6341,575 +6185,791 @@ Write in the exact same human language as the Overarching User Request.\n",
                             body.effort_override,
                         )
                     });
-                    if let Some(alt_rt) = fallback_rt {
-                        if let Some((alt_spec, alt_prov)) = active_models
+                    if let Some(rt) = rerouted {
+                        resolved = active_models
                             .iter()
-                            .find(|m| m.slug == alt_rt.selected_model_slug && router_runnable(m))
+                            .find(|m| m.slug == rt.selected_model_slug && router_runnable(m))
                             .and_then(|spec| {
                                 providers
                                     .iter()
                                     .find(|p| p.provider_id == spec.provider_id && p.ready)
                                     .map(|prov| (spec.clone(), prov.clone()))
-                            })
-                        {
-                            let alt_effort = alt_spec
-                                .chat_effort(body.effort_override, Some(alt_rt.selected_effort))
-                                .ok()
-                                .flatten()
-                                .map_or(PROVIDER_DEFAULT, EffortLevel::label)
-                                .to_string();
-                            let prev_name = step_spec.name.clone();
-                            let retry = scope
-                                .run(Call {
-                                    purpose: Purpose::Step,
-                                    report: &alt_prov,
-                                    spec: &alt_spec,
-                                    effort: &alt_effort,
-                                    history: step_history,
-                                    prompt: &step_prompt,
-                                    tasks: &[],
-                                    auto_finish: false,
-                                    place: Place::Aside,
-                                    progress: Some(&progress_for(
-                                        &alt_prov,
-                                        &alt_spec,
-                                        &alt_effort,
-                                        false,
-                                    )),
-                                })
-                                .await;
-                            // An error of a model that has worked on it is the one to show.
-                            if !retry
-                                .as_ref()
-                                .is_err_and(|e| !agent_turns::must_stay_here(e))
-                            {
-                                failover_from = Some(prev_name);
-                                failover_recoveries += 1;
-                                step_spec = alt_spec;
-                                step_provider = alt_prov;
-                                step_effort = alt_effort;
-                                step_outcome = retry;
-                            }
-                        }
+                            });
                     }
                 }
-            }
 
-            match step_outcome {
-                Ok(step_out) => {
-                    let diff_path = step_out.git_diff.as_ref().map(|d| d.file_path.clone());
-                    let diff_lines = step_out.git_diff.as_ref().map(|d| d.lines.clone());
-                    RealGitDiff::merge(&mut turn_diff, step_out.git_diff);
-                    let relay = extract_completed_step_relay(
-                        idx + 1,
-                        total_steps,
-                        &step.subtask.title,
-                        step.subtask.profile.category,
-                        &step_spec.slug,
-                        &step_spec.name,
-                        &step_effort,
-                        &step_out.content,
-                        diff_path.as_deref(),
-                        diff_lines.as_deref(),
-                        failover_from.clone(),
-                    );
-                    let _ = state.store.upsert_chat_task(&ThreadTaskItem {
-                        task_id: sub_task_id,
-                        thread_id: thread_id.clone(),
-                        step_index: step.subtask.step_index,
-                        title: format!(
-                            "[{}/{}] {}",
-                            step.subtask.step_index, total_steps, step.subtask.title
+                let Some((mut step_spec, mut step_provider)) = resolved else {
+                    let _ = state.store.update_task_status(&sub_task_id, "failed");
+                    pipeline_failure = Some((
+                        chosen_provider.clone(),
+                        chosen_spec.clone(),
+                        format!(
+                            "No connected specialist available for step {}/{} ({})",
+                            idx + 1,
+                            total_steps,
+                            step.subtask.title
                         ),
-                        status: "completed".to_string(),
+                    ));
+                    break;
+                };
+
+                let mut step_effort = step_spec
+                    .chat_effort(body.effort_override, Some(step.routing.selected_effort))
+                    .ok()
+                    .flatten()
+                    .map_or(PROVIDER_DEFAULT, EffortLevel::label)
+                    .to_string();
+
+                let _ = state.store.upsert_chat_task(&ThreadTaskItem {
+                    task_id: sub_task_id.clone(),
+                    thread_id: thread_id.clone(),
+                    step_index: step.subtask.step_index,
+                    title: format!(
+                        "[{}/{}] {}",
+                        step.subtask.step_index, total_steps, step.subtask.title
+                    ),
+                    status: "in_progress".to_string(),
+                    model_name: step_spec.name.clone(),
+                    effort: step_effort.clone(),
+                });
+
+                let downstream_titles: Vec<String> = plan.steps[idx + 1..]
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} ({})",
+                            s.subtask.title,
+                            s.subtask.profile.category.label()
+                        )
+                    })
+                    .collect();
+
+                let (step_prompt, step_relay_tokens) = if idx == 0 {
+                    let mut p = format!(
+                        "[MIRK SEAMLESS MULTI-AGENT PIPELINE — STEP 1/{total_steps}]\n\
+Role: {} ({})\n\
+Overarching User Request:\n{}\n",
+                        step.subtask.title,
+                        step.subtask.profile.category.label(),
+                        body.prompt
+                    );
+                    if !downstream_titles.is_empty() {
+                        p.push_str(&format!(
+                            "\nUpcoming Downstream Specialists (establish clean interfaces/types for them; focus strictly on your step): {}\n",
+                            downstream_titles.join(" -> ")
+                        ));
+                    }
+                    p.push_str(&format!(
+                        "\n[YOUR ASSIGNED SUB-TASK — STEP 1/{total_steps}]\n{}\n\n\
+Write in the exact same human language as the Overarching User Request.\n",
+                        step.subtask.objective
+                    ));
+                    if let Some(ref term_ctx) = terminal_context_capsule {
+                        p.push('\n');
+                        p.push_str(term_ctx);
+                    }
+                    (p, 0usize)
+                } else {
+                    let baton = compile_relay_baton(
+                        &body.prompt,
+                        step,
+                        total_steps,
+                        &completed_relays,
+                        &downstream_titles,
+                    );
+                    let mut relay_prompt = baton.prompt_for_agent;
+                    if let Some(ref context) = terminal_context_capsule {
+                        relay_prompt.push('\n');
+                        relay_prompt.push_str(context);
+                    }
+                    all_relay_budgets_satisfied &= baton.budget_satisfied;
+                    contracts_preserved &= baton.contracts_preserved;
+                    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                        session_id: thread.session_id.clone(),
+                        agent_source: step_provider.provider_id.as_str().to_string(),
                         model_name: step_spec.name.clone(),
-                        effort: step_effort.clone(),
+                        phase: "relaying".to_string(),
+                        detail: format!(
+                            "Step {}/{total_steps} · Relaying {} tokens -> {} ({})...",
+                            idx + 1,
+                            baton.baton_tokens,
+                            step_spec.name,
+                            step.subtask.profile.category.label()
+                        ),
+                        subagent_label: Some(format!("Step {}/{total_steps}", idx + 1)),
+                        progress_pct: (20 + (idx * 55 / total_steps)) as u8,
                     });
-                    // No quality score exists for a single step: only a judge review (below)
-                    // feeds the router's outcome posteriors.
-                    pipeline_steps_summary.push(PipelineStepSummary {
+                    (relay_prompt, baton.baton_tokens)
+                };
+
+                let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                    session_id: thread.session_id.clone(),
+                    agent_source: step_provider.provider_id.as_str().to_string(),
+                    model_name: step_spec.name.clone(),
+                    phase: "writing".to_string(),
+                    detail: format!(
+                        "Step {}/{total_steps} · {} executing {}...",
+                        idx + 1,
+                        step_spec.name,
+                        step.subtask.title
+                    ),
+                    subagent_label: Some(step.subtask.profile.category.label().to_string()),
+                    progress_pct: (30 + (idx * 55 / total_steps)) as u8,
+                });
+
+                let title = &step.subtask.title;
+                let part = format!("Step {} of {total_steps} · {title}", idx + 1);
+                scope.steps.part(&part);
+                state.drafts.change(sid, &task_id, |d| {
+                    d.runs_step(PipelineStepSummary {
                         step_index: idx + 1,
                         title: step.subtask.title.clone(),
                         category: step.subtask.profile.category.label().to_string(),
-                        model_slug: step_spec.slug.clone(),
-                        model_name: step_spec.name.clone(),
-                        effort: step_effort.clone(),
+                        model_slug: String::new(),
+                        model_name: String::new(),
+                        effort: String::new(),
                         relay_tokens: step_relay_tokens,
-                        touched_files: relay.touched_files.clone(),
-                        failover_from,
+                        touched_files: Vec::new(),
+                        failover_from: None,
                     });
-                    final_worker_spec = step_spec;
-                    final_worker_provider = step_provider;
-                    final_worker_effort = step_effort;
-                    completed_relays.push(relay.clone());
-                    step_outputs.push((relay, step_out.content));
-                    let so_far = synthesize_multi_agent_reply(&step_outputs);
-                    state.keep_draft(sid, &task_id, |d| {
-                        d.finishes(so_far, &pipeline_steps_summary);
-                    });
-                }
-                Err(err) => {
-                    let _ = state.store.update_task_status(&sub_task_id, "failed");
-                    pipeline_failure = Some((step_provider, step_spec, err.to_string()));
-                    break;
-                }
-            }
-        }
-
-        if let Some(failure) = pipeline_failure {
-            for step in &plan.steps[step_outputs.len()..] {
-                let step_task = format!("{task_id}-step-{}", step.subtask.step_index);
-                // The failed step keeps its own status; the ones after it never started.
-                if step.subtask.step_index != plan.steps[step_outputs.len()].subtask.step_index {
-                    let _ = state.store.update_task_status(&step_task, "cancelled");
-                }
-            }
-            if !step_outputs.is_empty() {
-                partial_relay = Some((synthesize_multi_agent_reply(&step_outputs), turn_diff));
-            }
-            Err(failure)
-        } else {
-            chosen_spec = final_worker_spec.clone();
-            chosen_provider = final_worker_provider.clone();
-            chosen_effort = final_worker_effort.clone();
-            let unified = synthesize_multi_agent_reply(&step_outputs);
-            Ok((unified, turn_diff))
-        }
-    } else {
-        // Single-Agent Fast Path (preserves native Claude session resume & cross-agent handoff capsule)
-        let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-            session_id: thread.session_id.clone(),
-            agent_source: chosen_provider.provider_id.as_str().to_string(),
-            model_name: chosen_spec.name.clone(),
-            phase: "writing".to_string(),
-            detail: format!("Working with {}…", chosen_spec.name),
-            subagent_label: user_picked_skills.first().map(|s| format!("Skill · {s}")),
-            progress_pct: 55,
-        });
-
-        let handoff_prompt = capsule.as_ref().map(|c| {
-            format!(
-                "{}\n\n[Continuation request]\n{}",
-                c.system_handoff_prompt, body.prompt
-            )
-        });
-
-        if auto_finish {
-            let pre_tasks = state
-                .store
-                .list_thread_tasks(&thread_id)
-                .unwrap_or_default();
-            let has_pending = pre_tasks
-                .iter()
-                .any(|t| t.status == "pending" || t.status == "in_progress");
-            if has_pending {
-                used_checklist_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
-                if !pre_tasks.iter().any(|t| t.status == "in_progress") {
-                    if let Some(first_p) = pre_tasks.iter().find(|t| t.status == "pending") {
-                        let _ = state
-                            .store
-                            .update_task_status(&first_p.task_id, "in_progress");
-                        broadcast_thread_tasks_raw(
-                            &state.store,
-                            &state.events_tx,
-                            &thread_id,
-                            &thread.session_id,
-                        );
-                    }
-                }
-            }
-        }
-
-        let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
-        let with_context = |context: Option<&str>| {
-            let mut prompt = match context {
-                Some(context) => format!("{context}\n[USER REQUEST]\n{base_single_prompt}"),
-                None => base_single_prompt.to_string(),
-            };
-            if let Some(note) = saver.note() {
-                prompt.push_str("\n\n");
-                prompt.push_str(note);
-            }
-            prompt
-        };
-        let effective_single_prompt = with_context(terminal_context_capsule.as_deref());
-        // The same for the session that goes on: it knows the rest.
-        let mut news_prompt = news_capsule.as_ref().map(|c| with_context(c.as_deref()));
-
-        const MAX_AUTO_FINISH_PASSES: usize = 8;
-        let max_passes = if auto_finish {
-            MAX_AUTO_FINISH_PASSES
-        } else {
-            1
-        };
-        let mut rolling_history: Vec<(String, String)> = if body.handoff {
-            Vec::new()
-        } else {
-            history_pairs.clone()
-        };
-        let mut pass_prompt = effective_single_prompt.clone();
-        let mut pass_contents: Vec<String> = Vec::new();
-        let mut accumulated_diff: Option<RealGitDiff> = None;
-        let mut prev_progress_sig: Option<(usize, String)> = None;
-        let mut stall_streak = 0usize;
-        let mut first_pass_error: Option<String> = None;
-
-        for pass_idx in 0..max_passes {
-            let pass_began = Utc::now();
-            passes = pass_idx + 1;
-            let pass_initial_tasks: Vec<mirk_bridge::MorseTaskStep> = if auto_finish {
-                state
-                    .store
-                    .list_thread_tasks(&thread_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| !no_steps.contains(&t.task_id))
-                    .map(|t| mirk_bridge::MorseTaskStep {
-                        id: t.task_id,
-                        title: t.title,
-                        status: t.status,
+                });
+                let step_history: &[(String, String)] = if idx == 0 { &history_pairs } else { &[] };
+                let mut failover_from: Option<String> = None;
+                let mut step_outcome = scope
+                    .run(Call {
+                        purpose: Purpose::Step,
+                        report: &step_provider,
+                        spec: &step_spec,
+                        effort: &step_effort,
+                        history: step_history,
+                        prompt: &step_prompt,
+                        tasks: &[],
+                        auto_finish: false,
+                        place: Place::Aside,
+                        progress: Some(&progress_for(
+                            &step_provider,
+                            &step_spec,
+                            &step_effort,
+                            false,
+                        )),
                     })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                    .await;
 
-            let resume = if pass_idx == 0 {
-                chat_session.as_ref().map(|session| Resume {
-                    news: news_prompt.as_deref(),
-                    ..Resume::from(session)
-                })
-            } else {
-                pass_session.as_deref().map(|session_id| Resume {
-                    session_id,
-                    catch_up: &[],
-                    news: news_prompt.as_deref(),
-                })
-            };
-            let mut single_res = scope
-                .run(Call {
-                    purpose: Purpose::Answer,
-                    report: &chosen_provider,
-                    spec: &chosen_spec,
-                    effort: &chosen_effort,
-                    history: &rolling_history,
-                    prompt: &pass_prompt,
-                    tasks: &pass_initial_tasks,
-                    auto_finish,
-                    place: Place::Chat(resume),
-                    progress: Some(&progress_for(
-                        &chosen_provider,
-                        &chosen_spec,
-                        &chosen_effort,
-                        true,
-                    )),
-                })
-                .await;
-
-            // Pass 1 in Auto: when a model hits its limit or its CLI fails, another one answers.
-            if pass_idx == 0 {
-                if let Err(ref first_err) = single_res {
+                // Automatic mid-pipeline failover so completed upstream steps are never lost!
+                if let Err(ref first_err) = step_outcome {
                     let err_str = first_err.to_string();
                     let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
                     if let Some(until) = hit_limit {
                         state.mark_limit_hit(
                             &providers,
-                            &chosen_provider,
-                            &chosen_spec,
+                            &step_provider,
+                            &step_spec,
                             until,
                             &err_str,
                         );
-                    }
-                    // A turn that ran into the time limit has worked for an hour: say so instead
-                    // of starting it all over with another model.
-                    let timed_out = err_str.contains(" timed out after ");
-                    let stays = agent_turns::must_stay_here(first_err);
-                    if hit_limit.is_none() && !stays {
-                        state.note_model_failure(&chosen_spec.slug);
-                    }
-                    if !is_pinned_active && !body.handoff && !timed_out && !stays {
                         let fresh_limits = state.model_limit_status(&providers);
-                        let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
-                            slug == chosen_spec.slug
-                                || fresh_limits.get(slug).is_some_and(|s| s.exhausted)
+                        for (slug, st) in fresh_limits {
+                            if st.exhausted {
+                                runtime_excluded.insert(slug);
+                            }
+                        }
+                    }
+                    runtime_excluded.insert(step_spec.slug.clone());
+                    let mut rem: HashSet<String> = allowed_slugs
+                        .difference(&runtime_excluded)
+                        .cloned()
+                        .collect();
+                    if hit_limit.is_some() && step_spec.provider_id == ProviderId::Antigravity {
+                        rem = not_of(step_spec.provider_id, &active_models, rem);
+                    }
+                    if !rem.is_empty() && !agent_turns::must_stay_here(first_err) {
+                        let fallback_rt = state.router.lock().ok().and_then(|r| {
+                            r.route_with_connections(
+                                &thread.session_id,
+                                &step.subtask.profile,
+                                mode,
+                                2.0,
+                                &HashSet::new(),
+                                Some(&rem),
+                                body.effort_override,
+                            )
                         });
-                        if ask_during_turn {
-                            rem.retain(|slug| may_take_over.contains(slug));
-                        }
-                        // A missing CLI or an expired sign-in affects all of its models, and
-                        // Antigravity does not say which of them a limit is for.
-                        let is_antigravity = chosen_spec.provider_id == ProviderId::Antigravity;
-                        if hit_limit.is_none() || is_antigravity {
-                            rem = not_of(chosen_spec.provider_id, &active_models, rem);
-                        }
-                        if !rem.is_empty() {
-                            let fallback_rt = state.router.lock().ok().and_then(|r| {
-                                r.route_with_connections(
-                                    &thread.session_id,
-                                    &profile,
-                                    mode,
-                                    CHAT_TURN_BUDGET_USD,
-                                    &HashSet::new(),
-                                    Some(&rem),
-                                    body.effort_override,
-                                )
-                            });
-                            if let Some(alt_rt) = fallback_rt {
-                                if let Some((alt_spec, alt_prov)) = active_models
-                                    .iter()
-                                    .find(|m| {
-                                        m.slug == alt_rt.selected_model_slug && router_runnable(m)
+                        if let Some(alt_rt) = fallback_rt {
+                            if let Some((alt_spec, alt_prov)) = active_models
+                                .iter()
+                                .find(|m| {
+                                    m.slug == alt_rt.selected_model_slug && router_runnable(m)
+                                })
+                                .and_then(|spec| {
+                                    providers
+                                        .iter()
+                                        .find(|p| p.provider_id == spec.provider_id && p.ready)
+                                        .map(|prov| (spec.clone(), prov.clone()))
+                                })
+                            {
+                                let alt_effort = alt_spec
+                                    .chat_effort(body.effort_override, Some(alt_rt.selected_effort))
+                                    .ok()
+                                    .flatten()
+                                    .map_or(PROVIDER_DEFAULT, EffortLevel::label)
+                                    .to_string();
+                                let prev_name = step_spec.name.clone();
+                                let retry = scope
+                                    .run(Call {
+                                        purpose: Purpose::Step,
+                                        report: &alt_prov,
+                                        spec: &alt_spec,
+                                        effort: &alt_effort,
+                                        history: step_history,
+                                        prompt: &step_prompt,
+                                        tasks: &[],
+                                        auto_finish: false,
+                                        place: Place::Aside,
+                                        progress: Some(&progress_for(
+                                            &alt_prov,
+                                            &alt_spec,
+                                            &alt_effort,
+                                            false,
+                                        )),
                                     })
-                                    .and_then(|spec| {
-                                        providers
-                                            .iter()
-                                            .find(|p| p.provider_id == spec.provider_id && p.ready)
-                                            .map(|prov| (spec.clone(), prov.clone()))
-                                    })
+                                    .await;
+                                // An error of a model that has worked on it is the one to show.
+                                if !retry
+                                    .as_ref()
+                                    .is_err_and(|e| !agent_turns::must_stay_here(e))
                                 {
-                                    let alt_effort =
-                                        effort_for(&alt_spec, Some(alt_rt.selected_effort))
-                                            .ok()
-                                            .flatten()
-                                            .map_or(PROVIDER_DEFAULT, EffortLevel::label)
-                                            .to_string();
-                                    let _ =
-                                        state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                                            session_id: thread.session_id.clone(),
-                                            agent_source: alt_prov.provider_id.as_str().to_string(),
-                                            model_name: alt_spec.name.clone(),
-                                            phase: "writing".to_string(),
-                                            detail: format!("Switched to {}…", alt_spec.name),
-                                            subagent_label: None,
-                                            progress_pct: 60,
-                                        });
-                                    let alt_session = session_with(&alt_prov);
-                                    let retry = scope
-                                        .run(Call {
-                                            purpose: Purpose::Answer,
-                                            report: &alt_prov,
-                                            spec: &alt_spec,
-                                            effort: &alt_effort,
-                                            history: &rolling_history,
-                                            prompt: &pass_prompt,
-                                            tasks: &pass_initial_tasks,
-                                            auto_finish,
-                                            place: Place::Chat(
-                                                alt_session.as_ref().map(Resume::from),
-                                            ),
-                                            progress: Some(&progress_for(
-                                                &alt_prov,
-                                                &alt_spec,
-                                                &alt_effort,
-                                                true,
-                                            )),
+                                    failover_from = Some(prev_name);
+                                    failover_recoveries += 1;
+                                    step_spec = alt_spec;
+                                    step_provider = alt_prov;
+                                    step_effort = alt_effort;
+                                    step_outcome = retry;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match step_outcome {
+                    Ok(step_out) => {
+                        let diff_path = step_out.git_diff.as_ref().map(|d| d.file_path.clone());
+                        let diff_lines = step_out.git_diff.as_ref().map(|d| d.lines.clone());
+                        let relay = extract_completed_step_relay(
+                            idx + 1,
+                            total_steps,
+                            &step.subtask.title,
+                            step.subtask.profile.category,
+                            &step_spec.slug,
+                            &step_spec.name,
+                            &step_effort,
+                            &step_out.content,
+                            diff_path.as_deref(),
+                            diff_lines.as_deref(),
+                            failover_from.clone(),
+                        );
+                        let _ = state.store.upsert_chat_task(&ThreadTaskItem {
+                            task_id: sub_task_id,
+                            thread_id: thread_id.clone(),
+                            step_index: step.subtask.step_index,
+                            title: format!(
+                                "[{}/{}] {}",
+                                step.subtask.step_index, total_steps, step.subtask.title
+                            ),
+                            status: "completed".to_string(),
+                            model_name: step_spec.name.clone(),
+                            effort: step_effort.clone(),
+                        });
+                        // No quality score exists for a single step: only a judge review (below)
+                        // feeds the router's outcome posteriors.
+                        pipeline_steps_summary.push(PipelineStepSummary {
+                            step_index: idx + 1,
+                            title: step.subtask.title.clone(),
+                            category: step.subtask.profile.category.label().to_string(),
+                            model_slug: step_spec.slug.clone(),
+                            model_name: step_spec.name.clone(),
+                            effort: step_effort.clone(),
+                            relay_tokens: step_relay_tokens,
+                            touched_files: relay.touched_files.clone(),
+                            failover_from,
+                        });
+                        final_worker_spec = step_spec;
+                        final_worker_provider = step_provider;
+                        final_worker_effort = step_effort;
+                        completed_relays.push(relay.clone());
+                        step_outputs.push((relay, step_out.content));
+                        let so_far = synthesize_multi_agent_reply(&step_outputs);
+                        state.keep_draft(sid, &task_id, |d| {
+                            d.finishes(so_far, &pipeline_steps_summary);
+                        });
+                    }
+                    Err(err) => {
+                        let _ = state.store.update_task_status(&sub_task_id, "failed");
+                        pipeline_failure = Some((step_provider, step_spec, err.to_string()));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(failure) = pipeline_failure {
+                for step in &plan.steps[step_outputs.len()..] {
+                    let step_task = format!("{task_id}-step-{}", step.subtask.step_index);
+                    // The failed step keeps its own status; the ones after it never started.
+                    if step.subtask.step_index != plan.steps[step_outputs.len()].subtask.step_index
+                    {
+                        let _ = state.store.update_task_status(&step_task, "cancelled");
+                    }
+                }
+                if !step_outputs.is_empty() {
+                    partial_relay = Some(synthesize_multi_agent_reply(&step_outputs));
+                }
+                Err(failure)
+            } else {
+                chosen_spec = final_worker_spec.clone();
+                chosen_provider = final_worker_provider.clone();
+                chosen_effort = final_worker_effort.clone();
+                Ok(synthesize_multi_agent_reply(&step_outputs))
+            }
+        } else {
+            // Single-Agent Fast Path (preserves native Claude session resume & cross-agent handoff capsule)
+            let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                session_id: thread.session_id.clone(),
+                agent_source: chosen_provider.provider_id.as_str().to_string(),
+                model_name: chosen_spec.name.clone(),
+                phase: "writing".to_string(),
+                detail: format!("Working with {}…", chosen_spec.name),
+                subagent_label: user_picked_skills.first().map(|s| format!("Skill · {s}")),
+                progress_pct: 55,
+            });
+
+            let handoff_prompt = capsule.as_ref().map(|c| {
+                format!(
+                    "{}\n\n[Continuation request]\n{}",
+                    c.system_handoff_prompt, body.prompt
+                )
+            });
+
+            if auto_finish {
+                let pre_tasks = state
+                    .store
+                    .list_thread_tasks(&thread_id)
+                    .unwrap_or_default();
+                let has_pending = pre_tasks
+                    .iter()
+                    .any(|t| t.status == "pending" || t.status == "in_progress");
+                if has_pending {
+                    used_checklist_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if !pre_tasks.iter().any(|t| t.status == "in_progress") {
+                        if let Some(first_p) = pre_tasks.iter().find(|t| t.status == "pending") {
+                            let _ = state
+                                .store
+                                .update_task_status(&first_p.task_id, "in_progress");
+                            broadcast_thread_tasks_raw(
+                                &state.store,
+                                &state.events_tx,
+                                &thread_id,
+                                &thread.session_id,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
+            let with_context = |context: Option<&str>| {
+                let mut prompt = match context {
+                    Some(context) => format!("{context}\n[USER REQUEST]\n{base_single_prompt}"),
+                    None => base_single_prompt.to_string(),
+                };
+                if let Some(note) = saver.note() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(note);
+                }
+                prompt
+            };
+            let effective_single_prompt = with_context(terminal_context_capsule.as_deref());
+            // The same for the session that goes on: it knows the rest.
+            let mut news_prompt = news_capsule.as_ref().map(|c| with_context(c.as_deref()));
+
+            const MAX_AUTO_FINISH_PASSES: usize = 8;
+            let max_passes = if auto_finish {
+                MAX_AUTO_FINISH_PASSES
+            } else {
+                1
+            };
+            let mut rolling_history: Vec<(String, String)> = if body.handoff {
+                Vec::new()
+            } else {
+                history_pairs.clone()
+            };
+            let mut pass_prompt = effective_single_prompt.clone();
+            let mut pass_contents: Vec<String> = Vec::new();
+            let mut prev_progress_sig: Option<(usize, String)> = None;
+            let mut stall_streak = 0usize;
+            let mut first_pass_error: Option<String> = None;
+
+            for pass_idx in 0..max_passes {
+                let pass_began = Utc::now();
+                passes = pass_idx + 1;
+                let pass_initial_tasks: Vec<mirk_bridge::MorseTaskStep> = if auto_finish {
+                    state
+                        .store
+                        .list_thread_tasks(&thread_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| !no_steps.contains(&t.task_id))
+                        .map(|t| mirk_bridge::MorseTaskStep {
+                            id: t.task_id,
+                            title: t.title,
+                            status: t.status,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                let resume = if pass_idx == 0 {
+                    chat_session.as_ref().map(|session| Resume {
+                        news: news_prompt.as_deref(),
+                        ..Resume::from(session)
+                    })
+                } else {
+                    pass_session.as_deref().map(|session_id| Resume {
+                        session_id,
+                        catch_up: &[],
+                        news: news_prompt.as_deref(),
+                    })
+                };
+                let mut single_res = scope
+                    .run(Call {
+                        purpose: Purpose::Answer,
+                        report: &chosen_provider,
+                        spec: &chosen_spec,
+                        effort: &chosen_effort,
+                        history: &rolling_history,
+                        prompt: &pass_prompt,
+                        tasks: &pass_initial_tasks,
+                        auto_finish,
+                        place: Place::Chat(resume),
+                        progress: Some(&progress_for(
+                            &chosen_provider,
+                            &chosen_spec,
+                            &chosen_effort,
+                            true,
+                        )),
+                    })
+                    .await;
+
+                // Pass 1 in Auto: when a model hits its limit or its CLI fails, another one answers.
+                if pass_idx == 0 {
+                    if let Err(ref first_err) = single_res {
+                        let err_str = first_err.to_string();
+                        let hit_limit = detect_limit_error(&err_str, Utc::now().timestamp());
+                        if let Some(until) = hit_limit {
+                            state.mark_limit_hit(
+                                &providers,
+                                &chosen_provider,
+                                &chosen_spec,
+                                until,
+                                &err_str,
+                            );
+                        }
+                        // A turn that ran into the time limit has worked for an hour: say so instead
+                        // of starting it all over with another model.
+                        let timed_out = err_str.contains(" timed out after ");
+                        let stays = agent_turns::must_stay_here(first_err);
+                        if hit_limit.is_none() && !stays {
+                            state.note_model_failure(&chosen_spec.slug);
+                        }
+                        if !is_pinned_active && !body.handoff && !timed_out && !stays {
+                            let fresh_limits = state.model_limit_status(&providers);
+                            let mut rem = state.chat_allowed_slugs(&active_models, None, &|slug| {
+                                slug == chosen_spec.slug
+                                    || fresh_limits.get(slug).is_some_and(|s| s.exhausted)
+                            });
+                            if ask_during_turn {
+                                rem.retain(|slug| may_take_over.contains(slug));
+                            }
+                            // A missing CLI or an expired sign-in affects all of its models, and
+                            // Antigravity does not say which of them a limit is for.
+                            let is_antigravity = chosen_spec.provider_id == ProviderId::Antigravity;
+                            if hit_limit.is_none() || is_antigravity {
+                                rem = not_of(chosen_spec.provider_id, &active_models, rem);
+                            }
+                            if !rem.is_empty() {
+                                let fallback_rt = state.router.lock().ok().and_then(|r| {
+                                    r.route_with_connections(
+                                        &thread.session_id,
+                                        &profile,
+                                        mode,
+                                        CHAT_TURN_BUDGET_USD,
+                                        &HashSet::new(),
+                                        Some(&rem),
+                                        body.effort_override,
+                                    )
+                                });
+                                if let Some(alt_rt) = fallback_rt {
+                                    if let Some((alt_spec, alt_prov)) = active_models
+                                        .iter()
+                                        .find(|m| {
+                                            m.slug == alt_rt.selected_model_slug
+                                                && router_runnable(m)
                                         })
-                                        .await;
-                                    // An error of a model that has worked on it is the one to show.
-                                    if !retry
-                                        .as_ref()
-                                        .is_err_and(|e| !agent_turns::must_stay_here(e))
+                                        .and_then(|spec| {
+                                            providers
+                                                .iter()
+                                                .find(|p| {
+                                                    p.provider_id == spec.provider_id && p.ready
+                                                })
+                                                .map(|prov| (spec.clone(), prov.clone()))
+                                        })
                                     {
-                                        if retry.is_ok() {
-                                            failover_recoveries += 1;
-                                            reason = format!(
-                                                "{} failed, so {} answered · {reason}",
-                                                chosen_spec.name, alt_spec.name
-                                            );
+                                        let alt_effort =
+                                            effort_for(&alt_spec, Some(alt_rt.selected_effort))
+                                                .ok()
+                                                .flatten()
+                                                .map_or(PROVIDER_DEFAULT, EffortLevel::label)
+                                                .to_string();
+                                        let _ = state.events_tx.send(
+                                            ServerWsEvent::AgentStageActivity {
+                                                session_id: thread.session_id.clone(),
+                                                agent_source: alt_prov
+                                                    .provider_id
+                                                    .as_str()
+                                                    .to_string(),
+                                                model_name: alt_spec.name.clone(),
+                                                phase: "writing".to_string(),
+                                                detail: format!("Switched to {}…", alt_spec.name),
+                                                subagent_label: None,
+                                                progress_pct: 60,
+                                            },
+                                        );
+                                        let alt_session = session_with(&alt_prov);
+                                        let retry = scope
+                                            .run(Call {
+                                                purpose: Purpose::Answer,
+                                                report: &alt_prov,
+                                                spec: &alt_spec,
+                                                effort: &alt_effort,
+                                                history: &rolling_history,
+                                                prompt: &pass_prompt,
+                                                tasks: &pass_initial_tasks,
+                                                auto_finish,
+                                                place: Place::Chat(
+                                                    alt_session.as_ref().map(Resume::from),
+                                                ),
+                                                progress: Some(&progress_for(
+                                                    &alt_prov,
+                                                    &alt_spec,
+                                                    &alt_effort,
+                                                    true,
+                                                )),
+                                            })
+                                            .await;
+                                        // An error of a model that has worked on it is the one to show.
+                                        if !retry
+                                            .as_ref()
+                                            .is_err_and(|e| !agent_turns::must_stay_here(e))
+                                        {
+                                            if retry.is_ok() {
+                                                failover_recoveries += 1;
+                                                reason = format!(
+                                                    "{} failed, so {} answered · {reason}",
+                                                    chosen_spec.name, alt_spec.name
+                                                );
+                                            }
+                                            chosen_spec = alt_spec.clone();
+                                            chosen_provider = alt_prov.clone();
+                                            chosen_effort = alt_effort.clone();
+                                            final_worker_spec = alt_spec;
+                                            final_worker_provider = alt_prov;
+                                            final_worker_effort = alt_effort;
+                                            single_res = retry;
                                         }
-                                        chosen_spec = alt_spec.clone();
-                                        chosen_provider = alt_prov.clone();
-                                        chosen_effort = alt_effort.clone();
-                                        final_worker_spec = alt_spec;
-                                        final_worker_provider = alt_prov;
-                                        final_worker_effort = alt_effort;
-                                        single_res = retry;
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            match single_res {
-                Ok(mut out) => {
-                    state.clear_model_failure(&chosen_spec.slug);
-                    if let Some(sid) = &out.provider_session_id {
-                        state.note_warm_session(&thread.session_id, chosen_provider.provider_id);
-                        pass_session = Some(sid.clone());
-                    }
-                    let reported_done = mirk_bridge::take_finished_steps(&mut out.content);
-                    let pass_had_diff = out.git_diff.is_some();
-                    RealGitDiff::merge(&mut accumulated_diff, out.git_diff);
-                    pass_contents.push(out.content.clone());
-                    let so_far = merge_multi_pass_replies(&pass_contents);
-                    state.keep_draft(sid, &task_id, |d| d.finishes(so_far, &[]));
-
-                    if !auto_finish {
-                        break;
-                    }
-
-                    // CLIs have no `update_task` tool: they name the steps they finished in their
-                    // reply, and only those are ticked off.
-                    if chosen_provider.provider_id != ProviderId::MorseApi {
-                        let mut finished = 0usize;
-                        for number in &reported_done {
-                            let item = number
-                                .checked_sub(1)
-                                .and_then(|i| pass_initial_tasks.get(i));
-                            if let Some(item) = item.filter(|t| t.status != "completed") {
-                                let _ = state.store.update_task_status(&item.id, "completed");
-                                finished += 1;
-                            }
+                match single_res {
+                    Ok(mut out) => {
+                        state.clear_model_failure(&chosen_spec.slug);
+                        if let Some(sid) = &out.provider_session_id {
+                            state
+                                .note_warm_session(&thread.session_id, chosen_provider.provider_id);
+                            pass_session = Some(sid.clone());
                         }
-                        if finished > 0 {
-                            broadcast_thread_tasks_raw(
-                                &state.store,
-                                &state.events_tx,
-                                &thread_id,
-                                &thread.session_id,
-                            );
-                        }
-                    }
+                        let reported_done = mirk_bridge::take_finished_steps(&mut out.content);
+                        let pass_had_diff = out.git_diff.is_some();
+                        pass_contents.push(out.content.clone());
+                        let so_far = merge_multi_pass_replies(&pass_contents);
+                        state.keep_draft(sid, &task_id, |d| d.finishes(so_far, &[]));
 
-                    let mut after_tasks = state
-                        .store
-                        .list_thread_tasks(&thread_id)
-                        .unwrap_or_default();
-                    let checklist_indices: Vec<usize> = after_tasks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| !no_steps.contains(&t.task_id))
-                        .map(|(i, _)| i)
-                        .collect();
-                    let unfinished_count = checklist_indices
-                        .iter()
-                        .filter(|&&i| {
-                            after_tasks[i].status == "pending"
-                                || after_tasks[i].status == "in_progress"
-                        })
-                        .count();
-
-                    if unfinished_count == 0 && !out.hit_round_limit {
-                        break;
-                    }
-                    if pass_idx + 1 >= max_passes {
-                        break;
-                    }
-
-                    let done_cnt = checklist_indices
-                        .iter()
-                        .filter(|&&i| after_tasks[i].status == "completed")
-                        .count();
-                    let next_id = checklist_indices
-                        .iter()
-                        .find(|&&i| {
-                            after_tasks[i].status == "in_progress"
-                                || after_tasks[i].status == "pending"
-                        })
-                        .map(|&i| after_tasks[i].task_id.clone())
-                        .unwrap_or_default();
-                    let sig = (done_cnt, next_id);
-                    if prev_progress_sig.as_ref() == Some(&sig)
-                        && !pass_had_diff
-                        && !out.hit_round_limit
-                    {
-                        stall_streak += 1;
-                        if stall_streak >= 1 {
+                        if !auto_finish {
                             break;
                         }
-                    } else {
-                        stall_streak = 0;
-                    }
-                    prev_progress_sig = Some(sig);
 
-                    // Promote the first pending checklist item to `in_progress` if none is active.
-                    let any_running = checklist_indices
-                        .iter()
-                        .any(|&i| after_tasks[i].status == "in_progress");
-                    if !any_running {
-                        if let Some(&first_pend_idx) = checklist_indices
-                            .iter()
-                            .find(|&&i| after_tasks[i].status == "pending")
-                        {
-                            let tid_to_run = after_tasks[first_pend_idx].task_id.clone();
-                            let _ = state.store.update_task_status(&tid_to_run, "in_progress");
-                            after_tasks[first_pend_idx].status = "in_progress".to_string();
-                            broadcast_thread_tasks_raw(
-                                &state.store,
-                                &state.events_tx,
-                                &thread_id,
-                                &thread.session_id,
-                            );
+                        // CLIs have no `update_task` tool: they name the steps they finished in their
+                        // reply, and only those are ticked off.
+                        if chosen_provider.provider_id != ProviderId::MorseApi {
+                            let mut finished = 0usize;
+                            for number in &reported_done {
+                                let item = number
+                                    .checked_sub(1)
+                                    .and_then(|i| pass_initial_tasks.get(i));
+                                if let Some(item) = item.filter(|t| t.status != "completed") {
+                                    let _ = state.store.update_task_status(&item.id, "completed");
+                                    finished += 1;
+                                }
+                            }
+                            if finished > 0 {
+                                broadcast_thread_tasks_raw(
+                                    &state.store,
+                                    &state.events_tx,
+                                    &thread_id,
+                                    &thread.session_id,
+                                );
+                            }
                         }
-                    }
 
-                    let next_step_title = checklist_indices
-                        .iter()
-                        .find(|&&i| {
-                            after_tasks[i].status == "in_progress"
-                                || after_tasks[i].status == "pending"
-                        })
-                        .map(|&i| after_tasks[i].title.as_str())
-                        .unwrap_or("remaining work");
+                        let mut after_tasks = state
+                            .store
+                            .list_thread_tasks(&thread_id)
+                            .unwrap_or_default();
+                        let checklist_indices: Vec<usize> = after_tasks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| !no_steps.contains(&t.task_id))
+                            .map(|(i, _)| i)
+                            .collect();
+                        let unfinished_count = checklist_indices
+                            .iter()
+                            .filter(|&&i| {
+                                after_tasks[i].status == "pending"
+                                    || after_tasks[i].status == "in_progress"
+                            })
+                            .count();
 
-                    let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
-                        session_id: thread.session_id.clone(),
-                        agent_source: chosen_provider.provider_id.as_str().to_string(),
-                        model_name: chosen_spec.name.clone(),
-                        phase: "writing".to_string(),
-                        detail: format!(
-                            "Auto-Finish Pass {}/{} · Continuing: {}…",
-                            pass_idx + 2,
-                            max_passes,
-                            next_step_title
-                        ),
-                        subagent_label: Some(format!("Pass {}/{}", pass_idx + 2, max_passes)),
-                        progress_pct: (60 + ((pass_idx + 1) * 24 / max_passes)) as u8,
-                    });
+                        if unfinished_count == 0 && !out.hit_round_limit {
+                            break;
+                        }
+                        if pass_idx + 1 >= max_passes {
+                            break;
+                        }
 
-                    rolling_history.push(("user".to_string(), scope.with_said(&pass_prompt)));
-                    rolling_history.push((
-                        "assistant".to_string(),
-                        compact_pass_output_for_history(&out.content),
-                    ));
+                        let done_cnt = checklist_indices
+                            .iter()
+                            .filter(|&&i| after_tasks[i].status == "completed")
+                            .count();
+                        let next_id = checklist_indices
+                            .iter()
+                            .find(|&&i| {
+                                after_tasks[i].status == "in_progress"
+                                    || after_tasks[i].status == "pending"
+                            })
+                            .map(|&i| after_tasks[i].task_id.clone())
+                            .unwrap_or_default();
+                        let sig = (done_cnt, next_id);
+                        if prev_progress_sig.as_ref() == Some(&sig)
+                            && !pass_had_diff
+                            && !out.hit_round_limit
+                        {
+                            stall_streak += 1;
+                            if stall_streak >= 1 {
+                                break;
+                            }
+                        } else {
+                            stall_streak = 0;
+                        }
+                        prev_progress_sig = Some(sig);
 
-                    let mut checklist_block = String::new();
-                    for (step_no, &idx) in checklist_indices.iter().enumerate() {
-                        let item = &after_tasks[idx];
-                        checklist_block.push_str(&format!(
-                            "{}. [{}] {}\n",
-                            step_no + 1,
-                            item.status,
-                            item.title
+                        // Promote the first pending checklist item to `in_progress` if none is active.
+                        let any_running = checklist_indices
+                            .iter()
+                            .any(|&i| after_tasks[i].status == "in_progress");
+                        if !any_running {
+                            if let Some(&first_pend_idx) = checklist_indices
+                                .iter()
+                                .find(|&&i| after_tasks[i].status == "pending")
+                            {
+                                let tid_to_run = after_tasks[first_pend_idx].task_id.clone();
+                                let _ = state.store.update_task_status(&tid_to_run, "in_progress");
+                                after_tasks[first_pend_idx].status = "in_progress".to_string();
+                                broadcast_thread_tasks_raw(
+                                    &state.store,
+                                    &state.events_tx,
+                                    &thread_id,
+                                    &thread.session_id,
+                                );
+                            }
+                        }
+
+                        let next_step_title = checklist_indices
+                            .iter()
+                            .find(|&&i| {
+                                after_tasks[i].status == "in_progress"
+                                    || after_tasks[i].status == "pending"
+                            })
+                            .map(|&i| after_tasks[i].title.as_str())
+                            .unwrap_or("remaining work");
+
+                        let _ = state.events_tx.send(ServerWsEvent::AgentStageActivity {
+                            session_id: thread.session_id.clone(),
+                            agent_source: chosen_provider.provider_id.as_str().to_string(),
+                            model_name: chosen_spec.name.clone(),
+                            phase: "writing".to_string(),
+                            detail: format!(
+                                "Auto-Finish Pass {}/{} · Continuing: {}…",
+                                pass_idx + 2,
+                                max_passes,
+                                next_step_title
+                            ),
+                            subagent_label: Some(format!("Pass {}/{}", pass_idx + 2, max_passes)),
+                            progress_pct: (60 + ((pass_idx + 1) * 24 / max_passes)) as u8,
+                        });
+
+                        rolling_history.push(("user".to_string(), scope.with_said(&pass_prompt)));
+                        rolling_history.push((
+                            "assistant".to_string(),
+                            compact_pass_output_for_history(&out.content),
                         ));
-                    }
-                    let shown = pass_session.as_ref().map(|_| terminal::Since {
-                        shown: pass_began,
-                        done: pass_began,
-                    });
-                    let prefix = |shown: Option<&terminal::Since>| {
-                        let context = terminal_context(shown);
-                        context.map(|c| format!("{c}\n")).unwrap_or_default()
-                    };
 
-                    let goal = scope.with_said(base_single_prompt);
-                    let how_to_report = if chosen_provider.provider_id == ProviderId::MorseApi {
-                        "call `update_task(step, \"completed\")` as each step finishes"
-                    } else {
-                        "report each finished step as described in the task checklist"
-                    };
-                    let go_on = if checklist_block.is_empty() {
-                        format!(
+                        let mut checklist_block = String::new();
+                        for (step_no, &idx) in checklist_indices.iter().enumerate() {
+                            let item = &after_tasks[idx];
+                            checklist_block.push_str(&format!(
+                                "{}. [{}] {}\n",
+                                step_no + 1,
+                                item.status,
+                                item.title
+                            ));
+                        }
+                        let shown = pass_session.as_ref().map(|_| terminal::Since {
+                            shown: pass_began,
+                            done: pass_began,
+                        });
+                        let prefix = |shown: Option<&terminal::Since>| {
+                            let context = terminal_context(shown);
+                            context.map(|c| format!("{c}\n")).unwrap_or_default()
+                        };
+
+                        let goal = scope.with_said(base_single_prompt);
+                        let how_to_report = if chosen_provider.provider_id == ProviderId::MorseApi {
+                            "call `update_task(step, \"completed\")` as each step finishes"
+                        } else {
+                            "report each finished step as described in the task checklist"
+                        };
+                        let go_on = if checklist_block.is_empty() {
+                            format!(
                             "[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
 Original user goal:\n{goal}\n\n\
 Your previous pass reached the tool-call round limit before finishing. Continue immediately from where you stopped without repeating completed work, save all required changes on disk, and provide the final answer when complete.",
                             pass_idx + 2,
                             max_passes
                         )
-                    } else {
-                        format!(
+                        } else {
+                            format!(
                             "[MIRK AUTO-FINISH CONTINUATION — PASS {}/{}]\n\
 Original user goal:\n{goal}\n\n\
 Current project task checklist:\n{checklist_block}\n\
@@ -6918,42 +6978,42 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                             pass_idx + 2,
                             max_passes
                         )
-                    };
-                    pass_prompt = format!("{}{go_on}", prefix(None));
-                    news_prompt = shown.map(|shown| format!("{}{go_on}", prefix(Some(&shown))));
-                }
-                Err(err) => {
-                    if pass_idx == 0 {
-                        first_pass_error = Some(err.to_string());
-                    } else {
-                        let unfinished = state.drafts.get(sid);
-                        let unfinished = unfinished.map(|d| d.unfinished(&chosen_spec.slug));
-                        pass_contents.extend(unfinished.filter(|text| !text.is_empty()));
-                        pass_contents.push(format!(
-                            "> **Auto-Finish paused on continuation pass {}:** {}",
-                            pass_idx + 1,
-                            err
-                        ));
+                        };
+                        pass_prompt = format!("{}{go_on}", prefix(None));
+                        news_prompt = shown.map(|shown| format!("{}{go_on}", prefix(Some(&shown))));
                     }
-                    break;
+                    Err(err) => {
+                        if pass_idx == 0 {
+                            first_pass_error = Some(err.to_string());
+                        } else {
+                            let unfinished = state.drafts.get(sid);
+                            let unfinished = unfinished.map(|d| d.unfinished(&chosen_spec.slug));
+                            pass_contents.extend(unfinished.filter(|text| !text.is_empty()));
+                            pass_contents.push(format!(
+                                "> **Auto-Finish paused on continuation pass {}:** {}",
+                                pass_idx + 1,
+                                err
+                            ));
+                        }
+                        break;
+                    }
                 }
             }
-        }
 
-        if let Some(err_msg) = first_pass_error {
-            Err((chosen_provider.clone(), chosen_spec.clone(), err_msg))
-        } else {
-            Ok((merge_multi_pass_replies(&pass_contents), accumulated_diff))
-        }
-    };
+            if let Some(err_msg) = first_pass_error {
+                Err((chosen_provider.clone(), chosen_spec.clone(), err_msg))
+            } else {
+                Ok(merge_multi_pass_replies(&pass_contents))
+            }
+        };
 
     let mut arbiter_verdict: Option<ArbiterVerdictData> = None;
     // Only what went wrong, without the part of the answer that stays above it.
     let mut error_text: Option<String> = None;
     let mut found = Findings::default();
 
-    let (reply_text, real_diff, task_status, display_model_name) = match turn_execution {
-        Ok((current_content, current_diff)) => {
+    let (reply_text, task_status, display_model_name) = match turn_execution {
+        Ok(current_content) => {
             let worker_attribution = if is_multi_agent && !pipeline_steps_summary.is_empty() {
                 pipeline_steps_summary
                     .iter()
@@ -6996,7 +7056,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
             };
             let mut answer = Answer {
                 text: current_content,
-                diff: current_diff,
+                diff: scope.changes.diff(),
             };
             found = check.run(&mut answer).await;
             let Answer {
@@ -7258,15 +7318,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                 .as_ref()
                 .is_none_or(|verdict| verdict.verdict != NEEDS_CHANGES);
 
-            let mapped_diff = current_diff.map(|d| CodeDiffSnippet {
-                file_path: d.file_path,
-                additions: d.additions,
-                deletions: d.deletions,
-                lines: d.lines,
-            });
             (
                 current_content,
-                mapped_diff,
                 if is_accepted {
                     "completed"
                 } else {
@@ -7310,7 +7363,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
             chosen_provider = failed_provider;
             chosen_spec = failed_spec.clone();
             match partial_relay {
-                Some((finished, diff)) => (
+                Some(finished) => (
                     format!(
                         "{}\n\n---\n\n**The remaining steps did not run.** {text}",
                         [Some(finished), unfinished]
@@ -7319,12 +7372,6 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                             .collect::<Vec<_>>()
                             .join("\n\n")
                     ),
-                    diff.map(|d| CodeDiffSnippet {
-                        file_path: d.file_path,
-                        additions: d.additions,
-                        deletions: d.deletions,
-                        lines: d.lines,
-                    }),
                     "failed",
                     failed_spec.name,
                 ),
@@ -7333,11 +7380,19 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                         Some(unfinished) => format!("{unfinished}\n\n---\n\n{text}"),
                         None => text,
                     };
-                    (text, None, "failed", failed_spec.name)
+                    (text, "failed", failed_spec.name)
                 }
             }
         }
     };
+
+    // Also what a call changed that failed later.
+    let code_diff = scope.changes.diff().map(|diff| CodeDiffSnippet {
+        file_path: diff.file_path,
+        additions: diff.additions,
+        deletions: diff.deletions,
+        lines: diff.lines,
+    });
 
     if state.discovery.creds_override.is_none() {
         let st_bg = state.clone();
@@ -7364,6 +7419,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
         None => reply_text,
     };
     let completed_handoff = capsule.as_ref().filter(|_| task_status != "failed");
+    // All passes, corrections and the Judge are over. The answer counts its steps when it is saved.
+    state.steps.end(sid, Some(&task_id));
     let assistant_msg = ChatMessageRecord {
         message_id: if task_status == "failed" {
             format!("error-{task_id}")
@@ -7379,7 +7436,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
         effort: Some(chosen_effort.clone()),
         selection_reason: Some(reason),
         saved_tokens_pct: completed_handoff.map(|c| c.saved_tokens_pct),
-        code_diff: real_diff,
+        code_diff,
         handoff: completed_handoff.map(|c| HandoffCardData {
             from_source: c.from_source.clone(),
             to_model_name: c.to_model_name.clone(),
@@ -7391,6 +7448,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
         }),
         arbiter: arbiter_verdict,
         pictures: Vec::new(),
+        work: Some(AnswerWork::of(&task_id)),
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -8892,6 +8950,7 @@ async fn handle_client_ws(
                                 | ServerWsEvent::TerminalEvent { .. }
                                 | ServerWsEvent::TasksUpdated { .. }
                                 | ServerWsEvent::PlanUpdated { .. }
+                                | ServerWsEvent::StepsUpdated { .. }
                                 | ServerWsEvent::OutsideWork { .. }
                                 | ServerWsEvent::BackgroundWork { .. }
                         ) && send_origin == ClientOrigin::Cli
@@ -8922,6 +8981,7 @@ async fn handle_client_ws(
                             | (Some(sid), ServerWsEvent::SessionSnapshot { session_id, .. })
                             | (Some(sid), ServerWsEvent::TerminalEvent { session_id, .. })
                             | (Some(sid), ServerWsEvent::PlanUpdated { session_id, .. })
+                            | (Some(sid), ServerWsEvent::StepsUpdated { session_id, .. })
                             | (Some(sid), ServerWsEvent::OutsideWork { session_id, .. })
                             | (Some(sid), ServerWsEvent::BackgroundWork { session_id, .. })
                             | (Some(sid), ServerWsEvent::TasksUpdated { session_id, .. }) => {
@@ -9318,7 +9378,13 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState, _permit: auth::Conn
 
 #[cfg(test)]
 mod security_tests {
-    use super::local_request_allowed;
+    use super::{local_request_allowed, STUDIO_APP_JS};
+
+    #[test]
+    fn page_and_core_know_comments_by_the_same_line() {
+        let line = format!("const COMMENTS_HEAD = {:?};", mirk_core::COMMENTS_HEAD);
+        assert!(STUDIO_APP_JS.contains(&line));
+    }
 
     #[test]
     fn same_origin_studio_requests_pass() {
@@ -9414,6 +9480,7 @@ mod own_reply_tests {
             handoff: None,
             arbiter: None,
             pictures: Vec::new(),
+            work: None,
             needs_approval: false,
             created_at: "2026-12-20T10:00:00Z".to_string(),
         }

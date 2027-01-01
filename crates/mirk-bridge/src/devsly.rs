@@ -247,7 +247,7 @@ const IP_WORDS: &[&str] = &[
 /// page for acme.com") triggers nothing. HTTP header checks are never automatic: DevSly only
 /// serves them to a signed-in web session, not to an API key.
 pub fn detect_network_lookups(prompt: &str) -> Vec<(DevslyLookup, String)> {
-    let prompt = &without_named_files(prompt);
+    let prompt = &without_named_files(&mirk_core::own_words(prompt));
     let lower = format!(" {} ", prompt.to_lowercase());
     let mut domains = Vec::new();
     let mut ips = Vec::new();
@@ -1332,6 +1332,18 @@ mod tests {
 
     fn kinds(p: &str) -> Vec<(DevslyLookup, String)> {
         detect_network_lookups(p)
+    }
+
+    #[test]
+    fn a_domain_in_quoted_code_is_not_looked_up() {
+        let comment = |quote: &str, text: &str| {
+            let head = mirk_core::COMMENTS_HEAD;
+            format!("{head}\n\n1. src/a.js, line 3\n> {quote}\n{text}")
+        };
+        let quoted = comment("whois example.org", "Give it a name.");
+        assert!(detect_network_lookups(&quoted).is_empty());
+        let asked = comment("x", "whois example.org");
+        assert!(!detect_network_lookups(&asked).is_empty());
     }
 
     #[test]

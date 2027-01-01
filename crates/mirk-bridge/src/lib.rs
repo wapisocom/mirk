@@ -18,6 +18,7 @@ pub mod project_files;
 pub mod provider_setup;
 pub mod providers;
 pub mod running_agents;
+pub mod saved_changes;
 pub mod sdk_bin;
 pub mod session_importer;
 pub mod shell_text;

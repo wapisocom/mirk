@@ -97,10 +97,14 @@ imported from a small sample Claude Code transcript.
   the archive come from the Claude app; chats can be renamed (double-click) and archived in Mirk too.
 - **Talk to the agent while it works.** Enter hands a message to Claude or Codex during the answer; Alt+Enter sends it
   afterwards. Pictures can go with a message.
+- **See every step.** Each answer has a line such as "14 steps, 3 commands, 1 failed". Open it to see what was done,
+  with the output of commands, also while the agent works and after a restart.
 - **Work in the background.** A dev server that Claude starts goes on for up to an hour after its answer, with a *Stop*
   button above the message box.
 - **Preview.** Pages, pictures, PDFs and documents that a chat made, and dev servers that run on this computer,
   open beside the chat and follow every change.
+- **Changes.** See file by file what an answer or a whole chat changed, line by line. Comment on lines and send all
+  comments as one message. Mirk keeps the lines for up to 30 days.
 - **Open in Claude / resume.** Jump back into the original tool with the right session id.
 
 ### Sessions and tasks

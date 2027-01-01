@@ -381,7 +381,7 @@ impl AnswerCheck<'_> {
         let out = match scope.run(call).await {
             Ok(out) => out,
             Err(_) => {
-                RealGitDiff::merge(&mut answer.diff, scope.take_left_behind());
+                answer.diff = scope.changes.diff();
                 return None;
             }
         };
@@ -390,7 +390,7 @@ impl AnswerCheck<'_> {
         }
         let has_changed = out.git_diff.is_some();
         // Files that it changed are on disk, whichever text is kept.
-        RealGitDiff::merge(&mut answer.diff, out.git_diff);
+        answer.diff = scope.changes.diff();
         if out.is_stopped {
             return None;
         }

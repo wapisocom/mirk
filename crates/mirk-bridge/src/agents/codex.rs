@@ -8,10 +8,11 @@ use super::rpc::{Incoming, RpcError};
 use super::{child, LiveText, TurnCommand, EVENT_BUFFER};
 use super::{
     Access, AgentError, AgentEvent, AgentKind, Decision, EndedCommand, Said, SessionInfo,
-    SessionState, Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
+    SessionState, StepNews, StepWhat, Turn, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
 };
 use crate::morse_agent::MorseUsage;
 use crate::session_importer::{is_remote_codex_originator, redact_sensitive_text};
+use mirk_core::steps::{StepKind, StepState};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,8 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         open: Vec::new(),
         changes: HashMap::new(),
         helpers: HashMap::new(),
+        helper_names: HashMap::new(),
+        helper_words: HashMap::new(),
         said: Vec::new(),
         early: Vec::new(),
         handing: JoinSet::new(),
@@ -488,6 +491,10 @@ struct Run {
     changes: HashMap<String, Value>,
     /// Running turns of helper agents by their thread.
     helpers: HashMap<String, String>,
+    /// The helpers that have a step, by their thread, and whether its title says what they do.
+    helper_names: HashMap<String, bool>,
+    /// The last message of each of them. It is what the helper returns.
+    helper_words: HashMap<String, String>,
     said: Vec<Handed>,
     /// Messages that came before Codex had begun the turn.
     early: Vec<(Said, oneshot::Sender<bool>)>,
@@ -773,6 +780,10 @@ impl Run {
                 }
                 match item["type"].as_str() {
                     Some("agentMessage") if own && done => self.set_text(item).await,
+                    Some("agentMessage") if done => {
+                        let text = item["text"].as_str().unwrap_or_default().to_string();
+                        self.helper_words.insert(thread.to_string(), text);
+                    }
                     Some("agentMessage") => {}
                     kind => {
                         if let (Some("fileChange"), Some(id)) = (kind, item["id"].as_str()) {
@@ -789,6 +800,7 @@ impl Run {
                         if let Some(line) = activity(item, &self.project).filter(|_| !done) {
                             self.show_activity(line).await;
                         }
+                        self.tell_step(thread, item, done).await;
                     }
                 }
             }
@@ -798,6 +810,9 @@ impl Run {
                         self.began(turn);
                     } else {
                         self.helpers.insert(thread.to_string(), turn.to_string());
+                        let by = self.place.server.parent_of(thread);
+                        let by = by.unwrap_or_else(|| self.place.thread.clone());
+                        self.helper_works(thread, &by, "").await;
                     }
                 }
             }
@@ -820,6 +835,14 @@ impl Run {
             }
             "turn/completed" => {
                 self.helpers.remove(thread);
+                let state = match params["turn"]["status"].as_str() {
+                    Some("completed") => StepState::Done,
+                    Some("failed") => StepState::Failed,
+                    _ => StepState::Unfinished,
+                };
+                let words = self.helper_words.remove(thread).unwrap_or_default();
+                let news = StepNews::ends(&helper_step(thread), state, None, &words);
+                self.emit_after_text(AgentEvent::Step(news)).await;
             }
             // Codex tries again by itself; the real end comes with `turn/completed`.
             "error" if own && params["willRetry"] == true => {
@@ -841,6 +864,53 @@ impl Run {
             _ => {}
         }
         None
+    }
+
+    /// Tells about an item as a step of the answer.
+    async fn tell_step(&mut self, thread: &str, item: &Value, done: bool) {
+        match item["type"].as_str() {
+            Some("collabAgentToolCall") => {
+                let prompt = item["prompt"].as_str().unwrap_or_default().trim();
+                let title = prompt.lines().next().unwrap_or_default();
+                // Without a task it only waits for a helper or ends it, maybe one of an earlier answer.
+                let helpers = item["receiverThreadIds"].as_array();
+                let helpers = helpers.filter(|_| !title.is_empty()).into_iter().flatten();
+                for helper in helpers.filter_map(Value::as_str) {
+                    self.helper_works(helper, thread, title).await;
+                }
+            }
+            Some("subAgentActivity") if item["kind"] == "started" => {
+                let helper = item["agentThreadId"].as_str().unwrap_or(thread);
+                self.helper_works(helper, thread, "").await;
+            }
+            _ => {}
+        }
+        let (Some(id), Some(what)) = (item["id"].as_str(), step(item, &self.project)) else {
+            return;
+        };
+        // Two threads may use the same ids.
+        let id = format!("{thread}:{id}");
+        let news = match done {
+            true => end_of(&id, item, what),
+            false => StepNews::begins(&id, None, what),
+        };
+        let parent = (thread != self.place.thread).then(|| helper_step(thread));
+        let news = StepNews { parent, ..news };
+        self.emit_after_text(AgentEvent::Step(news)).await;
+    }
+
+    /// A helper is one step. Its first sign may not say what it does.
+    async fn helper_works(&mut self, helper: &str, by: &str, title: &str) {
+        let is_named = !title.is_empty();
+        let known = self.helper_names.get(helper);
+        if helper == self.place.thread || known.is_some_and(|had| *had || !is_named) {
+            return;
+        }
+        self.helper_names.insert(helper.to_string(), is_named);
+        let what = StepWhat::new(StepKind::Helper, if is_named { title } else { "Helper" });
+        let parent = (by != self.place.thread).then(|| helper_step(by));
+        let news = StepNews::begins(&helper_step(helper), parent.as_deref(), what);
+        self.emit_after_text(AgentEvent::Step(news)).await;
     }
 
     async fn add_text(&mut self, id: &str, piece: &str) {
@@ -1049,6 +1119,99 @@ pub(super) fn activity(item: &Value, project: &std::path::Path) -> Option<String
     let first = line.lines().next().unwrap_or_default();
     let short: String = first.chars().take(160).collect();
     Some(redact_sensitive_text(&short))
+}
+
+/// The id of the step for a helper.
+fn helper_step(thread: &str) -> String {
+    format!("helper:{thread}")
+}
+
+/// What an item is as a step.
+fn step(item: &Value, project: &Path) -> Option<StepWhat> {
+    let text = |name: &str| item[name].as_str().unwrap_or_default();
+    let (kind, title) = match item["type"].as_str()? {
+        "commandExecution" => {
+            let title = without_shell(text("command")).to_string();
+            (kind_of_command(item), title)
+        }
+        "fileChange" => {
+            let changes: Vec<&Value> = item["changes"].as_array().into_iter().flatten().collect();
+            let is_deleted = |change: &&Value| change["kind"]["type"] == "delete";
+            let kind = match !changes.is_empty() && changes.iter().all(is_deleted) {
+                true => StepKind::Delete,
+                false => StepKind::Edit,
+            };
+            let paths = changes.iter().filter_map(|change| change["path"].as_str());
+            let paths: Vec<&str> = paths.collect();
+            if let [path] = paths[..] {
+                return Some(StepWhat::on_file(kind, path, project));
+            }
+            let names: Vec<String> = paths.iter().map(|path| short_path(path, project)).collect();
+            (kind, names.join(", "))
+        }
+        "mcpToolCall" => {
+            let title = format!("{} ({})", text("tool"), text("server"));
+            (StepKind::Tool, title)
+        }
+        "webSearch" if text("query").is_empty() => (StepKind::Web, "a search".to_string()),
+        "webSearch" => (StepKind::Web, text("query").to_string()),
+        "imageView" => return Some(StepWhat::on_file(StepKind::Read, text("path"), project)),
+        "imageGeneration" => (StepKind::Tool, "Make an image".to_string()),
+        _ => return None,
+    };
+    Some(StepWhat::new(kind, &title))
+}
+
+/// Codex reads files with commands and then has their contents as the output. It names those that
+/// only look.
+fn kind_of_command(item: &Value) -> StepKind {
+    let actions = item["commandActions"].as_array().into_iter().flatten();
+    let kinds: Vec<&str> = actions
+        .map(|action| action["type"].as_str().unwrap_or_default())
+        .collect();
+    let looks = |kind: &&str| matches!(*kind, "read" | "listFiles" | "search");
+    if kinds.is_empty() || !kinds.iter().all(looks) {
+        StepKind::Command
+    } else if kinds.iter().all(|kind| *kind == "search") {
+        StepKind::Search
+    } else {
+        StepKind::Read
+    }
+}
+
+/// The news of an item that is over.
+fn end_of(id: &str, item: &Value, what: StepWhat) -> StepNews {
+    let code = item["exitCode"].as_i64();
+    let code = code.and_then(|code| i32::try_from(code).ok());
+    let output = output_of(item);
+    // `rg` and `grep` say in this way that they found nothing.
+    let found_nothing =
+        what.kind == StepKind::Search && code == Some(1) && output.trim().is_empty();
+    let state = match item["status"].as_str() {
+        Some("declined") => StepState::Refused,
+        _ if found_nothing => StepState::Done,
+        Some("failed") => StepState::Failed,
+        _ if code.is_some_and(|code| code != 0) => StepState::Failed,
+        _ => StepState::Done,
+    };
+    let has_code = what.kind == StepKind::Command || state == StepState::Failed;
+    StepNews {
+        what: Some(what),
+        ..StepNews::ends(id, state, code.filter(|_| has_code), &output)
+    }
+}
+
+fn output_of(item: &Value) -> String {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    match item["type"].as_str() {
+        Some("commandExecution") => text(&item["aggregatedOutput"]).unwrap_or_default(),
+        Some("mcpToolCall") => text(&item["error"]["message"]).unwrap_or_else(|| {
+            let parts = item["result"]["content"].as_array().into_iter().flatten();
+            let texts: Vec<&str> = parts.filter_map(|part| part["text"].as_str()).collect();
+            texts.join("\n")
+        }),
+        _ => String::new(),
+    }
 }
 
 /// The command of an item that is over. Codex sends no exit code for one that was not allowed.
@@ -1281,6 +1444,8 @@ mod tests {
         ]);
         let (events, outcome) = finish(start_turn(request(&fake)).await.unwrap()).await;
         assert_eq!(events[0], session("t1", false));
+        let mut events = events;
+        events.retain(|event| !matches!(event, AgentEvent::Step(_)));
         let activity = AgentEvent::Activity("Running: npm test".into());
         let at = events.iter().position(|event| *event == activity).unwrap();
         assert_eq!(events[at - 1], AgentEvent::Text("I look.".into()));
@@ -2027,5 +2192,188 @@ mod tests {
         let error = json!({"message": "401", "codexErrorInfo": "unauthorized"});
         assert!(matches!(turn_error(&error), AgentError::NotSignedIn(_)));
         assert!(matches!(turn_error(&Value::Null), AgentError::Failed(why) if !why.is_empty()));
+    }
+
+    /// The news of the steps in a turn with these messages.
+    async fn steps_of(messages: Vec<Value>) -> Vec<String> {
+        let fake = fake(&[
+            hello(),
+            signed_in(),
+            open("thread/start", "readOnly"),
+            messages,
+            end("completed"),
+        ]);
+        let (events, outcome) = finish(start_turn(request(&fake)).await.unwrap()).await;
+        outcome.unwrap();
+        super::super::steps::told_steps(&events)
+    }
+
+    /// An item that begins and ends, with the fields that come with its end.
+    fn whole(thread: &str, begins: Value, ends: Value) -> Vec<Value> {
+        let mut over = begins.clone();
+        let ends = ends.as_object().unwrap().clone();
+        over.as_object_mut().unwrap().extend(ends);
+        vec![
+            item("started", thread, begins),
+            item("completed", thread, over),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_items_of_codex_become_steps() {
+        let command = |id: &str| {
+            json!({"id": id, "type": "commandExecution", "command": "bash -lc 'npm test'",
+                "commandActions": [{"type": "unknown", "command": "npm test"}]})
+        };
+        let change = |id: &str, kind: &str, paths: &[&str]| {
+            let change = |path: &&str| json!({"path": path, "kind": {"type": kind}});
+            let changes: Vec<Value> = paths.iter().map(change).collect();
+            json!({"id": id, "type": "fileChange", "changes": changes})
+        };
+        let mcp = json!({"id": "5", "type": "mcpToolCall", "server": "shop", "tool": "order"});
+        let search = json!({"id": "6", "type": "webSearch", "query": ""});
+        let told = steps_of(
+            [
+                whole(
+                    "t1",
+                    command("1"),
+                    json!({"status": "failed", "exitCode": 1, "aggregatedOutput": "1 failed"}),
+                ),
+                whole("t1", command("2"), json!({"status": "declined"})),
+                whole(
+                    "t1",
+                    change("3", "update", &["a.rs", "b.rs"]),
+                    json!({"status": "completed"}),
+                ),
+                whole(
+                    "t1",
+                    change("4", "delete", &["a.rs"]),
+                    json!({"status": "completed"}),
+                ),
+                whole(
+                    "t1",
+                    mcp,
+                    json!({"status": "completed", "result": {"content": [{"text": "ordered"}]}}),
+                ),
+                whole("t1", search, json!({"query": "rust"})),
+                whole("t1", json!({"id": "7", "type": "reasoning"}), json!({})),
+            ]
+            .concat(),
+        )
+        .await;
+        let expected = [
+            r#"t1:1 Command "npm test" Running"#,
+            r#"t1:1 Command "npm test" Failed 1 "1 failed""#,
+            r#"t1:2 Command "npm test" Running"#,
+            r#"t1:2 Command "npm test" Refused"#,
+            r#"t1:3 Edit "a.rs, b.rs" Running"#,
+            r#"t1:3 Edit "a.rs, b.rs" Done"#,
+            r#"t1:4 Delete "a.rs" at a.rs Running"#,
+            r#"t1:4 Delete "a.rs" at a.rs Done"#,
+            r#"t1:5 Tool "order (shop)" Running"#,
+            r#"t1:5 Tool "order (shop)" Done "ordered""#,
+            r#"t1:6 Web "a search" Running"#,
+            r#"t1:6 Web "rust" Done"#,
+        ];
+        assert_eq!(told, expected);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_only_looks_is_no_command() {
+        let looks = |id: &str, kind: &str, command: &str| {
+            json!({"id": id, "type": "commandExecution", "command": command,
+                "commandActions": [{"type": kind, "command": command}]})
+        };
+        let over = |code: i64, output: &str| {
+            let status = if code == 0 { "completed" } else { "failed" };
+            json!({"status": status, "exitCode": code, "aggregatedOutput": output})
+        };
+        let told = steps_of(
+            [
+                whole("t1", looks("1", "read", "cat .env"), over(0, "A=1")),
+                // This is how a search says that it found nothing.
+                whole("t1", looks("2", "search", "rg x"), over(1, "")),
+                whole("t1", looks("3", "search", "rg ("), over(2, "bad pattern")),
+            ]
+            .concat(),
+        )
+        .await;
+        let ends: Vec<&String> = told.iter().skip(1).step_by(2).collect();
+        let expected = [
+            r#"t1:1 Read "cat .env" Done "A=1""#,
+            r#"t1:2 Search "rg x" Done"#,
+            r#"t1:3 Search "rg (" Failed 2 "bad pattern""#,
+        ];
+        assert_eq!(ends, expected);
+    }
+
+    #[tokio::test]
+    async fn a_helper_of_codex_has_its_steps_below_it() {
+        let turn = |state: &str, status: &str| {
+            let turn = json!({"id": "u2", "status": status});
+            note(
+                &format!("turn/{state}"),
+                json!({"threadId": "h", "turn": turn}),
+            )
+        };
+        let call = json!({"id": "1", "type": "collabAgentToolCall", "prompt": "Look at it.\nThen say so.",
+            "receiverThreadIds": ["h"]});
+        let read = json!({"id": "1", "type": "imageView", "path": "a.png"});
+        let words = |text: &str| json!({"id": text, "type": "agentMessage", "text": text});
+        let begins = json!({"id": "0", "type": "subAgentActivity", "kind": "started",
+            "agentThreadId": "h"});
+        let told = steps_of(
+            [
+                // Its first sign does not say what it does.
+                whole("t1", begins, json!({})),
+                // This only waits for one of an earlier answer.
+                whole(
+                    "t1",
+                    json!({"id": "9", "type": "collabAgentToolCall", "prompt": null,
+                        "receiverThreadIds": ["old"]}),
+                    json!({}),
+                ),
+                vec![turn("started", "inProgress")],
+                whole("t1", call, json!({})),
+                whole("h", read, json!({})),
+                whole("h", words("I look."), json!({})),
+                whole("h", words("It is a cat."), json!({})),
+                vec![turn("completed", "completed")],
+            ]
+            .concat(),
+        )
+        .await;
+        let expected = [
+            r#"helper:h Helper "Helper" Running"#,
+            r#"helper:h Helper "Look at it." Running"#,
+            r#"h:1<helper:h Read "a.png" Running"#,
+            r#"h:1<helper:h Read "a.png" Done"#,
+            r#"helper:h Done "It is a cat.""#,
+        ];
+        assert_eq!(told, expected);
+    }
+
+    #[tokio::test]
+    async fn a_helper_of_a_helper_stands_below_that_one() {
+        let began = |thread: &str| {
+            let turn = json!({"id": format!("u-{thread}"), "status": "inProgress"});
+            note("turn/started", json!({"threadId": thread, "turn": turn}))
+        };
+        let made = |thread: &str, by: &str| {
+            let thread = json!({"id": thread, "parentThreadId": by});
+            note("thread/started", json!({"thread": thread}))
+        };
+        let told = steps_of(vec![
+            made("h", "t1"),
+            began("h"),
+            made("h2", "h"),
+            began("h2"),
+        ])
+        .await;
+        let expected = [
+            r#"helper:h Helper "Helper" Running"#,
+            r#"helper:h2<helper:h Helper "Helper" Running"#,
+        ];
+        assert_eq!(told, expected);
     }
 }

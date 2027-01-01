@@ -12,7 +12,7 @@ use crate::session_importer::{
 };
 use crate::ssh::{self, quote, Sections};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -264,41 +264,175 @@ fn read_tool(
     }
 }
 
-/// What `git` says about a folder there. `None`: it is not in a repository, or there is no git.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct FolderState {
-    pub tracked: String,
-    /// `tracked` was too long; its last files are missing.
-    pub is_cut: bool,
-    /// New files with their size and time. `None` when there are too many.
-    pub untracked: Option<HashMap<String, (u64, i64)>>,
+/// A commit there, or what git calls an empty folder, and when the folder was looked at by that clock.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Base {
+    pub commit: String,
+    pub at: i64,
+    /// What was being merged, or nothing.
+    pub merging: String,
 }
 
-pub(crate) const GIT: &str =
-    "git -c core.fsmonitor=false -c core.quotePath=false --no-optional-locks";
+/// By what one sees that a file is still the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Stamp {
+    /// [`NO_FILE`] for a link or a folder, which is another repository then: nothing of it is read.
+    pub size: u64,
+    pub time: i64,
+    /// Since when it is as it is. Unlike `time`, no program can set it back.
+    pub changed_at: i64,
+}
+
+/// What `git` says about a folder there. `None`: it is not in a repository, or there is no git.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderState {
+    pub base: Base,
+    /// How git names the folder in its repository: empty or `app/`.
+    pub place: String,
+    /// All that is different from `base`, staged or not, and what is deleted. Each in the order of git.
+    pub tracked: Cut,
+    pub deleted: Cut,
+    /// New files. `None` when there are too many.
+    pub untracked: Option<HashMap<String, Stamp>>,
+    pub more: More,
+}
+
+/// What git says, without its last files when it was too long.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cut {
+    pub text: String,
+    pub is_cut: bool,
+}
+
+/// What else is asked. The names are those from the folder of the repository.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct More {
+    /// Files that git calls deleted, though they are there. A folder has `/` at its end.
+    pub still_there: HashSet<String>,
+    /// Only before a turn: what git leaves out, by its path from `folder`. Of a folder that is left out as a
+    /// whole only that one, with `/` at its end.
+    pub ignored: Option<HashSet<String>>,
+    /// Only after a turn: the files that git calls new.
+    pub added: HashMap<String, Stamp>,
+    /// When a merge began since then and is not finished: what is not as in the other branch.
+    pub own_in_merge: Option<HashSet<String>>,
+    /// When the folder is compared with another commit than then: what is not as in the one from then.
+    pub own_since: Option<HashSet<String>>,
+    /// One of the first two was too long, or one of the last two.
+    pub is_cut: bool,
+    pub is_own_cut: bool,
+}
+
+/// What git leaves out, as it lists it. It also names a folder in which all files happen to be left out, and
+/// then these after it: another file in there would not be left out.
+pub(crate) fn left_out<'a>(paths: impl Iterator<Item = &'a str>) -> HashSet<String> {
+    let mut paths: Vec<&str> = paths.filter(|path| !path.is_empty()).collect();
+    paths.sort_unstable();
+    let next = paths.iter().skip(1).map(Some).chain([None]);
+    let whole = paths.iter().zip(next).filter(|(path, next)| {
+        !path.ends_with('/') || next.is_none_or(|next| !next.starts_with(**path))
+    });
+    whole.map(|(path, _)| path.to_string()).collect()
+}
+
+pub(crate) const GIT: &str = "git -c core.fsmonitor=false -c core.quotePath=false \
+                              -c diff.relative=false --no-optional-locks";
+/// The size of what is no plain file.
+pub(crate) const NO_FILE: u64 = u64::MAX;
 /// Bytes of texts that are asked for at once, well below what is read of one answer.
 pub(crate) const MOST_TEXT: u64 = 3_000_000;
+/// Of it for files that are not deleted. Deleted ones get what is left: a large folder that git only forgets
+/// does not push out the others.
+const MOST_CHANGED: usize = 2_500_000;
+/// The same for each list in [`More`], and the files that are looked at for one.
+const MOST_NAMES: usize = 250_000;
+const MOST_ADDED: usize = 5_000;
 const LOOK_LIMIT: Duration = Duration::from_secs(45);
 
+/// Compares the folder with the commit of `since`, if all that came after it was made since then, or if only
+/// commits were taken back. After a pull, or on another branch, it is compared with the commit that it is at
+/// now.
+///
 /// Fails when the computer cannot be reached or does not have the folder.
 pub(crate) async fn folder_state(
     host: &str,
     folder: &str,
     most_files: usize,
+    since: Option<&Base>,
 ) -> Result<Option<FolderState>, AgentError> {
     let sections = Sections::new();
     let functions = sections.functions();
+    let earlier = since.map_or_else(String::new, |base| {
+        format!(
+            "c={commit}\n\
+             old() {{ {GIT} rev-list --max-count=1 --until={until} \"$b\" \"$@\" 2>&1; }}\n\
+             back() {{ {GIT} merge-base --is-ancestor \"$b\" \"$c\" \
+             && {GIT} log -g -100 --no-show-signature --format='%H %gs' 2>/dev/null \
+             | ( while read -r h s; do [ \"$h\" = \"$c\" ] && exit 0; \
+             case $s in checkout:*) exit 1;; esac; done; exit 1 ); }}\n\
+             if [ \"$c\" = \"$empty\" ]; then [ -z \"$(old)\" ] && b=$c\n\
+             elif {GIT} cat-file -e \"$c^{{commit}}\" 2>/dev/null; then\n\
+             if {{ {GIT} merge-base --is-ancestor \"$c\" \"$b\" && [ -z \"$(old \"^$c\")\" ]; }} || back; \
+             then b=$c; fi\n\
+             fi\n",
+            commit = quote(&base.commit),
+            until = base.at - 1,
+        )
+    });
+    let before = || {
+        format!(
+            "ignored() {{ {GIT} ls-files --others --ignored --exclude-standard --directory -z | lines; }}\n\
+             part ignored ignored\n"
+        )
+    };
+    let more = since.map_or_else(before, |base| {
+        format!(
+            "added() {{ ( top && named --diff-filter=A \"$b\" | stamps {MOST_ADDED} ) \
+             | head -c {MOST_NAMES}; }}\n\
+             part added added\n\
+             if [ -n \"$m\" ] && [ \"$m\" != {merging} ]; then\n\
+             own() {{ ( top && named \"$m\" ) | lines; }}\n\
+             part own own\n\
+             fi\n\
+             if [ \"$b\" != \"$c\" ] && {GIT} cat-file -e \"$c\" 2>/dev/null; then\n\
+             own_since() {{ ( top && named \"$c\" ) | lines; }}\n\
+             part own_since own_since\n\
+             fi\n",
+            merging = quote(&base.merging),
+        )
+    });
     let script = format!(
         "{functions}\n\
          cd -- {folder} || return {gone}\n\
-         tracked() {{ {GIT} diff --no-color --no-ext-diff --no-textconv --no-renames --unified=3 \
-         --src-prefix=a/ --dst-prefix=b/ --submodule=short \
-         | head -c {MOST_TEXT}; }}\n\
          part inside {GIT} rev-parse --is-inside-work-tree\n\
-         part tracked tracked\n\
-         if stat -c %s . >/dev/null 2>&1; then o=-c; f='%F/%s/%Y/%n'; else o=-f; f='%HT/%z/%m/%N'; fi\n\
-         new() {{ {GIT} ls-files --others --exclude-standard -z | tr '\\0\\n' '\\n\\001' \
-         | head -n {limit} | tr '\\n\\001' '\\0\\n' | LC_ALL=C xargs -0 stat \"$o\" \"$f\" --; }}\n\
+         part now date +%s\n\
+         part place {GIT} rev-parse --show-prefix\n\
+         m=$({GIT} rev-parse --verify --quiet MERGE_HEAD)\n\
+         part merging printf %s \"$m\"\n\
+         empty=$({GIT} hash-object -t tree --stdin </dev/null)\n\
+         b=$({GIT} rev-parse --verify --quiet 'HEAD^{{commit}}') || b=$empty\n\
+         {earlier}\
+         part base printf %s \"$b\"\n\
+         show() {{ {GIT} diff --no-color --no-ext-diff --no-textconv --no-renames --unified=3 \
+         --src-prefix=a/ --dst-prefix=b/ --submodule=short \"--diff-filter=$1\" \"$b\" -- \
+         | head -c \"$2\"; }}\n\
+         part tracked show d {MOST_CHANGED}\n\
+         n=$(show d {MOST_CHANGED} | wc -c)\n\
+         part deleted show D $(({MOST_TEXT} - $n))\n\
+         top() {{ cd \"$({GIT} rev-parse --show-toplevel)\"; }}\n\
+         named() {{ {GIT} diff --name-only --no-renames -z \"$@\" --; }}\n\
+         lines() {{ tr '\\0\\n' '\\n\\001' | head -c {MOST_NAMES}; }}\n\
+         there() {{ ( top && named --diff-filter=D \"$b\" | LC_ALL=C xargs -0 sh -c \
+         'for f do if [ -d \"$f\" ] && [ ! -L \"$f\" ]; then printf \"%s/\\n\" \"$f\"; \
+         elif [ -e \"$f\" ] || [ -L \"$f\" ]; then printf \"%s\\n\" \"$f\"; fi; done' mirk ) \
+         | head -c {MOST_NAMES}; }}\n\
+         part there there\n\
+         if stat -c %s . >/dev/null 2>&1; then o=-c; f='%F/%s/%Y/%Z/%n'; \
+         else o=-f; f='%HT/%z/%m/%c/%N'; fi\n\
+         stamps() {{ tr '\\0\\n' '\\n\\001' | head -n \"$1\" | tr '\\n\\001' '\\0\\n' \
+         | LC_ALL=C xargs -0 stat \"$o\" \"$f\" --; }}\n\
+         {more}\
+         new() {{ {GIT} ls-files --others --exclude-standard -z | stamps {limit}; }}\n\
          part untracked new",
         folder = quote(folder),
         gone = ssh::NO_FOLDER,
@@ -314,60 +448,136 @@ pub(crate) async fn folder_state(
     if text(&parts, "inside") != "true" {
         return Ok(None);
     }
-    let Some((0, mut tracked)) = parts.remove("tracked") else {
+    let (Some((0, tracked)), Some((0, deleted))) =
+        (parts.remove("tracked"), parts.remove("deleted"))
+    else {
         return Ok(None);
     };
-    let is_cut = tracked.len() as u64 >= MOST_TEXT;
-    if let Some(last) = tracked.rfind("\ndiff --git ").filter(|_| is_cut) {
-        tracked.truncate(last + 1);
-    }
-    let untracked = parts.remove("untracked").map(|(_, list)| {
-        let files = list.lines().filter_map(|line| {
-            let mut fields = line.splitn(4, '/');
-            let kind = fields.next()?;
-            let size = fields.next()?.parse().ok()?;
-            let time = fields.next()?.parse().ok()?;
-            let is_file = kind.to_ascii_lowercase().starts_with("regular");
-            is_file.then_some((fields.next()?.to_string(), (size, time)))
-        });
-        files.collect::<HashMap<_, _>>()
-    });
+    let commit = text(&parts, "base").to_string();
+    let at = text(&parts, "now").parse();
+    let (true, Ok(at)) = (crate::providers::is_commit(&commit), at) else {
+        return Ok(None);
+    };
+    let most_deleted = (MOST_TEXT as usize).saturating_sub(tracked.len());
+    let whole_files = |mut text: String, most: usize| {
+        let is_cut = text.len() >= most;
+        if let Some(last) = text.rfind("\ndiff --git ").filter(|_| is_cut) {
+            text.truncate(last + 1);
+        }
+        Cut { text, is_cut }
+    };
+    let untracked = parts.remove("untracked").map(|(_, list)| stamps_in(&list));
+    let mut list_of = |name: &str| {
+        let (_, mut list) = parts.remove(name)?;
+        let is_cut = list.len() >= MOST_NAMES;
+        if is_cut {
+            list.truncate(list.rfind('\n').unwrap_or_default());
+        }
+        Some((list, is_cut))
+    };
+    let names = |list: &str| -> HashSet<String> { list.lines().map(str::to_string).collect() };
+    let (there, is_there_cut) = list_of("there").unwrap_or_default();
+    let (added, is_added_cut) = list_of("added").unwrap_or_default();
+    let added = stamps_in(&added);
+    let mut is_own_cut = false;
+    // A part of such a list would say of the other files that nobody changed them here.
+    let mut whole_list = |name: &str| {
+        let (list, is_list_cut) = list_of(name)?;
+        is_own_cut |= is_list_cut;
+        (!is_list_cut).then(|| names(&list))
+    };
+    let more = More {
+        still_there: names(&there),
+        own_in_merge: whole_list("own"),
+        own_since: whole_list("own_since"),
+        is_cut: is_there_cut || is_added_cut || added.len() >= MOST_ADDED,
+        is_own_cut,
+        added,
+        // Without it one only knows less of files that have other rules now.
+        ignored: list_of("ignored")
+            .filter(|(_, is_cut)| !is_cut)
+            .map(|(list, _)| left_out(list.lines())),
+    };
     Ok(Some(FolderState {
-        tracked,
-        is_cut,
+        base: Base {
+            commit,
+            at,
+            merging: text(&parts, "merging").to_string(),
+        },
+        place: text(&parts, "place").to_string(),
+        tracked: whole_files(tracked, MOST_CHANGED),
+        deleted: whole_files(deleted, most_deleted),
         untracked: untracked.filter(|files| files.len() <= most_files),
+        more,
     }))
 }
 
-/// The content of small text files in `folder` there; other files are left out.
+/// What `stat` says there: `<kind>/<size>/<time>/<changed>/<name>` in each line.
+fn stamps_in(list: &str) -> HashMap<String, Stamp> {
+    let files = list.lines().filter_map(|line| {
+        let mut fields = line.splitn(5, '/');
+        let kind = fields.next()?.to_ascii_lowercase();
+        let size = fields.next()?.parse().ok()?;
+        let time = fields.next()?.parse().ok()?;
+        let changed_at = fields.next()?.parse().ok()?;
+        let (size, time) = match kind.split(' ').next()? {
+            "regular" => (size, time),
+            "symbolic" => (NO_FILE, time),
+            // Its own files change its time.
+            "directory" => (NO_FILE, 0),
+            _ => return None,
+        };
+        let stamp = Stamp {
+            size,
+            time,
+            changed_at,
+        };
+        Some((fields.next()?.to_string(), stamp))
+    });
+    files.collect()
+}
+
+/// The content of small text files in `folder` there; other files are left out. And which of `asked` are
+/// not there. When the computer does not answer, nobody knows.
 pub(crate) async fn read_files(
     host: &str,
     folder: &str,
-    paths: &[&str],
-) -> HashMap<String, String> {
-    if paths.is_empty() {
-        return HashMap::new();
+    paths: &[String],
+    asked: &[String],
+) -> (HashMap<String, String>, HashSet<String>) {
+    if paths.is_empty() && asked.is_empty() {
+        return Default::default();
     }
     let sections = Sections::new();
     let mut script = format!(
-        "{}\ncd -- {} || return {}\n",
+        "{}\ncd -- {} || return {}\n\
+         gone() {{ n=0; for f do [ -e \"$f\" ] || [ -L \"$f\" ] || echo \"$n\"; n=$((n+1)); done; }}\n\
+         part gone gone",
         sections.functions(),
         quote(folder),
         ssh::NO_FOLDER
     );
+    for path in asked {
+        script += " ";
+        script += &quote(path);
+    }
+    script += "\n";
     for (number, path) in paths.iter().enumerate() {
         script += &format!("part {number} cat -- {}\n", quote(path));
     }
     let Ok(run) = ssh::ask(host, script, LOOK_LIMIT).await else {
-        return HashMap::new();
+        return Default::default();
     };
     let mut parts = sections.read(&run.stdout);
+    let gone = text(&parts, "gone").lines();
+    let gone = gone.filter_map(|number| asked.get(number.parse::<usize>().ok()?).cloned());
+    let gone = gone.collect();
     let files = paths.iter().enumerate().filter_map(|(number, path)| {
         let (code, text) = parts.remove(&number.to_string())?;
         let is_text = code == 0 && !text.contains(['\0', char::REPLACEMENT_CHARACTER]);
         is_text.then(|| (path.to_string(), text))
     });
-    files.collect()
+    (files.collect(), gone)
 }
 
 /// A folder there, for choosing one.
@@ -710,6 +920,31 @@ mod tests {
         parts
             .map(|(name, code, text)| (name.to_string(), (*code, text.to_string())))
             .collect()
+    }
+
+    #[test]
+    fn a_folder_with_only_ignored_files_is_not_ignored_itself() {
+        let listed = [
+            "web/",
+            "web/.env",
+            "web/node_modules/",
+            "lib/",
+            "a b/",
+            "a b/x.log",
+            "b.log",
+        ];
+        let mut whole: Vec<String> = left_out(listed.into_iter()).into_iter().collect();
+        whole.sort();
+        assert_eq!(
+            whole,
+            [
+                "a b/x.log",
+                "b.log",
+                "lib/",
+                "web/.env",
+                "web/node_modules/"
+            ]
+        );
     }
 
     #[test]

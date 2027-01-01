@@ -5,6 +5,7 @@ use crate::model_discovery::{
     OllamaDiscovery, ProviderCredentials, RunnableVia,
 };
 use anyhow::{Context, Result};
+use mirk_core::file_changes::{FileKind, Sight};
 use mirk_core::{
     build_routing_profile, build_routing_profiles, embedded_benchlm_catalog, match_live_model,
     BenchLmModelProfile, EffortLevel, EngineId, LiveModelSpec, UNRATED_PRIOR,
@@ -471,6 +472,8 @@ pub struct ProviderTurnOutput {
     pub model_slug: String,
     pub model_name: String,
     pub git_diff: Option<RealGitDiff>,
+    /// How much of the changes is known.
+    pub sight: Sight,
     /// Provider-side conversation id (Claude Code `session_id`) so later turns can resume
     /// the same session and the session can be opened in the Claude desktop app.
     pub provider_session_id: Option<String>,
@@ -488,7 +491,7 @@ use crate::sdk_bin::{apply_no_window_std, apply_no_window_tokio, user_home_dir};
 pub use crate::turn_diff::RealGitDiff;
 use crate::turn_diff::{
     files_of, is_same, lines_changed_in, nearest, parse_git_diff_output, sections_of, text_before,
-    with_both, FileChange, Texts, CHANGED_UNSEEN, GONE_UNSEEN, NEW_UNSEEN,
+    with_both, FileChange, Texts, CHANGED_UNSEEN, GONE_UNSEEN, NEW_UNSEEN, SAME_LINES,
 };
 
 fn scan_start_menu_shortcuts(dir: &Path, names_lower: &[String], depth: usize) -> Option<PathBuf> {
@@ -2100,31 +2103,60 @@ pub async fn extract_real_git_diff(working_dir: &Path) -> Option<RealGitDiff> {
     parse_git_diff_output(&raw)
 }
 
+/// What a call changed, and how sure that is.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    pub diff: Option<RealGitDiff>,
+    pub sight: Sight,
+}
+
+impl Seen {
+    fn all_or_partly(diff: Option<RealGitDiff>, is_all: bool) -> Self {
+        let sight = if is_all { Sight::All } else { Sight::Partly };
+        Self { diff, sight }
+    }
+
+    /// The tool may go on, or did something that nobody saw.
+    #[must_use]
+    pub fn or_more(mut self) -> Self {
+        if self.sight == Sight::All {
+            self.sight = match self.diff {
+                Some(_) => Sight::Partly,
+                None => Sight::None,
+            };
+        }
+        self
+    }
+}
+
 /// What a turn changed in `working_dir`; when the state before is unknown, what is not staged. More
 /// may be the person's: in a folder that only got its repository now, all files are new to git.
-pub async fn changes_of_turn(
-    before: Option<WorkingTreeSnapshot>,
-    working_dir: &Path,
-) -> Option<RealGitDiff> {
-    match before {
-        Some(before) => before.changes_since(working_dir).await,
-        None => extract_real_git_diff(working_dir).await,
+pub async fn changes_of_turn(before: Option<&WorkingTreeSnapshot>, working_dir: &Path) -> Seen {
+    if let Some(before) = before {
+        return before.look(working_dir).await;
     }
+    let diff = extract_real_git_diff(working_dir).await;
+    let sight = match diff {
+        Some(_) => Sight::Unsure,
+        None => Sight::None,
+    };
+    Seen { diff, sight }
 }
 
 /// What a turn changed in a folder of another computer. An error: Mirk cannot tell.
 pub async fn changes_of_turn_there(
-    before: Option<WorkingTreeSnapshot>,
+    before: Option<&WorkingTreeSnapshot>,
     host: &str,
     folder: &str,
-) -> Result<Option<RealGitDiff>, AgentError> {
+) -> Result<Seen, AgentError> {
     let Some(before) = before else {
-        return Ok(None);
+        return Ok(Seen::default());
     };
-    let Some(now) = WorkingTreeSnapshot::take_there(host, folder).await? else {
-        return Ok(None);
+    let now = WorkingTreeSnapshot::look_there(host, folder, Some(before)).await?;
+    let Some(mut now) = now else {
+        return Ok(Seen::default());
     };
-    let new_files = before.new_files(&now);
+    let new_files = before.compared_there(&now).new;
     let small = new_files.iter().take(MAX_NEW_FILES_SHOWN);
     // More would not come through in one answer.
     let mut room = crate::computers::MOST_TEXT;
@@ -2133,10 +2165,20 @@ pub async fn changes_of_turn_there(
         room -= if fits { *size } else { 0 };
         fits
     });
-    let small: Vec<&str> = small.map(|(path, _)| *path).collect();
-    let texts = crate::computers::read_files(host, folder, &small).await;
-    let files = before.files_until(&now, |path| new_file_text(path, texts.get(path)?));
-    Ok(RealGitDiff::of(files))
+    let small: Vec<String> = small.map(|(path, _)| path.to_string()).collect();
+    let asked = before.maybe_gone(&now);
+    let (texts, gone) = crate::computers::read_files(host, folder, &small, &asked).await;
+    now.there.gone = gone;
+    let files = before.files_until(&now, &texts);
+    let is_all = [before, &now].iter().all(|state| {
+        let more = &state.there.more;
+        let is_cut = state.is_cut || state.there.is_deleted_cut || more.is_cut || more.is_own_cut;
+        !is_cut && state.untracked.is_some()
+    });
+    let seen = Seen::all_or_partly(RealGitDiff::of(files), is_all);
+    // Work of others came in, or another branch: what the turn committed cannot be told apart from it there.
+    let is_alone = before.commit() == now.commit() && now.there.more.own_in_merge.is_none();
+    Ok(if is_alone { seen } else { seen.or_more() })
 }
 
 /// Most new files looked at per turn; a folder with more (for example `node_modules` without a
@@ -2145,7 +2187,7 @@ const MAX_UNTRACKED_FILES: usize = 3_000;
 /// Most new files of another computer whose content goes into one diff, and the most bytes read from
 /// one file here or there.
 const MAX_NEW_FILES_SHOWN: usize = 40;
-const MAX_NEW_FILE_BYTES: u64 = 256 * 1024;
+const MAX_NEW_FILE_BYTES: u64 = 1024 * 1024;
 /// Most files that were changed before a turn and whose content is kept meanwhile, and the most bytes
 /// of all of them.
 const MAX_KEPT_FILES: usize = 400;
@@ -2165,6 +2207,20 @@ pub struct WorkingTreeSnapshot {
     /// `tracked` was too long: nothing is known of the files behind its last one.
     is_cut: bool,
     kept: KeptFiles,
+    there: There,
+}
+
+/// What is known only of a folder on another computer.
+#[derive(Default)]
+struct There {
+    /// Where in `tracked` the deleted files begin, and whether not all of them are there.
+    deleted_from: usize,
+    is_deleted_cut: bool,
+    more: crate::computers::More,
+    /// Since when the files that git does not know are as they are.
+    changed_at: HashMap<String, i64>,
+    /// Paths of files that are gone for certain.
+    gone: HashSet<String>,
 }
 
 /// What stood in the files that were changed already, or that git does not know, when a turn began.
@@ -2174,6 +2230,9 @@ struct KeptFiles {
     place: Place,
     /// Name from the folder of the repository -> the text; `None` for a file that was deleted.
     files: BTreeMap<String, Option<String>>,
+    /// What git left out, by its path from the working folder. Of a folder that it left out as a whole only
+    /// that one, with `/` at its end. `None`: nobody knows.
+    ignored: Option<HashSet<String>>,
     /// When the turn began, how long the log of the commits was, and what was being merged.
     since: Option<std::time::SystemTime>,
     log_len: u64,
@@ -2202,7 +2261,7 @@ fn commits_in(file: &Path) -> Vec<String> {
     commits.map(str::to_string).collect()
 }
 
-fn is_commit(name: &str) -> bool {
+pub(crate) fn is_commit(name: &str) -> bool {
     name.len() >= 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -2305,7 +2364,13 @@ impl KeptFiles {
         let new: Vec<_> = new.map(|path| (format!("{folder}{path}"), false)).collect();
         let mut room = MAX_KEPT_BYTES;
         for (name, is_deleted) in changed.chain(new).take(MAX_KEPT_FILES) {
-            let Ok(text) = text_of(&kept.place.root.join(&name)) else {
+            let file = kept.place.root.join(&name);
+            // One that has no room is not read at all.
+            let size = std::fs::symlink_metadata(&file).map_or(0, |meta| meta.len());
+            if size > room as u64 {
+                continue;
+            }
+            let Ok(text) = text_of(&file) else {
                 continue;
             };
             // Another repository in a folder of this one. Only git can tell what changed there.
@@ -2488,8 +2553,9 @@ impl<'a> FolderAfter<'a> {
         }
         let shown = shown_name(&self.kept.place.folder, name);
         if is_same(before.as_deref(), after.as_deref()) {
-            let note = "[only the line ends are different]";
-            return self.is_alone().then(|| FileChange::noted(&shown, note));
+            return self
+                .is_alone()
+                .then(|| FileChange::noted(&shown, SAME_LINES));
         }
         let own = self.with_others(name, before.clone(), &after);
         let before = own.unwrap_or(before);
@@ -2512,20 +2578,28 @@ impl<'a> FolderAfter<'a> {
         }
         if let Some(name) = name_in(section) {
             let after = self.text(name);
-            if after.is_err() && is_deletion(section) {
-                // Git only no longer knows it.
+            let is_last = self.changed.get(header) == Some(&section);
+            if after.is_err() && is_deletion(section) && is_last {
+                // Git only no longer knows it. A file that became a link has a second part.
+                return None;
+            }
+            if is_deleted_repository(section) && self.kept.place.root.join(name).is_dir() {
                 return None;
             }
             if let Ok(after) = after {
                 let known = after.as_deref().filter(|_| !is_deletion(section));
                 if let Some(before) = text_before(section, known) {
-                    let is_same = is_same(before.as_deref(), after.as_deref());
-                    if is_same && is_deletion(section) {
+                    if !is_same(before.as_deref(), after.as_deref()) {
+                        return self.change(name, before, after);
+                    }
+                    if is_deletion(section) {
                         return None;
                     }
-                    let has_another_mode = is_same && lines_changed_in(section) == 0;
-                    if !has_another_mode {
-                        return self.change(name, before, after);
+                    if lines_changed_in(section) > 0 {
+                        // How they ended cannot be seen in what git shows.
+                        let shown = shown_name(&self.kept.place.folder, name);
+                        let note = FileChange::noted(&shown, SAME_LINES);
+                        return self.is_alone().then_some(note);
                     }
                 }
             }
@@ -2550,6 +2624,34 @@ fn is_deletion(section: &str) -> bool {
 
 fn is_new_file(section: &str) -> bool {
     says_in_head(section, "new file")
+}
+
+/// Git names another repository in the folder like a file.
+fn is_deleted_repository(section: &str) -> bool {
+    says_in_head(section, "deleted file mode 160000")
+}
+
+/// The name of a file without the `/` that another repository has in one list of git and not in the other.
+fn bare(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
+/// Git tells of a file that became a link, or the other way round, in two parts.
+fn push_part(files: &mut Vec<FileChange>, file: FileChange) {
+    let is_second = |first: &&mut FileChange| {
+        let has_texts = first.texts.is_some() || file.texts.is_some();
+        // Of a file that had changes before, the second part is not called new.
+        let is_gone = |file: &FileChange| file.kind == FileKind::Deleted;
+        first.path == file.path && !has_texts && is_gone(first) && !is_gone(&file)
+    };
+    match files.last_mut().filter(is_second) {
+        Some(first) => {
+            first.kind = FileKind::Changed;
+            first.additions += file.additions;
+            first.text.push_str(&file.text);
+        }
+        None => files.push(file),
+    }
 }
 
 fn says_in_head(section: &str, what: &str) -> bool {
@@ -2590,7 +2692,10 @@ impl WorkingTreeSnapshot {
     pub async fn take(working_dir: &Path) -> Option<Self> {
         let since = std::time::SystemTime::now();
         let (head, place) = tokio::join!(head_of(working_dir), Place::of(working_dir));
-        let state = Self::take_against(working_dir, head.clone()).await;
+        let (state, ignored) = tokio::join!(
+            Self::take_against(working_dir, head.clone()),
+            ignored_files(working_dir)
+        );
         // A new project: the first repository in it is work of the turn.
         let is_empty = || std::fs::read_dir(working_dir).is_ok_and(|mut dir| dir.next().is_none());
         let state = state.or_else(|| {
@@ -2600,11 +2705,13 @@ impl WorkingTreeSnapshot {
                 untracked: Some(HashMap::new()),
                 is_cut: false,
                 kept: KeptFiles::default(),
+                there: There::default(),
             })
         });
         let mut state = state?;
         state.kept = KeptFiles::take(place, &state.tracked, state.untracked.as_ref());
         state.kept.since = Some(since);
+        state.kept.ignored = ignored;
         Some(state)
     }
 
@@ -2620,98 +2727,113 @@ impl WorkingTreeSnapshot {
             untracked,
             is_cut: false,
             kept: KeptFiles::default(),
+            there: There::default(),
         })
     }
 
     /// The same for a folder of another computer; `None` when it is in no repository. Fails when the
     /// computer or the folder cannot be reached.
     pub async fn take_there(host: &str, folder: &str) -> Result<Option<Self>, AgentError> {
-        let state = crate::computers::folder_state(host, folder, MAX_UNTRACKED_FILES).await?;
-        let time = |seconds: i64| {
-            let since = Duration::from_secs(u64::try_from(seconds).ok()?);
-            std::time::UNIX_EPOCH.checked_add(since)
+        Self::look_there(host, folder, None).await
+    }
+
+    /// `since`: how it was when the turn began.
+    async fn look_there(
+        host: &str,
+        folder: &str,
+        since: Option<&Self>,
+    ) -> Result<Option<Self>, AgentError> {
+        let since = since.and_then(|since| {
+            let (commit, at) = since.base.clone()?;
+            let merging = since.kept.merging.first().cloned().unwrap_or_default();
+            Some(crate::computers::Base {
+                commit,
+                at,
+                merging,
+            })
+        });
+        let state =
+            crate::computers::folder_state(host, folder, MAX_UNTRACKED_FILES, since.as_ref());
+        let Some(mut state) = state.await? else {
+            return Ok(None);
         };
-        Ok(state.map(|state| Self {
-            base: None,
-            tracked: state.tracked,
-            is_cut: state.is_cut,
-            // Would have to be sent here before every message.
-            kept: KeptFiles::default(),
-            untracked: state.untracked.map(|files| {
-                let files = files.into_iter();
+        Ok(Some(Self {
+            // The texts would have to be sent here before every message.
+            kept: KeptFiles {
+                place: Place {
+                    folder: state.place,
+                    ..Place::default()
+                },
+                merging: Some(state.base.merging)
+                    .filter(|commit| is_commit(commit))
+                    .into_iter()
+                    .collect(),
+                ignored: state.more.ignored.take(),
+                ..KeptFiles::default()
+            },
+            base: Some((state.base.commit, state.base.at)),
+            untracked: state.untracked.as_ref().map(|files| {
+                let files = files.iter();
                 files
-                    .map(|(path, (size, at))| (path, (size, time(at))))
+                    .map(|(path, stamp)| (path.clone(), stamp_there(stamp)))
                     .collect()
             }),
+            there: There {
+                deleted_from: state.tracked.text.len(),
+                is_deleted_cut: state.deleted.is_cut,
+                changed_at: state
+                    .untracked
+                    .into_iter()
+                    .flatten()
+                    .map(|(path, stamp)| (path, stamp.changed_at))
+                    .collect(),
+                more: state.more,
+                gone: HashSet::new(),
+            },
+            is_cut: state.tracked.is_cut,
+            tracked: state.tracked.text + &state.deleted.text,
         }))
     }
 
-    /// What changed in `working_dir` since this snapshot.
+    /// The commit that the folder was at.
+    pub fn commit(&self) -> Option<&str> {
+        self.base.as_ref().map(|(commit, _)| commit.as_str())
+    }
+
+    #[cfg(test)]
     async fn changes_since(&self, working_dir: &Path) -> Option<RealGitDiff> {
+        self.look(working_dir).await.diff
+    }
+
+    /// What changed in `working_dir` since this snapshot.
+    async fn look(&self, working_dir: &Path) -> Seen {
         let head = head_of(working_dir).await;
         let before = self.base.as_ref().map(|(before, _)| before.clone());
         let now = Self::take_against(working_dir, before.or_else(|| head.clone())).await;
         let now = match now {
             Some(now) => now,
             None => {
-                let (before, _) = self.base.as_ref()?;
-                if run_git_readonly(working_dir, &["cat-file", "-e", before])
-                    .await
-                    .is_some()
-                {
+                let Some(before) = self.commit() else {
+                    return Seen::default();
+                };
+                let is_there = ["cat-file", "-e", before];
+                if run_git_readonly(working_dir, &is_there).await.is_some() {
                     // Git took too long, and compared with another commit the card would be wrong.
-                    return None;
+                    return Seen::default();
                 }
                 // That commit is gone: it is another repository now.
-                Self::take_against(working_dir, head.clone()).await?
+                match Self::take_against(working_dir, head.clone()).await {
+                    Some(now) => now,
+                    None => return Seen::default(),
+                }
             }
         };
         let others = self.others(working_dir, head.as_deref(), &now).await;
         let after = FolderAfter::new(self, &now, &others);
         let place = &self.kept.place;
-        let mut files = Vec::new();
-        for (name, before) in &self.kept.files {
-            if let Ok(text) = after.text(name) {
-                files.extend(after.change(name, before.clone(), text));
-            }
-        }
-        // A file that lay there before is no new one because it was staged or committed.
-        let old = self.untracked.iter().flatten().filter(|(path, stamp)| {
-            stamp_of(&working_dir.join(path)).is_some_and(|now| now == **stamp)
-        });
-        let old: HashSet<String> = old
-            .map(|(path, _)| section_header(&place.folder, path))
-            .collect();
-        let changed_before: Compared = sections_of(&self.tracked).into_iter().collect();
-        // Not all files that git did not know were seen before the turn: none beside the project, none
-        // that it left out, and none at all when they were too many.
-        let has_other_rules = self.has_other_rules(&now, &after);
-        let may_be_old = |name: &str| {
-            let is_unseen = self.untracked.is_none() || !name.starts_with(&place.folder);
-            (is_unseen || has_other_rules) && self.is_older(&place.root.join(name))
-        };
-        let mut unsure = Vec::new();
-        for (header, section) in sections_of(&now.tracked) {
-            let name = name_in(section);
-            let is_done = name.is_some_and(|name| self.has_looked_at(&after, name));
-            if is_done || old.contains(header) || changed_before.get(header) == Some(&section) {
-                continue;
-            }
-            if is_new_file(section) && name.is_some_and(may_be_old) {
-                unsure.extend(after.change_of(header, section));
-            } else {
-                files.extend(after.change_of(header, section));
-            }
-        }
-        unsure.retain(|file| {
-            let texts = file.texts.as_deref();
-            let text = texts.and_then(|texts| texts.after.as_deref());
-            text.is_some_and(|text| was_moved(&files, text))
-        });
-        files.extend(unsure);
         // Memory for later calls of the turn, which are put together with this one.
         let mut room = MAX_KEPT_BYTES;
-        for file in &mut files {
+        let mut fits = |mut file: FileChange| {
             let texts = file.texts.as_deref();
             let sizes = texts.map(|texts| [&texts.before, &texts.after]);
             let sizes = sizes.into_iter().flatten().flatten().map(String::len);
@@ -2721,11 +2843,79 @@ impl WorkingTreeSnapshot {
             } else {
                 room -= size;
             }
+            file
+        };
+        let mut files = Vec::new();
+        for (name, before) in &self.kept.files {
+            let Ok(text) = after.text(name) else { continue };
+            let Some(mut file) = after.change(name, before.clone(), text) else {
+                continue;
+            };
+            let texts = file.texts.as_deref();
+            file.is_exact = texts.is_some_and(|texts| texts.before == *before);
+            files.push(fits(file));
         }
+        // A file that lay there before is no new one because it was staged or committed.
+        let old = self.untracked.iter().flatten().filter(|(path, stamp)| {
+            stamp_of(&working_dir.join(path)).is_some_and(|now| now == **stamp)
+        });
+        let old: HashSet<String> = old
+            .map(|(path, _)| section_header(&place.folder, bare(path)))
+            .collect();
+        let changed_before: Compared = sections_of(&self.tracked).into_iter().collect();
+        // Not all files that git did not know were seen before the turn: none beside the project, none
+        // that it left out, and none at all when they were too many.
+        let has_other_rules = self.has_other_rules(&now, &after);
+        let was_left_out = self.left_out_before(&now, has_other_rules);
+        let may_be_old = |name: &str| {
+            let path = name.strip_prefix(&*place.folder);
+            let is_unseen = self.untracked.is_none() || path.is_none_or(&was_left_out);
+            is_unseen && self.is_older(&place.root.join(name))
+        };
+        let is_as_before = same_as_before(&self.tracked, &now.tracked);
+        let mut unsure = Vec::new();
+        for (header, section) in sections_of(&now.tracked) {
+            let name = name_in(section);
+            let is_done = name.is_some_and(|name| self.has_looked_at(&after, name));
+            if is_done || old.contains(header) || is_as_before(header, section) {
+                continue;
+            }
+            let Some(mut file) = after.change_of(header, section) else {
+                continue;
+            };
+            // Else its text from before would be known.
+            let was_unknown = name.is_some_and(|name| after.untracked_before.contains(name));
+            file.has_older = was_unknown || changed_before.contains_key(header);
+            if file.has_older && file.kind == FileKind::New {
+                file.was_there();
+            }
+            if is_new_file(section) && name.is_some_and(may_be_old) {
+                unsure.push(file);
+            } else {
+                push_part(&mut files, fits(file));
+            }
+        }
+        unsure.retain(|file| {
+            let texts = file.texts.as_deref();
+            let text = texts.and_then(|texts| texts.after.as_deref());
+            text.is_some_and(|text| was_moved(&files, text))
+        });
+        files.extend(unsure.into_iter().map(fits));
         files.extend(self.new_files_shown(working_dir, &now, &after, &files));
         files.extend(self.lost_files(working_dir, &now));
+        if self.commit() == now.commit() {
+            files.extend(self.taken_back(&now, |name, section| {
+                let file = place.root.join(name);
+                let is_there = || std::fs::symlink_metadata(&file).is_ok();
+                // Git may have been told to leave it out, or to know it again.
+                let is_untouched =
+                    || is_new_file(section) || is_deletion(section) && self.is_older(&file);
+                self.has_looked_at(&after, name) || is_there() && is_untouched()
+            }));
+        }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        RealGitDiff::of(files)
+        let is_all = self.untracked.is_some() && now.untracked.is_some();
+        Seen::all_or_partly(RealGitDiff::of(files), is_all)
     }
 
     /// Whether the text of this file from before the turn was compared with the one after it.
@@ -2740,6 +2930,38 @@ impl WorkingTreeSnapshot {
         after.changed.keys().any(|header| header.ends_with(ignored))
             || new_files.any(|(path, _)| path.ends_with(ignored))
             || self.kept.files.keys().any(|name| name.ends_with(ignored))
+    }
+
+    /// Tells of a path whether git may have left it out before the turn: by its rules, or because it lay in
+    /// another repository, which git only names as a whole.
+    fn left_out_before<'a>(
+        &'a self,
+        now: &'a Self,
+        has_other_rules: bool,
+    ) -> impl Fn(&str) -> bool + 'a {
+        let links = sections_of(&now.tracked).into_iter();
+        let links = links.filter(|(_, section)| is_deleted_repository(section));
+        let links = links.filter_map(|(_, section)| {
+            let name = name_in(section)?;
+            name.strip_prefix(&*self.kept.place.folder)
+        });
+        let links: HashSet<&str> = links.collect();
+        move |path| {
+            let folders = || path.match_indices('/').map(|(at, _)| &path[..=at]);
+            let is_in_repository = folders().any(|folder| {
+                let unknown = self.untracked.as_ref();
+                links.contains(bare(folder))
+                    || unknown.is_some_and(|files| files.contains_key(folder))
+            });
+            let is_ignored = self
+                .kept
+                .ignored
+                .as_ref()
+                .map_or(has_other_rules, |ignored| {
+                    ignored.contains(path) || folders().any(|folder| ignored.contains(folder))
+                });
+            is_in_repository || is_ignored
+        }
     }
 
     /// Whether a file is older than the turn.
@@ -2762,12 +2984,17 @@ impl WorkingTreeSnapshot {
         let folder = &self.kept.place.folder;
         let new_files = self.new_files(now);
         let has_other_rules = self.has_other_rules(now, after);
+        let was_left_out = self.left_out_before(now, has_other_rules);
+        let changed_before: Compared = sections_of(&self.tracked).into_iter().collect();
         let mut room = MAX_KEPT_BYTES as u64;
         let mut files = Vec::new();
         for (path, size) in new_files {
             let name = format!("{folder}{path}");
             let was_there = after.untracked_before.contains(&name);
-            let was_known = after.changed.contains_key(&*section_header("", &name));
+            let header = section_header("", bare(&name));
+            let was_known = after.changed.contains_key(&*header)
+                // Git only no longer knows this repository.
+                || path.ends_with('/') && changed_before.contains_key(&*header);
             if was_known || self.has_looked_at(after, &name) {
                 continue;
             }
@@ -2775,13 +3002,15 @@ impl WorkingTreeSnapshot {
                 true => text_of(&working_dir.join(path)),
                 false => Err(()),
             };
-            if !was_there && has_other_rules && self.is_older(&working_dir.join(path)) {
+            let is_unseen = !was_there && was_left_out(path);
+            if is_unseen && self.is_older(&working_dir.join(path)) {
                 let text = text.as_ref().ok().and_then(Option::as_deref);
                 if !text.is_some_and(|text| was_moved(others, text)) {
                     continue;
                 }
             }
-            files.extend(match text {
+            let file = match text {
+                Ok(None) if path.ends_with('/') => Some(FileChange::noted(path, NEW_UNSEEN)),
                 Ok(None) => None,
                 Ok(after) => {
                     room -= size.min(room);
@@ -2789,24 +3018,57 @@ impl WorkingTreeSnapshot {
                         before: None,
                         after,
                     };
-                    let mut file = FileChange::of_texts(path, texts);
-                    if let Some(file) = file.as_mut().filter(|_| was_there) {
-                        // Its text from before was not kept.
-                        (file.texts, file.is_whole) = (None, true);
-                    }
-                    file
+                    FileChange::of_texts(path, texts)
                 }
                 Err(()) if was_there => Some(FileChange::noted(path, CHANGED_UNSEEN)),
                 Err(()) => Some(FileChange::noted(path, NEW_UNSEEN)),
-            });
+            };
+            let Some(mut file) = file else { continue };
+            if was_there {
+                file.was_there();
+            }
+            file.is_exact = !was_there;
+            files.push(file);
         }
         files
     }
 
+    /// Files that the person had changed and that are as in the last commit now: only git knew these changes.
+    /// `is_known`: what stood in the file is known, and so it was compared already, or it is there.
+    fn taken_back(&self, now: &Self, is_known: impl Fn(&str, &str) -> bool) -> Vec<FileChange> {
+        let folder = &self.kept.place.folder;
+        let still: HashSet<&str> = sections_of(&now.tracked)
+            .into_iter()
+            .map(|(header, _)| header)
+            .collect();
+        let unknown: HashSet<String> = now
+            .untracked
+            .iter()
+            .flat_map(HashMap::keys)
+            .map(|path| section_header(folder, bare(path)))
+            .collect();
+        let gone = sections_of(&self.tracked).into_iter();
+        let gone = gone.filter(|(header, section)| {
+            !still.contains(header)
+                && !unknown.contains(*header)
+                && !name_in(section).is_some_and(|name| is_known(name, section))
+        });
+        let files = gone.filter_map(|(_, section)| {
+            let note = match is_new_file(section) {
+                true => GONE_UNSEEN,
+                false => CHANGED_UNSEEN,
+            };
+            let path = files_of(section).pop()?.path;
+            let mut file = FileChange::noted(&shown_name(folder, &path), note);
+            (file.has_older, file.is_taken_back) = (true, true);
+            Some(file)
+        });
+        files.collect()
+    }
+
     /// Files that git did not know, whose text was not kept, and that are gone.
     fn lost_files(&self, working_dir: &Path, now: &Self) -> Vec<FileChange> {
-        let stamps = now.untracked.iter().flat_map(HashMap::values);
-        let stamps: HashSet<&UntrackedStamp> = stamps.collect();
+        let stamps = self.new_stamps(now);
         let folder = &self.kept.place.folder;
         let lost = self.untracked.iter().flatten().filter(|(path, stamp)| {
             !self.kept.files.contains_key(&format!("{folder}{path}"))
@@ -2928,24 +3190,253 @@ impl WorkingTreeSnapshot {
         new_files
     }
 
-    /// The same for a folder of another computer, from what is known here of both states.
-    fn files_until(
-        &self,
-        now: &Self,
-        section_of: impl Fn(&str) -> Option<String>,
-    ) -> Vec<FileChange> {
-        let mut raw = diff_changed_since(&self.tracked, &now.tracked, self.is_cut);
-        for (at, (path, _)) in self.new_files(now).into_iter().enumerate() {
-            let section = (at < MAX_NEW_FILES_SHOWN).then(|| section_of(path));
-            if !raw.is_empty() && !raw.ends_with('\n') {
-                raw.push('\n');
+    /// The sizes and times of files that are new or different. Folders all have the same.
+    fn new_stamps<'a>(&self, now: &'a Self) -> HashSet<&'a UntrackedStamp> {
+        let before = self.untracked.as_ref();
+        let files = now.untracked.iter().flatten();
+        let new = files.filter(|(path, stamp)| {
+            let is_folder = path.ends_with('/');
+            !is_folder && before.and_then(|files| files.get(*path)) != Some(*stamp)
+        });
+        new.map(|(_, stamp)| stamp).collect()
+    }
+
+    /// Tells what the turn did in a folder of another computer from what lay there before.
+    fn compared_there<'a>(&self, now: &'a Self) -> ComparedThere<'a> {
+        let folder = &self.kept.place.folder;
+        let more = &now.there.more;
+        // What is deleted is a list of its own, and each ends where it was cut.
+        let before = self.tracked.split_at(self.there.deleted_from);
+        let after = now.tracked.split_at(now.there.deleted_from);
+        let mut changed = changed_since(before.0, after.0, self.is_cut);
+        changed.extend(changed_since(before.1, after.1, self.there.is_deleted_cut));
+        let changed_before: HashSet<&str> = sections_of(&self.tracked)
+            .into_iter()
+            .map(|(header, _)| header)
+            .collect();
+        changed.retain(|(header, section)| {
+            let Some(name) = name_in(section) else {
+                return true;
+            };
+            let is_as =
+                |own: &Option<HashSet<String>>| own.as_ref().is_some_and(|own| !own.contains(name));
+            // As in the branch that is being merged, or as in the commit from before the turn.
+            let is_untouched = is_as(&more.own_since) && !changed_before.contains(header);
+            !is_as(&more.own_in_merge) && !is_untouched
+        });
+        let new = self.new_files(now);
+        // With other rules, git names files that lay there before and that it had left out.
+        let ignored = ".gitignore";
+        let has_other_rules = changed.iter().any(|(header, _)| header.ends_with(ignored))
+            || new.iter().any(|(path, _)| path.ends_with(ignored));
+        // On a Mac a file is found under its old name when only capital letters are different.
+        let new_names: HashSet<String> =
+            more.added.keys().map(|name| name.to_lowercase()).collect();
+        // Git only no longer knows these.
+        let is_forgotten = |section: &str| {
+            let is_there = |name: &str| {
+                more.still_there.contains(name) && !new_names.contains(&name.to_lowercase())
+                    || is_deleted_repository(section)
+                        && more.still_there.contains(&format!("{name}/"))
+            };
+            is_deletion(section) && (more.is_cut || name_in(section).is_some_and(is_there))
+        };
+        let (forgotten, mut sections): (Vec<_>, Vec<_>) = changed
+            .into_iter()
+            .partition(|(_, section)| is_forgotten(section));
+        let forgotten: HashMap<&str, &str> = forgotten
+            .into_iter()
+            .filter_map(|(_, section)| Some((name_in(section)?, section)))
+            .collect();
+        // The files of a folder that was moved are as old as they were.
+        let last_name = |path: &str| {
+            bare(path)
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let deleted = sections.iter().filter(|(_, section)| is_deletion(section));
+        let deleted = deleted.filter_map(|(_, section)| name_in(section).map(last_name));
+        let maybe_gone = self.maybe_gone(now);
+        let maybe_gone = maybe_gone.iter().map(|path| last_name(path));
+        let lost: HashSet<String> = deleted.chain(maybe_gone).collect();
+        let is_old = |name: &str, changed_at: Option<&i64>| {
+            let since = self.base.as_ref().map(|(_, at)| at);
+            let is_older = changed_at.zip(since).is_some_and(|(at, since)| at < since);
+            is_older && !lost.contains(&last_name(name))
+        };
+        let was_left_out = self.left_out_before(now, has_other_rules);
+        let unknown = |path: &str| self.untracked.as_ref()?.get(path);
+        sections.retain(|(_, section)| {
+            let Some(name) = name_in(section) else {
+                return true;
+            };
+            if !is_new_file(section) {
+                return true;
             }
-            raw.push_str(&section.flatten().unwrap_or_else(|| {
-                format!("diff --git a/{path} b/{path}\nnew file\n+++ b/{path}\n[not shown]\n")
+            let path = name.strip_prefix(folder.as_str());
+            let before = path.and_then(|path| unknown(path).or(unknown(&format!("{path}/"))));
+            let added = more.added.get(name);
+            if let Some(before) = before {
+                return added.map_or(!more.is_cut, |added| stamp_there(added) != *before);
+            }
+            let is_unseen = self.untracked.is_none() || path.is_none_or(&was_left_out);
+            let was_there = match added {
+                Some(added) => is_old(name, Some(&added.changed_at)),
+                None => more.is_cut,
+            };
+            !(is_unseen && was_there)
+        });
+        let new = new.into_iter().filter(|(path, _)| {
+            let name = format!("{folder}{path}");
+            let is_old = || is_old(&name, now.there.changed_at.get(*path));
+            match forgotten.contains_key(bare(&name)) {
+                true => !path.ends_with('/') && !is_old(),
+                false => unknown(path).is_some() || !was_left_out(path) || !is_old(),
+            }
+        });
+        ComparedThere {
+            new: new.collect(),
+            sections,
+            forgotten,
+        }
+    }
+
+    /// What a turn changed in a folder of another computer, from what is known here of both states.
+    /// `texts`: what stands in its new files.
+    fn files_until(&self, now: &Self, texts: &HashMap<String, String>) -> Vec<FileChange> {
+        let folder = &self.kept.place.folder;
+        let compared = self.compared_there(now);
+        // What was changed before the turn already is not told apart there.
+        let changed = sections_of(&self.tracked).into_iter();
+        let changed = changed.map(|(header, _)| header.to_string());
+        let unknown = self.untracked.iter().flat_map(HashMap::keys);
+        let unknown = unknown.map(|path| section_header(folder, bare(path)));
+        let older: HashSet<String> = changed.chain(unknown).collect();
+        let told = |mut file: FileChange, header: &str| {
+            file.has_older = older.contains(header);
+            if file.has_older && file.kind == FileKind::New {
+                file.was_there();
+            }
+            // Then it also holds what an earlier call of the turn did. Else that call committed its part.
+            file.is_whole = file.has_older;
+            file
+        };
+        let mut files = Vec::new();
+        for (header, section) in compared.sections {
+            for mut file in files_of(section) {
+                file.path = shown_name(folder, &file.path);
+                push_part(&mut files, told(file, header));
+            }
+        }
+        for (path, _) in compared.new {
+            let name = format!("{folder}{path}");
+            let text = texts.get(path);
+            let file = match compared.forgotten.get(&*name) {
+                Some(section) => {
+                    let before = text.and_then(|_| text_before(section, None));
+                    match before {
+                        Some(before) => {
+                            let after = text.map(String::as_str);
+                            FileChange::lines_alone(path, before.as_deref(), after)
+                        }
+                        None => Some(FileChange::noted(path, CHANGED_UNSEEN)),
+                    }
+                }
+                None => {
+                    let section = text.and_then(|text| new_file_text(path, text));
+                    let file = section.and_then(|section| files_of(&section).pop());
+                    Some(file.unwrap_or_else(|| FileChange::noted(path, NEW_UNSEEN)))
+                }
+            };
+            files.extend(file.map(|file| told(file, &section_header("", bare(&name)))));
+        }
+        if self.commit() == now.commit() && !now.is_cut && !now.there.is_deleted_cut {
+            files.extend(self.taken_back(now, |name, section| {
+                // Whether a new one is gone was asked there. And some were there all the time.
+                is_new_file(section) || self.there.more.still_there.contains(name)
             }));
         }
-        files_of(&raw)
+        files.extend(self.gone_there(now));
+        files
     }
+
+    /// Paths of files that git did not know there, or that were only staged, and that it does not name any
+    /// more. They can be gone, but also be left out by new rules, or lie in another repository now.
+    fn maybe_gone(&self, now: &Self) -> Vec<String> {
+        let folder = &self.kept.place.folder;
+        let known = sections_of(&now.tracked).into_iter();
+        let known: HashSet<&str> = known.map(|(header, _)| header).collect();
+        let is_named = |path: &str| {
+            let files = now.untracked.as_ref();
+            files.is_some_and(|files| files.contains_key(path))
+                || known.contains(&*section_header(folder, bare(path)))
+        };
+        let unknown = self.untracked.iter().flat_map(HashMap::keys);
+        let unknown = unknown.filter(|path| !is_named(path)).cloned();
+        let staged = sections_of(&self.tracked).into_iter();
+        let staged = staged.filter(|(header, section)| {
+            is_new_file(section)
+                && !says_in_head(section, "new file mode 160000")
+                && !known.contains(header)
+        });
+        let staged = staged.filter_map(|(_, section)| Some(shown_name(folder, name_in(section)?)));
+        let staged = staged.filter(|path| !is_named(path));
+        // Under a name that could not be read nothing is found.
+        let is_clear = |path: &String| {
+            !path.contains(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+        };
+        unknown.chain(staged).filter(is_clear).collect()
+    }
+
+    /// The files of these that are gone. One like it is where the turn moved it to.
+    fn gone_there(&self, now: &Self) -> Vec<FileChange> {
+        let folder = &self.kept.place.folder;
+        let mut stamps: HashSet<UntrackedStamp> =
+            self.new_stamps(now).into_iter().copied().collect();
+        let (before, after): (Compared, Compared) = (
+            sections_of(&self.tracked).into_iter().collect(),
+            sections_of(&now.tracked).into_iter().collect(),
+        );
+        // Not those of files that lay there before, staged or not.
+        let added = now.there.more.added.iter().filter(|(name, stamp)| {
+            let path = name.strip_prefix(folder.as_str());
+            let unknown = path.and_then(|path| self.untracked.as_ref()?.get(path));
+            let header = section_header("", name);
+            let staged = before.get(&*header);
+            unknown != Some(&stamp_there(stamp))
+                && (staged.is_none() || staged != after.get(&*header))
+        });
+        stamps.extend(added.map(|(_, stamp)| stamp_there(stamp)));
+        let was_moved = |path: &String| {
+            let stamp = self.untracked.as_ref().and_then(|files| files.get(path));
+            stamp
+                .is_some_and(|stamp| stamp.0 != crate::computers::NO_FILE && stamps.contains(stamp))
+        };
+        let mut gone = self.maybe_gone(now);
+        gone.retain(|path| now.there.gone.contains(path) && !was_moved(path));
+        gone.sort_unstable();
+        gone.iter()
+            .map(|path| FileChange::noted(path, GONE_UNSEEN))
+            .collect()
+    }
+}
+
+/// What git says after a turn about a folder of another computer, without what lay there before.
+struct ComparedThere<'a> {
+    /// The first line of each part of `git diff` and all of it.
+    sections: Vec<(&'a str, &'a str)>,
+    /// The parts of files that git calls deleted only because it no longer knows them, by their name.
+    forgotten: HashMap<&'a str, &'a str>,
+    /// The path and size of files that git does not know.
+    new: Vec<(&'a str, u64)>,
+}
+
+fn stamp_there(stamp: &crate::computers::Stamp) -> UntrackedStamp {
+    let time = u64::try_from(stamp.time).ok().map(Duration::from_secs);
+    let time = time.and_then(|time| std::time::UNIX_EPOCH.checked_add(time));
+    (stamp.size, time)
 }
 
 /// Files in `working_dir` that git neither tracks nor ignores.
@@ -2970,9 +3461,27 @@ async fn untracked_files(working_dir: &Path) -> Option<HashMap<String, Untracked
     )
 }
 
+/// What git leaves out in `working_dir`. Of a folder that it leaves out as a whole only that one.
+async fn ignored_files(working_dir: &Path) -> Option<HashSet<String>> {
+    let args = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ];
+    let raw = run_git_readonly(working_dir, &args).await?;
+    Some(crate::computers::left_out(raw.split('\0')))
+}
+
+/// Of a folder, which is then another repository, only that it is there.
 fn stamp_of(file: &Path) -> Option<UntrackedStamp> {
     let meta = std::fs::symlink_metadata(file).ok()?;
-    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+    match meta.is_dir() {
+        true => Some((0, None)),
+        false => Some((meta.len(), meta.modified().ok())),
+    }
 }
 
 fn section_header(folder: &str, path: &str) -> String {
@@ -3049,16 +3558,28 @@ fn new_file_text(path: &str, text: &str) -> Option<String> {
 /// Keeps only the per-file sections of `after` that are new or different from `before`, so
 /// changes that were already uncommitted before a turn are not shown as the agent's work.
 /// `is_cut`: `before` has not all files, only the first ones in the order of git.
-fn diff_changed_since(before: &str, after: &str, is_cut: bool) -> String {
+fn changed_since<'a>(before: &str, after: &'a str, is_cut: bool) -> Vec<(&'a str, &'a str)> {
     let old = sections_of(before);
     let last = old.last().map(|(header, _)| *header).filter(|_| is_cut);
-    let old: HashMap<&str, &str> = old.into_iter().collect();
+    let is_as_before = same_as_before(before, after);
     sections_of(after)
         .into_iter()
         .filter(|(header, _)| last.is_none_or(|last| *header <= last))
-        .filter(|(header, body)| old.get(header) != Some(body))
-        .map(|(_, body)| body)
+        .filter(|(header, section)| !is_as_before(header, section))
         .collect()
+}
+
+/// Whether a part of `after` was there before. A file that became a link has two parts with one first line:
+/// its last one counts, as the first one alone says that the file is gone.
+fn same_as_before<'a>(before: &'a str, after: &'a str) -> impl Fn(&str, &str) -> bool + 'a {
+    let old = sections_of(before);
+    let all_old: HashSet<&str> = old.iter().map(|(_, section)| *section).collect();
+    let last_old: HashMap<&str, &str> = old.into_iter().collect();
+    let last: HashMap<&str, &str> = sections_of(after).into_iter().collect();
+    move |header, section| match last.get(header) == Some(&section) {
+        true => last_old.get(header) == Some(&section),
+        false => all_old.contains(section),
+    }
 }
 
 /// The commit `working_dir` is at; before the first one, and outside a repository, the empty tree.
@@ -3381,11 +3902,13 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
     auto_finish: bool,
     on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
 ) -> Result<ProviderTurnOutput> {
+    let before = WorkingTreeSnapshot::take(working_dir).await;
     execute_provider_chat_turn_streaming_with_perms(
         report,
         model,
         effort,
         working_dir,
+        before.as_ref(),
         history,
         user_prompt,
         claude_resume,
@@ -3404,6 +3927,9 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     model: &ProviderModelSpec,
     effort: &str,
     working_dir: &Path,
+    // What was already uncommitted before the turn is not the agent's work: with this the reply only
+    // shows the files the turn itself changed.
+    before: Option<&WorkingTreeSnapshot>,
     history: &[(String, String)],
     user_prompt: &str,
     claude_resume: Option<ClaudeResume<'_>>,
@@ -3442,15 +3968,14 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
         );
     }
     let mut provider_session_id: Option<String> = None;
-    let mut verified_turn_diff: Option<RealGitDiff> = None;
+    let mut verified_turn_diff: Option<Seen> = None;
     let mut hit_round_limit = false;
     let mut usage = None;
-    // What was already uncommitted before the turn is not the agent's work: remember it so the
-    // reply only shows the files the turn itself changed.
-    let diff_baseline = WorkingTreeSnapshot::take(&safe_dir).await;
 
     let reply_text = match report.provider_id {
         ProviderId::OllamaLocal => {
+            // It only writes a text.
+            verified_turn_diff = Some(Seen::all_or_partly(None, true));
             let mut msgs = Vec::new();
             for (role, content) in history.iter().rev().take(10).rev() {
                 msgs.push(serde_json::json!({
@@ -3626,7 +4151,11 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 on_morse_progress,
             )
             .await?;
-            verified_turn_diff = outcome.verified_diff;
+            // It has only the tools of Mirk, so without a command nothing else can be different.
+            let is_all = !outcome.ran_command;
+            if is_all || outcome.verified_diff.is_some() {
+                verified_turn_diff = Some(Seen::all_or_partly(outcome.verified_diff, is_all));
+            }
             hit_round_limit = outcome.hit_round_limit;
             usage = Some(outcome.usage);
             outcome.content
@@ -3693,9 +4222,9 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     if reply_text.trim().is_empty() {
         anyhow::bail!("The provider returned an empty reply");
     }
-    let git_diff = match verified_turn_diff {
-        Some(d) => Some(d),
-        None => changes_of_turn(diff_baseline, &safe_dir).await,
+    let seen = match verified_turn_diff {
+        Some(seen) => seen,
+        None => changes_of_turn(before, &safe_dir).await,
     };
 
     Ok(ProviderTurnOutput {
@@ -3703,7 +4232,8 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
         provider_id: report.provider_id,
         model_slug: model.slug.clone(),
         model_name: model.name.clone(),
-        git_diff,
+        git_diff: seen.diff,
+        sight: seen.sight,
         provider_session_id,
         hit_round_limit,
         is_stopped: false,
@@ -4316,6 +4846,11 @@ model = "gpt-mini"
         assert!(parse_git_diff_output("").is_none());
     }
 
+    fn diff_changed_since(before: &str, after: &str, is_cut: bool) -> String {
+        let changed = changed_since(before, after, is_cut).into_iter();
+        changed.map(|(_, section)| section).collect()
+    }
+
     #[test]
     fn turn_diff_leaves_out_changes_that_were_there_before_the_turn() {
         let a = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
@@ -4735,6 +5270,7 @@ mod arbiter_review_tests {
             untracked: None,
             is_cut: false,
             kept: KeptFiles::default(),
+            there: There::default(),
         };
         assert!(unknown.changes_since(&dir).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -5501,7 +6037,8 @@ mod arbiter_review_tests {
         assert!(before.is_none());
         repo.git(&["init", "-q"]);
         repo.git(&["add", "."]);
-        assert!(changes_of_turn(before, &repo.0).await.is_none());
+        let seen = changes_of_turn(before.as_ref(), &repo.0).await;
+        assert!(seen.diff.is_none());
     }
 
     #[tokio::test]
@@ -5834,6 +6371,7 @@ mod arbiter_review_tests {
             &judge_spec(),
             "auto",
             fake.dir(),
+            None,
             &[],
             "hello",
             None,
@@ -5850,6 +6388,442 @@ mod arbiter_review_tests {
     }
 
     /// A dev server the agent left running must not hold back the answer, or lose it.
+    #[tokio::test]
+    async fn without_git_nobody_says_that_nothing_changed() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", "one\n");
+        let before = repo.snapshot().await;
+        let nothing = changes_of_turn(Some(&before), &repo.0).await;
+        assert_eq!((nothing.sight, nothing.diff.is_none()), (Sight::All, true));
+        assert_eq!(nothing.or_more().sight, Sight::None);
+        // Without a state before, it can be older.
+        assert_eq!(changes_of_turn(None, &repo.0).await.sight, Sight::None);
+        repo.write("a.txt", "two\n");
+        assert_eq!(changes_of_turn(None, &repo.0).await.sight, Sight::Unsure);
+        let seen = changes_of_turn(Some(&before), &repo.0).await;
+        assert_eq!(seen.or_more().sight, Sight::Partly);
+
+        let plain = std::env::temp_dir().join(format!("mirk-r-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("a.txt"), "one\n").unwrap();
+        let before = WorkingTreeSnapshot::take(&plain).await;
+        std::fs::write(plain.join("a.txt"), "two\n").unwrap();
+        let seen = changes_of_turn(before.as_ref(), &plain).await;
+        let _ = std::fs::remove_dir_all(&plain);
+        assert_eq!((seen.sight, seen.diff.is_none()), (Sight::None, true));
+    }
+
+    #[tokio::test]
+    async fn with_too_many_unknown_files_there_may_be_more() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", "one\n");
+        let before = repo.snapshot().await;
+        repo.write("a.txt", "two\n");
+        std::fs::create_dir(repo.0.join("many")).unwrap();
+        for file in 0..=MAX_UNTRACKED_FILES {
+            std::fs::write(repo.0.join("many").join(file.to_string()), "").unwrap();
+        }
+        let work = before.look(&repo.0).await;
+        assert_eq!(work.sight, Sight::Partly);
+        assert_eq!(seen(&work.diff.unwrap()), names(&[("a.txt", 1, 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_file_of_half_a_megabyte_is_seen() {
+        let Some(repo) = Repo::new() else { return };
+        let text = numbered(50_000);
+        assert!(text.len() > 512 * 1024);
+        repo.old_commit("large.txt", "small\n");
+        repo.write("large.txt", &text);
+        let before = repo.snapshot().await;
+        repo.write("large.txt", &(text.clone() + "by the agent\n"));
+        repo.write("new.txt", &text);
+        let expected = names(&[("large.txt", 1, 0), ("new.txt", 50_000, 0)]);
+        assert_eq!(repo.work_since(&before).await, expected);
+    }
+
+    #[tokio::test]
+    async fn what_does_not_fit_is_not_kept() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", "one\n");
+        let large = "x".repeat(1024 * 1024 - 1) + "\n";
+        for file in 0..20 {
+            repo.write(&format!("large-{file:02}.txt"), &large);
+        }
+        let before = repo.snapshot().await;
+        assert_eq!(before.kept.files.len(), 16);
+        let kept = before.kept.files.values().flatten();
+        assert!(kept.map(String::len).sum::<usize>() <= MAX_KEPT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn changes_from_before_the_answer_are_marked() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", &numbered(20));
+        repo.old_commit("clean.txt", &numbered(20));
+        repo.write("a.txt", &(numbered(20) + "by the person\n"));
+        repo.write("own.txt", "by the person\n");
+        let mut before = repo.snapshot().await;
+        repo.write("a.txt", &(numbered(20) + "by the person\nby the agent\n"));
+        repo.write("own.txt", "by the person\nby the agent\n");
+        repo.write("clean.txt", &(numbered(20) + "by the agent\n"));
+        let older = |work: &RealGitDiff| -> Vec<bool> {
+            work.files.iter().map(|file| file.has_older).collect()
+        };
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let expected = names(&[("a.txt", 1, 0), ("clean.txt", 1, 0), ("own.txt", 1, 0)]);
+        assert_eq!((seen(&work), older(&work)), (expected, vec![false; 3]));
+        // They had no room.
+        before.kept.files.clear();
+        let work = before.changes_since(&repo.0).await.unwrap();
+        assert_eq!(older(&work), [true, false, true]);
+        assert_eq!(work.files[2].kind, FileKind::Changed);
+        // As on another computer, where only git was asked.
+        before.base = None;
+        let mut now = WorkingTreeSnapshot::take_against(&repo.0, None)
+            .await
+            .unwrap();
+        let expected = [
+            ("a.txt", FileKind::Changed, true),
+            ("clean.txt", FileKind::Changed, false),
+            ("own.txt", FileKind::Changed, true),
+        ];
+        assert_eq!(told_there(&repo, &before, &mut now), expected);
+    }
+
+    /// What is said of a folder on another computer, with this one in its place.
+    fn told_there(
+        repo: &Repo,
+        before: &WorkingTreeSnapshot,
+        now: &mut WorkingTreeSnapshot,
+    ) -> Vec<(&'static str, FileKind, bool)> {
+        let folder = repo.0.join(&before.kept.place.folder);
+        let new = before.compared_there(now).new.into_iter();
+        let texts = new.map(|(path, _)| {
+            let text = std::fs::read_to_string(folder.join(path)).unwrap();
+            (path.to_string(), text)
+        });
+        let texts = texts.collect();
+        now.there.gone = before.maybe_gone(now).into_iter().collect();
+        now.there.gone.retain(|path| !folder.join(path).exists());
+        let files = before.files_until(now, &texts);
+        let files = files.into_iter();
+        let files = files.map(|file| (&*file.path.leak(), file.kind, file.has_older));
+        files.collect()
+    }
+
+    #[tokio::test]
+    async fn work_that_was_thrown_away_is_named() {
+        let Some(repo) = Repo::new() else { return };
+        std::fs::write(repo.0.join("p.png"), b"\0one").unwrap();
+        repo.old_commit("a.txt", "one\n");
+        repo.write("a.txt", "one\nby the person\n");
+        std::fs::write(repo.0.join("p.png"), b"\0by the person").unwrap();
+        repo.write("own.txt", "by the person\n");
+        let mut before = repo.snapshot().await;
+        repo.git(&["checkout", "--", "."]);
+        std::fs::remove_file(repo.0.join("own.txt")).unwrap();
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let expected = names(&[("a.txt", 0, 1), ("own.txt", 0, 1), ("p.png", 0, 0)]);
+        assert_eq!(seen(&work), expected);
+        let picture = &work.files[2];
+        assert_eq!(
+            (picture.text.trim_end(), picture.has_older),
+            (CHANGED_UNSEEN, true)
+        );
+        before.kept.files.clear();
+        let mut now = repo.snapshot().await;
+        let expected = [
+            ("a.txt", FileKind::Changed, true),
+            ("p.png", FileKind::Changed, true),
+            ("own.txt", FileKind::Deleted, false),
+        ];
+        assert_eq!(told_there(&repo, &before, &mut now), expected);
+    }
+
+    #[tokio::test]
+    async fn files_there_are_named_from_the_project() {
+        let Some(repo) = Repo::new() else { return };
+        repo.write("docs/a.md", "one\n");
+        repo.write("app/.gitignore", "x\n");
+        repo.write("app/.env", "by the person\n");
+        repo.write("app/own.txt", "by the person\n");
+        repo.old_commit("app/a.rs", "one\n");
+        repo.git(&["rm", "-q", "--cached", "app/own.txt", "app/.env"]);
+        repo.write("app/.gitignore", ".env\n");
+        assert!(git_at(&repo.0, &["commit", "-qam", "x"], Repo::OLD));
+        let app = repo.0.join("app");
+        let before = WorkingTreeSnapshot::take(&app).await.unwrap();
+        repo.write("docs/a.md", "two\n");
+        repo.write("app/a.rs", "two\n");
+        repo.write("app/new.rs", "new\n");
+        repo.write("app/own.txt", "by the agent\n");
+        let mut now = WorkingTreeSnapshot::take(&app).await.unwrap();
+        let mut expected = vec![
+            ("a.rs", FileKind::Changed, false),
+            ("../docs/a.md", FileKind::Changed, false),
+            ("new.rs", FileKind::New, false),
+            ("own.txt", FileKind::Changed, true),
+        ];
+        assert_eq!(told_there(&repo, &before, &mut now), expected);
+        // With other rules, git names what it left out before. That is no work of the turn.
+        repo.write("app/.gitignore", "y\n");
+        let mut now = WorkingTreeSnapshot::take(&app).await.unwrap();
+        now.there.changed_at = HashMap::from([(".env".to_string(), 0)]);
+        expected.insert(0, (".gitignore", FileKind::Changed, false));
+        assert_eq!(told_there(&repo, &before, &mut now), expected);
+    }
+
+    #[tokio::test]
+    async fn other_line_ends_are_named() {
+        let Some(repo) = Repo::new() else { return };
+        repo.git(&["config", "core.autocrlf", "false"]);
+        repo.old_commit("dos.txt", "one\r\ntwo\r\n");
+        repo.old_commit("open.txt", "one\ntwo");
+        let before = repo.snapshot().await;
+        repo.write("dos.txt", "one\ntwo\n");
+        repo.write("open.txt", "one\ntwo\n");
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let notes: Vec<_> = work.files.iter().map(|file| file.text.trim_end()).collect();
+        assert_eq!(notes, [SAME_LINES; 2]);
+    }
+
+    #[tokio::test]
+    async fn what_lay_there_is_not_new_because_it_is_committed() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", "one\n");
+        std::fs::write(repo.0.join("p.png"), b"\0one").unwrap();
+        repo.git(&["add", "p.png"]);
+        repo.write("own.txt", "by the person\n");
+        let mut before = repo.snapshot().await;
+        before.kept.files.clear();
+        std::fs::write(repo.0.join("p.png"), b"\0by the agent").unwrap();
+        repo.write("own.txt", "by the person\nby the agent\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "all"]);
+        let work = before.changes_since(&repo.0).await.unwrap();
+        assert_eq!(work.file_path, "own.txt, p.png");
+        for file in &work.files {
+            assert_eq!((file.kind, file.has_older), (FileKind::Changed, true));
+            assert!(file.texts.is_none());
+        }
+        assert_eq!(work.files[1].text.trim_end(), CHANGED_UNSEEN);
+    }
+
+    #[tokio::test]
+    async fn what_git_only_forgets_is_not_called_deleted() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", "one\n");
+        let lib = Repo(repo.0.join("lib"));
+        std::fs::create_dir_all(&lib.0).unwrap();
+        lib.git(&["init", "-q", "-b", "main"]);
+        lib.old_commit("lib.txt", "one\n");
+        repo.old_commit("b.txt", "one\n");
+        // Staged, and its bytes are not kept.
+        std::fs::write(repo.0.join("p.png"), b"\0one").unwrap();
+        repo.git(&["add", "p.png"]);
+        let before = repo.snapshot().await;
+        repo.write(".gitignore", "p.png\n");
+        repo.git(&["rm", "-q", "--cached", "p.png", "a.txt", "lib"]);
+        let work = names(&[(".gitignore", 1, 0)]);
+        assert_eq!(repo.work_since(&before).await, work);
+        // And one that it knows again is not changed.
+        repo.git(&["commit", "-qm", "rules"]);
+        std::fs::write(repo.0.join("q.png"), b"\0one").unwrap();
+        repo.git(&["add", "q.png"]);
+        repo.git(&["commit", "-qm", "picture"]);
+        repo.git(&["rm", "-q", "--cached", "q.png"]);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = repo.snapshot().await;
+        repo.git(&["reset", "-q"]);
+        assert_eq!(repo.work_since(&before).await, names(&[]));
+        std::fs::write(repo.0.join("q.png"), b"\0two").unwrap();
+        let work = before.changes_since(&repo.0).await.unwrap();
+        assert_eq!(work.file_path, "q.png");
+    }
+
+    #[tokio::test]
+    async fn an_older_folder_that_is_moved_here_is_new() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit(".gitignore", "*.log\n");
+        repo.write("debug.log", "of the person\n");
+        let old = Repo::new().unwrap();
+        old.write(".gitignore", "dist/\n");
+        old.write("src/main.js", "one\n");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = repo.snapshot().await;
+        for name in [".gitignore", "src"] {
+            let here = repo.0.join("app").join(name);
+            std::fs::create_dir_all(here.parent().unwrap()).unwrap();
+            std::fs::rename(old.0.join(name), here).unwrap();
+        }
+        repo.write(".gitignore", "*.tmp\n");
+        let moved = [("app/.gitignore", 1, 0), ("app/src/main.js", 1, 0)];
+        let expected = [&[(".gitignore", 1, 1)][..], &moved].concat();
+        assert_eq!(repo.work_since(&before).await, names(&expected));
+        repo.git(&["add", "-A"]);
+        assert_eq!(repo.work_since(&before).await, names(&expected));
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_is_moved_beside_ignored_files_is_new() {
+        let Some(repo) = Repo::new() else { return };
+        repo.write(".gitignore", "*.log\n");
+        std::fs::write(repo.0.join("p.png"), b"\0one").unwrap();
+        repo.old_commit("a.txt", "one\n");
+        repo.write("docs/x.log", "of the person\n");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = repo.snapshot().await;
+        std::fs::rename(repo.0.join("p.png"), repo.0.join("docs/p.png")).unwrap();
+        let expected = names(&[("docs/p.png", 0, 0), ("p.png", 0, 0)]);
+        assert_eq!(repo.work_since(&before).await, expected);
+        repo.git(&["add", "-A"]);
+        assert_eq!(repo.work_since(&before).await, expected);
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_repository_that_is_taken_in_are_not_new() {
+        for is_known in [false, true] {
+            let Some(repo) = Repo::new() else { return };
+            repo.old_commit("a.txt", "one\n");
+            let web = Repo(repo.0.join("web"));
+            std::fs::create_dir_all(&web.0).unwrap();
+            web.git(&["init", "-q", "-b", "main"]);
+            web.old_commit("old.js", "one\n");
+            if is_known {
+                repo.old_commit("b.txt", "one\n");
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let before = repo.snapshot().await;
+            std::fs::rename(web.0.join(".git"), repo.0.join(".git/web")).unwrap();
+            if is_known {
+                repo.git(&["rm", "-q", "--cached", "web"]);
+            }
+            repo.write("web/new.js", "one\n");
+            let expected = names(&[("web/new.js", 1, 0)]);
+            assert_eq!(repo.work_since(&before).await, expected, "{is_known}");
+            repo.git(&["add", "-A"]);
+            assert_eq!(repo.work_since(&before).await, expected, "{is_known}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_from_an_earlier_answer_is_not_told_again() {
+        let Some(repo) = Repo::new() else { return };
+        // So a plain file counts as a link, also where there are none.
+        repo.git(&["config", "core.symlinks", "false"]);
+        repo.old_commit("a.txt", "one\ntwo\n");
+        let before = repo.snapshot().await;
+        std::fs::write(repo.0.join("a.txt"), b"\0b.txt").unwrap();
+        let link = std::process::Command::new("git")
+            .args(["hash-object", "-w", "a.txt"])
+            .current_dir(&repo.0)
+            .output()
+            .unwrap();
+        let link = String::from_utf8(link.stdout).unwrap();
+        let link = format!("120000,{},a.txt", link.trim());
+        repo.git(&["update-index", "--cacheinfo", &link]);
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let kinds = |work: &RealGitDiff| -> Vec<FileKind> {
+            work.files.iter().map(|file| file.kind).collect()
+        };
+        assert_eq!(kinds(&work), [FileKind::Changed]);
+
+        let before = repo.snapshot().await;
+        assert_eq!(sections_of(&before.tracked).len(), 2, "{}", before.tracked);
+        assert!(before.changes_since(&repo.0).await.is_none());
+        let now = repo.snapshot().await;
+        assert!(before.compared_there(&now).sections.is_empty());
+        std::fs::remove_file(repo.0.join("a.txt")).unwrap();
+        let work = before.changes_since(&repo.0).await.unwrap();
+        assert_eq!(kinds(&work), [FileKind::Deleted]);
+    }
+
+    #[test]
+    fn a_file_that_became_a_link_is_one_change() {
+        let part = |kind, text: &str| {
+            let mut file = FileChange::new("a.txt", false);
+            (file.kind, file.text) = (kind, text.to_string());
+            match kind {
+                FileKind::New => file.additions = 1,
+                _ => file.deletions = 2,
+            }
+            file
+        };
+        let mut files = Vec::new();
+        push_part(&mut files, part(FileKind::Deleted, "-one\n-two\n"));
+        push_part(&mut files, part(FileKind::New, "+b.txt\n"));
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(
+            (file.kind, file.additions, file.deletions),
+            (FileKind::Changed, 1, 2)
+        );
+        assert_eq!(file.text, "-one\n-two\n+b.txt\n");
+        let mut files = Vec::new();
+        push_part(&mut files, part(FileKind::Deleted, "-one\n-two\n"));
+        let mut link = part(FileKind::New, "+b.txt\n");
+        link.was_there();
+        push_part(&mut files, link);
+        assert_eq!(files.len(), 1, "with changes from before the turn");
+    }
+
+    #[tokio::test]
+    async fn a_new_repository_in_the_folder_is_named() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("a.txt", "one\n");
+        let inner = |name: &str| {
+            let folder = repo.0.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            assert!(git_at(&folder, &["init", "-q"], None));
+            std::fs::write(folder.join("b.txt"), "one\n").unwrap();
+        };
+        inner("old");
+        let before = repo.snapshot().await;
+        inner("new");
+        std::fs::write(repo.0.join("old/c.txt"), "two\n").unwrap();
+        let work = before.changes_since(&repo.0).await.unwrap();
+        assert_eq!(work.file_path, "new/");
+        assert_eq!(work.files[0].text.trim_end(), NEW_UNSEEN);
+        assert_eq!(repo.work_since(&repo.snapshot().await).await, names(&[]));
+    }
+
+    #[tokio::test]
+    async fn what_was_there_is_known_byte_for_byte() {
+        let Some(repo) = Repo::new() else { return };
+        let old = "one\r\ntwo\r\n";
+        repo.old_commit("a.txt", "one\n");
+        repo.git(&["checkout", "-qb", "theirs"]);
+        repo.old_commit("a.txt", "zero\none\n");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("dirty.txt", old);
+        let before = repo.snapshot().await;
+        repo.write("dirty.txt", "one\r\n2\r\n");
+        repo.write("new.txt", "new\r\n");
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let file = |work: &RealGitDiff, path: &str| {
+            let file = work.files.iter().find(|file| file.path == path).unwrap();
+            let texts = file.texts.as_deref().unwrap();
+            (file.is_exact, texts.before.clone(), texts.after.clone())
+        };
+        let text = |text: &str| Some(text.to_string());
+        assert_eq!(
+            file(&work, "dirty.txt"),
+            (true, text(old), text("one\r\n2\r\n"))
+        );
+        assert_eq!(file(&work, "new.txt"), (true, None, text("new\r\n")));
+
+        // What others did to it meanwhile is not in the text from before.
+        repo.write("a.txt", "one\nby the person\n");
+        let before = repo.snapshot().await;
+        repo.git(&["commit", "-qam", "own"]);
+        repo.git(&["merge", "-q", "--no-edit", "theirs"]);
+        repo.write("a.txt", "zero\none\nby the person\nby the agent\n");
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let a = file(&work, "a.txt");
+        assert_eq!((a.0, a.1), (false, text("zero\none\nby the person\n")));
+    }
+
     #[tokio::test]
     async fn a_program_left_running_does_not_hold_back_the_answer() {
         let mut cmd;

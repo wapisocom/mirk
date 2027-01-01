@@ -6,6 +6,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Every step of an answer.** A line such as "14 steps, 3 commands, 1 failed" stands at each answer. Opened, it shows all
+  steps with the output of the commands, also those of helpers and, in a relay, whose step it was. It stays after the
+  answer and after a restart. Outputs are cleaned of secrets that Mirk knows, shortened, and kept for 30 days.
+- **The new tab *Changes*** shows file by file what an answer or the whole chat changed, with all lines: a change of a
+  thousand lines is there from the first to the last. The project folder has to use Git, and files that Git ignores are
+  not looked at. Of files over 1 MB and of files on other computers Mirk may only show a part. It keeps the lines for up
+  to 30 days, and the names and numbers as long as the chat.
+- **Comment on changed lines** there. All comments go out as one message, and they wait until you send them, also when
+  Mirk is closed in between.
+
+### Changed
+- The live line can be opened to see the steps so far.
+
+### Fixed
+- The card of an answer also shows files that a model changed before it failed.
+- A message that waited behind a stopped answer no longer gets its changes.
+- Changes in files between 256 KB and 1 MB are told apart from what was there before.
+- On a connected computer Mirk also sees work that the agent staged or committed.
+- A command that Claude moves to the background because it takes too long no longer counts as passed.
+
 ## [0.9.2] - 2026-12-31
 
 ### Added

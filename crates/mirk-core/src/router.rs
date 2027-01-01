@@ -7,6 +7,7 @@ use crate::benchlm::{
     parse_model_lineage, BenchLmModelProfile, CapabilityScores, EvidenceConfidence,
     RankedModelCandidate, MATH_AXIS_KEYWORDS,
 };
+use crate::comments::{is_comments, own_words};
 
 /// Candidate AI execution engine families $M$.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -578,6 +579,7 @@ fn needs_human_approval(lower: &str, words: &[&str]) -> bool {
 
 /// Evaluates whether `prompt` requires pausing in `WAITING_APPROVAL` under the active [`PermissionMode`].
 pub fn requires_approval_for_mode(prompt: &str, mode: PermissionMode) -> bool {
+    let prompt: &str = &own_words(prompt);
     match mode {
         PermissionMode::FullAuto => false,
         PermissionMode::Ask => {
@@ -664,7 +666,7 @@ const CHANGE_REQUEST_KEYWORDS: &[&str] = &[
 /// once too often is better than a change nobody approved.
 pub fn asks_for_changes(prompt: &str) -> bool {
     let lower = fold_text(prompt);
-    count_keywords(&tokenize_words(&lower), CHANGE_REQUEST_KEYWORDS) > 0
+    is_comments(prompt) || count_keywords(&tokenize_words(&lower), CHANGE_REQUEST_KEYWORDS) > 0
 }
 
 const CATEGORY_KEYWORDS: &[(TaskCategory, &[&str])] = &[
@@ -1180,10 +1182,13 @@ pub(crate) fn tells_of_a_fault(prompt: &str) -> bool {
 /// All keyword checks are word-boundary aware (no substring matching), so `ui` does not fire on
 /// `build`/`guide` and `log` does not fire on `catalog`.
 pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> TaskProfile {
+    let whole = prompt;
+    let prompt: &str = &own_words(whole);
     let lower = fold_text(prompt);
     let words = tokenize_words(&lower);
 
-    let requires_local_access = count_keywords(&words, &LOCAL_ACCESS_KEYWORDS) > 0
+    let requires_local_access = is_comments(whole)
+        || count_keywords(&words, &LOCAL_ACCESS_KEYWORDS) > 0
         || has_keyword(&words, "fix bug in")
         || lower.contains("src/")
         || lower.contains("crates/");
@@ -1265,11 +1270,11 @@ pub fn classify_task(prompt: &str, estimated_repo_context_tokens: usize) -> Task
     let estimated_cached_input_tokens = (estimated_repo_context_tokens as f64 * 0.75) as usize;
     let estimated_fresh_input_tokens = (estimated_repo_context_tokens
         .saturating_sub(estimated_cached_input_tokens))
-        + (prompt.len() / 4).max(32);
+        + (whole.len() / 4).max(32);
     let estimated_output_tokens = (220.0 + complexity * 1300.0) as usize;
 
     TaskProfile {
-        raw_prompt: prompt.to_string(),
+        raw_prompt: whole.to_string(),
         category,
         complexity,
         requires_local_access,
@@ -3941,5 +3946,58 @@ mod tests {
         assert_eq!(router.learned("model", cat), None);
         router.record_outcome("model", cat, 0.98, 0.5);
         assert!(router.learned("model", cat).is_some());
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+    use crate::comments::COMMENTS_HEAD;
+
+    fn comment(quote: &str, text: &str) -> String {
+        format!("{COMMENTS_HEAD}\n\n1. src/a.js, line 3\n> {quote}\n{text}")
+    }
+
+    #[test]
+    fn quoted_code_asks_for_no_approval_but_a_comment_does() {
+        let quote = "if (NODE_ENV === \"production\") run(\"git push\");";
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::AutoEdit,
+            PermissionMode::Auto,
+        ] {
+            assert!(requires_approval_for_mode(quote, mode), "{mode:?}");
+            assert!(
+                !requires_approval_for_mode(&comment(quote, "Use a constant."), mode),
+                "{mode:?}"
+            );
+            assert!(
+                requires_approval_for_mode(&comment("x", "Deploy this to production."), mode),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_code_does_not_choose_the_kind_of_work() {
+        let plain = classify_task(&comment("let a = 1;", "Give it a better name."), 1000);
+        let message = comment(
+            "let password = auth.exploit(xss, csrf);",
+            "Give it a better name.",
+        );
+        let quoted = classify_task(&message, 1000);
+        assert_eq!(plain.category, quoted.category);
+        assert_eq!(
+            plain.requires_human_approval,
+            quoted.requires_human_approval
+        );
+        assert_eq!(quoted.raw_prompt, message);
+        assert!(quoted.requires_local_access);
+    }
+
+    #[test]
+    fn comments_ask_for_a_change() {
+        assert!(asks_for_changes(&comment("x", "This is hard to read.")));
+        assert!(!asks_for_changes("This is hard to read."));
     }
 }

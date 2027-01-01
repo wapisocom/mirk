@@ -2,6 +2,7 @@
 //! all of it.
 
 use crate::session_importer::redact_sensitive_text;
+use mirk_core::file_changes::FileKind;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -14,15 +15,21 @@ const MAX_FILES_NAMED: usize = 6;
 /// Kept of one file and of all files. A change beyond that is no longer reviewed line by line.
 const MAX_FILE_CHARS: usize = 200_000;
 const MAX_CHARS: usize = 600_000;
+/// The same for files whose texts are not known: of those there is nothing else to show.
+const MAX_FILE_CHARS_ALONE: usize = 1_000_000;
+const MAX_CHARS_ALONE: usize = 3_000_000;
 /// Given to the Judge, shared between the files.
 const JUDGE_CHARS: usize = 60_000;
 const MAX_LINE_CHARS: usize = 2_000;
+/// So much more of a cut line is read, so that a secret at the cut is still recognized.
+const BEHIND_THE_CUT: usize = 200;
 
 /// What stands on the card for a file whose lines are not known: a binary or a very large one, or one
 /// of very many.
 pub(crate) const NEW_UNSEEN: &str = "[new file, content not shown]";
 pub(crate) const CHANGED_UNSEEN: &str = "[changed, content not shown]";
 pub(crate) const GONE_UNSEEN: &str = "[deleted, content not shown]";
+pub(crate) const SAME_LINES: &str = "[only the line ends are different]";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RealGitDiff {
@@ -39,6 +46,7 @@ pub struct RealGitDiff {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FileChange {
     pub path: String,
+    pub kind: FileKind,
     pub additions: usize,
     pub deletions: usize,
     /// Changed lines with their surroundings, without secrets.
@@ -48,6 +56,14 @@ pub struct FileChange {
     pub is_whole: bool,
     /// Known for a text that is not too large.
     pub texts: Option<Box<Texts>>,
+    /// `texts.before` is what stood in the file before the turn, byte for byte.
+    pub is_exact: bool,
+    /// Changes from before the turn are among the lines.
+    pub has_older: bool,
+    /// It was changed before the call, and is as in the last commit now.
+    pub(crate) is_taken_back: bool,
+    /// Lines that did not fit into `text`.
+    pub(crate) left_out: usize,
 }
 
 /// A file before and after a call; `None` where there was none.
@@ -69,13 +85,32 @@ impl FileChange {
     /// A file with a note in place of lines.
     pub(crate) fn noted(path: &str, note: &str) -> Self {
         let mut file = Self::new(path, true);
+        file.kind = match note {
+            _ if note.starts_with("[new") => FileKind::New,
+            _ if note.starts_with("[deleted") => FileKind::Deleted,
+            _ => FileKind::Changed,
+        };
         file.text = format!("{note}\n");
         file
+    }
+
+    /// Git calls it new, but it lay there before the call, and what stood in it is not known.
+    pub(crate) fn was_there(&mut self) {
+        (self.kind, self.has_older) = (FileKind::Changed, true);
+        (self.texts, self.is_whole) = (None, true);
+        if self.text.trim_end() == NEW_UNSEEN {
+            self.text = format!("{CHANGED_UNSEEN}\n");
+        }
     }
 
     /// `None`: no line is different.
     pub(crate) fn of_texts(path: &str, texts: Texts) -> Option<Self> {
         let (before, after) = (texts.before.as_deref(), texts.after.as_deref());
+        let kind = match (before, after) {
+            (None, _) => FileKind::New,
+            (_, None) => FileKind::Deleted,
+            _ => FileKind::Changed,
+        };
         let file = Self::between(path, before, after).or_else(|| {
             let note = match (before, after) {
                 (None, Some(_)) => "[new file, empty]",
@@ -85,6 +120,7 @@ impl FileChange {
             Some(Self::noted(path, note))
         });
         file.map(|file| Self {
+            kind,
             texts: Some(Box::new(texts)),
             is_whole: false,
             ..file
@@ -93,6 +129,25 @@ impl FileChange {
 
     /// The lines that are different, each with three around it as in `git diff`. `None`: no line is.
     fn between(path: &str, before: Option<&str>, after: Option<&str>) -> Option<Self> {
+        Self::lines_between(path, before, after, MAX_FILE_CHARS)
+    }
+
+    /// The same for a file whose texts are not kept: its lines are all there is to show.
+    pub(crate) fn lines_alone(
+        path: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Option<Self> {
+        Self::lines_between(path, before, after, MAX_FILE_CHARS_ALONE)
+    }
+
+    /// The same with `most` characters.
+    pub(crate) fn lines_between(
+        path: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+        most: usize,
+    ) -> Option<Self> {
         const AROUND: usize = 3;
         let (old, new) = (lines_of(before), lines_of(after));
         let changes = changed_ranges(&old, &new);
@@ -107,7 +162,7 @@ impl FileChange {
         let put = |file: &mut Self, mark: char, lines: &[String], secret: &[bool], of: Range<_>| {
             for (line, is_secret) in lines[of.clone()].iter().zip(&secret[of]) {
                 let line = if *is_secret { HIDDEN_KEY } else { line };
-                file.push(&format!("{mark}{line}"));
+                file.push(&format!("{mark}{line}"), most);
             }
         };
         let mut at = 0;
@@ -128,13 +183,14 @@ impl FileChange {
             let new_count = changes[last].1.end + below - new_from;
             // Git counts from 1, and names the line before an empty range.
             let start = |from: usize, count: usize| from + usize::from(count > 0);
-            file.push(&format!(
+            let place = format!(
                 "@@ -{},{} +{},{} @@",
                 start(from, to - from),
                 to - from,
                 start(new_from, new_count),
                 new_count
-            ));
+            );
+            file.push(&place, most);
             let mut shown = from;
             for (gone, come) in piece {
                 put(&mut file, ' ', &old, &secret[0], shown..gone.start);
@@ -145,19 +201,38 @@ impl FileChange {
             put(&mut file, ' ', &old, &secret[0], shown..to);
             at = last + 1;
         }
+        file.say_what_is_left_out();
         Some(file)
     }
 
-    pub(crate) fn push(&mut self, line: &str) {
+    fn push(&mut self, line: &str, most: usize) {
         match line.as_bytes().first() {
             Some(b'+') => self.additions += 1,
             Some(b'-') => self.deletions += 1,
             _ => {}
         }
-        if self.text.len() < MAX_FILE_CHARS {
-            let short: String = line.chars().take(MAX_LINE_CHARS).collect();
-            self.text.push_str(&redact_sensitive_text(&short));
-            self.text.push('\n');
+        if self.text.len() >= most {
+            self.left_out += 1;
+            return;
+        }
+        let more = match line.len() > MAX_LINE_CHARS {
+            true => line.chars().count().saturating_sub(MAX_LINE_CHARS),
+            false => 0,
+        };
+        if more == 0 {
+            self.text.push_str(&redact_sensitive_text(line));
+        } else {
+            let read = line.chars().take(MAX_LINE_CHARS + BEHIND_THE_CUT);
+            let clean = redact_sensitive_text(&read.collect::<String>());
+            self.text.extend(clean.chars().take(MAX_LINE_CHARS));
+            self.text.push_str(&format!(" … ({more} more characters)"));
+        }
+        self.text.push('\n');
+    }
+
+    fn say_what_is_left_out(&mut self) {
+        if self.left_out > 0 {
+            self.text.push_str(&left_out_note(self.left_out));
         }
     }
 }
@@ -189,12 +264,14 @@ impl RealGitDiff {
                 .chain(file.text.lines().map(str::to_string))
         });
         let lines = lines.take(SHOWN_LINES).collect();
-        let mut room = MAX_CHARS;
+        let mut room = [MAX_CHARS, MAX_CHARS_ALONE];
         for file in &mut files {
-            if file.text.len() > room {
-                file.text = excerpt(&file.text, room);
+            let room = &mut room[usize::from(file.texts.is_none())];
+            // A note in the place of lines is short, and is known by its words.
+            if file.text.len() > *room && !file.text.starts_with('[') {
+                file.text = excerpt(&file.text, *room);
             }
-            room = room.saturating_sub(file.text.len());
+            *room = room.saturating_sub(file.text.len());
         }
         Some(Self {
             file_path,
@@ -214,27 +291,64 @@ impl RealGitDiff {
         };
         let mut files = before.files;
         for file in next.files {
-            let Some(at) = files.iter().position(|old| old.path == file.path) else {
+            // There can be two parts of one that cannot be put together. This one follows the last.
+            let Some(at) = files.iter().rposition(|old| old.path == file.path) else {
                 files.push(file);
                 continue;
             };
             let is_unseen = |file: &FileChange, note: &str| file.text.trim_end() == note;
+            // Only the ends of its lines or its mode are different now. Its lines stay as they were told,
+            // if that is not said of the last commit.
+            let is_silent = file.kind == FileKind::Changed
+                && !file.has_older
+                && file.texts.is_none()
+                && (file.additions, file.deletions) == (0, 0)
+                && !is_unseen(&file, CHANGED_UNSEEN);
+            if is_silent {
+                continue;
+            }
+            // It is as in the last commit, and that is how the first call met it.
+            let is_undone = file.is_taken_back
+                && files[at].kind != FileKind::New
+                && !files[at].has_older
+                && !files[at].is_exact;
             let since_the_first = match (&files[at].texts, &file.texts) {
                 (Some(first), Some(last)) => {
-                    // What others changed between the two calls belongs to neither of them.
-                    let before = with_both(&first.after, &first.before, &last.before);
+                    let before = match file.has_older {
+                        // Then `last.before` is the last commit, and not what the later call met.
+                        true => first.before.clone(),
+                        // What others changed between the two calls belongs to neither of them.
+                        false => with_both(&first.after, &first.before, &last.before),
+                    };
                     let after = last.after.clone();
                     FileChange::of_texts(&file.path, Texts { before, after })
                 }
-                _ if is_unseen(&files[at], NEW_UNSEEN) && is_unseen(&file, GONE_UNSEEN) => None,
-                _ if file.is_whole || is_unseen(&files[at], NEW_UNSEEN) => Some(file),
+                _ if files[at].kind == FileKind::New && file.kind == FileKind::Deleted => None,
+                _ if is_undone => None,
+                _ if file.is_whole || file.has_older || is_unseen(&files[at], NEW_UNSEEN) => {
+                    Some(file)
+                }
                 _ => {
                     files.push(file);
                     continue;
                 }
             };
             match since_the_first {
-                Some(file) => files[at] = file,
+                Some(mut file) => {
+                    let first = &files[at];
+                    let before = |file: &FileChange| {
+                        let texts = file.texts.as_deref();
+                        texts.map(|texts| texts.before.clone())
+                    };
+                    file.is_exact = first.is_exact && before(first) == before(&file);
+                    // Told of the last commit, it holds what the person had changed before the first call.
+                    let began_later = first.is_exact && first.kind != FileKind::New;
+                    file.has_older = first.has_older || file.has_older && began_later;
+                    if first.kind == FileKind::New && file.kind == FileKind::Changed {
+                        file.kind = FileKind::New;
+                    }
+                    files[at] = file;
+                }
                 // Taken back by the later call.
                 None => drop(files.remove(at)),
             }
@@ -276,6 +390,17 @@ impl RealGitDiff {
 }
 
 const HIDDEN_KEY: &str = "[REDACTED_PRIVATE_KEY]";
+
+/// Stands in the place of lines that did not fit.
+fn left_out_note(lines: usize) -> String {
+    format!("[... {lines} lines left out ...]\n")
+}
+
+/// The number in such a note.
+pub(crate) fn left_out_in(line: &str) -> Option<usize> {
+    let lines = line.strip_prefix("[... ")?;
+    lines.strip_suffix(" lines left out ...]")?.parse().ok()
+}
 
 /// Which of `lines` are the content of a private key. One line of it alone looks like any other text.
 fn private_key_lines(lines: &[&str]) -> Vec<bool> {
@@ -558,11 +683,19 @@ fn most_common_lines(old: &[String], new: &[String]) -> Option<Vec<(usize, usize
     Some(common)
 }
 
-/// The files as they are shown: one that was moved is one file with what is different in it, not a
-/// deleted and a new one.
-fn with_moves(files: &[FileChange]) -> Vec<Cow<'_, FileChange>> {
+/// A file that got another place: what was deleted and what is new of `files`, and what is different.
+pub(crate) struct Move {
+    pub from: usize,
+    pub to: usize,
+    pub file: FileChange,
+}
+
+/// The files that were moved, by their place in `files`.
+pub(crate) fn moves(files: &[FileChange]) -> Vec<Move> {
     /// Up to so many are looked at line by line; of more, only those with the same text are found.
     const MOST: usize = 20;
+    /// The same for the bytes of all of them.
+    const MOST_BYTES: usize = 10 * 1024 * 1024;
     /// Of 1,000 parts of the larger one.
     const ALIKE: usize = 500;
     let (mut gone, mut come) = (Vec::new(), Vec::new());
@@ -579,7 +712,8 @@ fn with_moves(files: &[FileChange]) -> Vec<Cow<'_, FileChange>> {
             _ => {}
         }
     }
-    let are_few = gone.len().max(come.len()) <= MOST;
+    let bytes: usize = gone.iter().chain(&come).map(|(_, text)| text.len()).sum();
+    let are_few = gone.len().max(come.len()) <= MOST && bytes <= MOST_BYTES;
     let name = |at: usize| files[at].path.rsplit('/').next();
     let sum = |text: &str| {
         let mut sum = DefaultHasher::new();
@@ -598,8 +732,9 @@ fn with_moves(files: &[FileChange]) -> Vec<Cow<'_, FileChange>> {
                 // All empty files are the same.
                 true if old.trim().is_empty() && name(from) != name(to) => 0,
                 true => 1_000,
-                false if are_few => alikeness(old, new),
-                false => 0,
+                // The sizes alone can say that too little is the same.
+                false if !are_few || old.len().min(new.len()) * 2 < old.len().max(new.len()) => 0,
+                false => alikeness(old, new),
             };
             if alike >= ALIKE {
                 pairs.push((alike, name(from) == name(to), from, to, old, new));
@@ -608,7 +743,7 @@ fn with_moves(files: &[FileChange]) -> Vec<Cow<'_, FileChange>> {
     }
     pairs.sort_by_key(|&(alike, has_same_name, ..)| std::cmp::Reverse((alike, has_same_name)));
     let mut used = HashSet::new();
-    let mut moved = HashMap::new();
+    let mut moves = Vec::new();
     for (_, _, from, to, old, new) in pairs {
         if used.contains(&from) || used.contains(&to) {
             continue;
@@ -616,11 +751,24 @@ fn with_moves(files: &[FileChange]) -> Vec<Cow<'_, FileChange>> {
         used.extend([from, to]);
         let path = format!("{} → {}", files[from].path, files[to].path);
         let file = FileChange::between(&path, Some(old), Some(new));
-        let file = file.unwrap_or_else(|| {
+        let mut file = file.unwrap_or_else(|| {
             let mut file = FileChange::new(&path, false);
             file.text.push_str("[moved, nothing else changed]\n");
             file
         });
+        file.kind = FileKind::Moved;
+        moves.push(Move { from, to, file });
+    }
+    moves
+}
+
+/// The files as they are shown: one that was moved is one file with what is different in it, not a
+/// deleted and a new one.
+fn with_moves(files: &[FileChange]) -> Vec<Cow<'_, FileChange>> {
+    let mut used = HashSet::new();
+    let mut moved = HashMap::new();
+    for Move { from, to, file } in moves(files) {
+        used.extend([from, to]);
         moved.insert(to, file);
     }
     let files = files.iter().enumerate().filter_map(|(at, file)| {
@@ -682,7 +830,10 @@ fn excerpt(text: &str, room: usize) -> String {
         out.push('\n');
     }
     if tail > head {
-        out.push_str(&format!("[... {} lines left out ...]\n", tail - head));
+        // One of them can be the note of an earlier cut.
+        let gone = lines[head..tail].iter();
+        let gone = gone.map(|line| left_out_in(line).unwrap_or(1)).sum();
+        out.push_str(&left_out_note(gone));
     }
     for line in &lines[tail..] {
         out.push_str(line);
@@ -811,10 +962,18 @@ fn file_of(section: &str) -> FileChange {
         .collect();
     for (line, is_secret) in lines.iter().zip(private_key_lines(&bare)) {
         match line.get(..1) {
-            Some(mark) if is_secret => file.push(&format!("{mark}{HIDDEN_KEY}")),
-            _ => file.push(line),
+            Some(mark) if is_secret => {
+                file.push(&format!("{mark}{HIDDEN_KEY}"), MAX_FILE_CHARS_ALONE);
+            }
+            _ => file.push(line, MAX_FILE_CHARS_ALONE),
         }
     }
+    file.say_what_is_left_out();
+    file.kind = match (is_new, is_gone) {
+        (true, _) => FileKind::New,
+        (_, true) => FileKind::Deleted,
+        _ => FileKind::Changed,
+    };
     if lines.is_empty() {
         file.text = match (is_unseen, is_new, is_gone) {
             (true, true, _) => format!("{NEW_UNSEEN}\n"),
@@ -875,7 +1034,7 @@ mod tests {
         // Calls that only know their own part add to each other.
         let part = |text: &str| {
             let mut file = FileChange::new("a", false);
-            file.push(text);
+            file.push(text, MAX_FILE_CHARS);
             RealGitDiff::of(vec![file])
         };
         let mut turn = part("+first");
@@ -1165,11 +1324,231 @@ mod tests {
     }
 
     #[test]
+    fn a_later_note_does_not_take_the_place_of_lines() {
+        let new: String = (0..200).map(|n| format!("line {n}\n")).collect();
+        for note in [SAME_LINES, "[file mode is now 100755]"] {
+            let mut turn = RealGitDiff::of(vec![change(None, Some(&new))]);
+            let next = RealGitDiff::of(vec![FileChange::noted("a", note)]);
+            RealGitDiff::merge(&mut turn, next);
+            let file = &turn.unwrap().files[0];
+            assert_eq!((file.kind, file.additions), (FileKind::New, 200), "{note}");
+            assert!(file.texts.is_some());
+        }
+    }
+
+    #[test]
+    fn a_later_call_that_only_knows_the_last_commit_adds_nothing_older() {
+        let (committed, mine) = ("a\n", "a\nmine\n");
+        let mut turn = RealGitDiff::of(vec![change(Some(mine), Some("a\nmine\n1\n"))]);
+        let mut later = change(Some(committed), Some("a\nmine\n1\n2\n"));
+        later.has_older = true;
+        RealGitDiff::merge(&mut turn, RealGitDiff::of(vec![later]));
+        let file = &turn.unwrap().files[0];
+        assert_eq!((file.additions, file.has_older), (2, false));
+        assert_eq!(file.texts.as_ref().unwrap().before.as_deref(), Some(mine));
+    }
+
+    #[test]
+    fn what_a_later_call_took_back_is_no_change() {
+        let lines = |has_older: bool| {
+            let mut file = FileChange::new("a", false);
+            (file.text, file.additions) = ("@@ -1,0 +2,1 @@\n+x\n".to_string(), 1);
+            file.has_older = has_older;
+            RealGitDiff::of(vec![file])
+        };
+        let back = |kind| {
+            let mut file = FileChange::noted("a", CHANGED_UNSEEN);
+            (file.kind, file.has_older, file.is_taken_back) = (kind, true, true);
+            RealGitDiff::of(vec![file])
+        };
+        let mut turn = lines(false);
+        RealGitDiff::merge(&mut turn, back(FileKind::Changed));
+        assert!(turn.is_none());
+        // The change of the person went with it.
+        let mut turn = lines(true);
+        RealGitDiff::merge(&mut turn, back(FileKind::Changed));
+        let file = &turn.unwrap().files[0];
+        assert_eq!(
+            (file.text.trim_end(), file.has_older),
+            (CHANGED_UNSEEN, true)
+        );
+        let mut turn = lines(false);
+        turn.as_mut().unwrap().files[0].kind = FileKind::New;
+        RealGitDiff::merge(&mut turn, back(FileKind::Deleted));
+        assert!(turn.is_none());
+        // It lay there before the turn, so it is not back where it was.
+        let mut turn = lines(false);
+        turn.as_mut().unwrap().files[0].kind = FileKind::New;
+        RealGitDiff::merge(&mut turn, back(FileKind::Changed));
+        assert!(turn.is_some());
+    }
+
+    #[test]
+    fn what_the_person_had_changed_is_not_forgotten_between_two_calls() {
+        let first = |kind| {
+            let mut file = change(Some("one\nmine\n"), Some("one\nmine\n1\n"));
+            (file.kind, file.is_exact) = (kind, true);
+            Some(RealGitDiff::of(vec![file]).unwrap())
+        };
+        // It was saved in a form that is no text for Mirk.
+        let unreadable = |has_older: bool| {
+            let mut file = FileChange::new("a", true);
+            (file.text, file.additions) = ("@@ -1,0 +2,3 @@\n+x\n+y\n+z\n".to_string(), 3);
+            file.has_older = has_older;
+            RealGitDiff::of(vec![file])
+        };
+        let back = || {
+            let mut file = FileChange::noted("a", CHANGED_UNSEEN);
+            (file.has_older, file.is_taken_back) = (true, true);
+            RealGitDiff::of(vec![file])
+        };
+        let mut turn = first(FileKind::Changed);
+        RealGitDiff::merge(&mut turn, unreadable(true));
+        assert!(turn.as_ref().unwrap().files[0].has_older);
+        RealGitDiff::merge(&mut turn, back());
+        assert!(turn.is_some(), "the lines of the person are gone");
+        // Nobody had changed this one.
+        let mut turn = first(FileKind::Changed);
+        RealGitDiff::merge(&mut turn, unreadable(false));
+        RealGitDiff::merge(&mut turn, back());
+        assert!(turn.is_none());
+        let mut turn = first(FileKind::New);
+        RealGitDiff::merge(&mut turn, unreadable(true));
+        assert!(!turn.unwrap().files[0].has_older);
+    }
+
+    #[test]
+    fn what_is_told_of_the_last_commit_takes_the_place_of_lines() {
+        let lines = |kind, additions: usize, has_older: bool| {
+            let mut file = FileChange::new("a", has_older);
+            file.text = format!("@@ -1,0 +2,{additions} @@\n{}", "+x\n".repeat(additions));
+            (file.kind, file.additions, file.has_older) = (kind, additions, has_older);
+            RealGitDiff::of(vec![file])
+        };
+        // The same lines once more, and one more.
+        let mut turn = lines(FileKind::Changed, 1, false);
+        RealGitDiff::merge(&mut turn, lines(FileKind::Changed, 2, true));
+        assert_eq!(turn.unwrap().files[0].additions, 2);
+        // This call committed what the first one did, so its lines come on top.
+        let mut turn = lines(FileKind::Changed, 1, false);
+        RealGitDiff::merge(&mut turn, lines(FileKind::Changed, 2, false));
+        assert_eq!(turn.unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn a_text_that_is_cut_twice_says_how_much_is_missing() {
+        let once = excerpt(&"+x\n".repeat(9_000), 0);
+        assert_eq!(left_out_in(once.trim_end()), Some(9_000));
+        assert_eq!(excerpt(&once, 0), once);
+    }
+
+    #[test]
     fn deleted_and_binary_files_are_named() {
         let raw = "diff --git a/x.rs b/x.rs\ndeleted file mode 100644\n--- a/x.rs\n+++ /dev/null\n\
                    @@ -1 +0,0 @@\n-gone\ndiff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n";
         let diff = parse_git_diff_output(raw).unwrap();
         assert_eq!(diff.file_path, "x.rs, p.png");
         assert!(diff.for_judge().contains(CHANGED_UNSEEN));
+    }
+
+    fn change(before: Option<&str>, after: Option<&str>) -> FileChange {
+        let texts = Texts {
+            before: before.map(str::to_string),
+            after: after.map(str::to_string),
+        };
+        FileChange::of_texts("a", texts).unwrap()
+    }
+
+    #[test]
+    fn the_card_and_the_judge_get_what_they_got() {
+        let new: String = (0..10_000).map(|n| format!("line {n}\n")).collect();
+        let diff = RealGitDiff::of(vec![change(None, Some(&new))]).unwrap();
+        assert_eq!((diff.lines.len(), diff.additions), (SHOWN_LINES, 10_000));
+        assert!(diff.for_judge().len() < JUDGE_CHARS + 500);
+    }
+
+    #[test]
+    fn ten_thousand_lines_from_git_are_all_there() {
+        let long = "x".repeat(60);
+        let lines: String = (0..10_000).map(|n| format!("+{n} {long}\n")).collect();
+        let raw = format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,10000 @@\n{lines}");
+        let diff = parse_git_diff_output(&raw).unwrap();
+        assert_eq!(diff.files[0].text.lines().count(), 10_001);
+        assert!(diff.files[0].text.contains("+9999 "));
+        assert!(diff.for_judge().len() < JUDGE_CHARS + 500);
+    }
+
+    #[test]
+    fn what_is_cut_says_so() {
+        let new: String = (0..60_000).map(|n| format!("line {n}\n")).collect();
+        let text = change(None, Some(&new)).text;
+        let shown = text.lines().filter(|line| line.starts_with('+')).count();
+        let last = text.lines().last().and_then(left_out_in);
+        assert_eq!(last.map(|left_out| shown + left_out), Some(60_000));
+
+        let text = change(None, Some(&format!("{}\n", "ş".repeat(5_000)))).text;
+        assert!(text.ends_with("ş … (3001 more characters)\n"), "{text}");
+        assert!(!change(None, Some("short\n")).text.contains('…'));
+    }
+
+    #[test]
+    fn a_secret_at_the_cut_is_hidden() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        for before in (MAX_LINE_CHARS - 45)..=MAX_LINE_CHARS {
+            let line = format!("{} {token}\n", "x".repeat(before - 2));
+            let text = change(None, Some(&line)).text;
+            assert!(
+                !text.contains("ghp_a1B2"),
+                "{before}: {}",
+                &text[text.len() - 90..]
+            );
+        }
+    }
+
+    #[test]
+    fn new_stays_new_and_exact_is_lost_when_the_text_before_changes() {
+        let exact = |file: FileChange| {
+            let file = FileChange {
+                is_exact: true,
+                ..file
+            };
+            RealGitDiff::of(vec![file])
+        };
+        let merged = |first, last| {
+            let mut turn = exact(first);
+            RealGitDiff::merge(&mut turn, exact(last));
+            let file = turn.unwrap().files.remove(0);
+            (file.kind, file.is_exact)
+        };
+        let (one, two) = (Some("1\n"), Some("1\n2\n"));
+        let new = merged(change(None, one), change(one, two));
+        assert_eq!(new, (FileKind::New, true));
+        let changed = merged(change(one, two), change(two, Some("1\n2\n3\n")));
+        assert_eq!(changed, (FileKind::Changed, true));
+        // The person wrote a line in between.
+        let other = merged(
+            change(one, two),
+            change(Some("0\n1\n2\n"), Some("0\n1\n2\n3\n")),
+        );
+        assert_eq!(other, (FileKind::Changed, false));
+        assert_eq!(
+            merged(change(one, two), change(two, None)).0,
+            FileKind::Deleted
+        );
+    }
+
+    #[test]
+    fn huge_files_are_not_compared_line_by_line() {
+        let text = |lines: usize, end: &str| {
+            let lines = (0..lines).map(|n| format!("line {n} {}\n", "x".repeat(90)));
+            lines.collect::<String>() + end
+        };
+        let moved = |lines: usize| {
+            let (old, new) = (text(lines, ""), text(lines, "end\n"));
+            let mut files = vec![change(Some(&old), None), change(None, Some(&new))];
+            files[1].path = "b".into();
+            moves(&files).len()
+        };
+        assert_eq!((moved(100), moved(60_000)), (1, 0));
     }
 }
