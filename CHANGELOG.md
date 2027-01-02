@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
 ### Added
 - **Mirk on a server, in any browser.** `mirk web on` opens the page of Mirk at the address of a Linux server, for every
   computer and phone: with https, a certificate that Mirk gets and renews itself, and a password. No domain and no ssh
@@ -16,9 +18,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   bring the code back or type the one that Mirk shows. No command on the server is needed any more.
 - The start page offers *Sign in to Claude* when nothing is connected yet.
 - *Providers* shows who is signed in with the password, and signs out there or everywhere.
+- **A layout for phones.** The choices under the message box stand in one row that a finger moves, buttons and rows are
+  large enough for a finger, and the message box moves up when the keyboard opens. A finger that stays on a chat
+  opens its menu. Enter begins a new line on a phone; the arrow sends.
 
 ### Changed
 - *Reconnect* uses the same steps as *Connect*, and goes on when the page was closed or loaded again meanwhile.
+
+### Fixed
+- **Long answers no longer fill the memory.** While an answer was written, Mirk kept thousands of copies of its whole
+  text and sent all of it to every page several times a second. Now a page gets only the new words, and messages that it
+  has already do not come again. On a phone this saves most of the data.
+- Long chats are sent packed to browsers elsewhere.
+- Mirk as a service on Linux gives memory back sooner.
 
 ## [0.11.1] - 2027-01-02
 
@@ -506,7 +518,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/wapisocom/mirk/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/wapisocom/mirk/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/wapisocom/mirk/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/wapisocom/mirk/compare/v0.9.2...v0.10.0

@@ -233,7 +233,7 @@ binary from the GitHub release (checked against `SHA256SUMS`) and otherwise buil
 Recommended (download, read, then run):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.11.1/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.12.0/scripts/install.sh
 less install.sh
 bash install.sh
 ```
@@ -241,22 +241,50 @@ bash install.sh
 One-liner pinned to the same tag (only if you trust the repository and the tag):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.11.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.12.0/scripts/install.sh | bash
 ```
 
-Options: `--version <tag>`, `--from-source`, `--service`, `--yes`.
+Options: `--version <tag>`, `--from-source`, `--web`, `--service`, `--yes`.
 
 There are prebuilt programs for Macs with Apple silicon and for Linux on x64 and arm64 with glibc 2.28 or newer
 (Ubuntu 20.04, Debian 10, RHEL 8, Fedora 29, Amazon Linux 2023 or later). On other systems the installer says so and
 builds from source, which takes a while and needs a C compiler (`build-essential`).
 
-### A Linux server without a screen
+### A Linux server in any browser
+
+Mirk runs on the server, and you use it at an address of its own, on any computer or phone, with a password. Sign in to
+the server with ssh once and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.12.0/scripts/install.sh | sudo bash -s -- --web
+```
+
+It sets Mirk up so that it keeps running and starts with the server, gets a free certificate from Let's Encrypt, and
+ends with an address and a password. Open the address, type the password, and press *Sign in to Claude*. You need no
+domain. Mirk is installed already? Then `mirk web on` is enough.
+
+| Command | What it does |
+|---|---|
+| `mirk web on` | opens the page, or repairs it; `mirk web on mirk.example.org` uses a domain |
+| `mirk web status` | says whether it is open, and who is signed in |
+| `mirk web password` | makes a new password and signs everybody out |
+| `mirk web off` | closes the page; Mirk goes on |
+
+- Whoever has the password can do on the server what Mirk can do. As root, that is everything.
+- The server needs an address on the internet, and the ports 443 and 80 open in the firewall of your provider.
+- If websites or a control panel use these ports, they keep them. Mirk then takes port 8443, and the address ends with
+  `:8443`.
+- Every certificate is listed in public, so strangers find the address and try passwords. Mirk makes the password
+  itself, and lets nobody try many.
+- At home behind a router, let the router pass the two ports on to the computer.
+
+### A Linux server, only through ssh
 
 Mirk runs on the server, and you use it in the browser of the computer you sit at. Sign in to the server with ssh as
 the person whose projects Mirk should work with, and run:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.11.1/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.12.0/scripts/install.sh
 bash install.sh --service
 ```
 
@@ -268,7 +296,7 @@ ssh -L 7421:127.0.0.1:7420 you@your-server
 ```
 
 While it is connected, open `http://localhost:7421`. To sign in to Claude, Codex or Antigravity, press *Connect* in
-*Providers*: Mirk shows the command to run on the server.
+*Providers*.
 
 | Command | What it does |
 |---|---|
@@ -281,7 +309,7 @@ While it is connected, open `http://localhost:7421`. To sign in to Claude, Codex
 - It can work in your home folder, `/srv`, `/var/www` and `/opt`. To allow others, name them and set it up again:
   `MIRK_ALLOWED_ROOTS=/data:/projects mirk service install`. Settings that it has already stay.
 - Behind a proxy, set `HTTPS_PROXY` in the terminal before `mirk service install`, which takes it over.
-- Mirk only listens on the server itself. Do not open its port to the network; ssh is the way in.
+- Mirk only listens on the server itself. Do not open its port to the network; ssh is the way in, or `mirk web on`.
 - Other users of the server and their websites cannot use your Mirk. When Mirk does not know who asks, its page
   asks for the key and says where to find it.
 - To work on a server without installing Mirk there, use *Connect a computer* in the Mirk on your own computer.
@@ -328,6 +356,7 @@ cargo run --release -p mirk-cli          # starts the local daemon and opens the
 mirk                       # start the daemon and open Studio (http://127.0.0.1:7420)
 mirk daemon                # daemon only
 mirk service install       # Linux server: keep it running and start it with the computer
+mirk web on                # Linux server: open it in any browser, with a password
 mirk models                # list known models and benchmark axes
 mirk route "fix the failing login test"   # preview which model and effort would be chosen
 mirk workflow              # compile and preview the default workflow DAG
@@ -410,8 +439,8 @@ mirk/
   puts into `localStorage` or cookies there is gone when it is loaded again.
 - Child processes have time and output limits; secrets are redacted from streamed output.
 
-This is not a substitute for a security review of your own setup. There is **no TLS** in the daemon: use a
-reverse proxy for anything beyond loopback. Read [SECURITY.md](./SECURITY.md) for the full threat model and
+This is not a substitute for a security review of your own setup. Only the page of `mirk web on` has TLS. For a hub,
+use a reverse proxy. Read [SECURITY.md](./SECURITY.md) for the full threat model and
 the known limitations before exposing hub mode anywhere.
 
 ---

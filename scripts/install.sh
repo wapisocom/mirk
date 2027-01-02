@@ -10,7 +10,7 @@ set -euo pipefail
 
 REPO="wapisocom/mirk"
 # Keep in sync with the workspace version in Cargo.toml (bumped at release time).
-MIRK_VERSION="${MIRK_VERSION:-v0.11.1}"
+MIRK_VERSION="${MIRK_VERSION:-v0.12.0}"
 # What sets up a server often starts scripts without HOME. Then `~` is the folder of the user.
 if [ -z "${HOME:-}" ]; then
   unset HOME
@@ -60,7 +60,7 @@ done
 
 case "$MIRK_VERSION" in
   v[0-9]*) ;;
-  *) echo "Version must be a release tag such as v0.11.1 (got: $MIRK_VERSION)" >&2; exit 2 ;;
+  *) echo "Version must be a release tag such as v0.12.0 (got: $MIRK_VERSION)" >&2; exit 2 ;;
 esac
 
 if [ "$WITH_WEB" = 1 ]; then
