@@ -45,7 +45,7 @@ const MARK: &str = "# Written by `mirk service install`.";
 const USUAL_ADDRESS: &str = "127.0.0.1:7420";
 /// What the service takes over from the terminal. systemd starts programs with almost nothing set.
 /// No keys: everybody on the computer can ask systemd for these.
-const TAKEN_OVER: [&str; 20] = [
+const TAKEN_OVER: [&str; 21] = [
     "PATH",
     "LANG",
     "LC_ALL",
@@ -54,6 +54,7 @@ const TAKEN_OVER: [&str; 20] = [
     "MIRK_ALLOWED_ROOTS",
     "MIRK_AUTO_INSTALL",
     "MIRK_DB_PATH",
+    PAGE_FOR,
     "MIRK_USAGE_CHECKS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -67,8 +68,11 @@ const TAKEN_OVER: [&str; 20] = [
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
 ];
+/// The user who set up the service of the whole computer with sudo. They open its page through ssh
+/// under their own name, not as root.
+const PAGE_FOR: &str = "MIRK_PAGE_FOR";
 /// Everybody has these, so nobody is told about them.
-const USUAL: [&str; 5] = ["PATH", "LANG", "LC_ALL", "HOME", "MIRK_SERVICE"];
+const USUAL: [&str; 6] = ["PATH", "LANG", "LC_ALL", "HOME", "MIRK_SERVICE", PAGE_FOR];
 
 /// The service of the person who asks. Root has one of the whole computer, everybody else their own.
 struct Service {
@@ -175,7 +179,11 @@ impl Service {
         }
 
         let kept = before.as_deref().map(settings_in).unwrap_or_default();
-        let (mut settings, left_out) = settings(|name| std::env::var(name).ok(), &kept);
+        let now = |name: &str| {
+            let name = if name == PAGE_FOR { "SUDO_UID" } else { name };
+            std::env::var(name).ok()
+        };
+        let (mut settings, left_out) = settings(now, &kept);
         if self.is_root() {
             settings.push(("HOME".into(), self.home.display().to_string()));
         }

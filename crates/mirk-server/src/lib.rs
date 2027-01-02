@@ -38,6 +38,7 @@ pub mod terminal;
 mod token_use;
 mod tool_setup;
 mod turn_checks;
+mod visitor;
 
 use crate::agent_turns::{Call, Place, Purpose, Resume, TurnScope};
 use crate::answer_check::{Answer, AnswerCheck, Findings, Worker};
@@ -2066,6 +2067,16 @@ pub fn local_request_allowed(
     true
 }
 
+/// Somebody opens the page of Mirk in a tab of its own, for example with a link in a chat or in a
+/// mail. The website with the link sees nothing of it, and the page alone changes nothing.
+fn is_visit(req: &axum::extract::Request) -> bool {
+    let says = |name: &str, value: &str| req.headers().get(name).is_some_and(|it| it == value);
+    req.method() == axum::http::Method::GET
+        && req.uri().path() == "/"
+        && says("sec-fetch-mode", "navigate")
+        && says("sec-fetch-dest", "document")
+}
+
 /// Largest request body accepted by any route except the Claude export upload.
 const DEFAULT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -2208,6 +2219,9 @@ async fn gate_request(
             // A page that is shown has an origin of its own, so its files are asked for from
             // elsewhere. Who asks knows the ticket.
             Ok((host, _, _)) if is_shown => local_request_allowed(host.as_deref(), None, None),
+            Ok((host, origin, _)) if is_visit(&req) => {
+                local_request_allowed(host.as_deref(), origin.as_deref(), None)
+            }
             Ok((host, origin, site)) => {
                 local_request_allowed(host.as_deref(), origin.as_deref(), site.as_deref())
             }
@@ -2429,8 +2443,8 @@ async fn studio_start_handler() -> impl IntoResponse {
 }
 
 /// Client-side glue injected in front of the studio script. It is the "same origin" token
-/// flow: the page that the daemon itself serves receives the daemon token (local mode only;
-/// a hub never embeds it and asks the operator for it instead) and attaches it to same-origin
+/// flow: the page that the daemon itself serves receives the daemon token (local mode only, and only
+/// for its own user; everybody else is asked for it) and attaches it to same-origin
 /// `fetch`/`WebSocket` traffic. It also supplies the single-use approval nonce for approve clicks.
 /// (Provider install / sign-in never asks for confirmation: it is a feature of the local app.)
 const STUDIO_AUTH_SHIM: &str = r##"(function () {
@@ -2449,7 +2463,7 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
       var t = window.localStorage.getItem("mirk_token");
       if (!t && !asked) {
         asked = true;
-        t = (window.prompt("Mirk hub access token:") || "").trim();
+        t = (window.prompt(__MIRK_QUESTION__) || "").trim();
         if (t) window.localStorage.setItem("mirk_token", t);
       }
       return t || "";
@@ -2501,10 +2515,34 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
 })();
 "##;
 
-async fn studio_js_handler(State(state): State<AppState>) -> impl IntoResponse {
+/// What the page asks a person for whom it has no token.
+fn token_question(mode: DaemonMode) -> String {
+    if mode == DaemonMode::Hub {
+        return "Mirk hub access token:".into();
+    }
+    let file = default_token_path();
+    let file = file.display();
+    format!("Mirk could not see that this is you, so it asks for its key. To see the key, run this on the computer with Mirk, with sudo if Mirk runs as root:\n\ncat {file}")
+}
+
+async fn studio_js_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     // Only the loopback-only local daemon may hand its token to the page it serves.
-    let embedded = (state.mode == DaemonMode::Local).then(|| format!("\"{}\"", state.auth_token()));
-    let shim = STUDIO_AUTH_SHIM.replace("__MIRK_TOKEN__", embedded.as_deref().unwrap_or("null"));
+    let may_have = state.mode == DaemonMode::Local && visitor::may_have_token(peer, &headers).await;
+    let token = if may_have {
+        serde_json::json!(state.auth_token())
+    } else {
+        serde_json::Value::Null
+    };
+    let shim = STUDIO_AUTH_SHIM
+        .replace("__MIRK_TOKEN__", &token.to_string())
+        .replace(
+            "__MIRK_QUESTION__",
+            &serde_json::json!(token_question(state.mode)).to_string(),
+        );
     (
         [
             (

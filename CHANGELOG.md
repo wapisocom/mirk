@@ -21,8 +21,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   of 0.11.0 needed glibc 2.39 (Ubuntu 24.04, Debian 13).
 - The installer tries the new program before it replaces the old one. If it does not start, the installer says why and
   builds from source. For root it installs to `/usr/local/bin`. It also says when another `mirk` is found first.
+- On Linux, only the user of Mirk gets a page that can work with it, also through ssh. Before, every other user and
+  every website on the same computer could ask for that page. Whoever is not known is asked for the key.
 - `mirk daemon` says so when Mirk already runs, also as a service at another address, and `mirk` no longer starts a text browser on a
   Linux without a screen.
+
+### Fixed
+- A link to Mirk, for example in a chat or in a mail, opens it. Before, the page only said "Forbidden".
 
 ## [0.11.0] - 2027-01-02
 

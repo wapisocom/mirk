@@ -143,6 +143,35 @@ async fn local_http_requires_token_and_guard_returns_403() {
         .unwrap();
     assert_eq!(r.status(), 403);
 
+    // A link on a website may open the page in a tab, and nothing else.
+    let from_elsewhere = |path: &str, mode: &str, dest: &str, host: &str| {
+        let asked = http.get(format!("{base}{path}"));
+        let asked = asked.header("sec-fetch-site", "cross-site");
+        let asked = asked.header("sec-fetch-mode", mode);
+        asked.header("sec-fetch-dest", dest).header("host", host)
+    };
+    let own = base.trim_start_matches("http://");
+    for (path, mode, dest, host, expected) in [
+        ("/", "navigate", "document", own, 200),
+        ("/", "navigate", "iframe", own, 403),
+        ("/", "no-cors", "document", own, 403),
+        ("/", "navigate", "document", "evil.example:7420", 403),
+        ("/app.js", "navigate", "document", own, 403),
+        ("/app.js", "no-cors", "script", own, 403),
+        ("/api/v1/threads", "navigate", "document", own, 403),
+    ] {
+        let asked = from_elsewhere(path, mode, dest, host).header("authorization", bearer(&token));
+        let status = asked.send().await.unwrap().status();
+        assert_eq!(status, expected, "{path} {mode} {dest} {host}");
+    }
+    let posted = http
+        .post(format!("{base}/"))
+        .header("sec-fetch-site", "cross-site");
+    let posted = posted
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document");
+    assert_eq!(posted.send().await.unwrap().status(), 403);
+
     // /health is public but never lists agents without the token
     let h: Value = http
         .get(format!("{base}/health"))

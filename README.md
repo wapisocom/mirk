@@ -282,7 +282,8 @@ While it is connected, open `http://localhost:7421`. To sign in to Claude, Codex
   `MIRK_ALLOWED_ROOTS=/data:/projects mirk service install`. Settings that it has already stay.
 - Behind a proxy, set `HTTPS_PROXY` in the terminal before `mirk service install`, which takes it over.
 - Mirk only listens on the server itself. Do not open its port to the network; ssh is the way in.
-- Everybody with an account on the server can open your Mirk and work as you. Use it on servers that are yours alone.
+- Other users of the server and their websites cannot use your Mirk. When Mirk does not know who asks, its page
+  asks for the key and says where to find it.
 - To work on a server without installing Mirk there, use *Connect a computer* in the Mirk on your own computer.
 
 The Windows x64 programs are code-signed (Authenticode, `CN=WAPI Solutions LLC`, since v0.7.2) and listed in

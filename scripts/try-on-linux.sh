@@ -121,8 +121,11 @@ ssh "${options[@]}" -N -L 7421:127.0.0.1:7420 "$WHO@127.0.0.1" &
 tunnel=$!
 until_ok curl -fsS http://localhost:7421/health || fail "no way through ssh"
 has "<html" "$(curl -fsS http://localhost:7421/)"
-curl -fsS http://localhost:7421/app.js -o "$RUNNER_TEMP/app.js"
-token="$(sed -n 's/.*EMBEDDED_TOKEN = "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/app.js")"
+# What a browser sends along. Only the user of Mirk gets the token, no matter who asks here.
+token_at() { curl -fsS -H 'Sec-Fetch-Dest: script' "$1/app.js" | sed -n 's/.*EMBEDDED_TOKEN = "\([^"]*\)".*/\1/p'; }
+token="$(token_at http://localhost:7421)"
+[ -n "$token" ] || fail "the page does not know its user"
+[ -z "$(token_at "$ADDRESS")" ] || fail "somebody else on this computer gets the token"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Origin: http://localhost:7421' http://localhost:7421/api/v1/threads)" = 200 ] || fail "the page cannot ask for the chats"
 kill "$tunnel"
 
@@ -172,6 +175,8 @@ answers || fail "it does not answer"
 systemctl is-enabled mirk
 has "127.0.0.1:7460" "$(sudo mirk service install --bind 127.0.0.1:7460 2>&1)"
 curl -fsS http://127.0.0.1:7460/health
+[ -n "$(token_at http://127.0.0.1:7460)" ] || fail "the page does not know who set it up with sudo"
+[ -z "$(ssh "${options[@]}" "$WHO@127.0.0.1" "$(declare -f token_at); token_at http://127.0.0.1:7460")" ] || fail "somebody else gets root's token"
 has "already running at http://127.0.0.1:7460" "$(sudo mirk daemon 2>&1 || true)"
 has "127.0.0.1:7460" "$(sudo mirk service install 2>&1)"   # it keeps the address
 has "no longer runs" "$(sudo mirk service remove 2>&1)"
