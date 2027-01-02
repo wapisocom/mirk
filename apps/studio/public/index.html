@@ -616,7 +616,7 @@
       <div id="modal-pane-companies" class="modal-body" role="tabpanel" aria-labelledby="modal-tab-companies">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <div style="font-size:12.5px;color:var(--text-secondary);">
-            Uses the tools signed in on this computer or your Morse API key.
+            Uses the tools signed in on <span data-here>this computer</span> or your Morse API key.
           </div>
           <button id="probe-sdks-btn" type="button" class="selector-pill">Re-check</button>
         </div>
@@ -634,6 +634,20 @@
             <button id="computers-add" type="button" class="selector-pill" aria-haspopup="dialog">Connect a computer</button>
           </div>
           <div id="computers-list" class="computers-list"></div>
+        </section>
+
+        <section id="web-part" class="computers-part" aria-labelledby="web-title" hidden>
+          <div class="devsly-head">
+            <div>
+              <h2 id="web-title" class="devsly-title">Signed in with the password</h2>
+              <div id="web-note" class="devsly-sub">Whoever is listed here can use this page.</div>
+            </div>
+            <div class="web-outs">
+              <button id="web-sign-out" type="button" class="selector-pill">Sign out</button>
+              <button id="web-sign-out-all" type="button" class="selector-pill">Sign out everywhere</button>
+            </div>
+          </div>
+          <ul id="web-devices" class="web-devices"></ul>
         </section>
 
         <section id="devsly-card" class="devsly-card" aria-labelledby="devsly-card-title">

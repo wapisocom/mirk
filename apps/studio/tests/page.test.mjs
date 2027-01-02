@@ -202,7 +202,7 @@ const hangs = () => new Promise(() => {});
  * the page of a session; `sent` is what that window was told about it. `stored` is what the browser
  * keeps from one start to the next. With `clock`, time goes on with `pass(ms)`.
  */
-function openPage(answer, { desktop = false, stored = new Map(), clock = false } = {}) {
+function openPage(answer, { desktop = false, web = false, stored = new Map(), clock = false } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, fakeElement());
@@ -247,6 +247,7 @@ function openPage(answer, { desktop = false, stored = new Map(), clock = false }
   const time = fakeClock();
   const listeners = new Map();
   const window = {
+    MIRK_WEB: web,
     document,
     fetch,
     console,
@@ -4908,10 +4909,11 @@ test("Connect, Compact and the wait for a sign-in go on although a request hangs
   await page.pass(5000);
   assert.equal(page.run("connectFlows.codex.active"), false);
   calls.clear();
-  hanging = ["GET providers"];
-  page.run('reconnectProvider("claude_code")');
-  await page.pass(5000);
-  assert.deepEqual([calls.get("POST login"), page.run("connectFlows.claude_code.phase")], [1, "Connected"]);
+  hanging = ["GET job"];
+  page.run('connectProvider("claude_code", { relogin: true })');
+  await page.pass(15000);
+  assert.deepEqual([calls.get("POST connect"), page.run("connectFlows.claude_code.phase")], [1, "Connected"]);
+  assert.deepEqual(page.asked("/api/v1/providers/claude_code/connect").at(-1).body, { again: true });
 });
 
 test("Stop also stops a message that has no answer yet, and it is not sent again", async () => {
@@ -5020,18 +5022,199 @@ test("what only reads has no id, so that the service can drop it", async () => {
   assert.ok(page.asked("/api/v1/threads/a/cancel")[0].id);
 });
 
+const CLAUDE = { provider_id: "claude_code", company_name: "Claude", installed: true, models: [] };
+const JOB = "/api/v1/providers/claude_code/job";
+
+/** A page whose service signs in to Claude, and what its job says now. */
+function openSignIn(job) {
+  const page = openPage(
+    (method, path) => {
+      if (path === JOB) {
+        if (page.isAway) throw new TypeError("Failed to fetch");
+        if (method === "DELETE") page.job = { active: false, phase: "failed", cancelled: true };
+        return { job: page.job };
+      }
+      if (path === `${JOB}/answer`) return page.answers?.() || [202, {}];
+      if (path === "/api/v1/providers") return { providers: [CLAUDE], connecting: page.job.active ? ["claude_code"] : [] };
+    },
+    { clock: true }
+  );
+  page.job = { active: true, phase: "signing_in", message: "Open it", awaiting_user: true, ...job };
+  page.card = () => page.run(`signInStepsHtml("claude_code", connectFlows.claude_code)`);
+  page.run(`state.providers = ${JSON.stringify([CLAUDE])}`);
+  return page;
+}
+
 test("Cancel ends a sign-in also in the service, and a sign-in is never begun twice", async () => {
-  const { waits, release } = held();
-  const page = openPage((_, path) => path.endsWith("/login") && waits, { clock: true });
-  page.run('state.providers = [{ provider_id: "claude_code", company_name: "Claude", installed: true }]');
-  const over = page.run('reconnectProvider("claude_code")');
+  const page = openSignIn();
+  const over = page.run('connectProvider("claude_code", { relogin: true })');
+  page.run('connectProvider("claude_code")');
   await page.pass(10000);
-  const logins = page.asked("/api/v1/providers/claude_code/login");
-  assert.deepEqual(logins.map((login) => login.id), [undefined], "the service finishes what has an id");
+  assert.equal(page.asked("/api/v1/providers/claude_code/connect").length, 1);
   page.run("connectFlows.claude_code.cancel()");
+  await page.pass(3000);
   await over;
   assert.equal(page.run("connectFlows.claude_code.text"), "Cancelled.");
-  release();
+});
+
+test("on a server the person opens an address and brings the code back", async () => {
+  const page = openSignIn({ login_url: "https://claude.ai/oauth?a=1&b=2", asks_code: true });
+  page.run('connectProvider("claude_code")');
+  await page.pass(3000);
+  assert.match(page.card(), /href="https:\/\/claude\.ai\/oauth\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">Open Claude</);
+  assert.match(page.card(), /data-sign-in-answer="claude_code"/);
+  page.run('form = { elements: { code: { value: " abc#def ", focus() {} } } }');
+  await page.run('bringSignInCode("claude_code", form)');
+  assert.deepEqual(page.asked(`${JOB}/answer`)[0].body, { text: "abc#def" });
+  assert.equal(page.run("form.elements.code.value"), "");
+  assert.equal(page.card(), "", "there is nothing to do while it is checked");
+  page.job = { ...page.job, trouble: "That <code> was not accepted." };
+  await page.pass(3000);
+  assert.match(page.card(), /role="alert">That &lt;code&gt; was not accepted\./);
+  // A code that the service does not take stays in the field.
+  page.answers = () => [409, { error: "This does not look like the code." }];
+  page.run('form.elements.code.value = "two words"');
+  await page.run('bringSignInCode("claude_code", form)');
+  assert.equal(page.run("form.elements.code.value"), "two words");
+  assert.match(page.element("sdk-action-banner").textContent, /does not look like the code/);
+  page.job = { active: false, phase: "done", models: 3 };
+  await page.pass(3000);
+  assert.deepEqual([page.card(), page.run("connectFlows.claude_code.phase")], ["", "Connected"]);
+});
+
+test("a code for the other page is shown to be copied, and only https is opened", async () => {
+  const page = openSignIn({ login_url: "https://auth.openai.com/codex/device", user_code: "0EZX-BG50Y" });
+  page.run('connectProvider("claude_code")');
+  await page.pass(3000);
+  assert.match(page.card(), /<output[^>]*>0EZX-BG50Y<\/output>/);
+  assert.doesNotMatch(page.card(), /<form/);
+  page.job = { ...page.job, login_url: "javascript:alert(1)" };
+  await page.pass(3000);
+  assert.equal(page.card(), "");
+});
+
+test("a sign-in goes on in a page that was loaded again meanwhile", async () => {
+  const page = openSignIn({ login_url: "https://claude.ai/oauth", asks_code: true });
+  page.run("state.providers = []");
+  page.run(`applyProvidersPayload(${JSON.stringify({ providers: [CLAUDE], connecting: ["claude_code"] })})`);
+  await page.pass(3000);
+  assert.match(page.card(), /Open Claude/);
+  assert.ok(page.element("brain-modal-backdrop").classList.contains("is-open"));
+  assert.equal(page.asked("/api/v1/providers/claude_code/connect").length, 0);
+});
+
+test("the sign-in of ChatGPT is found under both of its names", async () => {
+  const CHATGPT = { provider_id: "open_ai_codex", company_name: "OpenAI", installed: true, models: [] };
+  const at = "/api/v1/providers/open_ai_codex/job";
+  const job = { active: true, phase: "signing_in", awaiting_user: true, login_url: "https://auth.openai.com/codex/device", user_code: "0EZX-BG50Y" };
+  const page = openPage((method, path) => (path === at ? { job } : undefined), { clock: true });
+  const answer = JSON.stringify({ providers: [CHATGPT], connecting: ["openai_codex"] });
+  page.run("state.providers = []");
+  page.run(`applyProvidersPayload(${answer})`);
+  await page.pass(3000);
+  const card = page.run('signInStepsHtml("open_ai_codex", connectFlows.open_ai_codex)');
+  assert.match(card, />Open ChatGPT</);
+  assert.match(card, /0EZX-BG50Y/);
+  assert.match(card, /turn on device code sign-in/);
+  // The next answer begins no second one.
+  page.run(`applyProvidersPayload(${answer})`);
+  await page.pass(3000);
+  assert.deepEqual(page.run("Object.keys(connectFlows).join()"), "open_ai_codex");
+});
+
+test("a phone that was put away for minutes finds its sign-in as it was", async () => {
+  const page = openSignIn({ login_url: "https://claude.ai/oauth", asks_code: true });
+  page.run('connectProvider("claude_code")');
+  await page.pass(3000);
+  page.isAway = true;
+  await page.pass(5 * 60 * 1000);
+  assert.match(page.card(), /Open Claude/);
+  assert.equal(page.run("connectFlows.claude_code.active"), true);
+  page.isAway = false;
+  page.job = { active: false, phase: "done", models: 3 };
+  await page.pass(5000);
+  assert.equal(page.run("connectFlows.claude_code.phase"), "Connected");
+
+  // Without anything to do for the person, a service that is gone is told about.
+  const other = openSignIn({ awaiting_user: false, phase: "installing" });
+  other.run('connectProvider("claude_code")');
+  await other.pass(3000);
+  other.isAway = true;
+  await other.pass(60 * 1000);
+  assert.match(other.run("connectFlows.claude_code.text"), /Could not reach/);
+});
+
+test("what the page begins with hidden is hidden", () => {
+  const css = fs.readFileSync(new URL("../public/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, names, what]) => [names.split(",").map((name) => name.trim()), what]);
+  const all = (isIt) => new Set(rules.filter(([, what]) => isIt.test(what)).flatMap(([names]) => names));
+  const shown = all(/(^|[;\s])display:\s*(?!none)/);
+  const hidden = all(/(^|[;\s])display:\s*none/);
+  const wrong = [];
+  const around = [];
+  for (const [tag, isEnd, kind] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)\b[^>]*>/g)) {
+    if (isEnd) {
+      around.pop();
+      continue;
+    }
+    const id = tag.match(/\sid="([^"]+)"/)?.[1];
+    const classes = tag.match(/\sclass="([^"]+)"/)?.[1].split(/\s+/) || [];
+    const names = [...classes.map((name) => `.${name}`), ...(id ? [`#${id}`] : [])];
+    const isHidden = [...hidden].some((rule) => {
+      const [within, last] = rule.endsWith(" [hidden]") ? [rule.slice(0, -9), ""] : [null, rule.match(/^(\S+)\[hidden\]$/)?.[1]];
+      return within ? around.flat().includes(within) : last && last.split(/(?=[.#])/).every((name) => names.includes(name));
+    });
+    if (/\shidden(?=[\s>])/.test(tag) && names.some((name) => shown.has(name)) && !isHidden) wrong.push(tag.slice(0, 90));
+    if (!/^(area|base|br|col|hr|img|input|link|meta|source|wbr)$/.test(kind) && !tag.endsWith("/>")) around.push(names);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test("no function of the page takes the place of another one with its name", () => {
+  const names = [...fs.readFileSync(SCRIPT, "utf8").matchAll(/^(?:async )?function (\w+)/gm)].map(([, name]) => name);
+  assert.ok(names.length > 500);
+  assert.deepEqual(names.filter((name, i) => names.indexOf(name) !== i), []);
+});
+
+test("whoever came with the password sees who is in, and can sign out", async () => {
+  const used = Date.now() / 1000;
+  let isBroken = true;
+  const devices = [{ name: "Safari on <iPhone>", from: "198.51.100.9", used: used - 60 }, { name: "Chrome on Windows", from: "198.51.100.7", used }];
+  const answer = (_, path) => {
+    if (path === "/api/v1/web") return { is_on: true, is_open: true, tell: true, until: used + 3 * 86400, devices };
+    if (path.startsWith("/sign-out") && isBroken) return [500, {}];
+  };
+  const page = openPage(answer, { web: true });
+  await page.run("loadWebPart()");
+  assert.match(page.element("web-devices").innerHTML, /^<li><span>Chrome on Windows.*Safari on &lt;iPhone&gt;/);
+  await page.run("warnAboutWeb()");
+  assert.match(page.element("mirk-toast").textContent, /^In 3 days this page stops opening/);
+  const places = [];
+  page.run("location").replace = (place) => places.push(place);
+  page.run("localStorage").setItem("mirk_web_key", "secret");
+  await page.run("signOutOfWeb(false)");
+  assert.deepEqual([places, page.run("localStorage").getItem("mirk_web_key")], [[], "secret"]);
+  isBroken = false;
+  await page.run("signOutOfWeb(true)");
+  assert.deepEqual([places, page.run("localStorage").getItem("mirk_web_key")], [["/sign-in"], null]);
+  assert.equal(page.asked("/sign-out?everywhere").length, 1);
+  // The Claude app opens on the computer where Mirk runs, and nobody sits there.
+  const chat = { thread: { thread_id: "a", folder: "demo" }, messages: [] };
+  const near = openPage(answer);
+  for (const [place, expected] of [[page, "none"], [near, "inline-flex"]]) {
+    place.run('claudeSessionOf = () => "s"');
+    place.run(`applyThreadPayload(${JSON.stringify(chat)})`);
+    assert.equal(place.element("open-in-claude-btn").style.display, expected);
+  }
+  await near.run("loadWebPart()");
+  assert.equal(near.asked("/api/v1/web").length, 0);
+});
+
+test("a page that came over the internet speaks of the server", async () => {
+  const words = (page) => page.run("noTerminalNote('pi')");
+  assert.match(words(openPage()), /on this computer only/);
+  assert.match(words(openPage(undefined, { web: true })), /on your server only/);
 });
 
 test("the answer of a turn is shown although the first look for it finds nobody", async () => {
@@ -7952,11 +8135,11 @@ test("two windows on one chat keep the comments of both, also while somebody wri
   const page = await openChangesPage();
   comment(page, 3, 3, "here");
   comment(page, 4, 4, "");
-  const theirs = JSON.parse(page.window.localStorage.getItem("mirk-comments"));
+  const theirs = JSON.parse(page.run("localStorage").getItem("mirk-comments"));
   theirs[0][1].items.push({ ...theirs[0][1].items[0], key: "other", text: "there" });
   page.run(`followComments(${JSON.stringify(JSON.stringify(theirs))}); keepComments("a")`);
   assert.deepEqual([...page.run('commentsOf("a").items.map(({ text }) => text)')], ["here", "there", ""]);
-  assert.match(page.window.localStorage.getItem("mirk-comments"), /there/);
+  assert.match(page.run("localStorage").getItem("mirk-comments"), /there/);
   page.run('followComments("[]")');
   assert.equal(page.run('writtenComments("a").length'), 0, "they were sent or deleted there");
 });
@@ -7967,7 +8150,7 @@ test("a deleted chat takes its comments along, a copy hands them on", async () =
   page.run('moveComments("a", "b")');
   assert.equal(page.run('writtenComments("b").length'), 1);
   page.run('dropComments("b")');
-  assert.equal(page.window.localStorage.getItem("mirk-comments"), "[]");
+  assert.equal(page.run("localStorage").getItem("mirk-comments"), "[]");
 });
 
 test("too many characters are not sent, and nothing is lost", async () => {

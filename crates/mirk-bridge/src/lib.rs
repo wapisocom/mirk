@@ -12,6 +12,7 @@ pub mod judge;
 pub mod known_transcripts;
 pub mod model_discovery;
 pub mod morse_agent;
+pub mod page_sign_in;
 pub mod path_norm;
 #[cfg(windows)]
 pub mod processes;
@@ -65,6 +66,7 @@ pub use morse_agent::{
     MorseKeyVerification, MorseLiveProgress, MorsePersistedTurn, MorseTaskStep, MorseTurnOutcome,
     MorseUsage, StoredApiCredentials, MORSE_DEFAULT_BASE,
 };
+pub use page_sign_in::{answer_page_sign_in, page_sign_in, PageSignIn};
 pub use path_norm::{
     is_path_hygienic, normalize_path_between_dialects, normalize_path_for_dialect, quote_shell_arg,
     try_quote_shell_arg, PathNormError, ShellDialect,
@@ -72,8 +74,8 @@ pub use path_norm::{
 pub use provider_setup::{
     cancel_provider_login, install_provider_sdk_detailed, install_provider_sdk_with,
     launch_provider_sdk_login_detailed, login_status_poll, plan_terminal_launch,
-    provider_auth_status, summarize_npm_failure, CancelHandle, InstallOptions, LoginPollOptions,
-    LoginPollOutcome, NextStep, ProviderAuthStatus, SdkActionDetail,
+    provider_auth_status, sign_in_changed_at, summarize_npm_failure, CancelHandle, InstallOptions,
+    LoginHow, LoginPollOptions, LoginPollOutcome, NextStep, ProviderAuthStatus, SdkActionDetail,
 };
 pub use providers::{
     apply_benchlm_scores, build_provider_routing_profiles, execute_provider_chat_turn,

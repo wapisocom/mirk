@@ -39,6 +39,7 @@ mod token_use;
 mod tool_setup;
 mod turn_checks;
 mod visitor;
+pub mod web;
 
 use crate::agent_turns::{Call, Place, Purpose, Resume, TurnScope};
 use crate::answer_check::{Answer, AnswerCheck, Findings, Worker};
@@ -48,7 +49,7 @@ use anyhow::Result;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Path as AxumPath, Query, State,
+        ConnectInfo, Extension, Path as AxumPath, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
@@ -285,6 +286,8 @@ pub struct AppState {
     /// The other computers that are connected.
     computers: Arc<computers::Computers>,
     sign_ins: Arc<sign_ins::SignIns>,
+    /// The page on the internet, when Mirk runs as a service.
+    web: Option<Arc<web::Web>>,
     /// Set in a view for the chats of another computer, see [`AppState::on`].
     computer: Option<Arc<computers::Computer>>,
     /// The state such a view was made from.
@@ -407,6 +410,7 @@ impl AppState {
             history,
             computers: Arc::default(),
             sign_ins: Arc::default(),
+            web: None,
             computer: None,
             at_home: None,
         }
@@ -431,6 +435,13 @@ impl AppState {
         mirk_bridge::keep_claude_limits(mirk_home.join("claude-limits.json"));
         self.enable_tool_setup();
         self
+    }
+
+    /// For Mirk as a service: it can open a page on the internet. Such a computer runs other things
+    /// too, websites for example, so the local page no longer gives the token to whoever asks for it.
+    pub fn with_web(mut self, folder: &Path) -> Result<Self> {
+        self.web = Some(web::Web::load(folder)?);
+        Ok(self)
     }
 
     /// Uses the given DevSly hub (tests: a fake catalog or a local API).
@@ -1725,6 +1736,10 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(provider_jobs::cancel_provider_job_handler),
         )
         .route(
+            "/api/v1/providers/:provider_id/job/answer",
+            post(provider_jobs::answer_provider_job_handler),
+        )
+        .route(
             "/api/v1/providers/:provider_id/api-key",
             post(set_provider_api_key_handler).delete(delete_provider_api_key_handler),
         )
@@ -1990,6 +2005,10 @@ pub fn build_router(state: AppState) -> Router {
             post(post_event_handler),
         )
         .route("/api/v1/desktop/activate", post(desktop_activate_handler))
+        .route(
+            "/api/v1/web",
+            get(web::report_handler).post(web::change_handler),
+        )
         .route("/ws/client", get(ws_client_upgrade))
         .route("/ws/agent", get(ws_agent_upgrade))
         .layer(axum::extract::DefaultBodyLimit::max(
@@ -2014,6 +2033,18 @@ img-src 'self' data: blob:; font-src 'self' data:; \
 connect-src 'self' ws://127.0.0.1:* ws://localhost:*; \
 frame-src 'self' http://localhost:* http://127.0.0.1:* https://localhost:*; \
 object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// The same for a browser elsewhere. `ws:` and the addresses of this computer mean nothing there, and
+/// older versions of Safari do not count the WebSocket as a part of the page.
+fn far_csp(origin: &str) -> String {
+    let socket = origin.replacen("https://", "wss://", 1);
+    STUDIO_CSP
+        .replace("ws://127.0.0.1:* ws://localhost:*", &socket)
+        .replace(
+            " http://localhost:* http://127.0.0.1:* https://localhost:*",
+            "",
+        )
+}
 
 fn is_loopback_host(host_header: &str) -> bool {
     let host = host_header.trim().to_ascii_lowercase();
@@ -2100,6 +2131,7 @@ fn request_timeout(path: &str) -> Duration {
         || path.starts_with("/api/v1/external-sessions")
         || path.starts_with("/api/v1/models/sync")
         || path == "/api/v1/agent-sessions/open"
+        || path == "/api/v1/web"
         || path.starts_with("/api/v1/remote/claude/")
         // Git reads all files of the project for these, and deleting a chat may need that too.
         || path.strip_prefix("/api/v1/threads/").is_some_and(|rest| {
@@ -2155,16 +2187,21 @@ async fn security_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let far = req.extensions().get::<web::ViaDoor>();
+    let far = far.map(|via| Arc::clone(&via.origin));
     // Nothing below this address may ever be a page of Mirk, whatever is asked for there.
     let shown = req.uri().path().starts_with(preview::PREFIX).then(|| {
         let host = req.headers().get(header::HOST);
         let host = host.and_then(|host| host.to_str().ok());
-        (req.uri().path().to_string(), host.map(str::to_string))
+        let near = host.filter(|host| is_loopback_host(host));
+        let near = near.map(|host| format!("http://{host}"));
+        let origin = far.as_deref().map(str::to_string).or(near);
+        (req.uri().path().to_string(), origin)
     });
     let mut res = gate_request(state, req, next).await;
     let h = res.headers_mut();
-    if let Some((path, host)) = shown {
-        preview::protect(h, &path, host.as_deref());
+    if let Some((path, origin)) = shown {
+        preview::protect(h, &path, origin.as_deref(), far.is_some());
         return res;
     }
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
@@ -2184,6 +2221,10 @@ async fn security_middleware(
         "camera=(), geolocation=(), payment=(), usb=(), microphone=(self)",
     );
     set(h, "content-security-policy", STUDIO_CSP);
+    let far_policy = far.and_then(|origin| far_csp(&origin).parse().ok());
+    if let Some(policy) = far_policy {
+        h.insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
     res
 }
 
@@ -2198,9 +2239,12 @@ async fn gate_request(
         .map(|c| c.0);
     let path = req.uri().path().to_string();
     let is_shown = req.method() == axum::http::Method::GET && state.previews.knows(&path);
+    // The door has made these checks in its own way: who came through it is not local.
+    let via = req.extensions().get::<web::ViaDoor>();
+    let is_signed_in = via.map(|via| via.is_signed_in);
 
     // 1. Browser protections (DNS rebinding / cross-site) for the local daemon.
-    if state.mode == DaemonMode::Local {
+    if state.mode == DaemonMode::Local && is_signed_in.is_none() {
         let headers = req.headers();
         let value = |name: header::HeaderName| -> Result<Option<String>, ()> {
             match headers.get(name) {
@@ -2240,9 +2284,17 @@ async fn gate_request(
         }
     }
 
+    let is_allowed = match is_signed_in {
+        Some(is_signed_in) => is_signed_in,
+        None => state.request_authorized(req.headers()),
+    };
+    // Everybody on this computer has the same address. None of them may keep its owner from closing
+    // the page that is open to the internet.
+    let is_about_the_door = is_signed_in.is_none() && is_allowed && path == "/api/v1/web";
+
     // 2. Per-client request budget (also locks out clients that keep failing auth). A page that is
     // shown may load what it likes: it must not take the budget of Mirk's own page.
-    if let Some(peer) = peer.filter(|_| !is_shown) {
+    if let Some(peer) = peer.filter(|_| !is_shown && !is_about_the_door) {
         if let Err(retry_after) = state.limiter.check(peer.ip()) {
             let mut res = json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
             if let Ok(v) = header::HeaderValue::from_str(&retry_after.to_string()) {
@@ -2253,7 +2305,7 @@ async fn gate_request(
     }
 
     // 3. Authentication.
-    if path_requires_auth(&path) && !state.request_authorized(req.headers()) {
+    if path_requires_auth(&path) && !is_allowed {
         if let Some(peer) = peer {
             state.limiter.record_auth_failure(peer.ip());
         }
@@ -2343,6 +2395,10 @@ where
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let app = build_router(state.clone());
+    if let Some(web) = &state.web {
+        let previews = Arc::clone(&state.previews);
+        web.start(app.clone(), previews, state.shutdown_tx.subscribe());
+    }
     // Startup model discovery (background) + daily prune of long-unseen models.
     state.spawn_discovery_maintenance();
     state.spawn_tool_setup();
@@ -2405,24 +2461,100 @@ where
 
 const NO_STORE: &str = "no-store, no-cache, must-revalidate";
 
-async fn studio_index_handler() -> impl IntoResponse {
-    let ver = env!("CARGO_PKG_VERSION");
-    let html = STUDIO_INDEX_HTML
-        .replace(
-            "href=\"/styles.css\"",
-            &format!("href=\"/styles.css?v={ver}\""),
-        )
-        .replace("src=\"/app.js\"", &format!("src=\"/app.js?v={ver}\""));
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, NO_STORE),
-        ],
-        html,
-    )
+async fn studio_index_handler(
+    far: Option<Extension<web::ViaDoor>>,
+    asked: HeaderMap,
+) -> axum::response::Response {
+    static PACKED: std::sync::OnceLock<Packed> = std::sync::OnceLock::new();
+    let html = || {
+        let ver = env!("CARGO_PKG_VERSION");
+        STUDIO_INDEX_HTML
+            .replace(
+                "href=\"/styles.css\"",
+                &format!("href=\"/styles.css?v={ver}\""),
+            )
+            .replace("src=\"/app.js\"", &format!("src=\"/app.js?v={ver}\""))
+    };
+    let kind = "text/html; charset=utf-8";
+    if far.is_some() {
+        return send_far(&PACKED, &asked, kind, html);
+    }
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CACHE_CONTROL, NO_STORE),
+    ];
+    (headers, html()).into_response()
 }
 
-async fn studio_css_handler() -> impl IntoResponse {
+/// A large part of the page, packed for browsers that are far away.
+struct Packed {
+    mark: String,
+    gzip: Vec<u8>,
+}
+
+impl Packed {
+    fn of(text: &str) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gzip.write_all(text.as_bytes())?;
+        let mark: String = Sha256::digest(text)[..12]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self {
+            mark: format!("\"{mark}\""),
+            gzip: gzip.finish()?,
+        })
+    }
+}
+
+/// Sends it packed, and only when the browser does not have it yet.
+fn send_far(
+    kept: &std::sync::OnceLock<Packed>,
+    asked: &HeaderMap,
+    kind: &'static str,
+    text: impl Fn() -> String,
+) -> axum::response::Response {
+    let has = |name: header::HeaderName, part: &str| {
+        let value = asked.get(name).and_then(|value| value.to_str().ok());
+        value.is_some_and(|value| value.contains(part))
+    };
+    if kept.get().is_none() {
+        if let Ok(packed) = Packed::of(&text()) {
+            let _ = kept.set(packed);
+        }
+    }
+    let Some(packed) = kept.get().filter(|_| has(header::ACCEPT_ENCODING, "gzip")) else {
+        let headers = [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, NO_STORE),
+        ];
+        return (headers, text()).into_response();
+    };
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        // It may be kept, but not used before asking.
+        (header::CACHE_CONTROL, "private, no-cache"),
+        (header::ETAG, packed.mark.as_str()),
+        (header::VARY, "accept-encoding"),
+    ];
+    if has(header::IF_NONE_MATCH, &packed.mark) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    let gzip = [(header::CONTENT_ENCODING, "gzip")];
+    (headers, gzip, packed.gzip.clone()).into_response()
+}
+
+async fn studio_css_handler(
+    far: Option<Extension<web::ViaDoor>>,
+    asked: HeaderMap,
+) -> axum::response::Response {
+    static PACKED: std::sync::OnceLock<Packed> = std::sync::OnceLock::new();
+    if far.is_some() {
+        return send_far(&PACKED, &asked, "text/css; charset=utf-8", || {
+            STUDIO_STYLES_CSS.to_string()
+        });
+    }
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
@@ -2430,6 +2562,7 @@ async fn studio_css_handler() -> impl IntoResponse {
         ],
         STUDIO_STYLES_CSS,
     )
+        .into_response()
 }
 
 async fn studio_start_handler() -> impl IntoResponse {
@@ -2450,6 +2583,9 @@ async fn studio_start_handler() -> impl IntoResponse {
 const STUDIO_AUTH_SHIM: &str = r##"(function () {
   "use strict";
   var EMBEDDED_TOKEN = __MIRK_TOKEN__;
+  // This browser is not on the computer of Mirk. It signed in with the password.
+  var IS_WEB = __MIRK_IS_WEB__;
+  window.MIRK_WEB = IS_WEB;
   var nativeFetch = window.fetch.bind(window);
   var NativeWebSocket = window.WebSocket;
   var asked = false;
@@ -2457,9 +2593,15 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
     try { return new URL(u, window.location.href).origin === window.location.origin; }
     catch (e) { return false; }
   }
+  function signInAgain() { window.location.replace("/sign-in"); }
   function token() {
     if (EMBEDDED_TOKEN) return EMBEDDED_TOKEN;
     try {
+      if (IS_WEB) {
+        var key = window.localStorage.getItem("mirk_web_key") || "";
+        if (!key) signInAgain();
+        return key;
+      }
       var t = window.localStorage.getItem("mirk_token");
       if (!t && !asked) {
         asked = true;
@@ -2470,7 +2612,7 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
     } catch (e) { return ""; }
   }
   function forgetToken() {
-    if (EMBEDDED_TOKEN) return;
+    if (EMBEDDED_TOKEN || IS_WEB) return;
     asked = false;
     try { window.localStorage.removeItem("mirk_token"); } catch (e) {}
   }
@@ -2499,6 +2641,7 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
     opts.headers = headers;
     var res = await nativeFetch(input, opts);
     if (res.status === 401) forgetToken();
+    if (IS_WEB && res.headers.get("x-mirk-sign-in")) signInAgain();
     return res;
   };
   function MirkWebSocket(url, protocols) {
@@ -2507,7 +2650,16 @@ const STUDIO_AUTH_SHIM: &str = r##"(function () {
       var t = token();
       if (t) protos.push("mirk.token." + t);
     }
-    return protos.length ? new NativeWebSocket(url, protos) : new NativeWebSocket(url);
+    var socket = protos.length ? new NativeWebSocket(url, protos) : new NativeWebSocket(url);
+    if (IS_WEB) {
+      // A socket that is refused does not say why. An ordinary request does.
+      var hasOpened = false;
+      socket.addEventListener("open", function () { hasOpened = true; });
+      socket.addEventListener("close", function () {
+        if (!hasOpened) window.fetch("/api/v1/web").catch(function () {});
+      });
+    }
+    return socket;
   }
   MirkWebSocket.prototype = NativeWebSocket.prototype;
   ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k) { MirkWebSocket[k] = NativeWebSocket[k]; });
@@ -2525,24 +2677,38 @@ fn token_question(mode: DaemonMode) -> String {
     format!("Mirk could not see that this is you, so it asks for its key. To see the key, run this on the computer with Mirk, with sudo if Mirk runs as root:\n\ncat {file}")
 }
 
-async fn studio_js_handler(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    // Only the loopback-only local daemon may hand its token to the page it serves.
-    let may_have = state.mode == DaemonMode::Local && visitor::may_have_token(peer, &headers).await;
-    let token = if may_have {
-        serde_json::json!(state.auth_token())
+/// The script of the page, with the token if the page may have it.
+fn studio_js(mode: DaemonMode, token: Option<&str>, is_web: bool) -> String {
+    // Who came with the password is never asked for the token, and needs no path of this computer.
+    let question = if is_web {
+        String::new()
     } else {
-        serde_json::Value::Null
+        token_question(mode)
     };
     let shim = STUDIO_AUTH_SHIM
-        .replace("__MIRK_TOKEN__", &token.to_string())
+        .replace("__MIRK_TOKEN__", &serde_json::json!(token).to_string())
+        .replace("__MIRK_IS_WEB__", if is_web { "true" } else { "false" })
         .replace(
             "__MIRK_QUESTION__",
-            &serde_json::json!(token_question(state.mode)).to_string(),
+            &serde_json::json!(question).to_string(),
         );
+    format!("{shim}\n{STUDIO_APP_JS}")
+}
+
+async fn studio_js_handler(
+    State(state): State<AppState>,
+    far: Option<Extension<web::ViaDoor>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    asked: HeaderMap,
+) -> axum::response::Response {
+    static PACKED: std::sync::OnceLock<Packed> = std::sync::OnceLock::new();
+    if far.is_some() {
+        let kind = "application/javascript; charset=utf-8";
+        return send_far(&PACKED, &asked, kind, || studio_js(state.mode, None, true));
+    }
+    // Only the loopback-only local daemon may hand its token to the page it serves.
+    let may_have = state.mode == DaemonMode::Local && visitor::may_have_token(peer, &asked).await;
+    let token = may_have.then(|| state.auth_token());
     (
         [
             (
@@ -2551,8 +2717,9 @@ async fn studio_js_handler(
             ),
             (header::CACHE_CONTROL, NO_STORE),
         ],
-        format!("{shim}\n{STUDIO_APP_JS}"),
+        studio_js(state.mode, token, false),
     )
+        .into_response()
 }
 
 async fn studio_logo_handler() -> impl IntoResponse {
@@ -2642,6 +2809,7 @@ async fn provider_change_json(state: &AppState) -> serde_json::Map<String, serde
         // Chat history is read in the background; kept for clients that look at this field.
         "imported_sessions": 0,
         "tool_setup": state.tool_setup.json(),
+        "connecting": state.connecting(),
     });
     match body {
         serde_json::Value::Object(map) => map,
@@ -2687,6 +2855,7 @@ async fn get_providers_handler(
             "usage": usage,
             "model_status": model_status,
             "tool_setup": state.tool_setup.json(),
+            "connecting": state.connecting(),
         })),
     )
 }
@@ -3037,6 +3206,7 @@ async fn run_provider_setup(
     headers: &HeaderMap,
     provider_id: &str,
     action: &'static str,
+    how: mirk_bridge::LoginHow,
 ) -> Result<mirk_bridge::SdkActionDetail, axum::response::Response> {
     if state.mode != DaemonMode::Local {
         return Err(json_error(
@@ -3072,7 +3242,7 @@ async fn run_provider_setup(
     let outcome = if action == "install" {
         state.run_install(pid).await
     } else {
-        state.run_login(pid).await
+        state.run_login(pid, how).await
     };
     info!(
         target: "mirk::audit",
@@ -3108,7 +3278,8 @@ async fn install_provider_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let detail = match run_provider_setup(&state, &headers, &provider_id, "install").await {
+    let how = mirk_bridge::LoginHow::default();
+    let detail = match run_provider_setup(&state, &headers, &provider_id, "install", how).await {
         Ok(o) => o,
         Err(resp) => return resp,
     };
@@ -3118,9 +3289,14 @@ async fn install_provider_handler(
 async fn login_provider_handler(
     AxumPath(provider_id): AxumPath<String>,
     State(state): State<AppState>,
+    far: Option<Extension<web::ViaDoor>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let detail = match run_provider_setup(&state, &headers, &provider_id, "login").await {
+    let how = mirk_bridge::LoginHow {
+        from_afar: far.is_some(),
+        again: false,
+    };
+    let detail = match run_provider_setup(&state, &headers, &provider_id, "login", how).await {
         Ok(o) => o,
         Err(resp) => return resp,
     };
@@ -9270,6 +9446,7 @@ fn with_token_protocol(ws: WebSocketUpgrade, headers: &HeaderMap) -> WebSocketUp
 async fn ws_client_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    far: Option<Extension<web::ViaDoor>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     let Some(permit) = state.client_ws.try_acquire() else {
@@ -9279,9 +9456,14 @@ async fn ws_client_upgrade(
         );
     };
     let origin = origin_from_headers(&headers);
+    let session = far.and_then(|far| far.0.ended);
     with_token_protocol(ws, &headers)
-        .on_upgrade(move |socket| handle_client_ws(socket, state, origin, permit))
+        .on_upgrade(move |socket| handle_client_ws(socket, state, origin, session, permit))
 }
+
+/// A phone that goes out of reach does not say so. It is asked so often whether it is still there.
+const FAR_PING: Duration = Duration::from_secs(30);
+const FAR_SILENCE: Duration = Duration::from_secs(90);
 
 /// Extracts `nonce` / `agent_id` that travel next to the typed request.
 fn split_ws_extras(raw: &mut serde_json::Value) -> (Option<String>, Option<String>) {
@@ -9299,10 +9481,12 @@ fn split_ws_extras(raw: &mut serde_json::Value) -> (Option<String>, Option<Strin
     (top.or(inner), agent)
 }
 
+/// `session` belongs to a browser elsewhere: it turns true when that signs out.
 async fn handle_client_ws(
     socket: WebSocket,
     state: AppState,
     origin: ClientOrigin,
+    mut session: Option<watch::Receiver<bool>>,
     _permit: auth::ConnectionPermit,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -9319,9 +9503,17 @@ async fn handle_client_ws(
     }
 
     let send_origin = origin;
+    let is_far = session.is_some();
     let send_task = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(FAR_PING);
         loop {
             let outbound = tokio::select! {
+                _ = ping.tick(), if is_far => {
+                    if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 msg = direct_rx.recv() => match msg {
                     Some(m) => m,
                     None => break,
@@ -9413,12 +9605,26 @@ async fn handle_client_ws(
     let mut window_count = 0u32;
 
     loop {
+        let signed_out = async {
+            match &mut session {
+                Some(ended) => drop(ended.wait_for(|ended| *ended).await),
+                None => std::future::pending().await,
+            }
+        };
+        let is_silent = async {
+            match is_far {
+                true => tokio::time::sleep(FAR_SILENCE).await,
+                false => std::future::pending().await,
+            }
+        };
         let frame = tokio::select! {
             f = ws_rx.next() => match f {
                 Some(Ok(frame)) => frame,
                 _ => break,
             },
             _ = shutdown_read.changed() => break,
+            () = signed_out => break,
+            () = is_silent => break,
         };
         let Message::Text(text) = frame else {
             continue;

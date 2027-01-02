@@ -16,6 +16,7 @@
 
 use crate::agents::child::inherited_api_key_vars;
 use crate::sdk_bin::{self, EnvGet, Platform};
+use crate::ProviderId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -413,6 +414,16 @@ pub fn codex_home_dir(env: &AuthEnv) -> PathBuf {
     (env.get)("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| env.home.join(".codex"))
+}
+
+/// Where a tool keeps its sign-in, if that is a file. Claude Code on a Mac does not.
+pub fn sign_in_file(env: &AuthEnv, provider: ProviderId) -> Option<PathBuf> {
+    match provider {
+        ProviderId::ClaudeCode => Some(claude_config_dir(env).join(".credentials.json")),
+        ProviderId::OpenAiCodex => Some(codex_home_dir(env).join("auth.json")),
+        ProviderId::GoogleGemini => Some(gemini_dir(env).join("oauth_creds.json")),
+        _ => None,
+    }
 }
 
 /// File fallback for Codex: `auth.json` must really hold an API key or ChatGPT tokens.
@@ -1324,7 +1335,13 @@ mod tests {
 
         fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let text = format!("#!/bin/sh\n{body}\n");
+            // Written by another program: a file that is open for writing in this one cannot be run
+            // while some other test starts something ("Text file busy").
+            let copy = r#"printf %s "$1" > "$0""#;
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", copy]).arg(&p).arg(text);
+            assert!(sh.status().unwrap().success());
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         }

@@ -23,6 +23,17 @@ const RECONNECT_BASE_MS: u64 = 10;
 
 /// Client with a bounded timeout that presents the access token on every request.
 pub fn build_client(token: Option<&str>) -> Result<Client> {
+    let client = client_with(token)?.build();
+    client.context("Cannot create the HTTP client")
+}
+
+/// The same for a Mirk on this computer. A proxy must not get the token, and would not find it.
+pub fn build_near_client(token: &str) -> Result<Client> {
+    let client = client_with(Some(token))?.no_proxy().build();
+    client.context("Cannot create the HTTP client")
+}
+
+fn client_with(token: Option<&str>) -> Result<reqwest::ClientBuilder> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(t) = token {
         let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {t}"))
@@ -30,12 +41,10 @@ pub fn build_client(token: Option<&str>) -> Result<Client> {
         v.set_sensitive(true);
         headers.insert(reqwest::header::AUTHORIZATION, v);
     }
-    Client::builder()
+    Ok(Client::builder()
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .default_headers(headers)
-        .build()
-        .context("Cannot create the HTTP client")
+        .default_headers(headers))
 }
 
 /// `{server}/{segments...}` with every segment percent-encoded (an id containing `/`, `?`

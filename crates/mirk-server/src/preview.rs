@@ -133,7 +133,7 @@ impl Previews {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn ticket(&self, root: &Path) -> String {
+    pub(crate) fn ticket(&self, root: &Path) -> String {
         let mut all = self.all();
         if let Some((ticket, folder)) = all.iter_mut().find(|(_, f)| f.root == root) {
             folder.used = Instant::now();
@@ -568,6 +568,38 @@ impl Part {
     }
 }
 
+/// What a page asked for.
+enum Found {
+    Page(Vec<u8>),
+    File(std::fs::File, u64),
+}
+
+const PIECE_BYTES: usize = 256 * 1024;
+
+/// A phone can take minutes for a film. Only what it takes next is in the memory.
+fn piece_by_piece(mut file: std::fs::File, part: std::ops::Range<usize>) -> Body {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = SeekFrom::Start(part.start as u64);
+    if let Err(err) = file.seek(start) {
+        return Body::from_stream(futures_util::stream::iter([Err::<Vec<u8>, _>(err)]));
+    }
+    let pieces =
+        futures_util::stream::try_unfold((file, part.len()), |(mut file, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let read = tokio::task::spawn_blocking(move || {
+                let mut piece = vec![0; left.min(PIECE_BYTES)];
+                // A file that became shorter ends the answer with an error: its length is told by now.
+                file.read_exact(&mut piece).map(|()| (piece, file))
+            });
+            let (piece, file) = read.await.map_err(std::io::Error::other)??;
+            let left = left - piece.len();
+            Ok::<_, std::io::Error>(Some((piece, (file, left))))
+        });
+    Body::from_stream(pieces)
+}
+
 pub(crate) async fn file_handler(
     AxumPath((ticket, asked)): AxumPath<(String, String)>,
     uri: axum::http::Uri,
@@ -590,11 +622,19 @@ pub(crate) async fn file_handler(
         }
         // Before it is read, so that a change after that is seen.
         let modified = modified_at(&file);
-        let is_small = file.metadata().is_ok_and(|m| m.len() <= MAX_FILE_BYTES);
-        let bytes = is_small.then(|| std::fs::read(&file).ok()).flatten()?;
-        Some(Some((file, modified, bytes)))
+        let open = std::fs::File::open(&file).ok()?;
+        let length = open.metadata().ok()?.len();
+        // A page is changed before it is sent, so it has to be there as a whole. A film does not.
+        let is_page = type_of(&file).is_some_and(|kind| kind.starts_with("text/html"));
+        let found = if is_page {
+            let page = (length <= MAX_FILE_BYTES).then(|| std::fs::read(&file).ok());
+            Found::Page(with_storage(page.flatten()?))
+        } else {
+            Found::File(open, length)
+        };
+        Some(Some((file, modified, found)))
     });
-    let (file, modified, mut bytes) = match read.await {
+    let (file, modified, found) = match read.await {
         Ok(Some(Some(read))) => read,
         // The page of a folder. Its files are found only below the address of the folder.
         Ok(Some(None)) => {
@@ -615,25 +655,29 @@ pub(crate) async fn file_handler(
             folder.served.entry(file).or_insert(modified);
         }
     }
-    if content_type.starts_with("text/html") {
-        bytes = with_storage(bytes);
-    }
-    let length = bytes.len();
-    let (status, range) = match Part::asked_for(&asked_with, length) {
-        Part::Whole => (StatusCode::OK, None),
+    let length = match &found {
+        Found::Page(page) => page.len(),
+        Found::File(_, length) => usize::try_from(*length).unwrap_or(usize::MAX),
+    };
+    let (status, part, range) = match Part::asked_for(&asked_with, length) {
+        Part::Whole => (StatusCode::OK, 0..length, None),
         Part::Bytes(part) => {
-            bytes = bytes[part.clone()].to_vec();
             let range = format!("bytes {}-{}/{length}", part.start, part.end - 1);
-            (StatusCode::PARTIAL_CONTENT, Some(range))
+            (StatusCode::PARTIAL_CONTENT, part, Some(range))
         }
         Part::Nothing => {
-            bytes.clear();
             let range = format!("bytes */{length}");
-            (StatusCode::RANGE_NOT_SATISFIABLE, Some(range))
+            (StatusCode::RANGE_NOT_SATISFIABLE, 0..0, Some(range))
         }
     };
-    let mut response = (status, Body::from(bytes)).into_response();
+    let size = part.len();
+    let body = match found {
+        Found::Page(page) => Body::from(page[part].to_vec()),
+        Found::File(file, _) => piece_by_piece(file, part),
+    };
+    let mut response = (status, body).into_response();
     let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -646,7 +690,9 @@ pub(crate) async fn file_handler(
 /// Puts the page into a world of its own. It may load the files of its folder and things from the
 /// internet, as in a browser. It may not ask this computer for anything, and it cannot read what it
 /// loads from the folder.
-pub(crate) fn protect(headers: &mut HeaderMap, path: &str, host: Option<&str>) {
+///
+/// `origin` is where Mirk itself is found, and `is_far` that the browser is not on this computer.
+pub(crate) fn protect(headers: &mut HeaderMap, path: &str, origin: Option<&str>, is_far: bool) {
     let kind = headers.get(header::CONTENT_TYPE);
     let kind = kind.and_then(|kind| kind.to_str().ok());
     let kind = kind.unwrap_or_default().to_string();
@@ -676,9 +722,8 @@ pub(crate) fn protect(headers: &mut HeaderMap, path: &str, host: Option<&str>) {
         all.all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
     let ticket = ticket.filter(is_plain);
-    let host = host.filter(|host| crate::is_loopback_host(host));
-    let own = match (host, ticket) {
-        (Some(host), Some(ticket)) => format!("http://{host}{PREFIX}{ticket}/"),
+    let own = match (origin, ticket) {
+        (Some(origin), Some(ticket)) => format!("{origin}{PREFIX}{ticket}/"),
         _ => String::new(),
     };
     if kind == "application/pdf" {
@@ -686,8 +731,15 @@ pub(crate) fn protect(headers: &mut HeaderMap, path: &str, host: Option<&str>) {
         set("content-security-policy", "frame-ancestors 'self'");
         return;
     }
+    // Elsewhere, the address of Mirk is one that people know. A page that gets a window of its own
+    // there could ask for the password.
+    let escape = if is_far {
+        ""
+    } else {
+        " allow-popups-to-escape-sandbox"
+    };
     let policy = format!(
-        "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: {own}; \
+        "sandbox allow-scripts allow-forms allow-modals allow-popups{escape}; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: {own}; \
 style-src 'unsafe-inline' data: https: {own}; img-src data: blob: https: {own}; \
 font-src data: https: {own}; media-src data: blob: https: {own}; connect-src data: blob: https: wss:; \
 worker-src blob:; frame-src https: {own}; object-src 'none'; form-action https:; base-uri {base}",

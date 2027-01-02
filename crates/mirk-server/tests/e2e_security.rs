@@ -1029,6 +1029,16 @@ async fn repeated_bad_tokens_lock_the_client_out() {
         .await
         .unwrap();
     assert_eq!(r.status(), 429);
+    // but the page on the internet can always be closed: others here have the same address
+    for (token, is_locked) in [(state.auth_token(), false), ("not-the-token", true)] {
+        let r = http
+            .get(format!("http://{addr}/api/v1/web"))
+            .header("authorization", bearer(token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status() == 429, is_locked, "{}", r.status());
+    }
     handle.abort();
 }
 

@@ -14,23 +14,32 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 mirk-adapters = { path = "../mirk-adapters" }
 mirk-bridge = { path = "../mirk-bridge" }
 mirk-core = { path = "../mirk-core" }
 mirk-store = { path = "../mirk-store" }
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-reqwest.workspace = true
 tokio-tungstenite.workspace = true
 
 [lints]

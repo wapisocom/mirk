@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tries the Linux program and the installer as a person uses them: on old and new systems, and as
-# a service that somebody sets up and opens over ssh.
+# Tries the Linux program and the installer as a person uses them: on old and new systems, as a
+# service that somebody sets up and opens over ssh, and in a browser with a password.
 #
 # Only for a throwaway computer such as a GitHub runner. It creates a user, signs in to this
 # computer over ssh and changes its services. Needs Docker, systemd and sudo without a password.
@@ -156,6 +156,7 @@ has "now uses /home/$WHO/.local/bin/mirk" "$(there .local/bin/mirk service resta
 has "ssh -L 7421" "$(there .local/bin/mirk 2>&1)"
 has "Run this without sudo" "$(sudo "/home/$WHO/.local/bin/mirk" service install 2>&1 || true)"
 has "already runs" "$(sudo cp "/home/$WHO/.local/bin/mirk" /usr/local/bin/mirk && sudo mirk service install 2>&1 || true)"
+has "here already, as $WHO" "$(sudo env "SUDO_USER=$WHO" mirk service install 2>&1 || true)"
 has "no longer runs" "$(there .local/bin/mirk service remove 2>&1)"
 is_silent || fail "it still runs"
 has "not set up" "$(there .local/bin/mirk service status 2>&1 || true)"
@@ -179,7 +180,127 @@ curl -fsS http://127.0.0.1:7460/health
 [ -z "$(ssh "${options[@]}" "$WHO@127.0.0.1" "$(declare -f token_at); token_at http://127.0.0.1:7460")" ] || fail "somebody else gets root's token"
 has "already running at http://127.0.0.1:7460" "$(sudo mirk daemon 2>&1 || true)"
 has "127.0.0.1:7460" "$(sudo mirk service install 2>&1)"   # it keeps the address
+has "Mirk runs as root here" "$(there .local/bin/mirk service status 2>&1 || true)"
 has "no longer runs" "$(sudo mirk service remove 2>&1)"
 [ ! -e /etc/systemd/system/mirk.service ] || fail "the file is still there"
+
+step "In any browser, with a password"
+# Pebble is Let's Encrypt for tests. It looks at the real ports 443 and 80 of this computer.
+command -v nginx >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q nginx; }
+command -v apache2 >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q apache2; }
+sudo systemctl stop nginx apache2
+mkdir "$RUNNER_TEMP/pebble"
+cat > "$RUNNER_TEMP/pebble/pebble.json" <<'JSON'
+{"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
+  "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
+  "httpPort": 80, "tlsPort": 443, "ocspResponderURL": "", "externalAccountBindingRequired": false,
+  "retryAfter": {"authz": 1, "order": 1},
+  "profiles": {"shortlived": {"description": "Six days", "validityPeriod": 518400}}}}
+JSON
+docker run -d --name pebble --network host -e PEBBLE_VA_NOSLEEP=1 -v "$RUNNER_TEMP/pebble:/try:ro" \
+  ghcr.io/letsencrypt/pebble:latest -config /try/pebble.json
+# It has a certificate of its own, which this computer has to know.
+docker cp pebble:/test/certs/pebble.minica.pem "$RUNNER_TEMP/pebble/ca.pem"
+sudo install -m 644 "$RUNNER_TEMP/pebble/ca.pem" /usr/local/share/ca-certificates/pebble.crt
+sudo update-ca-certificates
+DIRECTORY=https://127.0.0.1:14000/dir
+until_ok curl -fsS "$DIRECTORY" || { docker logs pebble; fail "Pebble does not answer"; }
+
+PAGE=https://127.0.0.1
+JAR="$RUNNER_TEMP/jar"
+KEY=""
+# Answers from a terminal, after the question is there. <answer> <command>
+typed() { timeout 100 script -qefc "$2" /dev/null < <(sleep 10; printf '%s\n' "$1"; sleep 90) | tr -d '\r'; }
+password_in() { sed -n 's/^ *Password: \([^ ]*\).*/\1/p' <<< "$1"; }
+code() { curl -sk -o /dev/null -w '%{http_code}' --max-time 20 "$@"; }
+is_open() { [ "$(code "$PAGE/sign-in")" = 200 ]; }
+may_use_it() { [ "$(code -b "$JAR" -H "Authorization: Bearer $KEY" "$PAGE/api/v1/threads")" = 200 ]; }
+# As the form does it. Keeps what the browser gets.
+signs_in() {
+  rm -f "$JAR"
+  KEY="$(curl -sk -c "$JAR" -H "Origin: $PAGE" --data-urlencode name=mirk --data-urlencode "password=$1" "$PAGE/sign-in" | sed -n 's/.*data-key="\([^"]*\)".*/\1/p')"
+  [ -n "$KEY" ] && may_use_it
+}
+issuer() { openssl s_client -connect "${PAGE#https://}$1" </dev/null 2>/dev/null | openssl x509 -noout -issuer -fingerprint; }
+
+# With the real Let's Encrypt, and nobody there to agree to its terms.
+said="$(sudo env "PATH=$SET/bin:$PATH" MIRK_AUTO_INSTALL=0 bash "$SET/install.sh" --web 2>&1 </dev/null || true)"
+printf '%s\n' "$said"
+has "Mirk runs in the background" "$said"
+case "$said" in *"web on --agree"* | *"has no address on the internet"*) ;; *) fail "it does not say what is left to do" ;; esac
+has "The page is closed" "$(sudo mirk web status 2>&1)"
+
+said="$(typed n "sudo mirk web on 127.0.0.1 --directory $DIRECTORY" || true)"
+has "Whoever has the password controls this whole server." "$said"
+has "Nothing was changed" "$said"
+said="$(typed y "sudo mirk web on 127.0.0.1 --directory $DIRECTORY" || true)"
+case "$said" in *"Mirk is open."*) ;; *) docker logs pebble | tail -40; sudo journalctl -u mirk --no-pager | tail -40; fail "$said" ;; esac
+password="$(password_in "$said")"
+[ -n "$password" ] || fail "it shows no password"
+has Pebble "$(issuer :443)"
+is_open || fail "no page for the password"
+has "Sign in to Mirk" "$(curl -sk "$PAGE/")"
+[ "$(code "$PAGE/app.js")" = 401 ] || fail "strangers get the files of the page"
+[ "$(code "$PAGE/api/v1/threads")" = 401 ] || fail "strangers can ask for the chats"
+has "https://127.0.0.1" "$(curl -s -o /dev/null -w '%{redirect_url}' http://127.0.0.1/)"
+signs_in "wrong-wrong-wrong" && fail "a wrong password is taken"
+signs_in "$password" || fail "the password does not work"
+has "Signed in:" "$(sudo mirk web status 2>&1)"
+has "is open already" "$(sudo mirk web on --directory "$DIRECTORY" 2>&1)"
+has "only shown in a terminal" "$(sudo mirk web password 2>&1 || true)"
+may_use_it || fail "a password that nobody has seen was made"
+
+before="$(issuer :443)"
+sudo mirk service restart
+until_ok is_open || fail "the page is not there after the restart"
+may_use_it || fail "the restart has signed everybody out"
+[ "$(issuer :443)" = "$before" ] || fail "every start gets a new certificate"
+
+said="$(typed "" "sudo mirk web password" || true)"
+may_use_it && fail "the new password has signed nobody out"
+signs_in "$password" && fail "the old password still works"
+password="$(password_in "$said")"
+signs_in "$password" || fail "the new password does not work: $said"
+has "The page is closed" "$(sudo mirk web off 2>&1)"
+is_open && fail "the page is still open"
+answers || fail "Mirk itself has ended too"
+
+step "Next to other web servers, which keep their ports"
+sudo python3 -m http.server 443 --bind 0.0.0.0 --directory /opt >/dev/null 2>&1 &
+sudo systemctl start apache2
+until_ok curl -fsS http://127.0.0.1/ || fail "Apache does not run"
+until_ok curl -fsS http://127.0.0.1:443/ || fail "nobody has port 443"
+sudo rm /root/.mirk/web/certificate-127.0.0.1.pem   # so that the proof has to go through Apache
+site="$(sudo ls -lAR /var/www/html)"
+PAGE=https://127.0.0.1:8443
+said="$(sudo mirk web on 127.0.0.1 --agree --directory "$DIRECTORY" 2>&1)" || { docker logs pebble | tail -40; fail "$said"; }
+printf '%s\n' "$said"
+has "$PAGE" "$said"
+signs_in "$password" || fail "the password from before does not work at the other port"
+# A new certificate while the other web server does not run: it gets its port back afterwards.
+sudo systemctl stop apache2
+sudo rm /root/.mirk/web/certificate-127.0.0.1.pem
+sudo mirk service restart
+said="$(sudo mirk web on 127.0.0.1 --agree --directory "$DIRECTORY" 2>&1)" || { docker logs pebble | tail -40; fail "$said"; }
+until_ok is_open || fail "it gets no certificate while Apache does not run"
+# And one through nginx.
+sudo systemctl start nginx
+curl -fsS http://127.0.0.1/ >/dev/null || fail "Mirk has kept the port of the website"
+sudo rm /root/.mirk/web/certificate-127.0.0.1.pem
+sudo mirk service restart
+until_ok is_open || { sudo journalctl -u mirk --no-pager | tail -40; fail "it gets no certificate through nginx"; }
+may_use_it || fail "the sign-in is gone"
+[ "$(sudo ls -lAR /var/www/html | sed 's/[A-Z][a-z][a-z] .*:.. //')" = "$(sed 's/[A-Z][a-z][a-z] .*:.. //' <<< "$site")" ] || fail "something was left in the folder of the website"
+curl -fsS http://127.0.0.1/ >/dev/null || fail "the website is gone"
+has "$PAGE is closed too" "$(sudo mirk service remove 2>&1)"
+is_open && fail "the page is still open"
+
+step "Somebody who may not open the ports is told how"
+sudo systemctl stop nginx
+sudo pkill -f '[h]ttp.server 443'
+there 'MIRK_AUTO_INSTALL=0 .local/bin/mirk service install' >/dev/null
+has "ip_unprivileged_port_start=80" "$(there ".local/bin/mirk web on 127.0.0.1 --agree --directory $DIRECTORY" 2>&1 || true)"
+has "no longer runs" "$(there .local/bin/mirk service remove 2>&1)"
+docker rm -f pebble >/dev/null
 
 step "Everything works"

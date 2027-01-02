@@ -250,6 +250,11 @@ async fn connect_walks_install_sign_in_verify_and_reports_models() {
     assert_eq!(code, 202, "{started}");
     assert!(started["job_id"].as_str().is_some_and(|s| !s.is_empty()));
 
+    // Whoever loads the page again meanwhile goes on with it.
+    let path = "/api/v1/providers?known=1";
+    let (_, during) = srv.json(reqwest::Method::GET, path).await;
+    assert_eq!(during["connecting"], json!(["google_gemini"]));
+
     let mut seen: Vec<String> = Vec::new();
     let done = {
         let start = Instant::now();
@@ -289,6 +294,7 @@ async fn connect_walks_install_sign_in_verify_and_reports_models() {
 
     // the provider now really is signed in and lists the account's models from the CLI
     let (_, after) = srv.json(reqwest::Method::GET, "/api/v1/providers").await;
+    assert_eq!(after["connecting"], json!([]));
     let g = after["providers"]
         .as_array()
         .unwrap()

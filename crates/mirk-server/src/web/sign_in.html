@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>Sign in to Mirk</title>
+<style>
+:root { --page: #FFFFFF; --field: #F8F8FA; --line: rgba(0,0,0,.14); --text: #16161A; --soft: #5C5C69; --mark: #686873; --solid: #16161A; --on-solid: #FFFFFF; --wrong: #B91C1C; --ring: #1D4ED8; }
+@media (prefers-color-scheme: dark) { :root { --page: #18181C; --field: #202025; --line: rgba(255,255,255,.16); --text: #F4F4F6; --soft: #A1A1AA; --mark: #8E8E98; --solid: #F4F4F6; --on-solid: #121215; --wrong: #FCA5A5; --ring: #8AB4FF; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 24px max(20px, env(safe-area-inset-right)) 24px max(20px, env(safe-area-inset-left)); background: var(--page); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+main { width: 100%; max-width: 340px; animation: rise .5s cubic-bezier(.16,1,.3,1) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@media (prefers-reduced-motion: reduce) { main { animation: none; } }
+svg { display: block; margin: 0 auto 14px; }
+h1 { margin: 0 0 26px; text-align: center; font-size: 22px; font-weight: 620; letter-spacing: -.02em; }
+label { display: block; margin: 0 2px 7px; font-size: 13px; font-weight: 550; color: var(--soft); }
+input, button { display: block; width: 100%; height: 48px; border-radius: 12px; font: inherit; font-size: 16px; }
+input { padding: 0 14px; border: 1px solid var(--line); background: var(--field); color: var(--text); font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; letter-spacing: .02em; }
+input[name=name] { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+button { margin-top: 12px; border: 0; background: var(--solid); color: var(--on-solid); font-weight: 600; cursor: pointer; }
+button:hover { opacity: .9; }
+button:active { transform: scale(.985); }
+input:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.wrong { margin: 10px 2px 0; color: var(--wrong); font-size: 14px; }
+.hint { margin: 26px 2px 0; text-align: center; font-size: 13px; color: var(--soft); text-wrap: balance; }
+code { font: 12.5px ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; color: var(--text); white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+<svg width="52" height="52" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M10 37V12L24 26L19 31L15.5 27.5V37H10Z" fill="var(--text)"/><path d="M24 26L38 12V37H32.5V25L24 33.5V26Z" fill="var(--mark)"/><path d="M24 10.5L28.2 14.7L24 18.9L19.8 14.7L24 10.5Z" fill="var(--text)"/></svg>
+<h1>Sign in to Mirk</h1>
+<form method="post" action="/sign-in">
+<input name="name" value="mirk" autocomplete="username" tabindex="-1" aria-hidden="true" readonly>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required autofocus maxlength="200"__WRONG_FIELD__>
+__WRONG__<button>Sign in</button>
+</form>
+<p class="hint">The server showed the password during the setup. Lost it? On the server, run <code>mirk web password</code></p>
+</main>
+</body>
+</html>

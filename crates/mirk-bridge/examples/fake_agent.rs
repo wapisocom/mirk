@@ -118,6 +118,11 @@ impl Player {
                 let _ = std::io::stdin().read_to_string(&mut input);
                 self.log("text", input.into());
             }
+            "read_line" => {
+                let mut input = String::new();
+                let _ = std::io::stdin().read_line(&mut input);
+                self.log("text", input.trim_end().into());
+            }
             "listen" => self.listen(value),
             "write" => {
                 let path = value["path"].as_str().expect("write has a path");
@@ -287,7 +292,7 @@ fn run_last(how: &Value) -> ! {
     std::process::exit(ended.code().unwrap_or(255));
 }
 
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 12] = [
     "listen",
     "expect",
     "send",
@@ -296,6 +301,7 @@ const ACTIONS: [&str; 11] = [
     "note",
     "wait_ms",
     "read_text",
+    "read_line",
     "write",
     "run_last",
     "exit",

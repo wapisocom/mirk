@@ -6,6 +6,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Mirk on a server, in any browser.** `mirk web on` opens the page of Mirk at the address of a Linux server, for every
+  computer and phone: with https, a certificate that Mirk gets and renews itself, and a password. No domain and no ssh
+  are needed afterwards. `mirk web status`, `password` and `off` belong to it. Other web servers and control panels on
+  the same server keep their ports.
+- `install.sh --web` does all of it with one command on a new server.
+- **Signing in to Claude, ChatGPT (Codex) and Antigravity on the page** of a server: open the page of the company, and
+  bring the code back or type the one that Mirk shows. No command on the server is needed any more.
+- The start page offers *Sign in to Claude* when nothing is connected yet.
+- *Providers* shows who is signed in with the password, and signs out there or everywhere.
+
+### Changed
+- *Reconnect* uses the same steps as *Connect*, and goes on when the page was closed or loaded again meanwhile.
+
 ## [0.11.1] - 2027-01-02
 
 ### Added

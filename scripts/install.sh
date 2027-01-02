@@ -27,6 +27,7 @@ fi
 FROM_SOURCE=0
 ASSUME_YES=0
 WITH_SERVICE=0
+WITH_WEB=0
 
 usage() {
   cat <<USAGE
@@ -36,6 +37,8 @@ Usage: install.sh [options]
   --from-source     Skip the prebuilt binary and build with cargo
   --service         Linux with systemd: also run Mirk in the background and start it with
                     the computer (the same as 'mirk service install' afterwards)
+  --web             Linux server: also open Mirk in any browser, at the address of this server
+                    and with a password (the same as 'mirk web on' afterwards). Needs root
   --yes             Do not ask before installing Rust (rustup) when it is missing
   --help            Show this help
 
@@ -48,6 +51,7 @@ while [ $# -gt 0 ]; do
     --version) MIRK_VERSION="${2:?--version needs a tag}"; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
     --service) WITH_SERVICE=1; shift ;;
+    --web) WITH_WEB=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -58,6 +62,29 @@ case "$MIRK_VERSION" in
   v[0-9]*) ;;
   *) echo "Version must be a release tag such as v0.11.1 (got: $MIRK_VERSION)" >&2; exit 2 ;;
 esac
+
+if [ "$WITH_WEB" = 1 ]; then
+  if [ "$(uname -s)" != Linux ]; then
+    echo "--web is for Linux servers. Here, install without it and start 'mirk'." >&2
+    exit 2
+  fi
+  if [ "$(id -u)" != 0 ]; then
+    echo "To open Mirk in the browser, an administrator has to set it up. Run:" >&2
+    echo "    curl -fsSL https://raw.githubusercontent.com/${REPO}/${MIRK_VERSION}/scripts/install.sh | sudo bash -s -- --web" >&2
+    echo "Mirk then works as root. Without that: install it without --web, then run 'mirk web on'." >&2
+    exit 1
+  fi
+  # Two of them with one address: after the next start of the computer, only one would run.
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    THEIRS="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "$THEIRS" ] && [ -f "$THEIRS/.config/systemd/user/mirk.service" ]; then
+      echo "Mirk runs in the background here already, as ${SUDO_USER}. To open that one, without sudo:" >&2
+      echo "    mirk web on" >&2
+      echo "To use one of root instead, run 'mirk service remove' as ${SUDO_USER} first." >&2
+      exit 1
+    fi
+  fi
+fi
 
 echo "==> Installing Mirk ${MIRK_VERSION} (macOS / Linux)"
 
@@ -227,7 +254,15 @@ else
   echo "    export PATH=\"$FOLDER:\$PATH\""
 fi
 
-if ! "$BIN" service --help >/dev/null 2>&1; then
+if [ "$WITH_WEB" = 1 ] && ! "$BIN" web --help >/dev/null 2>&1; then
+  echo "${MIRK_VERSION} has no page for the browser (--web). v0.12.0 and later have one." >&2
+  exit 1
+fi
+if [ "$WITH_WEB" = 1 ]; then
+  # The Mirk from before goes on running until it is told.
+  if [ "$HAD_SERVICE" = 1 ]; then "$BIN" service restart; fi
+  "$BIN" web on
+elif ! "$BIN" service --help >/dev/null 2>&1; then
   # A version before v0.11.1.
   if [ "$HAD_SERVICE" = 1 ]; then
     user=" --user"
@@ -251,7 +286,9 @@ else
   echo "Run it with:"
   echo "    $CALL"
   if [ "$(uname -s)" = Linux ]; then
-    echo "On a server, this keeps it running and starts it with the computer:"
+    echo "On a server, this opens it in any browser and on the phone, with a password:"
+    echo "    $CALL web on"
+    echo "Or only keep it running, and open it through ssh:"
     echo "    $CALL service install"
   fi
 fi

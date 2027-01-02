@@ -6,14 +6,15 @@
 //! * Sign-in: Gemini goes through `gemini --acp` (`initialize` -> `authenticate`), which lets the
 //!   CLI open the browser itself and write its own settings. When that cannot work (no browser,
 //!   old CLI) or for the other CLIs, a real terminal window is opened; on a machine without a
-//!   display the exact command is returned for the user to run. Antigravity signs in through
-//!   `agy login`, which opens the browser by itself. The result states honestly
-//!   what happened and whether the user still has to act.
+//!   display the sign-in goes on in Mirk's page ([`crate::page_sign_in`]), or the exact command is
+//!   returned for the user to run. Antigravity signs in through `agy login`, which opens the browser
+//!   by itself. The result states honestly what happened and whether the user still has to act.
 //! * [`login_status_poll`] watches the sign-in state (2 s interval, up to 2 min) and can be
 //!   cancelled with a [`CancelHandle`].
 
 use crate::agents::{self, child::AgentChild, AgentKind};
 use crate::auth_detect::{self, AuthEnv, AuthReport, AuthState};
+use crate::page_sign_in;
 use crate::path_norm::{try_quote_shell_arg, ShellDialect};
 use crate::providers::{
     open_system_url, provider_cli_binary, provider_cli_binary_async, ProviderId, SdkActionOutcome,
@@ -75,6 +76,12 @@ pub struct SdkActionDetail {
     /// Sign-in URL the user must open, when no browser could be launched.
     #[serde(default)]
     pub login_url: Option<String>,
+    /// To be typed at `login_url`.
+    #[serde(default)]
+    pub user_code: Option<String>,
+    /// `login_url` shows a code that Mirk needs ([`crate::answer_page_sign_in`]).
+    #[serde(default)]
+    pub asks_code: bool,
 }
 
 impl SdkActionDetail {
@@ -90,6 +97,8 @@ impl SdkActionDetail {
             awaiting_user: false,
             manual_command: None,
             login_url: None,
+            user_code: None,
+            asks_code: false,
         }
     }
     fn next(mut self, n: NextStep) -> Self {
@@ -1148,13 +1157,36 @@ pub async fn gemini_acp_login(
 
 /// Starts the official sign-in of `provider` (compat wrapper around the detailed variant).
 pub async fn launch_provider_sdk_login(provider: ProviderId) -> Result<SdkActionOutcome> {
-    Ok(launch_provider_sdk_login_detailed(provider).await?.outcome)
+    let detail = launch_provider_sdk_login_detailed(provider, LoginHow::default()).await?;
+    Ok(detail.outcome)
+}
+
+/// How a sign-in is wanted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoginHow {
+    /// The person does not sit at this computer, so nothing may open on its screen.
+    pub from_afar: bool,
+    /// The tool is signed in, and the person wants another account.
+    pub again: bool,
+}
+
+/// The file in which a tool keeps its sign-in, and when it was changed. `None` for those that keep
+/// it somewhere else.
+pub fn sign_in_changed_at(provider: ProviderId) -> Option<std::time::SystemTime> {
+    let home = sdk_bin::user_home_dir();
+    let env = AuthEnv::real(&home);
+    let file = auth_detect::sign_in_file(&env, provider)?;
+    std::fs::metadata(file).ok()?.modified().ok()
 }
 
 /// Starts the official sign-in and reports honestly what happened (`ok`, whether the user must
 /// still act, the next step, the manual command if no terminal could be opened).
-pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<SdkActionDetail> {
+pub async fn launch_provider_sdk_login_detailed(
+    provider: ProviderId,
+    how: LoginHow,
+) -> Result<SdkActionDetail> {
     auth_detect::invalidate_auth_cache();
+    let on_page = how.from_afar || !gui_available(Platform::current());
     let cancel = register_login(provider);
     let missing = |name: &str| {
         SdkActionDetail::new(
@@ -1168,6 +1200,7 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
     Ok(match provider {
         ProviderId::ClaudeCode => match provider_cli_binary_async(provider).await {
             None => missing("Claude Code"),
+            Some(bin) if on_page => page_login(provider, bin, cancel).await,
             Some(bin) => {
                 // They keep the old sign-in and would answer the next message with it.
                 agents::restart(AgentKind::Claude, &bin).await;
@@ -1185,28 +1218,16 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
         },
         ProviderId::OpenAiCodex => match provider_cli_binary_async(provider).await {
             None => missing("Codex"),
+            Some(bin) if on_page => page_login(provider, bin, cancel).await,
             Some(bin) => {
-                let headless = !gui_available(Platform::current());
                 tokio::task::spawn_blocking(move || {
-                    if headless {
-                        let manual = manual_command(provider, &bin, &["login", "--device-auth"]);
-                        SdkActionDetail::new(
-                            provider,
-                            "login",
-                            false,
-                            format!("No desktop session was found. Run \"{manual}\" in a terminal to sign in, then press Verify."),
-                        )
-                        .next(NextStep::Verify)
-                        .manual(manual)
-                    } else {
-                        terminal_login(
-                            provider,
-                            &bin,
-                            &["login"],
-                            "OpenAI Codex sign-in",
-                            "Sign in with ChatGPT in the browser.",
-                        )
-                    }
+                    terminal_login(
+                        provider,
+                        &bin,
+                        &["login"],
+                        "OpenAI Codex sign-in",
+                        "Sign in with ChatGPT in the browser.",
+                    )
                 })
                 .await?
             }
@@ -1217,7 +1238,10 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
         },
         ProviderId::Antigravity => match provider_cli_binary_async(provider).await {
             None => missing("Antigravity"),
-            Some(bin) => antigravity_login(provider, bin, cancel, AGY_LOGIN_EARLY_WAIT).await?,
+            Some(bin) => {
+                let wait = (!on_page).then_some(AGY_LOGIN_EARLY_WAIT);
+                antigravity_login(provider, bin, cancel, wait, how.again).await?
+            }
         },
         ProviderId::OllamaLocal => match provider_cli_binary(provider) {
             None => {
@@ -1274,6 +1298,29 @@ pub async fn launch_provider_sdk_login_detailed(provider: ProviderId) -> Result<
     })
 }
 
+/// The tool tells Mirk's page what to open.
+async fn page_login(provider: ProviderId, bin: PathBuf, cancel: CancelHandle) -> SdkActionDetail {
+    let detail = |ok: bool, message: String| SdkActionDetail::new(provider, "login", ok, message);
+    let Some(now) = page_sign_in::start(provider, bin, cancel).await else {
+        return detail(false, "The sign-in did not start. Try again.".into());
+    };
+    if now.ended.is_some() {
+        let is_in = now.ended == Some(true);
+        let next = if is_in {
+            NextStep::Verify
+        } else {
+            NextStep::None
+        };
+        let message = now.trouble.unwrap_or_else(|| "Signed in.".into());
+        return detail(is_in, message).next(next);
+    }
+    let mut detail = detail(true, now.words()).next(NextStep::Verify).awaiting();
+    detail.login_url = now.url;
+    detail.user_code = now.code;
+    detail.asks_code = now.asks;
+    detail
+}
+
 async fn gemini_login(
     provider: ProviderId,
     bin: PathBuf,
@@ -1319,12 +1366,14 @@ async fn gemini_login(
     .map_err(Into::into)
 }
 
-/// `agy login` opens the browser by itself and ends when the person has signed in there.
+/// `agy login` opens the browser by itself and ends when the person has signed in there. Without
+/// an `early_wait`, it goes on in Mirk's page.
 async fn antigravity_login(
     provider: ProviderId,
     bin: PathBuf,
     cancel: CancelHandle,
-    early_wait: Duration,
+    early_wait: Option<Duration>,
+    again: bool,
 ) -> Result<SdkActionDetail> {
     let detail = |ok: bool, message: &str| {
         SdkActionDetail::new(provider, "login", ok, message).next(NextStep::Verify)
@@ -1335,7 +1384,7 @@ async fn antigravity_login(
         auth_detect::detect_antigravity_auth(&AuthEnv::real(&home), Some(&program), true)
     })
     .await?;
-    if now.state == AuthState::Authenticated {
+    if now.state == AuthState::Authenticated && !again {
         return Ok(detail(
             true,
             "Antigravity is signed in with your Google account.",
@@ -1344,11 +1393,9 @@ async fn antigravity_login(
     if now.detail == auth_detect::ANTIGRAVITY_TOO_OLD {
         return Ok(detail(false, &now.detail));
     }
-    if !gui_available(Platform::current()) {
-        let manual = manual_command(provider, &bin, &["login", "--no-browser"]);
-        let message = format!("No desktop session was found. Run \"{manual}\" in a terminal to sign in, then press Verify.");
-        return Ok(detail(false, &message).manual(manual));
-    }
+    let Some(early_wait) = early_wait else {
+        return Ok(page_login(provider, bin, cancel).await);
+    };
     let child = match AgentChild::spawn(AgentKind::Antigravity, &bin, &["login"], None).await {
         Ok(child) => child,
         Err(error) => return Ok(detail(false, &error.to_string())),
@@ -1477,19 +1524,10 @@ mod tests {
         };
         let start = |fake: &FakeAgent, wait: u64| {
             let (bin, cancel) = (fake.program(), CancelHandle::new());
-            let wait = Duration::from_millis(wait);
-            let run = antigravity_login(ProviderId::Antigravity, bin, cancel.clone(), wait);
+            let wait = Some(Duration::from_millis(wait));
+            let run = antigravity_login(ProviderId::Antigravity, bin, cancel.clone(), wait, false);
             (run, cancel)
         };
-        if !gui_available(Platform::current()) {
-            let fake = login(&[]);
-            let done = start(&fake, 0).0.await.unwrap();
-            // Each part may be quoted for the terminal.
-            let manual = done.manual_command.unwrap().replace('\'', "");
-            assert!(manual.ends_with("login --no-browser"), "{manual}");
-            return;
-        }
-
         let fake = login(&[json!({"exit": 0})]);
         let done = start(&fake, 30_000).0.await.unwrap();
         assert!(
@@ -1510,6 +1548,27 @@ mod tests {
         let failed = start(&fake, 30_000).0.await.unwrap();
         assert!(!failed.outcome.ok);
         assert_eq!(failed.login_url.as_deref(), Some(address));
+
+        // It is signed in. Only who wants another account signs in again.
+        let signed_in = FakeAgent::new(&[
+            json!({"args": ["--version"]}),
+            json!({"raw": "1.6.2"}),
+            json!({"exit": 0}),
+            json!({"args": ["login", "--status"]}),
+            json!({"exit": 0}),
+            json!({"args": ["login"]}),
+            json!({"exit": 0}),
+        ]);
+        for again in [false, true] {
+            let (wait, cancel) = (Some(Duration::from_secs(30)), CancelHandle::new());
+            let (provider, bin) = (ProviderId::Antigravity, signed_in.program());
+            let done = antigravity_login(provider, bin, cancel, wait, again)
+                .await
+                .unwrap();
+            assert!(done.outcome.ok);
+            let last = signed_in.starts().pop().unwrap();
+            assert_eq!(last.args == ["login"], again, "{:?}", last.args);
+        }
 
         // The person takes a while in the browser, and then gives up.
         let fake = login(&[json!({"wait_ms": 60_000}), json!({"note": "still there"})]);
@@ -1670,7 +1729,13 @@ mod tests {
 
         fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let text = format!("#!/bin/sh\n{body}\n");
+            // Written by another program: a file that is open for writing in this one cannot be run
+            // while some other test starts something ("Text file busy").
+            let copy = r#"printf %s "$1" > "$0""#;
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", copy]).arg(&p).arg(text);
+            assert!(sh.status().unwrap().success());
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         }

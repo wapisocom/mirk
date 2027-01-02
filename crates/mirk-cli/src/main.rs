@@ -1,5 +1,6 @@
 mod service;
 mod session_client;
+mod web;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -149,6 +150,11 @@ enum Commands {
     Service {
         #[command(subcommand)]
         action: service::ServiceAction,
+    },
+    /// Open Mirk in any browser, at the address of this server and with a password (Linux servers)
+    Web {
+        #[command(subcommand)]
+        action: web::WebAction,
     },
     /// Connect this machine (Windows/macOS/Linux) to a Mirk Hub via outbound WebSocket tunnel
     Agent {
@@ -391,7 +397,12 @@ async fn run() -> Result<()> {
             };
             let db_path = db.unwrap_or_else(default_user_db_path);
             let store = MirkStore::open(&db_path)?;
-            let state = AppState::with_token(dm, store.clone(), token)?.with_user_integrations();
+            let mut state =
+                AppState::with_token(dm, store.clone(), token)?.with_user_integrations();
+            if dm == DaemonMode::Local && service::set_to("MIRK_SERVICE").is_some() {
+                let folder = default_token_path().with_file_name("web");
+                state = state.with_web(&folder)?;
+            }
             let (addr, handle) = spawn_server_with_shutdown(bind, state, shutdown_signal()).await?;
             println!("Mirk daemon ({dm:?}) active on http://{addr}");
             println!("  Client WS : ws://{addr}/ws/client");
@@ -410,6 +421,7 @@ async fn run() -> Result<()> {
         }
 
         Commands::Service { action } => service::run(action).await?,
+        Commands::Web { action } => web::run(action).await?,
 
         Commands::Agent { hub, id, token } => {
             let token = resolve_client_token(token).or_else(mirk_bridge::agent_token_from_env);

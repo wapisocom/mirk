@@ -23,6 +23,7 @@ the code; where a protection is planned but not implemented it says so.
 | Pages of the *Remote* tab (Windows) | `%LOCALAPPDATA%\MirkStudio\RemotePages` | A browser profile of its own for claude.ai, chatgpt.com and antigravity.google.com: cookies, sign-ins and cache, written by WebView2. Mirk does not read it. Sign out on the page, or delete the folder while Mirk is closed, to remove it. |
 | Transcripts of connected computers | `~/.mirk/computers` | Copies of the transcripts of the chats that you open or continue there, so that Mirk can show them. Deleting a chat removes its copy, and *Disconnect* removes all copies of that computer; its chats stay in Mirk until you delete them. |
 | Keys for connected computers | `~/.mirk/ssh` | One ed25519 key for each computer that asked for a password. The private key has no passphrase and never leaves this computer; only your user can read it on macOS/Linux (0600), on Windows the file has the profile ACLs. *Disconnect* deletes it here and, if the computer can be reached, there. So does Mirk itself ten minutes after a sign-in when the computer was not connected by then. If Mirk is closed before that, the key stays until you connect and disconnect the computer. |
+| The page of a server (only after `mirk web on`) | `~/.mirk/web` | The certificate with its private key, the key of the account at Let's Encrypt, and for the password and every signed-in device only a hash, with the kind of browser, the address and the time. Only your user can read it (0600/0700). `mirk web off` signs everybody out and keeps the certificate and the password. |
 | Provider sign-ins (Claude Code, Codex, Gemini CLI, Antigravity) | Each tool's own folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) | Mirk never copies, uploads, logs or uses these tokens. It reads these files only to see whether you are signed in. |
 | API keys you enter | `~/.mirk/credentials.json` | Plain text. Readable only by your user on macOS/Linux (0600); on Windows the file inherits the profile ACLs. Keys for cloud chats from earlier versions are no longer used, but they stay in this file until you delete them; revoke them at the vendor if you do not need them. |
 
@@ -95,6 +96,9 @@ third-party fonts, scripts or images. The outbound connections made by the code 
 - **Devsly** (`devsly.io`): the *Devsly connect* action only builds an OAuth authorization
   URL and opens it in your browser; the OAuth flow is not completed and no tokens are
   stored. No Devsly MCP/API traffic is sent by the app.
+- **Let's Encrypt** (`acme-v02.api.letsencrypt.org`), only after `mirk web on` and your yes to its terms: the address or
+  domain of the server, for a certificate that Mirk renews every few days. **Every certificate is listed in public.**
+  When the server does not know its own address on the internet, `mirk web on` asks `1.1.1.1` for it.
 - **Provider tool downloads**, by themselves at start and when you click *Connect*: see
   [Tools Mirk sets up](#tools-mirk-sets-up).
 - **Ollama** on `127.0.0.1:11434`, if installed.
@@ -127,7 +131,8 @@ token of the server, in both modes. In local mode the server also:
 
 The `Host` and origin checks rely on request headers and run only in **local mode**. There the
 page receives the access token from the server itself. The token therefore keeps websites out, but
-not the other programs on your computer: they can load the page too and read the token from it.
+not the other programs on your computer: they can load the page too and read the token from it. On
+Linux, Mirk looks up whose connection it is, and only programs of its own user and of root get the token.
 
 The native Windows window displays the local app; its links to other sites open in your
 default browser, and `file:` / `javascript:` navigations are refused. The *Remote* tab is the one
@@ -139,6 +144,28 @@ site you are on: check it before you type a password. Developer tools are
 disabled in release builds. On macOS and Linux the `Mirk-Studio` binary only starts the
 daemon and opens your default browser. `apps/studio/src-tauri/tauri.conf.json` is an unused
 scaffold; no Tauri build is produced.
+
+## The page of a server
+
+On a Linux server, `mirk web on` opens the page to the internet. This is separate from the address on
+`127.0.0.1`, which stays as it is, and it is closed until you open it.
+
+- **Whoever has the password can do on the server what Mirk can do.** If Mirk runs as root, that is everything.
+  There is one password and no second factor. If that is too much for your server, use ssh, or set Mirk up as an
+  ordinary user.
+- Mirk makes the password itself (80 random bits), shows it once in the terminal and keeps only a hash. After
+  ten wrong ones an address (IPv6: its /64 network) waits for a quarter of an hour.
+- The connection uses TLS with a certificate from Let's Encrypt. Without a valid one the page does not answer.
+- A device stays signed in for 30 days after its last use and for 90 days at most. It has a cookie (`Secure`,
+  `HttpOnly`, `SameSite=Strict`) and a key in the storage of the page, and needs both: another program with a page at
+  the same address gets the cookie, but not the key. Browsers can only tell ports apart, not programs, so whoever
+  can take over the port of Mirk while Mirk is not running could show a page of their own there.
+- Without signing in there is only the page to sign in. The access token of the server never leaves the server,
+  and it opens nothing from outside. Settings of the page itself can be changed only on the server.
+- Files of a *Preview* are loaded without a cookie. They are given to addresses from which somebody who is signed in
+  came in the last half hour, and only below an address that cannot be guessed.
+- `mirk web status` shows who is signed in, `mirk web password` makes a new password and signs everybody out at
+  once, `mirk web off` closes the page.
 
 ## Tools Mirk sets up
 
@@ -181,7 +208,7 @@ Installers are pinned to a release tag and verify checksums (see README).
   may be visible to other local users via the process list.
 - Path hygiene checks are lexical and not a sandbox.
 - Other programs running on your computer can reach `127.0.0.1` and get the access token from the
-  page (see [Local server hardening](#local-server-hardening)); protect your account with a password and keep your OS up to date.
+  page, on Linux only those of your own user and of root (see [Local server hardening](#local-server-hardening)); protect your account with a password and keep your OS up to date.
 - Provider sign-in tokens are stored by the providers' own tools; API keys you enter are stored
   by Mirk.
 - Chats you have with the Claude or Gemini desktop apps are stored in those vendors'

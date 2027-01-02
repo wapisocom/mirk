@@ -32,10 +32,10 @@ pub enum ServiceAction {
 pub async fn run(action: ServiceAction) -> Result<()> {
     let service = Service::here()?;
     match action {
-        ServiceAction::Install { bind } => service.install(bind).await,
+        ServiceAction::Install { bind } => service.install(bind, true).await,
         ServiceAction::Status => service.status().await,
         ServiceAction::Restart => service.restart().await,
-        ServiceAction::Remove => service.remove(),
+        ServiceAction::Remove => service.remove().await,
     }
 }
 
@@ -68,6 +68,8 @@ const TAKEN_OVER: [&str; 21] = [
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
 ];
+/// Where the installer puts root's Mirk.
+const FOR_ALL: &str = "/usr/local/bin/mirk";
 /// The user who set up the service of the whole computer with sudo. They open its page through ssh
 /// under their own name, not as root.
 const PAGE_FOR: &str = "MIRK_PAGE_FOR";
@@ -75,14 +77,14 @@ const PAGE_FOR: &str = "MIRK_PAGE_FOR";
 const USUAL: [&str; 6] = ["PATH", "LANG", "LC_ALL", "HOME", "MIRK_SERVICE", PAGE_FOR];
 
 /// The service of the person who asks. Root has one of the whole computer, everybody else their own.
-struct Service {
+pub struct Service {
     uid: u32,
     home: PathBuf,
     file: PathBuf,
 }
 
 impl Service {
-    fn here() -> Result<Self> {
+    pub fn here() -> Result<Self> {
         if !cfg!(target_os = "linux") {
             bail!("`mirk service` is for Linux computers with systemd. Here, start Mirk with `mirk` or `mirk daemon`.");
         }
@@ -102,8 +104,35 @@ impl Service {
         Ok(Self { uid, home, file })
     }
 
-    fn is_root(&self) -> bool {
+    pub fn is_root(&self) -> bool {
         self.uid == 0
+    }
+
+    /// What this person types in front of a command.
+    pub fn how_to_call(&self) -> &'static str {
+        if !self.is_root() || through_sudo().is_none() {
+            return "mirk";
+        }
+        // On RHEL and its relatives, sudo does not look into the folder where root's Mirk is.
+        let Ok(program) = std::env::current_exe() else {
+            return "sudo mirk";
+        };
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        let is_found =
+            std::env::split_paths(&folders).any(|at| is_same(&at.join("mirk"), &program));
+        if is_found || program != Path::new(FOR_ALL) {
+            "sudo mirk"
+        } else {
+            "sudo /usr/local/bin/mirk"
+        }
+    }
+
+    /// Without root it can end together with the last sign-in.
+    pub fn tell_if_it_ends(&self) {
+        if !self.is_root() && !self.stays_after_sign_out() {
+            println!("It ends when you sign out. To change that, run this once:");
+            println!("    sudo loginctl enable-linger {}", self.name());
+        }
     }
 
     /// The unit file as Mirk wrote it, `None` when there is none.
@@ -118,8 +147,32 @@ impl Service {
     }
 
     fn needs_written(&self) -> Result<String> {
-        self.written()?
-            .context("Mirk is not set up as a service. Set it up with `mirk service install`.")
+        if let Some(text) = self.written()? {
+            return Ok(text);
+        }
+        if let Some(whose) = self.somebody_elses() {
+            bail!("{whose}");
+        }
+        bail!("Mirk is not set up as a service. Set it up with `mirk service install`.")
+    }
+
+    /// Mirk runs here already, for root and not for this person, or the other way round with `sudo`.
+    /// Says how to get to it.
+    fn somebody_elses(&self) -> Option<String> {
+        let set_up_in = |file: &Path| {
+            let text = std::fs::read_to_string(file).ok()?;
+            text.starts_with(MARK).then_some(text)
+        };
+        if !self.is_root() {
+            let file = Path::new("/etc/systemd/system").join(UNIT);
+            let program = program_in(&set_up_in(&file)?)?;
+            let program = program.display();
+            return Some(format!("Mirk runs as root here. Call it with `sudo`, for example: sudo {program} web status"));
+        }
+        let who = through_sudo()?;
+        let all = std::fs::read_to_string("/etc/passwd").ok()?;
+        let file = home_in(&all, &who)?.join(".config/systemd/user").join(UNIT);
+        set_up_in(&file).map(|_| format!("Mirk runs in the background here already, as {who}. To use that one, leave `sudo` away, for example: mirk web on\nTo use one of root instead, run `mirk service remove` as {who} first, without sudo."))
     }
 
     /// This program, if the service may start it.
@@ -154,6 +207,9 @@ impl Service {
                 continue;
             }
             if is_mirk_running(&format!("http://{bind}")).await {
+                if let Some(whose) = self.somebody_elses() {
+                    bail!("{whose}");
+                }
                 bail!("Mirk already runs at {bind}. If you started it by hand, end it with `pkill -x mirk` and run this again. If it belongs to somebody else, choose another address: `mirk service install --bind 127.0.0.1:7430`.");
             }
             bail!("{bind} is in use by another program. Choose another address, for example `mirk service install --bind 127.0.0.1:7430`.");
@@ -161,7 +217,30 @@ impl Service {
         Ok(())
     }
 
-    async fn install(&self, bind: Option<SocketAddr>) -> Result<()> {
+    /// Where the service runs, without changing anything.
+    pub fn runs_at(&self) -> Result<SocketAddr> {
+        let text = self.needs_written()?;
+        if !self.is_running() {
+            bail!("Mirk is set up as a service, but it does not run. Start it with `mirk service restart`.");
+        }
+        address_in(&text).context("The unit file names no address")
+    }
+
+    /// The same, and if it does not run yet, it does afterwards.
+    pub async fn make_ready(&self) -> Result<SocketAddr> {
+        if self.written()?.is_none() {
+            self.install(None, false).await?;
+        } else {
+            if !self.is_running() {
+                self.restart().await?;
+            }
+            self.tell_if_it_ends();
+        }
+        self.runs_at()
+    }
+
+    /// `tells`: says how to open Mirk. Not when something better follows.
+    async fn install(&self, bind: Option<SocketAddr>, tells: bool) -> Result<()> {
         let program = self.program()?;
         let before = self.written()?;
         let had = before.as_deref().and_then(address_in);
@@ -213,10 +292,12 @@ impl Service {
             println!("To let it go on after that and start with this computer, run this once:");
             println!("    sudo loginctl enable-linger {}", self.name());
         }
-        if self.is_root() && through_sudo().is_some() {
+        if tells && self.is_root() && through_sudo().is_some() {
             println!("It runs as root, with root's chats and sign-ins. To use your own, run `sudo mirk service remove` and then `mirk service install`.");
         }
-        self.tell(bind, &text);
+        if tells {
+            self.tell(bind, &text).await;
+        }
         for name in left_out {
             let scope = if self.is_root() { "" } else { "--user " };
             println!("{name} holds a password, and everybody here could read it in the service. Mirk left it out.");
@@ -235,15 +316,12 @@ impl Service {
             bail!("Mirk runs as a service, but it does not answer at {bind}. Start it again with `mirk service restart`.");
         }
         println!("Mirk runs in the background.");
-        if !self.is_root() && !self.stays_after_sign_out() {
-            println!("It ends when you sign out. To change that, run this once:");
-            println!("    sudo loginctl enable-linger {}", self.name());
-        }
-        self.tell(bind, &text);
+        self.tell_if_it_ends();
+        self.tell(bind, &text).await;
         Ok(())
     }
 
-    async fn restart(&self) -> Result<()> {
+    pub async fn restart(&self) -> Result<()> {
         let text = self.needs_written()?;
         let bind = address_in(&text).context("The unit file names no address")?;
         let program = self.program()?;
@@ -279,30 +357,53 @@ impl Service {
         self.wait_until_it_answers(bind).await
     }
 
-    fn remove(&self) -> Result<()> {
-        if self.written()?.is_none() {
+    async fn remove(&self) -> Result<()> {
+        let Some(text) = self.written()? else {
             println!("Mirk is not set up as a service.");
             return Ok(());
-        }
+        };
+        // Otherwise it would open to the internet again when somebody sets Mirk up the next time.
+        let page = match address_in(&text) {
+            Some(bind) => crate::web::close_page(bind).await,
+            None => None,
+        };
         self.systemctl(&["disable", "--now", UNIT])?;
         std::fs::remove_file(&self.file)
             .with_context(|| format!("Cannot remove {}", self.file.display()))?;
         self.systemctl(&["daemon-reload"])?;
         println!("Mirk no longer runs in the background. Your chats are still there.");
+        if let Some(address) = page {
+            println!("The page at {address} is closed too.");
+        }
         Ok(())
     }
 
-    fn tell(&self, bind: SocketAddr, unit: &str) {
+    async fn tell(&self, bind: SocketAddr, unit: &str) {
+        let me = self.how_to_call();
         println!("  Address   : http://{bind}");
         print!("{}", from_elsewhere(bind, set_to));
+        match crate::web::page_at(bind).await {
+            Some(page) => {
+                let address = page.address.unwrap_or_default();
+                println!(
+                    "  Or        : in any browser and on the phone, with the password: {address}"
+                );
+                println!(
+                    "              (who is in there: {me} web status, to close it: {me} web off)"
+                );
+            }
+            None => println!(
+                "  Or        : in any browser and on the phone, with a password: {me} web on"
+            ),
+        }
         for (name, value) in settings_in(unit) {
             if !USUAL.contains(&name.as_str()) {
                 println!("  Set       : {name}={value}");
             }
         }
         println!("  Log       : journalctl {} mirk -f", self.log_option());
-        println!("  Update    : install the new version, then `mirk service restart`");
-        println!("  Undo      : mirk service remove");
+        println!("  Update    : install the new version, then `{me} service restart`");
+        println!("  Undo      : {me} service remove");
     }
 
     /// `--user -u` finds nothing where the log is not kept on the disk, as on RHEL.
@@ -438,6 +539,13 @@ fn through_sudo() -> Option<String> {
     set_to("SUDO_USER").filter(|who| who != "root")
 }
 
+/// The folder of a user, from `/etc/passwd`: `name:x:1000:1000:words:/home/name:/bin/bash`.
+fn home_in(all: &str, who: &str) -> Option<PathBuf> {
+    let fields = all.lines().map(|line| line.split(':').collect::<Vec<_>>());
+    let of_them = fields.into_iter().find(|fields| fields[0] == who)?;
+    of_them.get(5).map(PathBuf::from)
+}
+
 /// The address of the person's own service when Mirk answers there with this database. A second
 /// Mirk with the same chats would end what the service is doing.
 pub async fn where_it_runs(db: Option<&Path>) -> Option<SocketAddr> {
@@ -556,6 +664,8 @@ fn unit_file(
     text += "Restart=on-failure\nRestartSec=5\n";
     // One build that needs too much memory must not end Mirk with all its chats.
     text += "OOMPolicy=continue\n";
+    // The usual 1024 would be used up by a few programs that only connect and say nothing.
+    text += "LimitNOFILE=65536:524288\n";
     // Mirk gives the answers that are being written ten seconds to end.
     text += "TimeoutStopSec=30\n\n[Install]\n";
     text += if is_root {
@@ -721,6 +831,7 @@ mod tests {
             "Environment=\"LANG=C.UTF-8\"",
             "WorkingDirectory=~",
             "OOMPolicy=continue",
+            "LimitNOFILE=65536:524288",
             "WantedBy=default.target",
         ] {
             assert!(lines(&own).contains(&line), "{line}\n{own}");
@@ -736,6 +847,14 @@ mod tests {
         ] {
             assert!(lines(&all).contains(&line), "{line}\n{all}");
         }
+    }
+
+    #[test]
+    fn the_folder_of_a_user_is_found() {
+        let all = "root:x:0:0:root:/root:/bin/bash\n\nbroken\nali:x:1000:1000:Ali,,,:/home/ali:/bin/bash\n";
+        assert_eq!(home_in(all, "ali"), Some("/home/ali".into()));
+        assert_eq!(home_in(all, "al"), None);
+        assert_eq!(home_in(all, "broken"), None);
     }
 
     #[test]

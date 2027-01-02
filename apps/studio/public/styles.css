@@ -4722,6 +4722,103 @@ html.theme-switching *::after {
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.14);
 }
 
+.web-outs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.web-devices {
+  display: grid;
+  gap: 7px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+
+.web-devices li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.web-devices li > :last-child {
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.selector-pill.is-solid {
+  border: none;
+  background-color: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+  text-decoration: none;
+}
+
+.sign-in-steps {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background-color: var(--bg-elevated);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.sign-in-steps ol {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.sign-in-steps li > span {
+  display: block;
+  margin-bottom: 7px;
+}
+
+.sign-in-steps p {
+  margin: 0 0 10px;
+}
+
+.sign-in-steps .is-error {
+  color: var(--danger, #e5484d);
+}
+
+.sign-in-steps small {
+  display: block;
+  margin-top: 7px;
+  color: var(--text-muted);
+}
+
+.sign-in-code {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sign-in-code output {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  user-select: all;
+}
+
+/* An iPhone zooms into smaller fields. */
+@media (pointer: coarse) {
+  .sign-in-steps .sdk-api-key-input {
+    height: 38px;
+    font-size: 16px;
+  }
+
+  .sign-in-steps .selector-pill {
+    height: 38px;
+    padding: 0 16px;
+    font-size: 14px;
+  }
+}
+
 .sdk-key-prefix-chip {
   display: inline-flex;
   align-items: center;
@@ -9189,6 +9286,7 @@ label.approval-option:hover {
 .selector-pill[hidden],
 .computer-badge[hidden],
 .crumb-computer[hidden],
+.computers-part[hidden],
 .connect-form[hidden],
 .connect-body[hidden],
 .tb-icon-btn[hidden],

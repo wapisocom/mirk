@@ -3,6 +3,9 @@ sendDesktopIpc("win:ready");
 // In a browser start.js does the same.
 window.__MIRK_RUNS_SINCE__ = performance.now();
 
+/** What the person calls the computer with Mirk. Who came through its page on the internet sits elsewhere. */
+const HERE_NAME = window.MIRK_WEB ? "your server" : "this computer";
+
 // Clean up legacy sample folder cache from earlier versions
 localStorage.removeItem("mirk-folders");
 
@@ -1893,6 +1896,7 @@ function applyProvidersPayload(data) {
   if (data.tool_setup && typeof data.tool_setup === "object") state.toolSetup = data.tool_setup;
   // The very first check still runs: an empty list then does not mean that nothing is installed.
   if (data.checking) return;
+  const isFirst = !state.providers.length;
   const before = routingInputs();
   const readyBefore = readyProviders();
   let toolsChanged = false;
@@ -1920,6 +1924,10 @@ function applyProvidersPayload(data) {
       pins.set(HERE, "auto");
     } else pinModel(HERE, "auto");
   }
+
+  (data.connecting || []).forEach((id) => resumeConnecting(providerById(id)?.provider_id || id));
+  // A phone drops the page while the person signs in elsewhere.
+  if (isFirst && data.connecting?.length) openProviderCard(data.connecting[0]);
 
   renderConnectedDock();
   renderRemotePanel();
@@ -1975,6 +1983,48 @@ async function responseErrorText(res, fallback) {
 function setConnectFlow(pid, patch) {
   connectFlows[pid] = Object.assign(connectFlows[pid] || {}, patch);
   renderConnectionsModal();
+}
+
+const SIGN_IN_AT = { claude_code: "Claude", openai_codex: "ChatGPT", antigravity: "Google" };
+
+/** What to do when the tool has no browser of its own: open an address, and carry a code. */
+function signInStepsHtml(pid, flow) {
+  if (!flow?.active || !flow.loginUrl || !(flow.asks || flow.code)) return "";
+  const key = providerKey(pid);
+  const at = SIGN_IN_AT[key] || "the page";
+  const carry = flow.asks
+    ? `<li><span>${at} then shows a code. Copy all of it and paste it here.</span>
+        <form class="sdk-api-key-bar" data-sign-in-answer="${escapeHtml(pid)}">
+          <input type="text" name="code" class="sdk-api-key-input" placeholder="Paste the code" aria-label="Code from ${at}"
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+          <button type="submit" class="selector-pill is-solid">Finish</button>
+        </form></li>`
+    : `<li><span>Enter this code there:</span>
+        <div class="sign-in-code"><output aria-label="Code for ${at}">${escapeHtml(flow.code)}</output>
+          <button type="button" class="selector-pill" data-copy-code="${escapeHtml(flow.code)}">Copy</button></div>${
+            key === "openai_codex"
+              ? "<small>If ChatGPT does not take codes, turn on device code sign-in in its security settings.</small>"
+              : ""
+          }</li>`;
+  return `<div class="sign-in-steps" role="group" aria-label="Sign in to ${at}">
+      ${flow.trouble ? `<p class="is-error" role="alert">${escapeHtml(flow.trouble)}</p>` : ""}
+      <ol>
+        <li><span>Open ${at} and sign in.</span>
+          <a class="selector-pill is-solid" href="${escapeHtml(flow.loginUrl)}" target="_blank" rel="noopener noreferrer">Open ${at}</a></li>
+        ${carry}
+      </ol>
+    </div>`;
+}
+
+async function bringSignInCode(pid, form) {
+  const field = form.elements.code;
+  const text = field.value.trim();
+  if (!text) return field.focus();
+  const send = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) };
+  const res = await api(`/api/v1/providers/${encodeURIComponent(pid)}/job/answer`, send).catch(() => null);
+  if (!res?.ok) return showSdkBanner(res ? await responseErrorText(res, "The code did not arrive") : "Could not reach the Mirk service.", true);
+  field.value = "";
+  setConnectFlow(pid, { text: "Checking the code…", ...NO_SIGN_IN });
 }
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3022,7 +3072,7 @@ let pointedProvider = null;
 
 /** Shown until the first check of this computer is done, so the list is never just empty. */
 const PROVIDERS_LOADING_HTML = `
-  <p class="sdk-loading-note" role="status">Looking for Claude Code, Codex, Antigravity, Gemini and Ollama on this computer…</p>
+  <p class="sdk-loading-note" role="status">Looking for Claude Code, Codex, Antigravity, Gemini and Ollama on ${HERE_NAME}…</p>
   ${'<div class="sdk-loading-card" aria-hidden="true"><i></i><span></span></div>'.repeat(4)}`;
 
 function renderConnectionsModal(remote) {
@@ -3129,8 +3179,10 @@ function renderConnectionsModal(remote) {
               ${providerSwitchHtml(p)}
             </div>`;
         }
-        const flowLine = flow && flow.text
-          ? `<div class="sdk-flow-line ${flow.error ? "is-error" : ""}" role="status" style="font-size:11.5px;margin-top:6px;color:${
+        const signInSteps = signInStepsHtml(p.provider_id, flow);
+        const flowLine = signInSteps || !flow?.text
+          ? signInSteps
+          : `<div class="sdk-flow-line ${flow.error ? "is-error" : ""}" role="status" style="font-size:11.5px;margin-top:6px;color:${
               flow.error ? "var(--danger, #e5484d)" : "var(--text-muted)"
             };">${escapeHtml(flow.text)}${
               flow.manual ? ` <code class="sdk-flow-cmd">${escapeHtml(flow.manual)}</code>` : ""
@@ -3138,8 +3190,7 @@ function renderConnectionsModal(remote) {
               flow.loginUrl
                 ? ` <a href="${escapeHtml(flow.loginUrl)}" target="_blank" rel="noopener noreferrer">Open sign-in page</a>`
                 : ""
-            }</div>`
-          : "";
+            }</div>`;
         const historyHtml =
           p.ready && !isApiKeyProvider && !(flow && flow.active)
             ? `<button type="button" class="mini-sync-pill" data-sdk-history="${pidAttr}" title="Delete the chats Mirk imported from ${escapeHtml(
@@ -3321,6 +3372,19 @@ function renderConnectionsModal(remote) {
       );
     });
 
+    list.querySelectorAll("[data-sign-in-answer]").forEach((form) => {
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        bringSignInCode(form.dataset.signInAnswer, form);
+      });
+    });
+
+    list.querySelectorAll("[data-copy-code]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (await copyTextToClipboard(btn.dataset.copyCode)) btn.textContent = "Copied";
+      });
+    });
+
     list.querySelectorAll("[data-sdk-cancel]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const pid = btn.getAttribute("data-sdk-cancel");
@@ -3442,7 +3506,7 @@ function renderBenchTable() {
  * One-click "Connect": the server runs install (if missing) -> sign in (if needed) -> verify as
  * one background job (`POST /connect`); this follows it with `GET /job` and shows each phase on
  * the card. No confirmation dialog; every message is the server's own. Cancel = `DELETE /job`.
- * "Reconnect" (already signed in, switch account) uses the plain sign-in call instead.
+ * "Reconnect" (`relogin`) signs in again, for another account.
  */
 const JOB_PHASE_LABEL = {
   installing: "Setting up…",
@@ -3450,220 +3514,121 @@ const JOB_PHASE_LABEL = {
   verifying: "Verifying…",
 };
 
-async function connectProvider(pid, opts = {}) {
-  if (connectFlows[pid]?.active) return;
-  if (opts.relogin) return reconnectProvider(pid);
-  const name = () => state.providers.find((x) => x.provider_id === pid)?.company_name || pid;
-  const base = `/api/v1/providers/${encodeURIComponent(pid)}`;
-  const flow = { stopped: false };
-  const fail = (text, extra = {}) => {
-    setConnectFlow(pid, Object.assign({ active: false, error: true, text, cancel: null, manual: null, loginUrl: null }, extra));
-    showSdkBanner(text, true);
-  };
-  connectFlows[pid] = { active: true, error: false, phase: "Starting…", text: "", cancel: null };
-  connectFlows[pid].cancel = async () => {
-    setConnectFlow(pid, { phase: "Cancelling…", text: `Cancelling ${name()}…` });
-    try {
-      await api(`${base}/job`, { method: "DELETE" });
-    } catch (_) {
-      /* the poll below keeps going and reports what the server says */
-    }
-  };
+const providerCompany = (pid) => state.providers.find((p) => p.provider_id === pid)?.company_name || pid;
+const providerPath = (pid) => `/api/v1/providers/${encodeURIComponent(pid)}`;
+/** As long as Mirk itself waits for the person. */
+const SIGN_IN_WAITS_MS = 15 * 60 * 1000;
+/** What only the running sign-in needs. */
+const NO_SIGN_IN = { manual: null, loginUrl: null, code: null, asks: false, trouble: null };
 
+function failConnecting(pid, text) {
+  setConnectFlow(pid, { active: false, error: true, text, cancel: null, ...NO_SIGN_IN });
+  showSdkBanner(text, true);
+}
+
+async function connectProvider(pid, { relogin = false } = {}) {
+  if (connectFlows[pid]?.active) return;
+  beginConnecting(pid);
+  const how = relogin ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ again: true }) } : {};
   try {
-    const start = await api(`${base}/connect`, { method: "POST" });
+    const start = await api(`${providerPath(pid)}/connect`, { method: "POST", ...how });
     // 409: a flow for this provider already runs (another tab / earlier click): just follow it.
     if (!start.ok && start.status !== 409) {
-      return fail(await responseErrorText(start, "Could not start connecting"));
+      return failConnecting(pid, await responseErrorText(start, "Could not start connecting"));
     }
-    setConnectFlow(pid, { active: true, error: false, phase: "Starting…", text: `Connecting ${name()}…` });
-
-    let job = null;
-    let lastKey = "";
-    let misses = 0;
-    for (;;) {
-      await sleepMs(700);
-      let r;
-      try {
-        r = await api(`${base}/job`);
-      } catch (_) {
-        r = null;
-      }
-      if (!r || !r.ok) {
-        // a few hiccups are fine; a vanished job or a dead service is not
-        if (++misses >= 5 || (r && r.status === 404)) {
-          return fail(r ? await responseErrorText(r, "Lost track of the connection") : "Could not reach the Mirk service.");
-        }
-        continue;
-      }
-      misses = 0;
-      job = (await r.json()).job;
-      if (!job) return fail("Lost track of the connection.");
-      if (!job.active) break;
-      const key = `${job.phase}|${job.message}`;
-      setConnectFlow(pid, {
-        active: true,
-        error: false,
-        phase: JOB_PHASE_LABEL[job.phase] || "Working…",
-        text: job.message || "",
-        manual: job.manual_command || null,
-        loginUrl: /^https:\/\//.test(job.login_url || "") ? job.login_url : null,
-      });
-      if (key !== lastKey) {
-        lastKey = key;
-        showSdkBanner(job.message || `Connecting ${name()}…`);
-      }
-    }
-
-    // finished: pull the new provider / model state
-    try {
-      const g = await api("/api/v1/providers", {}, { patient: true });
-      if (g.ok) applyProvidersPayload(await g.json());
-      await loadFoldersAndThreads(false);
-      await updateLivePreview();
-    } catch (_) {
-      /* the job result below is still shown */
-    }
-    if (job.phase === "done") {
-      const n = Number(job.models) || 0;
-      const msg = `Connected · ${n} model${n === 1 ? "" : "s"}`;
-      setConnectFlow(pid, { active: false, error: false, phase: "Connected", text: `${name()} — ${msg}`, cancel: null, manual: null, loginUrl: null });
-      showSdkBanner(`${name()}: ${msg}.`);
-    } else if (job.cancelled) {
-      setConnectFlow(pid, { active: false, error: false, phase: "Cancelled", text: "Cancelled.", cancel: null, manual: null, loginUrl: null });
-      showSdkBanner(`${name()}: cancelled.`);
-    } else {
-      fail(job.message || `Connecting ${name()} failed.`);
-    }
+    setConnectFlow(pid, { active: true, error: false, phase: "Starting…", text: `Connecting ${providerCompany(pid)}…` });
+    await followConnecting(pid);
   } catch (e) {
-    fail(`Connecting ${name()} failed: ${e?.message || e}`);
+    failConnecting(pid, `Connecting ${providerCompany(pid)} failed: ${e?.message || e}`);
   }
 }
 
-/** "Reconnect": restarts the provider's sign-in (switch / refresh account), then verifies. */
-async function reconnectProvider(pid) {
-  return legacyConnectProvider(pid, { relogin: true });
+function beginConnecting(pid) {
+  const cancel = async () => {
+    setConnectFlow(pid, { phase: "Cancelling…", text: `Cancelling ${providerCompany(pid)}…`, ...NO_SIGN_IN });
+    try {
+      await api(`${providerPath(pid)}/job`, { method: "DELETE" });
+    } catch (_) {
+      /* the poll goes on and reports what the server says */
+    }
+  };
+  connectFlows[pid] = { active: true, error: false, phase: "Starting…", text: "", cancel };
 }
 
-async function legacyConnectProvider(pid, opts = {}) {
+/** One that another tab began, or this one before a phone dropped it. */
+function resumeConnecting(pid) {
   if (connectFlows[pid]?.active) return;
-  const name = () => state.providers.find((x) => x.provider_id === pid)?.company_name || pid;
-  const prov = () => state.providers.find((x) => x.provider_id === pid);
-  const ctrl = { aborted: false, controller: null };
-  const fail = (text) => {
-    setConnectFlow(pid, { active: false, error: true, text, cancel: null });
-    showSdkBanner(text, true);
-  };
-  const step = (phase, text, help = {}) => {
+  beginConnecting(pid);
+  followConnecting(pid).catch((e) => failConnecting(pid, String(e?.message || e)));
+}
+
+async function followConnecting(pid) {
+  const name = () => providerCompany(pid);
+  const fail = (text) => failConnecting(pid, text);
+  let job = null;
+  let lastKey = "";
+  let misses = 0;
+  let heard = Date.now();
+  for (;;) {
+    // The person has to do something first.
+    await sleepMs(job?.awaiting_user ? 1500 : 700);
+    let r;
+    try {
+      r = await api(`${providerPath(pid)}/job`);
+    } catch (_) {
+      r = null;
+    }
+    if (!r || !r.ok) {
+      // A phone that was put away. The sign-in waits, and so does the field for the code.
+      if (!r && job?.awaiting_user && Date.now() - heard < SIGN_IN_WAITS_MS) continue;
+      // a few hiccups are fine; a vanished job or a dead service is not
+      if (++misses >= 5 || (r && r.status === 404)) {
+        return fail(r ? await responseErrorText(r, "Lost track of the connection") : "Could not reach the Mirk service.");
+      }
+      continue;
+    }
+    misses = 0;
+    heard = Date.now();
+    job = (await r.json()).job;
+    if (!job) return fail("Lost track of the connection.");
+    if (!job.active) break;
+    const key = `${job.phase}|${job.message}`;
     setConnectFlow(pid, {
       active: true,
       error: false,
-      phase,
-      text,
-      manual: help.manual_command || null,
-      loginUrl: /^https:\/\//.test(help.login_url || "") ? help.login_url : null,
+      phase: JOB_PHASE_LABEL[job.phase] || "Working…",
+      text: job.message || "",
+      manual: job.manual_command || null,
+      loginUrl: /^https:\/\//.test(job.login_url || "") ? job.login_url : null,
+      code: job.user_code || null,
+      asks: !!job.asks_code,
+      trouble: job.trouble || null,
     });
-    showSdkBanner(text);
-  };
-  connectFlows[pid] = { active: true, error: false, phase: "Starting…", text: "", cancel: null };
-  connectFlows[pid].cancel = () => {
-    ctrl.aborted = true;
-    ctrl.controller?.abort();
-  };
-
-  // POST that can be cancelled; returns { res } or { aborted } or { networkError }.
-  const call = async (path, method = "POST") => {
-    ctrl.controller = new AbortController();
-    try {
-      // Cancel ends the setup or the sign-in also in the service.
-      const how = path.endsWith("/probe") ? { onlyReads: true } : { endsWithPage: method === "POST" };
-      return { res: await api(path, { method, signal: ctrl.controller.signal }, how) };
-    } catch (e) {
-      if (ctrl.aborted) return { aborted: true };
-      return { networkError: true };
+    if (key !== lastKey) {
+      lastKey = key;
+      showSdkBanner(job.message || `Connecting ${name()}…`);
     }
-  };
-  const cancelled = () => {
-    setConnectFlow(pid, { active: false, error: false, text: "Cancelled.", cancel: null });
-    showSdkBanner(`${name()}: cancelled.`);
-  };
-  const base = `/api/v1/providers/${encodeURIComponent(pid)}`;
+  }
 
+  // finished: pull the new provider / model state
   try {
-    // 1. install
-    if (!opts.relogin && !prov()?.installed) {
-      step("Setting up…", `Setting up ${name()}… this can take a few minutes.`);
-      const r = await call(`${base}/install`);
-      if (r.aborted) return cancelled();
-      if (r.networkError) return fail("Could not reach the Mirk service.");
-      if (!r.res.ok) return fail(await responseErrorText(r.res, "The setup did not finish"));
-      const data = await r.res.json();
-      applyProvidersPayload(data);
-      if (!data.outcome?.ok) return fail(data.outcome?.message || "The setup did not finish.");
-      if (!prov()?.installed) {
-        return fail(
-          data.outcome?.message ||
-            `${name()} is almost ready. Mirk will finish setting it up shortly.`
-        );
-      }
-    }
-
-    // 2. sign in
-    if (opts.relogin || !prov()?.authenticated) {
-      step("Waiting for sign-in…", `Finish signing in to ${name()} in the window that opens. This card updates automatically.`);
-      const r = await call(`${base}/login`);
-      if (r.aborted) return cancelled();
-      if (r.networkError) return fail("Could not reach the Mirk service.");
-      if (!r.res.ok) return fail(await responseErrorText(r.res, "Sign-in could not start"));
-      const data = await r.res.json();
-      applyProvidersPayload(data);
-      if (!data.outcome?.ok) return fail(data.outcome?.message || "Sign-in could not start.");
-      if (data.outcome?.message) step("Waiting for sign-in…", data.outcome.message, data);
-
-      // wait (up to 5 minutes) until the provider reports authenticated
-      const deadline = Date.now() + 5 * 60 * 1000;
-      let signedIn = false;
-      while (Date.now() < deadline && !ctrl.aborted) {
-        const g = await call("/api/v1/providers", "GET");
-        if (g.aborted) return cancelled();
-        if (g.res?.ok) {
-          applyProvidersPayload(await g.res.json());
-          if (prov()?.authenticated) {
-            signedIn = true;
-            break;
-          }
-        }
-        await sleepMs(3000);
-      }
-      if (ctrl.aborted) return cancelled();
-      if (!signedIn) {
-        return fail(
-          "Still waiting for sign-in. Press Verify after you finish, or Connect to start over."
-        );
-      }
-    }
-
-    // 3. verify (forced model discovery + history import)
-    step("Verifying…", `Verifying ${name()} and loading its models…`);
-    const v = await call("/api/v1/providers/probe");
-    if (v.aborted) return cancelled();
-    if (v.networkError) return fail("Could not reach the Mirk service.");
-    if (!v.res.ok) return fail(await responseErrorText(v.res, "Verification failed"));
-    const vdata = await v.res.json();
-    applyProvidersPayload(vdata);
+    const g = await api("/api/v1/providers", {}, { patient: true });
+    if (g.ok) applyProvidersPayload(await g.json());
     await loadFoldersAndThreads(false);
     await updateLivePreview();
-    const p = prov();
-    if (p?.ready) {
-      const n = (p.models || []).length;
-      const msg = `Connected · ${name()}${n ? ` · ${n} model${n === 1 ? "" : "s"}` : ""}.`;
-      setConnectFlow(pid, { active: false, error: false, phase: "Connected", text: msg, cancel: null });
-      showSdkBanner(msg);
-    } else {
-      fail(`${name()} is not ready yet${p?.auth_detail ? `: ${p.auth_detail}` : ""}. Press Verify after signing in.`);
-    }
-  } catch (e) {
-    fail(`Connecting ${name()} failed: ${e?.message || e}`);
+  } catch (_) {
+    /* the job result below is still shown */
+  }
+  if (job.phase === "done") {
+    const n = Number(job.models) || 0;
+    const msg = `Connected · ${n} model${n === 1 ? "" : "s"}`;
+    setConnectFlow(pid, { active: false, error: false, phase: "Connected", text: `${name()} — ${msg}`, cancel: null, ...NO_SIGN_IN });
+    showSdkBanner(`${name()}: ${msg}.`);
+  } else if (job.cancelled) {
+    setConnectFlow(pid, { active: false, error: false, phase: "Cancelled", text: "Cancelled.", cancel: null, ...NO_SIGN_IN });
+    showSdkBanner(`${name()}: cancelled.`);
+  } else {
+    fail(job.message || `Connecting ${name()} failed.`);
   }
 }
 
@@ -4849,7 +4814,7 @@ const CHAT_STATE_LABELS = { needs: "Needs you", working: "Working", elsewhere: "
 const CHAT_STATE_TIPS = {
   needs: "Waits for your answer",
   working: "Working",
-  elsewhere: "Open in another program on this computer",
+  elsewhere: `Open in another program on ${HERE_NAME}`,
 };
 
 /** Puts the state on the rows that are there; the list itself is not drawn again. In Remote the state
@@ -4921,7 +4886,7 @@ const REMOTE_TOOLS = [
     name: "Codex",
     source: "codex_cli",
     sources: ["codex_cli", "codex_cloud"],
-    about: "Chats started from the ChatGPT phone app on this computer, and Codex cloud chats started or added in Mirk.",
+    about: `Chats started from the ChatGPT phone app on ${HERE_NAME}, and Codex cloud chats started or added in Mirk.`,
   },
   {
     provider: "antigravity",
@@ -4929,7 +4894,7 @@ const REMOTE_TOOLS = [
     name: "Antigravity",
     source: "antigravity",
     sources: ["antigravity", "antigravity_cloud"],
-    about: "Chats used through Remote Control on this computer.",
+    about: `Chats used through Remote Control on ${HERE_NAME}.`,
   },
 ];
 
@@ -6185,7 +6150,7 @@ function showNewCloudChat(open) {
       </select>
       <button type="submit" class="quiet-btn is-solid">Start</button>
     </div>
-    <p class="remote-hint">Codex works on the project's GitHub repository, not on the files of this computer.</p>
+    <p class="remote-hint">Codex works on the project's GitHub repository, not on the files of ${HERE_NAME}.</p>
     <p class="remote-hint remote-error" role="alert"></p>`;
   document.getElementById("remote-input").focus();
 }
@@ -6249,7 +6214,7 @@ function remoteInfoHtml(p, rows = remoteRows()) {
 
 function cloudAddHtml() {
   if (codexCloud?.available === false) {
-    return `<p class="remote-hint">${escapeHtml(codexCloud.reason || "Codex cloud chats are not available on this computer.")}</p>`;
+    return `<p class="remote-hint">${escapeHtml(codexCloud.reason || `Codex cloud chats are not available on ${HERE_NAME}.`)}</p>`;
   }
   const button = `<button type="button" class="mini-sync-pill" data-cloud-add aria-expanded="${cloudAdd.open}">Add cloud chat by link or ID</button>`;
   if (!cloudAdd.open) return button;
@@ -6310,11 +6275,11 @@ function cloudLabel(agent) {
 
 /** A chat that takes no message from here: why, and what to do instead. */
 function readOnlyReason(agent) {
-  const handOver = '<button type="button" class="quiet-btn is-solid" data-hand-over>Continue on this computer</button>';
+  const handOver = `<button type="button" class="quiet-btn is-solid" data-hand-over>Continue on ${HERE_NAME}</button>`;
   if (agent?.readOnly) {
     return {
       title: `This ${agent.name} cloud chat is read-only`,
-      text: "Mirk no longer uses API keys for cloud chats. A model on this computer can take over from here.",
+      text: `Mirk no longer uses API keys for cloud chats. A model on ${HERE_NAME} can take over from here.`,
       action: handOver,
     };
   }
@@ -6323,7 +6288,7 @@ function readOnlyReason(agent) {
     const has = state.messages.length > 0;
     return {
       title: "This session no longer exists",
-      text: has ? `${why} Its messages stay here, and a model on this computer can take over.` : why,
+      text: has ? `${why} Its messages stay here, and a model on ${HERE_NAME} can take over.` : why,
       action: has ? handOver : "",
     };
   }
@@ -6563,14 +6528,14 @@ function renderFolderTree(remote = remoteRows()) {
       container.innerHTML = `
       <div class="history-empty">
         <div class="history-empty-title">Looking for your chats…</div>
-        <div class="history-empty-body">Mirk reads the Claude Code, Codex, Gemini, Antigravity and Cursor chats on this computer. The first time can take a minute.</div>
+        <div class="history-empty-body">Mirk reads the Claude Code, Codex, Gemini, Antigravity and Cursor chats on ${HERE_NAME}. The first time can take a minute.</div>
       </div>`;
       return;
     }
     container.innerHTML = `
       <div class="history-empty">
         <div class="history-empty-title">No chats yet</div>
-        <div class="history-empty-body">Sync brings in your Claude Code, Codex, Gemini, Antigravity and Cursor chats from this computer. You can also import a chat file.</div>
+        <div class="history-empty-body">Sync brings in your Claude Code, Codex, Gemini, Antigravity and Cursor chats from ${HERE_NAME}. You can also import a chat file.</div>
         <button type="button" class="history-empty-btn" data-empty-sync>Sync chat history</button>
       </div>`;
     container
@@ -6924,7 +6889,7 @@ function renderSourcesPanel() {
   const missingLine = missing.length
     ? `<div class="src-missing" title="${escapeHtml(
         missing.map((x) => `${x.label}: ${x.path}`).join("\n")
-      )}">Not on this computer: ${escapeHtml(missing.map((x) => x.label).join(", "))}</div>`
+      )}">Not on ${HERE_NAME}: ${escapeHtml(missing.map((x) => x.label).join(", "))}</div>`
     : "";
   const empty = sources.length ? "" : '<div class="src-missing">Not synced yet.</div>';
   // Which of the tools could not say what runs right now.
@@ -7115,7 +7080,8 @@ function applyThreadPayload(data) {
   const openClaudeBtn = document.getElementById("open-in-claude-btn");
   if (openClaudeBtn) {
     // The Claude app of this computer has no session of another one.
-    openClaudeBtn.style.display = claudeSessionOf(data.thread) && !openComputer() ? "inline-flex" : "none";
+    const isHere = !openComputer() && !window.MIRK_WEB;
+    openClaudeBtn.style.display = isHere && claudeSessionOf(data.thread) ? "inline-flex" : "none";
   }
 
   if (cliPill) {
@@ -8346,6 +8312,7 @@ function renderMessages() {
     const snap = loadSyncSnapshot();
     const synced = !!snap?.at && !snap.error;
     const icon = {
+      claude: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/>',
       sdk: '<path d="M9 7H7a5 5 0 0 0 0 10h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><line x1="8" y1="12" x2="16" y2="12"/>',
       sync: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/>',
       folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
@@ -8374,16 +8341,14 @@ function renderMessages() {
             : "Mirk picks the model and effort for each message from your connected providers."
         }</p>
         <div class="action-card-grid">
-          ${card(
-            "sdk",
-            ready.length ? "Providers connected" : "Connect a provider",
+          ${
             ready.length
-              ? ready.map((p) => p.company_name).join(", ")
-              : "Claude Code, Codex, Gemini, Antigravity or Ollama",
-            ready.length > 0
-          )}
-          ${card("sync", synced ? "History synced" : "Sync chat history", "Chats from the agents on this computer", synced)}
-          ${card("folder", "Open a project", "Work in a real folder on this computer", false)}
+              ? card("sdk", "Providers connected", ready.map((p) => p.company_name).join(", "), true)
+              : card("claude", "Sign in to Claude", "With your Claude plan. No API key", false) +
+                card("sdk", "Use ChatGPT or another one", "Codex, Gemini, Antigravity or Ollama", false)
+          }
+          ${card("sync", synced ? "History synced" : "Sync chat history", `Chats from the agents on ${HERE_NAME}`, synced)}
+          ${card("folder", "Open a project", `Work in a real folder on ${HERE_NAME}`, false)}
           ${card("computer", "Connect a computer", "Work on another computer through your ssh", false)}
         </div>
       </div>`;
@@ -8393,6 +8358,9 @@ function renderMessages() {
         const act = btn.getAttribute("data-empty-action");
         if (act === "sdk") {
           openBrainModal("companies");
+        } else if (act === "claude") {
+          openProviderCard("claude_code");
+          connectProvider("claude_code");
         } else if (act === "sync") {
           document.getElementById("sync-external-btn")?.click();
         } else if (act === "folder") {
@@ -9379,7 +9347,7 @@ function renderDevslyCard(s) {
   badge.classList.toggle("is-on", Boolean(s.key_configured));
   if (status) {
     status.textContent = s.key_configured
-      ? `Key ${s.key_prefix || ""} · saved on this computer. WHOIS, DNS and IP questions in chat use live DevSly data.`
+      ? `Key ${s.key_prefix || ""} · saved on ${HERE_NAME}. WHOIS, DNS and IP questions in chat use live DevSly data.`
       : "Add your API key to answer WHOIS, DNS and IP questions from live data.";
   }
   if (remove) remove.hidden = !s.key_configured || fromEnv;
@@ -10968,11 +10936,9 @@ async function sendPicture(threadId, picture) {
   const old = picture.blob ? null : await api(pictureAt(picture.in, picture.name));
   if (old && !old.ok) return Response.json({ error: "A picture of this message is gone. Add it again." }, { status: 410 });
   const body = picture.blob || (await old.blob());
-  const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/pictures`, {
-    method: "POST",
-    headers: { "Content-Type": "application/octet-stream" },
-    body,
-  });
+  const send = { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body };
+  // From a phone this can take a while, and a second copy on the way makes it longer.
+  const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/pictures`, send, { patient: Boolean(window.MIRK_WEB) });
   if (!res.ok) return res;
   const { name } = await res.json();
   // The message in the chat has it under this name from now on.
@@ -11382,7 +11348,7 @@ function pathsOf(data) {
 function takePaths(paths) {
   if (openComputer() || cloudAgentOf(state.activeThread)) {
     const where = openComputer() || "another computer";
-    showToast(`This chat works on ${where}, so it cannot open files of this computer.`, true);
+    showToast(`This chat works on ${where}, so it cannot open files of ${HERE_NAME}.`, true);
     return;
   }
   writeAtCursor(paths.map((path) => (/\s/.test(path) ? `"${path}"` : path)).join(" "));
@@ -12308,7 +12274,7 @@ const isRestoreOpen = () => document.getElementById("restore-backdrop").classLis
 function whyNotRestored(at, { messages, activeThread: thread, versions = [] } = state) {
   const later = messages.slice(at + 1).filter((m) => m.role === "assistant");
   const isAnswer = ({ message_id: id = "" }) => !/^(gate|compact|error|restore)-/.test(id);
-  if (thread && (thread.computer || threadOrigin(thread) !== "local")) return "Restore files works only in projects on this computer.";
+  if (thread && (thread.computer || threadOrigin(thread) !== "local")) return `Restore files works only in projects on ${HERE_NAME}.`;
   if (messages[at]?.selection_reason === READ_DURING_ANSWER) return "The agent read this while it was answering. Restore files at the message before it.";
   if (later.some(({ work }) => work?.files > 0)) return "";
   if (isSessionWorking()) return "The agent is still working. Wait until it is done, or stop it.";
@@ -14359,9 +14325,9 @@ async function loadPreviews() {
   preview.why = !threadId
     ? "Open a chat to see what it made."
     : openComputer()
-      ? `This chat works on ${openComputer()}. Mirk can show files of this computer.`
+      ? `This chat works on ${openComputer()}. Mirk can show files of ${HERE_NAME}.`
       : threadOrigin(state.activeThread) === "cloud"
-        ? "This chat works in the cloud. Mirk can show files of this computer."
+        ? `This chat works in the cloud. Mirk can show files of ${HERE_NAME}.`
         : "";
   preview.isLoading = !preview.why;
   paintPreview();
@@ -14376,9 +14342,11 @@ async function loadPreviews() {
   }
   if (turn !== preview.turn) return;
   const { ticket = "", folder = "", items = [], servers = [], why = "" } = news;
+  // They listen on the server only, where the browser of somebody far away does not get.
+  const own = window.MIRK_WEB ? [] : servers;
   // A new ticket means new addresses, so what is open has to load again.
   const isMoved = Boolean(preview.ticket) && ticket !== preview.ticket;
-  Object.assign(preview, { ticket, folder, items, servers, why, isLoading: false });
+  Object.assign(preview, { ticket, folder, items, servers: own, why, isLoading: false });
   if (isMoved) paintPreview.shown = "";
   paintPreview();
   markPreviewNames();
@@ -14413,7 +14381,9 @@ function previewListHtml() {
   if (html) return html;
   return preview.isLoading
     ? '<p class="preview-empty">Looking…</p>'
-    : `<p class="preview-empty">Nothing to show yet. Pages, pictures and documents that this chat makes appear here, and so do dev servers that it starts.</p>`;
+    : `<p class="preview-empty">Nothing to show yet. Pages, pictures and documents that this chat makes appear here${
+        window.MIRK_WEB ? "" : ", and so do dev servers that it starts"
+      }.</p>`;
 }
 
 /** Whether somebody can see the tab. What nobody sees is not kept running. */
@@ -14610,6 +14580,10 @@ function initPreview() {
     }
     openPreview({ kind: "server", name: url.replace(/^https?:\/\//, ""), url });
   });
+  if (window.MIRK_WEB) {
+    el("preview-address-form").hidden = true;
+    el("preview-browser-link").hidden = true;
+  }
   setInterval(followPreview, 1200);
 }
 
@@ -14832,6 +14806,7 @@ function openBrainModal(tab = "companies", provider = null) {
   loadDevslyStatus();
   if (tab === "companies") {
     loadComputers();
+    loadWebPart();
     loadTokenReport();
     loadUsage(false, true);
   }
@@ -14843,6 +14818,53 @@ function openBrainModal(tab = "companies", provider = null) {
   document.getElementById("modal-pane-bench").style.display =
     tab === "bench" ? "flex" : "none";
   renderConnectionsModal();
+}
+
+/* ---------- The page at the address of a server, behind its password ---------- */
+/** What the service knows about it, or null. */
+async function askAboutWeb() {
+  const res = await api("/api/v1/web").catch(() => null);
+  return res?.ok ? res.json() : null;
+}
+
+async function loadWebPart() {
+  if (!window.MIRK_WEB) return;
+  const part = document.getElementById("web-part");
+  part.hidden = false;
+  const web = await askAboutWeb();
+  if (!web) return;
+  const devices = [...web.devices].sort((a, b) => b.used - a.used);
+  document.getElementById("web-devices").innerHTML = devices
+    .map(
+      ({ name, from, used }) =>
+        `<li><span>${escapeHtml(name)}</span><span>${escapeHtml(from)} · ${timeHtml(new Date(used * 1000).toISOString())}</span></li>`
+    )
+    .join("");
+}
+
+async function signOutOfWeb(everywhere) {
+  const res = await api(everywhere ? "/sign-out?everywhere" : "/sign-out", { method: "POST" }).catch(() => null);
+  if (!res?.ok) return showSdkBanner("Could not sign out. Try again in a moment.", true);
+  localStorage.removeItem("mirk_web_key");
+  location.replace("/sign-in");
+}
+
+/** Without a new certificate nobody gets to this page any more, so somebody has to know in time. */
+async function warnAboutWeb() {
+  const web = await askAboutWeb();
+  if (!web?.tell) return;
+  const days = Math.max(0, Math.round((web.until - Date.now() / 1000) / 86400));
+  showToast(`In ${plural(days, "day")} this page stops opening. To see why, run on your server: mirk web on`, true);
+}
+
+function initWeb() {
+  if (!window.MIRK_WEB) return;
+  document.querySelectorAll("[data-here]").forEach((el) => (el.textContent = HERE_NAME));
+  document.getElementById("web-sign-out").addEventListener("click", () => signOutOfWeb(false));
+  document.getElementById("web-sign-out-all").addEventListener("click", (ev) => {
+    if (armDestructive(ev.currentTarget, "Sign out everywhere")) signOutOfWeb(true);
+  });
+  setTimeout(warnAboutWeb, 4000);
 }
 
 /** Providers with one card in front, for the places that point there. */
@@ -14949,7 +14971,7 @@ function folderRows() {
   const fresh = others.filter((p) => threadId || !p.folder_name);
   const known = others.filter((p) => !threadId && p.folder_name);
   const groups = [
-    { title: "On this computer", rows: fresh },
+    { title: `On ${HERE_NAME}`, rows: fresh },
     { title: "Already in Mirk", rows: known },
   ];
   // Who types looks for one of them. Who does not wants to see the ways first.
@@ -17621,7 +17643,7 @@ async function performExternalHistorySync({ quiet = false, keepView = false } = 
     if (!foundAny) {
       if (!quiet) {
         toggleSourcesPanel(true);
-        showToast("No chat history folders were found on this computer. See History sources.", true);
+        showToast(`No chat history folders were found on ${HERE_NAME}. See History sources.`, true);
       }
     } else if (quiet && added) {
       // Background polls: a chat that grew is already updated in place, so only new chats
@@ -17738,6 +17760,7 @@ function bindEvents() {
   document.getElementById("toggle-right-btn")?.addEventListener("click", toggleDrawer);
   smallWindow.addEventListener("change", moveDrawer);
   initPreview();
+  initWeb();
   initChanges();
   initRestore();
   initEdit();
@@ -18646,7 +18669,7 @@ function latestFailedTerminalEntry() {
   return last && last.exit_code !== 0 && last.exit_code !== 130 ? last : null;
 }
 
-const noTerminalNote = (host) => `The terminal works on this computer only, and this chat works on ${host}.`;
+const noTerminalNote = (host) => `The terminal works on ${HERE_NAME} only, and this chat works on ${host}.`;
 
 function syncTerminalChrome() {
   const dock = document.getElementById("workspace-terminal-dock");

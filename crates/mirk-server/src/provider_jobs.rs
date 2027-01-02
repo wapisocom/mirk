@@ -1,6 +1,7 @@
 //! One-click "Connect" flow of a provider: install -> sign in -> verify, run as a background
 //! job on the server so the studio only has to start it (`POST .../connect`), watch it
-//! (`GET .../job`) and, if wanted, cancel it (`DELETE .../job`).
+//! (`GET .../job`) and, if wanted, cancel it (`DELETE .../job`). On a computer without a screen the
+//! person signs in on that page, and brings a code back (`POST .../job/answer`).
 //!
 //! Rules:
 //! * local mode only (a hub answers 403), one flow per provider at a time (409);
@@ -11,21 +12,24 @@
 //! * nothing here ever reports an account identity (no e-mail, no account id).
 
 use super::{
-    json_error, origin_from_headers, AppState, DaemonMode, Json, ProviderActionRunner,
-    ProviderOpGuard,
+    json_error, origin_from_headers, web::ViaDoor, AppState, DaemonMode, Json,
+    ProviderActionRunner, ProviderOpGuard,
 };
-use axum::extract::{Path as AxumPath, State};
+use axum::body::Bytes;
+use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use mirk_bridge::{
-    cancel_provider_login, install_provider_sdk_detailed, launch_provider_sdk_login_detailed,
-    login_status_poll, provider_auth_status, tool_install::Tool, AuthState, CancelHandle, NextStep,
-    ProviderAuthStatus, ProviderId, SdkActionDetail, SdkActionOutcome,
+    answer_page_sign_in, cancel_provider_login, install_provider_sdk_detailed,
+    launch_provider_sdk_login_detailed, login_status_poll, page_sign_in, provider_auth_status,
+    sign_in_changed_at, tool_install::Tool, AuthState, CancelHandle, LoginHow, LoginPollOptions,
+    NextStep, PageSignIn, ProviderAuthStatus, ProviderId, SdkActionDetail, SdkActionOutcome,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::watch;
 use tracing::info;
 use uuid::Uuid;
 
@@ -53,10 +57,38 @@ pub struct ProviderJobView {
     pub manual_command: Option<String>,
     /// Sign-in URL to open by hand, when no browser could be launched.
     pub login_url: Option<String>,
+    /// To be typed at `login_url`.
+    pub user_code: Option<String>,
+    /// `login_url` shows a code that belongs into `POST .../job/answer`.
+    pub asks_code: bool,
+    /// Why the sign-in began again.
+    pub trouble: Option<String>,
     /// Number of models available once `done`.
     pub models: Option<usize>,
     pub started_at: String,
     pub updated_at: String,
+}
+
+impl ProviderJobView {
+    fn nothing_to_do(&mut self) {
+        self.awaiting_user = false;
+        self.manual_command = None;
+        self.login_url = None;
+        self.user_code = None;
+        self.asks_code = false;
+        self.trouble = None;
+    }
+}
+
+/// How the person wants to be connected.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct How {
+    /// Signs in although the tool is signed in, for another account.
+    again: bool,
+    /// Nobody sits at this computer.
+    #[serde(skip)]
+    from_afar: bool,
 }
 
 pub(crate) struct ProviderJob {
@@ -80,6 +112,13 @@ fn installing_message(pid: ProviderId) -> String {
 }
 
 impl AppState {
+    /// The tools that are being connected now. A page that was loaded again goes on with them.
+    pub(crate) fn connecting(&self) -> Vec<&'static str> {
+        let jobs = self.provider_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let active = jobs.iter().filter(|(_, job)| job.view.active);
+        active.map(|(id, _)| *id).collect()
+    }
+
     fn job_update(&self, id: &'static str, f: impl FnOnce(&mut ProviderJobView)) {
         if let Ok(mut jobs) = self.provider_jobs.lock() {
             if let Some(j) = jobs.get_mut(id) {
@@ -94,9 +133,7 @@ impl AppState {
         self.job_update(pid.as_str(), |v| {
             v.phase = phase;
             v.message = message;
-            v.awaiting_user = false;
-            v.manual_command = None;
-            v.login_url = None;
+            v.nothing_to_do();
         });
     }
 
@@ -106,7 +143,7 @@ impl AppState {
             v.phase = if ok { "done" } else { "failed" };
             v.message = message;
             v.active = false;
-            v.awaiting_user = false;
+            v.nothing_to_do();
         });
     }
 
@@ -116,6 +153,8 @@ impl AppState {
             v.phase = "failed";
             v.message = message;
             v.active = false;
+            v.asks_code = false;
+            v.user_code = None;
             v.awaiting_user = false;
             v.next_step = next;
         });
@@ -126,9 +165,7 @@ impl AppState {
             v.phase = "failed";
             v.cancelled = true;
             v.active = false;
-            v.awaiting_user = false;
-            v.manual_command = None;
-            v.login_url = None;
+            v.nothing_to_do();
             v.message = "Cancelled. Press Connect to start again.".to_string();
         });
     }
@@ -174,21 +211,26 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn run_login(&self, pid: ProviderId) -> SdkActionDetail {
+    pub(crate) async fn run_login(&self, pid: ProviderId, how: LoginHow) -> SdkActionDetail {
         match &self.provider_runner {
             Some(run) => detail_from_runner(run, pid, "login").await,
             None => {
-                let done = launch_provider_sdk_login_detailed(pid).await;
-                if pid == ProviderId::ClaudeCode {
-                    mirk_bridge::forget_claude_limits();
-                }
-                self.forget_refusals(pid);
-                let mut known = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, usage)) = known.as_mut() {
-                    usage.retain(|one| one.provider_id != pid);
-                }
+                let done = launch_provider_sdk_login_detailed(pid, how).await;
+                self.forget_account(pid);
                 done.unwrap_or_else(|e| failed_detail(pid, "login", e.to_string()))
             }
+        }
+    }
+
+    /// What is known about the account of a tool. The next one has limits of its own.
+    fn forget_account(&self, pid: ProviderId) {
+        if pid == ProviderId::ClaudeCode {
+            mirk_bridge::forget_claude_limits();
+        }
+        self.forget_refusals(pid);
+        let mut known = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, usage)) = known.as_mut() {
+            usage.retain(|one| one.provider_id != pid);
         }
     }
 }
@@ -209,6 +251,8 @@ fn action_detail(pid: ProviderId, action: &str, ok: bool, message: String) -> Sd
         awaiting_user: false,
         manual_command: None,
         login_url: None,
+        user_code: None,
+        asks_code: false,
     }
 }
 
@@ -221,15 +265,13 @@ async fn detail_from_runner(
         Ok(outcome) => {
             let ok = outcome.ok;
             SdkActionDetail {
-                outcome,
                 next_step: match (action, ok) {
                     ("install", true) => NextStep::Login,
                     ("login", true) => NextStep::Verify,
                     _ => NextStep::None,
                 },
                 awaiting_user: action == "login" && ok,
-                manual_command: None,
-                login_url: None,
+                ..action_detail(pid, action, ok, outcome.message)
             }
         }
         Err(e) => failed_detail(pid, action, e.to_string()),
@@ -256,10 +298,67 @@ fn is_signed_in(st: &ProviderAuthStatus) -> bool {
     st.installed && st.state != AuthState::NotAuthenticated && !st.needs_setup
 }
 
+/// Shows each step of a sign-in on the page, until it is over. An error says why it did not work.
+async fn follow_page_sign_in(
+    state: &AppState,
+    pid: ProviderId,
+    mut news: watch::Receiver<PageSignIn>,
+) -> Result<(), String> {
+    loop {
+        let now = news.borrow_and_update().clone();
+        match now.ended {
+            Some(true) => return Ok(()),
+            Some(false) => return Err(now.trouble.unwrap_or_default()),
+            None => state.job_update(pid.as_str(), |v| {
+                v.message = now.words();
+                v.awaiting_user = now.url.is_some();
+                v.login_url = now.url;
+                v.user_code = now.code;
+                v.asks_code = now.asks;
+                v.trouble = now.trouble;
+            }),
+        }
+        if news.changed().await.is_err() {
+            return Err("The sign-in ended unexpectedly.".into());
+        }
+    }
+}
+
+/// How waiting for another sign-in has ended.
+enum Waited {
+    There,
+    Cancelled,
+    TooLong,
+}
+
+/// The tool counts as signed in all the time, so only its file shows when the new sign-in is there.
+async fn another_sign_in(
+    pid: ProviderId,
+    before: SystemTime,
+    options: LoginPollOptions,
+    cancel: &CancelHandle,
+) -> Waited {
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(options.interval).await;
+        if cancel.is_cancelled() {
+            return Waited::Cancelled;
+        }
+        let now = tokio::task::spawn_blocking(move || sign_in_changed_at(pid));
+        if now.await.ok().flatten().is_some_and(|now| now != before) {
+            return Waited::There;
+        }
+        if started.elapsed() > options.max_wait {
+            return Waited::TooLong;
+        }
+    }
+}
+
 /// The flow itself. Holds the per-provider lock (`_guard`) until it ends.
 async fn run_connect_job(
     state: AppState,
     pid: ProviderId,
+    how: How,
     cancel: CancelHandle,
     _guard: ProviderOpGuard,
 ) {
@@ -303,24 +402,42 @@ async fn run_connect_job(
     }
 
     // 2. signed in?
-    if !is_signed_in(&st) {
+    let mut goes_on_alone = false;
+    if how.again || !is_signed_in(&st) {
+        let was_in = is_signed_in(&st);
+        // A replaced launcher (tests) touches no tool of this computer.
+        let is_real = state.provider_runner.is_none();
+        if how.again && is_real {
+            if let Some(why) = super::disruption_refusal(pid, "login").await {
+                return state.job_fail(pid, why, NextStep::None);
+            }
+        }
+        let before = tokio::task::spawn_blocking(move || sign_in_changed_at(pid));
+        let before = before.await.ok().flatten();
         let message = if st.needs_setup {
             format!("{name} is signed in but not set up for background use. Finishing setup…")
         } else {
             format!("Finish signing in to {name}. This card updates automatically.")
         };
         state.job_phase(pid, "signing_in", message);
-        let Some(detail) = or_cancelled(&cancel, state.run_login(pid)).await else {
+        let wants = LoginHow {
+            from_afar: how.from_afar,
+            again: how.again,
+        };
+        let Some(detail) = or_cancelled(&cancel, state.run_login(pid, wants)).await else {
             cancel_provider_login(pid);
             return state.job_cancelled(pid);
         };
         // A login that could not even start (nothing installed / restart needed) ends the job;
-        // "no terminal could be opened" still lets the person sign in by hand while we watch.
-        let keeps_waiting = detail.outcome.ok
-            || detail.awaiting_user
-            || matches!(detail.next_step, NextStep::Verify | NextStep::Login);
+        // "no terminal could be opened" still lets the person sign in by hand while we watch. Not when
+        // the tool is signed in already: watching would only find that.
+        let by_hand = matches!(detail.next_step, NextStep::Verify | NextStep::Login);
+        let keeps_waiting = detail.outcome.ok || detail.awaiting_user || (by_hand && !was_in);
         if !keeps_waiting {
             cancel_provider_login(pid);
+            if cancel.is_cancelled() {
+                return state.job_cancelled(pid);
+            }
             return state.job_fail(pid, detail.outcome.message.clone(), detail.next_step);
         }
         state.job_update(pid.as_str(), |v| {
@@ -329,7 +446,46 @@ async fn run_connect_job(
             v.manual_command = detail.manual_command.clone();
             v.login_url = detail.login_url.clone();
         });
-        let poll = login_status_poll(pid, state.login_poll, &cancel).await;
+        let mut options = state.login_poll;
+        let news = page_sign_in(pid);
+        let in_a_window = was_in && is_real && detail.awaiting_user && news.is_none();
+        if let Some(news) = news {
+            options.max_wait = options.max_wait.max(mirk_bridge::page_sign_in::PATIENCE);
+            let on_page = or_cancelled(&cancel, follow_page_sign_in(&state, pid, news));
+            let ended = tokio::select! {
+                ended = on_page => ended,
+                // The person may also sign in with a terminal.
+                _ = signed_in_elsewhere(pid, options, &cancel), if !was_in => Some(Ok(())),
+            };
+            match ended {
+                Some(Ok(())) => {}
+                Some(Err(why)) if !cancel.is_cancelled() => {
+                    cancel_provider_login(pid);
+                    return state.job_fail(pid, why, NextStep::Login);
+                }
+                _ => {
+                    cancel_provider_login(pid);
+                    return state.job_cancelled(pid);
+                }
+            }
+        }
+        if let (true, Some(before)) = (in_a_window, before) {
+            match another_sign_in(pid, before, options, &cancel).await {
+                Waited::There => {}
+                Waited::Cancelled => {
+                    cancel_provider_login(pid);
+                    return state.job_cancelled(pid);
+                }
+                Waited::TooLong => {
+                    cancel_provider_login(pid);
+                    let msg = "Still waiting for the new sign-in. Press Verify after you finish, or Reconnect to start over.";
+                    return state.job_fail(pid, msg, NextStep::Verify);
+                }
+            }
+        }
+        // Nobody can see when it is done. The old sign-in counts until then.
+        goes_on_alone = in_a_window && before.is_none();
+        let poll = login_status_poll(pid, options, &cancel).await;
         if poll.cancelled {
             cancel_provider_login(pid);
             return state.job_cancelled(pid);
@@ -346,8 +502,14 @@ async fn run_connect_job(
             };
             return state.job_fail(pid, msg, NextStep::Verify);
         }
+        if is_real {
+            // Meanwhile somebody can have asked with the account from before.
+            state.forget_account(pid);
+        }
     }
-    cancel_provider_login(pid);
+    if !goes_on_alone {
+        cancel_provider_login(pid);
+    }
     if cancel.is_cancelled() {
         return state.job_cancelled(pid);
     }
@@ -390,6 +552,13 @@ async fn run_connect_job(
     }
 }
 
+/// Ends only when the provider is signed in.
+async fn signed_in_elsewhere(pid: ProviderId, options: LoginPollOptions, cancel: &CancelHandle) {
+    if !login_status_poll(pid, options, cancel).await.authenticated {
+        std::future::pending().await
+    }
+}
+
 /// Local mode only; resolves the provider. Shared by the three job endpoints.
 fn gate(state: &AppState, provider_id: &str) -> Result<ProviderId, axum::response::Response> {
     if state.mode != DaemonMode::Local {
@@ -406,11 +575,21 @@ fn gate(state: &AppState, provider_id: &str) -> Result<ProviderId, axum::respons
 pub(crate) async fn connect_provider_handler(
     AxumPath(provider_id): AxumPath<String>,
     State(state): State<AppState>,
+    far: Option<Extension<ViaDoor>>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> impl IntoResponse {
     let pid = match gate(&state, &provider_id) {
         Ok(p) => p,
         Err(r) => return r,
+    };
+    let asked = (!body.is_empty()).then(|| serde_json::from_slice(&body));
+    let Ok(asked) = asked.transpose() else {
+        return json_error(StatusCode::BAD_REQUEST, "This is no valid request");
+    };
+    let how = How {
+        from_afar: far.is_some(),
+        ..asked.unwrap_or_default()
     };
     let Some(guard) = state.try_lock_provider_op(pid) else {
         return json_error(
@@ -431,6 +610,9 @@ pub(crate) async fn connect_provider_handler(
         awaiting_user: false,
         manual_command: None,
         login_url: None,
+        user_code: None,
+        asks_code: false,
+        trouble: None,
         models: None,
         started_at: now.clone(),
         updated_at: now,
@@ -456,7 +638,7 @@ pub(crate) async fn connect_provider_handler(
     tokio::spawn(async move {
         let inner = {
             let (s, c) = (worker.clone(), cancel.clone());
-            tokio::spawn(run_connect_job(s, pid, c, guard))
+            tokio::spawn(run_connect_job(s, pid, how, c, guard))
         };
         let result = inner.await;
         // A panicking flow must not leave the card spinning forever.
@@ -492,6 +674,28 @@ pub(crate) async fn get_provider_job_handler(
             (StatusCode::OK, Json(serde_json::json!({ "job": view }))).into_response()
         }
         None => json_error(StatusCode::NOT_FOUND, "No connect job for this provider"),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Answer {
+    text: String,
+}
+
+/// `POST /api/v1/providers/:id/job/answer`: the code that the sign-in page showed. What comes of it
+/// shows in the job.
+pub(crate) async fn answer_provider_job_handler(
+    AxumPath(provider_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Json(answer): Json<Answer>,
+) -> impl IntoResponse {
+    let pid = match gate(&state, &provider_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match answer_page_sign_in(pid, &answer.text) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({}))).into_response(),
+        Err(why) => json_error(StatusCode::CONFLICT, why),
     }
 }
 
