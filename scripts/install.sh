@@ -3,17 +3,30 @@
 #
 # Pinned to a release tag and verified:
 #   1. tries the prebuilt binary from the GitHub release and checks it against the
-#      release's SHA256SUMS (a mismatch is fatal);
+#      release's SHA256SUMS (a mismatch is fatal) and that it starts on this computer;
 #   2. otherwise builds from the SAME tag with `cargo install --locked`.
 # Rust is never installed without your explicit confirmation.
 set -euo pipefail
 
 REPO="wapisocom/mirk"
 # Keep in sync with the workspace version in Cargo.toml (bumped at release time).
-MIRK_VERSION="${MIRK_VERSION:-v0.11.0}"
-INSTALL_DIR="${MIRK_INSTALL_DIR:-$HOME/.local/bin}"
+MIRK_VERSION="${MIRK_VERSION:-v0.11.1}"
+# What sets up a server often starts scripts without HOME. Then `~` is the folder of the user.
+if [ -z "${HOME:-}" ]; then
+  unset HOME
+  HOME=~
+  export HOME
+fi
+# Root's programs belong where the whole computer finds them, and where SELinux lets a service start
+# them.
+if [ "$(id -u)" = 0 ]; then
+  INSTALL_DIR="${MIRK_INSTALL_DIR:-/usr/local/bin}"
+else
+  INSTALL_DIR="${MIRK_INSTALL_DIR:-$HOME/.local/bin}"
+fi
 FROM_SOURCE=0
 ASSUME_YES=0
+WITH_SERVICE=0
 
 usage() {
   cat <<USAGE
@@ -21,10 +34,12 @@ Usage: install.sh [options]
 
   --version <tag>   Release tag to install (default: ${MIRK_VERSION})
   --from-source     Skip the prebuilt binary and build with cargo
+  --service         Linux with systemd: also run Mirk in the background and start it with
+                    the computer (the same as 'mirk service install' afterwards)
   --yes             Do not ask before installing Rust (rustup) when it is missing
   --help            Show this help
 
-Environment: MIRK_VERSION, MIRK_INSTALL_DIR (default: ~/.local/bin)
+Environment: MIRK_VERSION, MIRK_INSTALL_DIR (default: ~/.local/bin, for root /usr/local/bin)
 USAGE
 }
 
@@ -32,6 +47,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version) MIRK_VERSION="${2:?--version needs a tag}"; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
+    --service) WITH_SERVICE=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -40,7 +56,7 @@ done
 
 case "$MIRK_VERSION" in
   v[0-9]*) ;;
-  *) echo "Version must be a release tag such as v0.11.0 (got: $MIRK_VERSION)" >&2; exit 2 ;;
+  *) echo "Version must be a release tag such as v0.11.1 (got: $MIRK_VERSION)" >&2; exit 2 ;;
 esac
 
 echo "==> Installing Mirk ${MIRK_VERSION} (macOS / Linux)"
@@ -56,7 +72,8 @@ sha256_of() {
 
 confirm() {
   [ "$ASSUME_YES" = 1 ] && return 0
-  if [ -r /dev/tty ]; then
+  # It can be there and still not open, when nobody sits at a terminal.
+  if { : >/dev/tty; } 2>/dev/null; then
     printf '%s [y/N] ' "$1" >/dev/tty
     read -r answer </dev/tty || return 1
     case "$answer" in y|Y|yes|YES) return 0 ;; esac
@@ -65,13 +82,17 @@ confirm() {
 }
 
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
-  Darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
-  *)             TARGET="" ;;
+  Linux-x86_64)                TARGET="x86_64-unknown-linux-gnu" ;;
+  Linux-aarch64 | Linux-arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+  Darwin-arm64)                TARGET="aarch64-apple-darwin" ;;
+  *)                           TARGET="" ;;
 esac
+# The installed program.
+BIN=""
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+NEW=""
+trap 'rm -rf "$WORK"; [ -z "$NEW" ] || rm -f "$NEW"' EXIT
 
 install_prebuilt() {
   local base="https://github.com/${REPO}/releases/download/${MIRK_VERSION}"
@@ -94,10 +115,34 @@ install_prebuilt() {
     exit 1
   fi
   echo "==> Checksum OK"
-  mkdir -p "$INSTALL_DIR"
-  install -m 0755 "$WORK/$asset" "$INSTALL_DIR/mirk"
-  echo "==> Installed to $INSTALL_DIR/mirk"
-  echo "    (For provenance, you can also run: gh attestation verify $INSTALL_DIR/mirk --repo ${REPO})"
+  # It is tried next to its place first: a Mirk that works is never replaced by one that does not.
+  NEW="$INSTALL_DIR/.mirk-new.$$"
+  if ! mkdir -p "$INSTALL_DIR" || ! install -m 0755 "$WORK/$asset" "$NEW"; then
+    echo "Cannot write to ${INSTALL_DIR}. Choose another folder with MIRK_INSTALL_DIR." >&2
+    exit 1
+  fi
+  local said
+  if ! said="$("$NEW" --version 2>&1)"; then
+    rm -f "$NEW"
+    echo "==> The prebuilt program does not start on this computer:"
+    printf '%s\n' "$said" | head -n 3 | sed 's/^/    /'
+    case "$said" in
+      *GLIBC_*)
+        echo "    Since v0.11.1 it needs glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8 or later)."
+        echo "    Here: $(getconf GNU_LIBC_VERSION 2>/dev/null || echo 'no glibc')"
+        ;;
+      *"ermission denied"*)
+        echo "Programs may not run in ${INSTALL_DIR}. Choose another folder with MIRK_INSTALL_DIR." >&2
+        exit 1
+        ;;
+    esac
+    echo "==> Falling back to a source build."
+    return 1
+  fi
+  mv -f "$NEW" "$INSTALL_DIR/mirk" || exit 1
+  BIN="$INSTALL_DIR/mirk"
+  echo "==> Installed to $BIN ($said)"
+  echo "    (For provenance, you can also run: gh attestation verify $BIN --repo ${REPO})"
 }
 
 install_rustup() {
@@ -143,7 +188,13 @@ install_from_source() {
   fi
   echo "==> Building Mirk ${MIRK_VERSION} from source (locked dependencies)"
   cargo install --locked --force --git "https://github.com/${REPO}.git" --tag "${MIRK_VERSION}" mirk-cli
+  BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/mirk"
 }
+
+# The Mirk from before, and whether it runs in the background.
+OLD="$(command -v mirk || echo "$INSTALL_DIR/mirk")"
+HAD_SERVICE=0
+if [ -x "$OLD" ] && "$OLD" service status >/dev/null 2>&1; then HAD_SERVICE=1; fi
 
 if [ "$FROM_SOURCE" = 0 ] && [ -n "$TARGET" ]; then
   install_prebuilt || install_from_source
@@ -151,12 +202,56 @@ else
   install_from_source
 fi
 
-if ! command -v mirk >/dev/null 2>&1; then
-  echo ""
-  echo "Note: 'mirk' is not on your PATH yet. Add the install directory to PATH, e.g.:"
-  echo "    export PATH=\"$INSTALL_DIR:\$HOME/.cargo/bin:\$PATH\""
+# Before v0.11.1, root got Mirk in a folder of their own. Two versions would be in each other's way.
+OWN="$HOME/.local/bin/mirk"
+if [ "$BIN" = /usr/local/bin/mirk ] && [ -O "$OWN" ] && [ ! "$OWN" -ef "$BIN" ]; then
+  ln -sf "$BIN" "$OWN"
+  echo "==> $OWN was the version before. It now leads to $BIN."
 fi
 
 echo ""
-echo "Mirk ${MIRK_VERSION} installed. Run it with:"
-echo "    mirk"
+echo "Mirk ${MIRK_VERSION} installed."
+# How to call it from here: by its name only if that is this one.
+CALL="$BIN"
+FOLDER="$(dirname "$BIN")"
+FOUND="$(command -v mirk || true)"
+if [ -n "$FOUND" ] && [ "$FOUND" -ef "$BIN" ]; then
+  CALL=mirk
+elif [ -n "$FOUND" ]; then
+  echo "Note: 'mirk' alone starts another one, $FOUND. Remove that one, or put $FOLDER first in your PATH."
+elif [ "$(uname -s)" = Linux ] && [ "$BIN" = "$OWN" ]; then
+  echo "Note: 'mirk' is not on your PATH yet. Sign in again, or run:"
+  echo "    export PATH=\"$FOLDER:\$PATH\""
+else
+  echo "Note: 'mirk' is not on your PATH yet. Run this, and add it to ~/.profile (macOS: ~/.zprofile):"
+  echo "    export PATH=\"$FOLDER:\$PATH\""
+fi
+
+if ! "$BIN" service --help >/dev/null 2>&1; then
+  # A version before v0.11.1.
+  if [ "$HAD_SERVICE" = 1 ]; then
+    user=" --user"
+    [ "$(id -u)" != 0 ] || user=""
+    echo "The newer Mirk still runs in the background, and ${MIRK_VERSION} has no command for that. To end it:"
+    echo "    systemctl$user disable --now mirk"
+  fi
+  if [ "$WITH_SERVICE" = 1 ]; then
+    echo "${MIRK_VERSION} cannot run in the background by itself (--service). v0.11.1 and later can." >&2
+    exit 1
+  fi
+  echo "Run it with:"
+  echo "    $CALL"
+elif [ "$WITH_SERVICE" = 1 ]; then
+  echo ""
+  "$BIN" service install
+elif [ "$HAD_SERVICE" = 1 ]; then
+  echo "The Mirk in the background is still the one from before. When no chat is working, run:"
+  echo "    $CALL service restart"
+else
+  echo "Run it with:"
+  echo "    $CALL"
+  if [ "$(uname -s)" = Linux ]; then
+    echo "On a server, this keeps it running and starts it with the computer:"
+    echo "    $CALL service install"
+  fi
+fi

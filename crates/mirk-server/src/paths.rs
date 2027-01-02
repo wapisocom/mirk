@@ -1,7 +1,7 @@
 //! Validation of user supplied directories (`working_dir`, scan paths).
 
-use mirk_bridge::is_path_hygienic;
 use mirk_bridge::path_norm::{plain_name, real_name};
+use mirk_bridge::{is_path_hygienic, quote_shell_arg, ShellDialect};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -76,10 +76,14 @@ pub(crate) fn copies_in(home: &Path) -> PathBuf {
 }
 
 /// Directories the daemon may be pointed at: the user's home, the daemon's working
-/// directory and anything listed in `MIRK_ALLOWED_ROOTS` (platform path list).
+/// directory and anything listed in `MIRK_ALLOWED_ROOTS` (platform path list). On Linux also
+/// where the projects of a server usually lie.
 /// Filesystem roots are never accepted as a root.
 pub fn default_allowed_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "linux") {
+        roots.extend(["/srv", "/var/www", "/opt"].map(PathBuf::from));
+    }
     if let Some(h) = home_dir() {
         roots.push(h);
     }
@@ -91,7 +95,8 @@ pub fn default_allowed_roots() -> Vec<PathBuf> {
     }
     roots
         .into_iter()
-        .filter_map(|r| canonical(&r).ok())
+        // One that is not there yet counts from when it is.
+        .filter_map(|r| canonical(&r).ok().or_else(|| r.is_absolute().then_some(r)))
         .filter(|r| r.parent().is_some())
         .collect()
 }
@@ -150,19 +155,33 @@ pub fn validate_user_dir(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String
         return Err("Path is not a directory".into());
     }
     if !roots.iter().any(|r| canon.starts_with(r)) {
-        return Err(
-            if cfg!(windows) {
-                "This folder is outside your home folder. In the Mirk window, open it with \"Choose a folder\", or drop it there"
-            } else {
-                "This folder is outside your home folder. Name it in MIRK_ALLOWED_ROOTS, then start Mirk again"
-            }
-            .into(),
-        );
+        if cfg!(windows) {
+            return Err("This folder is outside your home folder. In the Mirk window, open it with \"Choose a folder\", or drop it there".into());
+        }
+        let named = std::env::var("MIRK_ALLOWED_ROOTS").unwrap_or_default();
+        let is_service = std::env::var_os("MIRK_SERVICE").is_some();
+        return Err(how_to_allow(&canon, &named, is_service));
     }
     if is_sensitive(&canon, home_dir().as_deref()) {
         return Err("Directory holds credentials and cannot be used".into());
     }
     Ok(canon)
+}
+
+/// How a folder becomes one where Mirk may work. What was named before has to be named again.
+fn how_to_allow(folder: &Path, named: &str, is_service: bool) -> String {
+    let folder = folder.display().to_string();
+    let all = match named.trim_matches(':') {
+        "" => folder,
+        named => format!("{named}:{folder}"),
+    };
+    let all = quote_shell_arg(&all, ShellDialect::Posix);
+    let (first, command) = if is_service {
+        ("run this on that computer", "mirk service install")
+    } else {
+        ("end Mirk and start it with this", "mirk")
+    };
+    format!("This folder is outside your home folder. To allow it, {first}: MIRK_ALLOWED_ROOTS={all} {command}")
 }
 
 /// Where Mirk may work on this computer: the usual places, and folders that the person chose in a
@@ -310,6 +329,15 @@ mod tests {
         assert!(!holds_credentials("/home/u/.sshuttle", "/home/u"));
         assert!(!holds_credentials("/home/u2/.ssh-notes", "/home/u"));
         assert!(!holds_credentials("/srv/app", "/home/u"));
+    }
+
+    #[test]
+    fn a_folder_elsewhere_comes_with_the_command_that_allows_it() {
+        let text = how_to_allow(Path::new("/data/web"), "", true);
+        assert!(text.ends_with(": MIRK_ALLOWED_ROOTS='/data/web' mirk service install"));
+        // What was allowed before stays allowed.
+        let text = how_to_allow(Path::new("/data/my web"), "/a:/b:", false);
+        assert!(text.ends_with(": MIRK_ALLOWED_ROOTS='/a:/b:/data/my web' mirk"));
     }
 
     #[test]

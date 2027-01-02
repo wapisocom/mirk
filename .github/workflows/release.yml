@@ -44,10 +44,6 @@ jobs:
             target: aarch64-apple-darwin
             target_label: macos-arm64
             exe: ""
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            target_label: linux-x64
-            exe: ""
     steps:
       - uses: actions/checkout@v7
         with:
@@ -95,9 +91,100 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # A program needs at least the C library it was built with. AlmaLinux 8 has glibc 2.28, so these
+  # start on every server since Ubuntu 20.04, Debian 10 and RHEL 8. Built on ubuntu-latest they
+  # needed Ubuntu 24.04.
+  build-linux:
+    name: Build (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    container: almalinux:8
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            target_label: linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            target_label: linux-arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install a compiler and Git
+        run: |
+          dnf install -y -q gcc-toolset-13-gcc gcc-toolset-13-binutils git-core tar
+          echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          crate_version="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "v${crate_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${crate_version}" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: almalinux-8   # never the C code that another Linux has compiled
+
+      - name: Build release binary (locked)
+        run: cargo build --release --locked -p mirk-cli --bin mirk --target ${{ matrix.target }}
+
+      - name: It needs nothing newer than glibc 2.28
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/mirk" "dist/mirk-${{ matrix.target }}"
+          needs="$(readelf --version-info --wide "dist/mirk-${{ matrix.target }}" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu)"
+          echo "$needs"
+          newest="$(tail -n 1 <<< "$needs")"
+          [ -n "$newest" ] && [ "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -n 1)" = GLIBC_2.28 ]
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target_label }}
+          path: dist/*
+          if-no-files-found: error
+
+  try-linux:
+    name: Try on Linux servers (${{ matrix.target_label }})
+    needs: build-linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x64
+          - os: ubuntu-24.04-arm
+            target_label: linux-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.target_label }}
+          path: dist
+      - name: Install and use it as a person would
+        run: scripts/try-on-linux.sh dist
+
   publish:
     name: Add macOS and Linux files to the release
-    needs: [ci, build]
+    needs: [ci, build, build-linux, try-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15

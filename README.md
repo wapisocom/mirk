@@ -233,7 +233,7 @@ binary from the GitHub release (checked against `SHA256SUMS`) and otherwise buil
 Recommended (download, read, then run):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.11.0/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.11.1/scripts/install.sh
 less install.sh
 bash install.sh
 ```
@@ -241,14 +241,53 @@ bash install.sh
 One-liner pinned to the same tag (only if you trust the repository and the tag):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.11.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.11.1/scripts/install.sh | bash
 ```
 
-Options: `--version <tag>`, `--from-source`, `--yes`.
+Options: `--version <tag>`, `--from-source`, `--service`, `--yes`.
+
+There are prebuilt programs for Macs with Apple silicon and for Linux on x64 and arm64 with glibc 2.28 or newer
+(Ubuntu 20.04, Debian 10, RHEL 8, Fedora 29, Amazon Linux 2023 or later). On other systems the installer says so and
+builds from source, which takes a while and needs a C compiler (`build-essential`).
+
+### A Linux server without a screen
+
+Mirk runs on the server, and you use it in the browser of the computer you sit at. Sign in to the server with ssh as
+the person whose projects Mirk should work with, and run:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.11.1/scripts/install.sh
+bash install.sh --service
+```
+
+Mirk then runs in the background and starts with the server. The installer prints the command that opens it. It looks
+like this, and you run it on your own computer:
+
+```bash
+ssh -L 7421:127.0.0.1:7420 you@your-server
+```
+
+While it is connected, open `http://localhost:7421`. To sign in to Claude, Codex or Antigravity, press *Connect* in
+*Providers*: Mirk shows the command to run on the server.
+
+| Command | What it does |
+|---|---|
+| `mirk service status` | says whether Mirk runs and how to open it |
+| `mirk service restart` | starts it again, for example after an update |
+| `mirk service remove` | stops it; your chats stay |
+| `journalctl --user-unit mirk` | shows its log (as root `journalctl -u mirk`) |
+
+- It needs systemd. Without it, start `mirk daemon` with what starts services on your server.
+- It can work in your home folder, `/srv`, `/var/www` and `/opt`. To allow others, name them and set it up again:
+  `MIRK_ALLOWED_ROOTS=/data:/projects mirk service install`. Settings that it has already stay.
+- Behind a proxy, set `HTTPS_PROXY` in the terminal before `mirk service install`, which takes it over.
+- Mirk only listens on the server itself. Do not open its port to the network; ssh is the way in.
+- Everybody with an account on the server can open your Mirk and work as you. Use it on servers that are yours alone.
+- To work on a server without installing Mirk there, use *Connect a computer* in the Mirk on your own computer.
 
 The Windows x64 programs are code-signed (Authenticode, `CN=WAPI Solutions LLC`, since v0.7.2) and listed in
-`SHA256SUMS.txt`. SmartScreen may still warn until a new version is widely used. When a release also has macOS
-arm64 and Linux x64 files, GitHub built them: they are listed in `SHA256SUMS`, have a build-provenance
+`SHA256SUMS.txt`. SmartScreen may still warn until a new version is widely used. The macOS arm64, Linux x64 and
+Linux arm64 files are built by GitHub: they are listed in `SHA256SUMS`, have a build-provenance
 attestation (`gh attestation verify <file> --repo wapisocom/mirk`) and are not notarized, so Gatekeeper may warn.
 
 ### Going back to an older version
@@ -260,7 +299,7 @@ database before such a change and keeps it for 30 days, for example `~/.mirk/mir
 1. Look for the copy in `~/.mirk` (Windows: `%USERPROFILE%\.mirk`). Without one you cannot take your chats to the
    older version. If there are several, take the newest; when the older Mirk says that the database is too new for
    it, take the one before.
-2. Quit Mirk. Windows: choose *Quit Mirk* in the menu of its icon next to the clock. macOS and Linux: press Ctrl+C
+2. Quit Mirk. If it runs as a service, run `mirk service remove`. Windows: choose *Quit Mirk* in the menu of its icon next to the clock. macOS and Linux: press Ctrl+C
    in the terminal where it runs; it is not enough to close the browser tab.
 3. Move `mirk.db`, `mirk.db-wal` and `mirk.db-shm` to another folder. The last two are often not there. Do not leave
    them: they belong to the newer database.
@@ -287,6 +326,7 @@ cargo run --release -p mirk-cli          # starts the local daemon and opens the
 ```bash
 mirk                       # start the daemon and open Studio (http://127.0.0.1:7420)
 mirk daemon                # daemon only
+mirk service install       # Linux server: keep it running and start it with the computer
 mirk models                # list known models and benchmark axes
 mirk route "fix the failing login test"   # preview which model and effort would be chosen
 mirk workflow              # compile and preview the default workflow DAG
@@ -361,7 +401,8 @@ mirk/
 - Clients cannot forge verification results: security-critical events (`VerificationPassed`,
   `PlanReady`, ...) are rejected from REST and WebSocket clients, and approvals need a single-use nonce.
 - Working directories are validated, canonicalised and restricted (credential folders are refused). A folder outside
-  your home folder can be used only after you chose it in the folder window or dropped it on Mirk Studio.
+  your home folder can be used only after you chose it in the folder window or dropped it on Mirk Studio. On Linux,
+  `/srv`, `/var/www`, `/opt` and what `MIRK_ALLOWED_ROOTS` names can be used too.
 - *Preview* serves files of a chat's folder without the access token, below an address that cannot be guessed:
   only pages, pictures, documents, styles, scripts, fonts and media, never hidden files or files outside of the
   folder. A page runs in a sandbox with an origin of its own and cannot call Mirk or read the folder. What it

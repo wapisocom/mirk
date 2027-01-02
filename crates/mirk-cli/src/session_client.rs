@@ -374,6 +374,8 @@ pub async fn is_mirk_running(base_url: &str) -> bool {
     let Ok(http) = Client::builder()
         .connect_timeout(Duration::from_millis(800))
         .timeout(Duration::from_secs(5))
+        // It is asked on this computer. A proxy of the network knows nothing about it.
+        .no_proxy()
         .build()
     else {
         return false;

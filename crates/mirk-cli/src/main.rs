@@ -1,3 +1,4 @@
+mod service;
 mod session_client;
 
 use anyhow::{bail, Context, Result};
@@ -144,6 +145,11 @@ enum Commands {
         #[arg(long, env = "MIRK_HUB_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
+    /// Keep Mirk running in the background and start it with the computer (Linux servers)
+    Service {
+        #[command(subcommand)]
+        action: service::ServiceAction,
+    },
     /// Connect this machine (Windows/macOS/Linux) to a Mirk Hub via outbound WebSocket tunnel
     Agent {
         #[arg(
@@ -252,6 +258,16 @@ fn announce_token_location() {
     );
 }
 
+/// Opens the page, or says how to open it from the computer the person sits at.
+fn open_or_explain(url: &str, bind: SocketAddr) {
+    if service::has_screen(service::set_to) {
+        open_native_desktop_window(url);
+    }
+    if service::is_elsewhere(service::set_to) {
+        print!("{}", service::from_elsewhere(bind, service::set_to));
+    }
+}
+
 fn open_native_desktop_window(url: &str) {
     #[cfg(target_os = "windows")]
     {
@@ -307,19 +323,19 @@ async fn run() -> Result<()> {
 
     match command {
         Commands::Studio { bind, db, no_open } => {
+            // The service can listen somewhere else.
+            let service = service::where_it_runs(db.as_deref()).await;
+            let bind = service.unwrap_or(bind);
             let url = format!("http://{bind}");
-            let is_taken = || {
-                let limit = std::time::Duration::from_millis(180);
-                std::net::TcpStream::connect_timeout(&bind, limit).is_ok()
-            };
+            let is_taken = || service::is_taken(bind);
             // A bare TCP connect only proves that *something* listens: ask /health. The first
             // question can get lost, so it is asked again when somebody is there.
             if session_client::is_mirk_running(&url).await
                 || (is_taken() && session_client::is_mirk_running(&url).await)
             {
-                println!("Mirk is already running -> opening window: {url}");
+                println!("Mirk is already running: {url}");
                 if !no_open {
-                    open_native_desktop_window(&url);
+                    open_or_explain(&url, bind);
                 }
                 return Ok(());
             }
@@ -340,7 +356,7 @@ async fn run() -> Result<()> {
             announce_token_location();
             println!("  Press Ctrl+C to stop");
             if !no_open {
-                open_native_desktop_window(&live_url);
+                open_or_explain(&live_url, addr);
             }
             handle.await??;
             // last handle: closing it lets SQLite fold the WAL back into the database file
@@ -359,6 +375,16 @@ async fn run() -> Result<()> {
                 ServerModeArg::Hub => DaemonMode::Hub,
             };
             validate_bind(dm, bind)?;
+            let url = format!("http://{bind}");
+            let is_here = bind.ip().is_loopback() && session_client::is_mirk_running(&url).await;
+            let running = if is_here {
+                Some(bind)
+            } else {
+                service::where_it_runs(db.as_deref()).await
+            };
+            if let Some(at) = running {
+                bail!("Mirk is already running at http://{at}. A second one needs its own address and its own database (--bind and --db).");
+            }
             let token = match token {
                 Some(t) => t,
                 None => load_or_create_token(&default_token_path())?,
@@ -372,6 +398,9 @@ async fn run() -> Result<()> {
             println!("  Agent WS  : ws://{addr}/ws/agent");
             println!("  Database  : {}", db_path.display());
             announce_token_location();
+            if dm == DaemonMode::Local && service::set_to("SSH_CONNECTION").is_some() {
+                print!("{}", service::from_elsewhere(addr, service::set_to));
+            }
             if dm == DaemonMode::Hub && !addr.ip().is_loopback() {
                 eprintln!("WARNING: the hub listens on a network address over plain HTTP/WS. Put it behind a TLS reverse proxy (wss://) before exposing it.");
             }
@@ -379,6 +408,8 @@ async fn run() -> Result<()> {
             drop(store);
             println!("Mirk daemon stopped.");
         }
+
+        Commands::Service { action } => service::run(action).await?,
 
         Commands::Agent { hub, id, token } => {
             let token = resolve_client_token(token).or_else(mirk_bridge::agent_token_from_env);
