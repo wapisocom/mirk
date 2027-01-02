@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-02
+
 ### Added
 - **Restore files.** Every message of yours has *Restore files*: the files go back to how they were before that message.
   Mirk shows the list first and keeps what lies there now, so you can undo it for 30 days. It leaves a file alone, or asks
@@ -467,7 +469,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/wapisocom/mirk/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/wapisocom/mirk/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/wapisocom/mirk/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/wapisocom/mirk/compare/v0.9.0...v0.9.1

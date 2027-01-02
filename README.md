@@ -233,7 +233,7 @@ binary from the GitHub release (checked against `SHA256SUMS`) and otherwise buil
 Recommended (download, read, then run):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.10.0/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/wapisocom/mirk/v0.11.0/scripts/install.sh
 less install.sh
 bash install.sh
 ```
@@ -241,7 +241,7 @@ bash install.sh
 One-liner pinned to the same tag (only if you trust the repository and the tag):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.10.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wapisocom/mirk/v0.11.0/scripts/install.sh | bash
 ```
 
 Options: `--version <tag>`, `--from-source`, `--yes`.
