@@ -247,9 +247,8 @@ fn list_of(names: &[String]) -> String {
 }
 
 impl AppState {
-    /// Where the copies of all projects lie.
     fn copy_rooms(&self) -> PathBuf {
-        self.discovery.home().join("mirk-copies")
+        paths::copies_in(&self.discovery.home())
     }
 
     /// For files of Mirk that go again. Not in the copies, where the chat would see them.
@@ -426,7 +425,14 @@ impl AppState {
         }
         let folder = self.thread_working_dir(thread);
         let folder = folder.map_err(|err| Refused::new("no_folder", err.to_string()))?;
-        let fit = project_copy::fits(&folder, &self.copy_rooms()).await;
+        let rooms = self.copy_rooms();
+        if !self.places.holds(&rooms) {
+            let rooms = rooms.display();
+            return no(&format!(
+                "Copies lie in {rooms}, and Mirk is not allowed to work there."
+            ));
+        }
+        let fit = project_copy::fits(&folder, &rooms).await;
         Ok((fit.map_err(refused)?, folder))
     }
 
@@ -450,16 +456,16 @@ impl AppState {
             return Err(at_work());
         }
         let root = room.join(fit.root.file_name().unwrap_or("project".as_ref()));
+        // Git names the folder in it with `/`.
+        let work_dir: PathBuf = root.join(&fit.prefix).components().collect();
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let row = ProjectCopy {
-            branch: project_copy::branch_for(&title, &id),
+            branch: project_copy::branch_for(&fit.root, &title, &id).await,
             thread_id: thread.thread_id.clone(),
             project: thread.folder.clone(),
             project_dir: thread.working_dir.clone().unwrap_or_else(|| text(&folder)),
             repo_root: text(&fit.root),
-            work_dir: text(&root.join(&fit.prefix))
-                .trim_end_matches(['/', '\\'])
-                .to_string(),
+            work_dir: text(&work_dir),
             room: text(&room),
             root: text(&root),
             start_commit: fit.head.clone(),
@@ -1607,7 +1613,7 @@ mod tests {
             store
                 .attach_project_folder("shop", &project.to_string_lossy())
                 .unwrap();
-            let mut state = AppState::new(DaemonMode::Local, store);
+            let mut state = AppState::new(DaemonMode::Local, store).with_allowed_root(&folder);
             let service = mirk_bridge::DiscoveryService::new();
             let home = Some(folder.join("home"));
             state.discovery = Arc::new(DiscoveryRuntime::with(service, None, home));

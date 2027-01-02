@@ -1,7 +1,7 @@
 //! Finds out what it takes to bring the files of a project back to an older state: which of them can go
 //! back, what was in them, and what lies there now. Writes nothing.
 
-use crate::file_swap::{look_at_all, Content, Found, Swap};
+use crate::file_swap::{is_behind_link, look_at_all, Content, Found, Swap};
 use crate::providers::is_commit;
 use crate::saved_changes::{sum_of, text_in, SavedBytes, MOST_OF_ALL, MOST_OF_A_SIDE};
 use crate::sdk_bin::apply_no_window_tokio;
@@ -30,6 +30,8 @@ pub struct Candidate {
     /// From the top of the repository.
     pub path: String,
     pub wanted: Wanted,
+    /// Mirk changed it itself, so the archive also has who could start it as a program.
+    pub is_by_mirk: bool,
 }
 
 /// A file that can go back.
@@ -66,7 +68,10 @@ impl FilePlan {
             add(doubt.unwrap_or_default().as_bytes());
             for side in [&file.swap.before, &file.swap.after] {
                 match side {
-                    Some(content) => add(&content.bytes),
+                    Some(content) => {
+                        add(&content.bytes);
+                        add(&[content.is_program.into()]);
+                    }
                     None => add(b"no file"),
                 }
             }
@@ -153,9 +158,12 @@ pub async fn plan(
         look_at_all(&folder, &paths, MOST_OF_ALL as u64)
     });
     let now = now.await.unwrap_or_default();
+    let changed_rights = changed_rights(&candidates, &archive).await;
     let mut open = Vec::new();
     let mut blocked = Vec::new();
-    for (candidate, found) in candidates.into_iter().zip(now) {
+    // Whether those of `open` could be started before Mirk changed that.
+    let mut old_rights = HashMap::new();
+    for (nr, (candidate, found)) in candidates.into_iter().zip(now).enumerate() {
         let (now, present) = match found {
             Found::No(Why::Link) => {
                 blocked.push(candidate);
@@ -177,10 +185,23 @@ pub async fn plan(
                 }
             }
         };
-        match judge(&candidate.wanted, now) {
+        // Somebody may have changed it again since then.
+        let is_still = |new: bool| present.as_ref().is_some_and(|now| now.is_program == new);
+        let old_right = changed_rights.get(&nr).filter(|[_, new]| is_still(*new));
+        let step = match judge(&candidate.wanted, now) {
+            Step::Same if old_right.is_some() => Step::Do {
+                what: What::Back,
+                doubt: None,
+            },
+            step => step,
+        };
+        match step {
             Step::Same => {}
             Step::Left(why) => plan.left.push((candidate.name, why)),
-            Step::Do { what, doubt } => open.push((candidate, present, what, doubt)),
+            Step::Do { what, doubt } => {
+                old_rights.extend(old_right.map(|[old, _]| (open.len(), *old)));
+                open.push((candidate, present, what, doubt));
+            }
         }
     }
     // A folder can lie where a file has to come back, or the other way round. That is no hindrance when
@@ -224,7 +245,7 @@ pub async fn plan(
             }
         };
         if let (Some(after), Some(before)) = (&mut after, &before) {
-            after.is_program = before.is_program;
+            after.is_program = old_rights.get(&nr).copied().unwrap_or(before.is_program);
         }
         plan.files.push(Planned {
             name: candidate.name,
@@ -244,6 +265,40 @@ pub async fn plan(
 fn names(candidates: &[Candidate]) -> Vec<String> {
     let names = candidates.iter().map(|candidate| candidate.path.clone());
     names.collect()
+}
+
+/// Whether a file could be started before and after Mirk changed it, by the place of the candidate. Only
+/// where that is not the same.
+async fn changed_rights(
+    candidates: &[Candidate],
+    archive: impl Fn(&str) -> Option<PathBuf>,
+) -> HashMap<usize, [bool; 2]> {
+    let mut wanted = BTreeMap::<&str, Vec<(usize, u32)>>::new();
+    // Windows does not know this.
+    for (at, candidate) in candidates.iter().enumerate().filter(|_| cfg!(unix)) {
+        match &candidate.wanted.source {
+            Source::Archive { mark, nr } if candidate.is_by_mirk => {
+                wanted.entry(mark).or_default().push((at, *nr));
+            }
+            _ => {}
+        }
+    }
+    let wanted = wanted.into_iter();
+    let wanted: Vec<_> = wanted
+        .filter_map(|(mark, files)| Some((archive(mark)?, files)))
+        .collect();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut rights = HashMap::new();
+        for (archive, files) in wanted {
+            let mut archive = SavedBytes::open(&archive);
+            let sides = files
+                .into_iter()
+                .filter_map(|(at, nr)| Some((at, archive.were_programs(nr)?)));
+            rights.extend(sides.filter(|(_, [old, new])| old != new));
+        }
+        rights
+    });
+    read.await.unwrap_or_default()
 }
 
 /// The saved texts, by the place of the candidate. Only those that are what the row says.
@@ -408,14 +463,61 @@ pub(crate) async fn free_ends(root: &Path, paths: Vec<&str>) -> impl Fn(&str) ->
 /// The files that git does not show, of those that were written: because of its rules, or because they
 /// are new and lie beside `folder`, which is where it looks for new ones.
 pub async fn not_shown(root: &Path, folder: &str, paths: &[String]) -> Vec<String> {
-    if paths.is_empty() {
+    if !root.join(".git").exists() {
         return Vec::new();
+    }
+    let all = paths.iter().map(String::as_str);
+    let (behind, asked): (Vec<&str>, Vec<&str>) = all.partition(|path| is_behind_link(root, path));
+    let (mut found, is_all) = not_shown_by_git(root, folder, &asked).await;
+    // Git does not look behind a link, except for the usual kind on Windows. It says so by breaking off.
+    let mut by_folder = BTreeMap::<&str, Vec<&str>>::new();
+    for path in behind {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        by_folder.entry(folder).or_default().push(path);
+    }
+    for paths in by_folder.into_values() {
+        match not_shown_by_git(root, folder, &paths).await {
+            (told, true) => found.extend(told),
+            _ => found.extend(paths.into_iter().map(str::to_string)),
+        }
+    }
+    if !is_all {
+        // It ends at a file that lies in another repository within this one.
+        let others = repositories_in(root).await;
+        let is_in_other = |path: &&str| others.iter().any(|other| lies_in(path, other));
+        let (theirs, asked): (Vec<&str>, Vec<&str>) = asked.into_iter().partition(is_in_other);
+        if !theirs.is_empty() {
+            found.extend(theirs.into_iter().map(str::to_string));
+            found.extend(not_shown_by_git(root, folder, &asked).await.0);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The other repositories that git has as part of this one.
+async fn repositories_in(root: &Path) -> Vec<String> {
+    let all = git(root, &["ls-files", "--stage", "-z"], Vec::new()).await;
+    let all = all.unwrap_or_default();
+    let others = all.split(|byte| *byte == 0).filter_map(|entry| {
+        let entry = entry.strip_prefix(b"160000 ")?;
+        let (_, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        Some(path.to_string())
+    });
+    others.collect()
+}
+
+/// Second: git looked at all of them.
+async fn not_shown_by_git(root: &Path, folder: &str, paths: &[&str]) -> (Vec<String>, bool) {
+    if paths.is_empty() {
+        return (Vec::new(), true);
     }
     // It knows no literal names, and one that begins with a colon would be a command to it.
     let asked: String = paths.iter().map(|path| format!("./{path}\0")).collect();
     let ignored = ["--no-literal-pathspecs", "check-ignore", "-z", "--stdin"];
     let beside = paths.iter().filter(|path| !path.starts_with(folder));
-    let beside: Vec<&str> = beside.map(String::as_str).collect();
+    let beside: Vec<&str> = beside.copied().collect();
     let mut unknown = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
     unknown.extend(&beside);
     let fits = beside.iter().map(|path| path.len() + 3).sum::<usize>() <= MOST_NAMES;
@@ -425,19 +527,18 @@ pub async fn not_shown(root: &Path, folder: &str, paths: &[String]) -> Vec<Strin
             false => None,
         }
     };
-    let (ignored, unknown) = tokio::join!(git(root, &ignored, asked.into_bytes()), unknown);
-    let found = [ignored, unknown].into_iter().flatten();
+    let (ignored, unknown) = tokio::join!(said_by(root, &ignored, asked.into_bytes()), unknown);
+    let (code, ignored) = ignored.unwrap_or_default();
+    let found = [Some(ignored), unknown].into_iter().flatten();
     let found: Vec<String> = found
         .filter_map(|names| String::from_utf8(names).ok())
         .collect();
     let found = found.iter().flat_map(|names| names.split('\0'));
-    let mut found: Vec<String> = found
+    let found = found
         .filter(|name| !name.is_empty())
-        .map(|name| name.strip_prefix("./").unwrap_or(name).to_string())
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    found
+        .map(|name| name.strip_prefix("./").unwrap_or(name).to_string());
+    // 1: none of them is ignored.
+    (found.collect(), matches!(code, Some(0 | 1)))
 }
 
 /// The files as git would write them into the folder, in the same order; fewer when git broke off.
@@ -514,6 +615,12 @@ pub async fn head_of(root: &Path) -> Option<String> {
 
 /// Runs a git command that only reads. `None`: it failed or took too long.
 async fn git(root: &Path, args: &[&str], stdin: Vec<u8>) -> Option<Vec<u8>> {
+    let (code, out) = said_by(root, args, stdin).await?;
+    (code == Some(0)).then_some(out)
+}
+
+/// How it ended, and what it said until then.
+async fn said_by(root: &Path, args: &[&str], stdin: Vec<u8>) -> Option<(Option<i32>, Vec<u8>)> {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
         .args(["--no-optional-locks", "--literal-pathspecs"])
@@ -540,7 +647,7 @@ async fn git(root: &Path, args: &[&str], stdin: Vec<u8>) -> Option<Vec<u8>> {
         };
         let (_, read) = tokio::join!(write, output.read_to_end(&mut out));
         read.ok()?;
-        child.wait().await.ok()?.success().then_some(out)
+        Some((child.wait().await.ok()?.code(), out))
     };
     tokio::time::timeout(GIT_LIMIT, run).await.ok()?
 }
@@ -574,6 +681,7 @@ mod tests {
                 source,
                 doubt: None,
             },
+            is_by_mirk: false,
         }
     }
 
@@ -784,6 +892,116 @@ mod tests {
         let found = not_shown(&repo.0, "app/", &names).await;
         assert_eq!(found, ["app/.env", "docs/new file.md"]);
         assert!(not_shown(&repo.0, "", &names[1..3]).await.is_empty());
+    }
+
+    /// Git gives up at these, and says nothing about the files after them.
+    #[tokio::test]
+    async fn a_file_that_git_cannot_look_at_hides_no_other_one() {
+        let Some(repo) = Repo::new() else { return };
+        repo.write("same.txt", "same\n");
+        repo.old_commit(".gitignore", ".env\nsecret/\n");
+        let other = format!("160000,{},sub", "1".repeat(40));
+        repo.git(&["update-index", "--add", "--cacheinfo", &other]);
+        for path in ["a/.env", "sub/s.txt", "secret/k", "new.txt"] {
+            repo.write(path, "x\n");
+        }
+        let names = ["a/.env", "sub/s.txt", "same.txt", "secret/k", "new.txt"];
+        let names = names.map(str::to_string);
+        let found = not_shown(&repo.0, "a/", &names).await;
+        assert_eq!(found, ["a/.env", "new.txt", "secret/k", "sub/s.txt"]);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../secret", repo.0.join("a/link")).unwrap();
+            let names = ["a/link/k", "a/.env", "same.txt"].map(str::to_string);
+            let found = not_shown(&repo.0, "", &names).await;
+            assert_eq!(found, ["a/.env", "a/link/k"]);
+        }
+    }
+
+    /// Mirk made a program of one file and took it away from another. Only that goes back, and not what
+    /// the person did since then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn who_may_start_a_file_goes_back_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("mirk-rx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let side = |text: &str, is_program| {
+            Some(Content {
+                is_program,
+                ..Content::new(text)
+            })
+        };
+        let swap = |path: &str, before, after| Swap {
+            path: path.to_string(),
+            before,
+            after,
+        };
+        let swaps = [
+            swap("only.sh", side("a\n", false), side("a\n", true)),
+            swap("both.sh", side("old\n", true), side("new\n", false)),
+            swap("text.sh", side("old\n", false), side("new\n", false)),
+            swap("mine.sh", side("a\n", false), side("a\n", true)),
+        ];
+        let archive = folder.join("x.zip");
+        write_swaps(&swaps, File::create(&archive).unwrap()).unwrap();
+        let put = |path: &str, text: &str, mode| {
+            let file = folder.join(path);
+            std::fs::write(&file, text).unwrap();
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(file, rights).unwrap();
+        };
+        put("only.sh", "a\n", 0o755);
+        put("both.sh", "new\n", 0o644);
+        // These two are what the person made of them.
+        put("text.sh", "new\n", 0o755);
+        put("mine.sh", "a\n", 0o644);
+        let text = |side: &Option<Content>| {
+            let side = side.as_ref().unwrap();
+            String::from_utf8(side.bytes.clone()).unwrap()
+        };
+        let files = swaps.iter().zip(0..).map(|(swap, nr)| Candidate {
+            is_by_mirk: true,
+            ..candidate(
+                &swap.path,
+                Some(&text(&swap.before)),
+                Some(&text(&swap.after)),
+                Source::Archive {
+                    mark: "x".to_string(),
+                    nr,
+                },
+            )
+        });
+        let files: Vec<Candidate> = files.collect();
+        let known = |_: &str| Some(archive.clone());
+        let found = plan(&folder, files.clone(), known).await.unwrap();
+        assert_eq!(found.left, []);
+        let swaps: Vec<Swap> = found.files.iter().map(|file| file.swap.clone()).collect();
+        let after = swaps.iter().map(|swap| {
+            let after = swap.after.as_ref().unwrap();
+            (&*swap.path, after.is_program)
+        });
+        let expected = [("only.sh", false), ("both.sh", true), ("text.sh", true)];
+        assert_eq!(after.collect::<Vec<_>>(), expected);
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        let done = crate::file_swap::swap(&folder, "test", &swaps, since);
+        assert_eq!(done, [Ok(()); 3]);
+        let mode = |path: &str| {
+            let meta = std::fs::metadata(folder.join(path)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        assert_eq!([mode("only.sh"), mode("both.sh")], [0o644, 0o755]);
+
+        // Of an answer nobody noted this, so the file keeps what it has.
+        put("both.sh", "new\n", 0o644);
+        let of_answer = Candidate {
+            is_by_mirk: false,
+            ..files[1].clone()
+        };
+        let found = plan(&folder, vec![of_answer], known).await.unwrap();
+        assert!(!found.files[0].swap.after.as_ref().unwrap().is_program);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ use super::*;
 use crate::folders::{name_of, place_of, root_of, Hold};
 use axum::response::Response;
 use mirk_bridge::file_swap::{self, Found, Swap};
+use mirk_bridge::path_norm::{plain_name, real_name};
 use mirk_bridge::restore_files::{self, Candidate, FilePlan, TooMuch};
 use mirk_bridge::saved_changes::{self, SavedBytes};
 use mirk_core::file_changes::{FileKind, SavedFile, Sight};
@@ -261,10 +262,10 @@ struct Place {
 impl Place {
     fn of(folder: &Path) -> Self {
         let root = root_of(folder);
-        let inner = folder.canonicalize().ok();
-        let inner = inner
-            .as_deref()
-            .and_then(|dir| dir.strip_prefix(&root).ok());
+        // As `root_of` has it, also for one that is gone.
+        let inner = folder.canonicalize();
+        let inner = inner.unwrap_or_else(|_| folder.to_path_buf());
+        let inner = inner.strip_prefix(&root).ok();
         let parts = inner.into_iter().flat_map(Path::components);
         let prefix = parts.map(|part| format!("{}/", part.as_os_str().to_string_lossy()));
         Self {
@@ -282,18 +283,37 @@ impl Place {
     /// The same for the name that a step gives a file.
     fn of_step(&self, name: &str) -> Option<String> {
         let name = name.replace('\\', "/");
-        let root = self.root.to_string_lossy().replace('\\', "/");
-        let root = root.trim_start_matches("//?/");
-        let is_below = name
-            .get(..root.len())
-            .is_some_and(|begin| name_of(Path::new(begin)) == name_of(Path::new(root)));
-        let rest = is_below
-            .then(|| name[root.len()..].strip_prefix('/'))
-            .flatten();
-        match rest {
-            Some(rest) => restore::inside("", rest, cfg!(windows)),
-            None => self.inside(&name),
+        if !Path::new(&name).is_absolute() {
+            return self.inside(&name);
         }
+        self.below(Path::new(&name)).or_else(|| {
+            // It can be named through a link. Nobody asks another computer for this.
+            let is_here = !name.starts_with("//");
+            self.below(&is_here.then(|| real_name(Path::new(&name)))?)
+        })
+    }
+
+    /// The same for a full name.
+    fn below(&self, name: &Path) -> Option<String> {
+        let text = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let (name, root) = (text(name), text(&plain_name(self.root.clone())));
+        // That of a whole drive ends with one.
+        let root = root.trim_end_matches('/');
+        let begin = name.get(..root.len())?;
+        let is_same = name_of(Path::new(begin)) == name_of(Path::new(root));
+        let rest = name[root.len()..].strip_prefix('/').filter(|_| is_same)?;
+        restore::inside("", rest, cfg!(windows))
+    }
+
+    /// Git shows a file behind a link only where it really lies.
+    fn without_links(&self, path: String) -> String {
+        let real = || {
+            let (folder, file) = path.rsplit_once('/')?;
+            let is_behind = file_swap::is_behind_link(&self.root, &path);
+            let folder = is_behind.then(|| real_name(&self.root.join(folder)))?;
+            self.below(&folder.join(file))
+        };
+        real().unwrap_or(path)
     }
 }
 
@@ -501,10 +521,23 @@ impl AppState {
         }
         let steps = self.store.writing_steps(id)?;
         let entries = since.entries.iter().map(|turn| {
-            let place = places[&*turn.folder].as_ref();
+            let there = places[&*turn.folder].as_ref();
+            // In a folder that is gone nothing can go back. What git does not show there is named all the same.
+            let place = there.filter(|_| Path::new(&turn.folder).is_dir());
             let steps = steps.iter().filter(|step| step.task_id == turn.task_id);
             let written = steps.flat_map(names_in);
-            let written = written.filter_map(|name| place?.of_step(name));
+            let shown = turn
+                .files
+                .iter()
+                .filter_map(|file| there?.inside(&file.path));
+            let shown: HashSet<String> = shown.map(|path| name_of(Path::new(&path))).collect();
+            let written = written.filter_map(|name| {
+                let path = there?.of_step(name)?;
+                match shown.contains(&name_of(Path::new(&path))) {
+                    true => place.map(|_| path),
+                    false => Some(there?.without_links(path)),
+                }
+            });
             let written: Vec<String> = written.collect();
             let mark = turn.mark.as_deref();
             let is_kept = |mark: &&str| {
@@ -578,7 +611,12 @@ impl AppState {
                         wanted.doubt = Some(Doubt::OtherChat(chat.clone()));
                     }
                     let path = path.clone();
-                    candidates.push(Candidate { name, path, wanted });
+                    candidates.push(Candidate {
+                        name,
+                        path,
+                        wanted,
+                        is_by_mirk: since.is_undo,
+                    });
                 }
                 Err(why) => left.push((name, why)),
             }
@@ -1636,6 +1674,100 @@ mod tests {
             also: plan.files.iter().map(|file| file.path.clone()).collect(),
             only_if_clean: false,
         }
+    }
+
+    /// Its files were not at the top of the repository, where others have the same names.
+    #[tokio::test]
+    async fn what_was_in_a_folder_that_is_gone_is_not_looked_for_elsewhere() {
+        let Some(chat) = Chat::new("false") else {
+            return;
+        };
+        for path in ["app/package.json", "package.json", "docs/x.md"] {
+            chat.write(path, "1\n");
+        }
+        chat.write(".gitignore", ".env\n");
+        chat.commit();
+        let names = ["package.json", "new.js", "../docs/x.md", "../docs/y.md"];
+        chat.answer("t", "t1", &names, || {
+            chat.write("app/package.json", "2\n");
+            chat.write("app/new.js", "new\n");
+            chat.write("docs/x.md", "2\n");
+            chat.write("docs/y.md", "new\n");
+        })
+        .await;
+        chat.answer("t", "t2", &[".env"], || chat.write("app/.env", "KEY=1\n"))
+            .await;
+        chat.chat("o", "Other", "shop/docs");
+        chat.answer("o", "o1", &["x.md"], || chat.write("docs/x.md", "3\n"))
+            .await;
+
+        // Another chat worked in the folder that is gone now.
+        fs::remove_file(chat.root.join("docs/x.md")).unwrap();
+        fs::rename(chat.root.join("docs"), chat.root.join("texts")).unwrap();
+        let list = chat.list(&before("t1")).await;
+        let words = |name: &str| {
+            let file = list.iter().find(|(path, ..)| path == name).unwrap();
+            file.2.clone()
+        };
+        assert_eq!(words("package.json"), None);
+        assert!(words("../docs/x.md").unwrap().contains("Other"));
+
+        // And now this chat does.
+        fs::rename(chat.root.join("texts"), chat.root.join("docs")).unwrap();
+        fs::rename(chat.root.join("app"), chat.root.join("store")).unwrap();
+        let folder = chat.root.join("store");
+        let store = &chat.state.store;
+        store
+            .set_thread_working_dir("t", &folder.to_string_lossy())
+            .unwrap();
+        let plan = chat.plan(&before("t1")).await;
+        assert!(plan.files.is_empty(), "{:?}", plan.files);
+        let left = |plan: &Plan| {
+            let left = plan.all.left.iter().map(|(name, why)| {
+                let name = name.rsplit_once("shop/").map_or(&**name, |(_, name)| name);
+                (name.to_string(), *why)
+            });
+            left.collect::<HashSet<_>>()
+        };
+        let hidden = |name: &str| (name.to_string(), Why::Unseen);
+        let [a, b, c, _] = names.map(|name| (format!("app/{name}"), Why::OtherFolder));
+        // Git looks for new files only in the folder of the chat.
+        let expected = [a, b, c, hidden("../docs/y.md"), hidden("../app/.env")];
+        assert_eq!(left(&plan), expected.into());
+        // Git does not show what this answer wrote, and that does not get lost.
+        let plan = chat.plan(&before("t2")).await;
+        assert_eq!(left(&plan), [hidden("../app/.env")].into());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_behind_a_link_is_the_one_that_git_shows() {
+        let Some(chat) = Chat::new("false") else {
+            return;
+        };
+        let link = |to: &str, name: &str| {
+            std::os::unix::fs::symlink(to, chat.root.join(name)).unwrap();
+        };
+        chat.write("shared/a.txt", "1\n");
+        chat.write(".gitignore", ".env\n");
+        fs::create_dir_all(chat.home.join("outside")).unwrap();
+        fs::create_dir_all(chat.root.join("app")).unwrap();
+        link("../shared", "app/shared");
+        link("../../outside", "app/out");
+        chat.commit();
+        let named = ["shared/a.txt", "out/b.txt", ".env"];
+        chat.answer("t", "t1", &named, || {
+            chat.write("app/shared/a.txt", "2\n");
+            chat.write("app/out/b.txt", "b\n");
+            chat.write("app/.env", "A=1\n");
+        })
+        .await;
+        let plan = chat.plan(&before("t1")).await;
+        let files = plan.files.iter().map(|file| (&*file.path, &file.doubt));
+        assert_eq!(files.collect::<Vec<_>>(), [("../shared/a.txt", &None)]);
+        let left = plan.all.left.iter().map(|(name, why)| (&**name, *why));
+        let expected = [(".env", Why::Unseen), ("out/b.txt", Why::Unseen)];
+        assert_eq!(left.collect::<Vec<_>>(), expected);
     }
 
     #[tokio::test]

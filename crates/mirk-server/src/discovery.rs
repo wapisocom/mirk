@@ -109,12 +109,9 @@ impl DiscoveryRuntime {
     }
 
     pub(crate) fn home(&self) -> PathBuf {
-        self.home_override.clone().unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-        })
+        self.home_override
+            .clone()
+            .unwrap_or_else(crate::paths::profile_dir)
     }
 }
 

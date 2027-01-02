@@ -207,6 +207,10 @@ const SIDES: [&str; 2] = ["before", "after"];
 /// Reads one archive after the other, byte for byte.
 pub struct SavedBytes(Option<Archive>);
 
+fn may_start(mode: Option<u32>) -> bool {
+    mode.is_some_and(|mode| mode & 0o100 != 0)
+}
+
 impl SavedBytes {
     /// A missing or damaged archive has no files.
     pub fn open(archive: &Path) -> Self {
@@ -223,8 +227,18 @@ impl SavedBytes {
         entry.read_to_end(&mut bytes).ok()?;
         Some(Content {
             bytes,
-            is_program: entry.unix_mode().is_some_and(|mode| mode & 0o100 != 0),
+            is_program: may_start(entry.unix_mode()),
         })
+    }
+
+    /// Whether the file could be started as a program on each side, for one that is on both.
+    pub fn were_programs(&mut self, nr: u32) -> Option<[bool; 2]> {
+        let archive = self.0.as_mut()?;
+        let mut side = |side: &str| {
+            let entry = archive.by_name(&format!("{nr}/{side}")).ok()?;
+            Some(may_start(entry.unix_mode()))
+        };
+        Some([side(SIDES[0])?, side(SIDES[1])?])
     }
 }
 

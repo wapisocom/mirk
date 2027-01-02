@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Supported shell & path dialects across Windows, macOS, and Linux.
@@ -418,9 +419,86 @@ pub fn is_path_hygienic(raw: &str) -> bool {
     parse_any_path(raw, false).is_ok() && parse_any_path(raw, true).is_ok()
 }
 
+/// `canonicalize` on Windows gives names such as `\\?\C:\work`. Programs show and compare the plain form.
+pub fn plain_name(path: PathBuf) -> PathBuf {
+    let plain = || {
+        let name = path.to_str().filter(|_| cfg!(windows))?;
+        if let Some(share) = name.strip_prefix(r"\\?\UNC\") {
+            return Some(PathBuf::from(format!(r"\\{share}")));
+        }
+        let name = name.strip_prefix(r"\\?\")?;
+        let is_on_drive =
+            matches!(name.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
+        is_on_drive.then(|| PathBuf::from(name))
+    };
+    plain().unwrap_or(path)
+}
+
+/// The name of a file or folder without links and short names on the way to it, as Git and most programs
+/// see it. It does not have to be there any more.
+pub fn real_name(path: &Path) -> PathBuf {
+    let there = path.ancestors().find_map(|above| {
+        let real = above.canonicalize().ok()?;
+        Some((real, path.strip_prefix(above).ok()?))
+    });
+    match there {
+        // Joined with nothing, a name would end with a slash.
+        Some((real, rest)) => plain_name(real).join(rest).components().collect(),
+        None => path.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_names_go_through_no_link_and_need_no_folder() {
+        let root = std::env::temp_dir().join(format!("mirk-real-{}", std::process::id()));
+        let (folder, link) = (root.join("a folder"), root.join("link"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let real = plain_name(folder.canonicalize().unwrap());
+        assert!(!real.to_string_lossy().contains('?'));
+        assert_eq!(real_name(&folder), real);
+        assert_eq!(
+            real_name(&folder.join("gone/x.txt")),
+            real.join("gone").join("x.txt")
+        );
+        assert_eq!(
+            real_name(Path::new("only/a/name")),
+            Path::new("only/a/name")
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        // Everybody can make this kind of link.
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("cmd");
+            let made = cmd.args(["/c", "mklink", "/J"]).arg(&link).arg(&folder);
+            assert!(made.output().unwrap().status.success());
+        }
+        assert_eq!(real_name(&link), real);
+        assert_eq!(
+            real_name(&link.join("gone/x.txt")),
+            real.join("gone").join("x.txt")
+        );
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_for_windows_itself_become_plain() {
+        for (name, plain) in [
+            (r"\\?\C:\work\a", r"C:\work\a"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            (r"\\?\Volume{1b2c}\a", r"\\?\Volume{1b2c}\a"),
+            (r"C:\work", r"C:\work"),
+        ] {
+            assert_eq!(plain_name(PathBuf::from(name)), Path::new(plain));
+        }
+    }
 
     #[test]
     fn normalizes_roundtrip_between_powershell_gitbash_and_wsl() {

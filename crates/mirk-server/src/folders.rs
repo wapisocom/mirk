@@ -2,6 +2,7 @@
 //! agent begins only when Mirk is through.
 
 use super::agent_turns::locked;
+use mirk_bridge::path_norm::plain_name;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -160,10 +161,11 @@ pub(crate) fn place_of(computer: Option<&str>, folder: &Path) -> String {
 
 /// Two names of the same folder are equal in this form.
 pub(crate) fn name_of(folder: &Path) -> String {
-    let name = folder.to_string_lossy();
     if cfg!(windows) {
-        name.to_lowercase()
+        // Only one that is there can be asked for its real name, which begins with `\\?\`.
+        let name = plain_name(folder.to_path_buf());
+        name.to_string_lossy().replace('/', "\\").to_lowercase()
     } else {
-        name.into_owned()
+        folder.to_string_lossy().into_owned()
     }
 }

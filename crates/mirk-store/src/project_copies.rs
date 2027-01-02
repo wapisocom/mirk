@@ -194,6 +194,56 @@ pub(crate) fn place_of_folder(conn: &Connection, dir: &str) -> Result<Option<Cop
     Ok(None)
 }
 
+/// Copies that were made from a folder in this copy get the project for it, which has the same repository.
+fn made_from_copy(conn: &Connection, id: &str) -> Result<()> {
+    let sql = format!("SELECT {COLUMNS} FROM project_copies");
+    let mut sql = conn.prepare(&sql)?;
+    let copies = sql.query_map([], copy_in)?;
+    let copies: Vec<ProjectCopy> = copies.collect::<rusqlite::Result<_>>()?;
+    let Some(left) = copies.iter().find(|copy| copy.id == id) else {
+        return Ok(());
+    };
+    for copy in &copies {
+        if path_below(&copy.repo_root, &left.root).is_none() {
+            continue;
+        }
+        let in_project = |dir: &str| -> Result<String> {
+            let place = place_of_folder(conn, dir)?;
+            Ok(place.map_or_else(|| dir.to_string(), |place| place.in_project))
+        };
+        let (dir, root) = (in_project(&copy.project_dir)?, in_project(&copy.repo_root)?);
+        conn.execute(
+            "UPDATE project_copies SET project_dir = ?2, repo_root = ?3 WHERE copy_id = ?1",
+            [&copy.id, &dir, &root],
+        )?;
+    }
+    Ok(())
+}
+
+/// The chats of sessions that somebody began by hand in a copy, with the same folder in the project. Each
+/// tool names the folder in its own way.
+fn chats_in_copy(conn: &Connection, id: &str) -> Result<Vec<(String, String)>> {
+    let sql = "SELECT root FROM project_copies WHERE copy_id = ?1";
+    let root: Option<String> = conn.query_row(sql, [id], |row| row.get(0)).optional()?;
+    let Some(root) = root else {
+        return Ok(Vec::new());
+    };
+    let mut sql = conn.prepare(
+        "SELECT thread_id, working_dir FROM chat_threads
+          WHERE computer IS NULL AND working_dir LIKE '%' || ?1 || '%'",
+    )?;
+    let chats = sql.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let chats: Vec<(String, String)> = chats.collect::<rusqlite::Result<_>>()?;
+    let mut found = Vec::new();
+    for (chat, dir) in chats {
+        if path_below(&dir, &root).is_some() {
+            let place = place_of_folder(conn, &dir)?;
+            found.extend(place.map(|place| (chat, place.in_project)));
+        }
+    }
+    Ok(found)
+}
+
 impl MirkStore {
     /// Before the first file of it is laid out. `false`: the chat is gone, or has a copy already.
     pub fn begin_copy(&self, copy: &ProjectCopy) -> Result<bool> {
@@ -256,16 +306,19 @@ impl MirkStore {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         forget_sessions_of_copy(&tx, id)?;
-        // Chats of sessions that somebody began there by hand as well.
         tx.execute(
-            "UPDATE chat_threads SET working_dir = c.project_dir,
-                    dir_binding = CASE WHEN chat_threads.thread_id = c.thread_id
-                                       THEN c.binding_before ELSE dir_binding END
+            "UPDATE chat_threads SET working_dir = c.project_dir, dir_binding = c.binding_before
                FROM project_copies c
-              WHERE c.copy_id = ?1
-                AND (chat_threads.thread_id = c.thread_id OR chat_threads.working_dir = c.work_dir)",
+              WHERE c.copy_id = ?1 AND chat_threads.thread_id = c.thread_id",
             [id],
         )?;
+        for (chat, dir) in chats_in_copy(&tx, id)? {
+            tx.execute(
+                "UPDATE chat_threads SET working_dir = ?2 WHERE thread_id = ?1",
+                [chat, dir],
+            )?;
+        }
+        made_from_copy(&tx, id)?;
         tx.execute(
             "UPDATE project_copies SET state = 'removed', removed_at = ?2, branch_then = ?3,
                 head_then = ?4, kept_until = ?5 WHERE copy_id = ?1",
@@ -584,14 +637,48 @@ mod tests {
         let input = session_in("s-9", &dir);
         assert!(store.upsert_imported_session(&input).unwrap().created);
         let chat = store.get_thread("imported").unwrap().unwrap();
-        assert_eq!((chat.folder.as_str(), chat.working_dir), ("F", Some(dir)));
+        assert_eq!(
+            (chat.folder.as_str(), &chat.working_dir),
+            ("F", &Some(dir.clone()))
+        );
         let again = store.upsert_imported_session(&input).unwrap();
         assert!(!again.created && again.appended == 0);
         let folders = store.list_project_folders().unwrap();
         assert!(folders.iter().all(|folder| folder.folder_name != "app"));
 
+        // The tool names it in another way, or the session works beside the folder of the chat.
+        let root = copy("a1b2c3", "t1").root;
+        let others = [
+            ("below", format!(r"{root}\app\src"), r"C:\work\shop\app\src"),
+            ("top", root.replace('\\', "/"), "C:/work/shop"),
+            ("beside", format!("{root}ping"), ""),
+        ];
+        for (chat, dir, _) in &others {
+            store.create_thread(chat, "F", "By hand").unwrap();
+            store.set_thread_working_dir(chat, dir).unwrap();
+        }
+        // One of them has a copy of its own by now.
+        store.create_thread("own", "F", "By hand").unwrap();
+        store.set_thread_working_dir("own", &dir).unwrap();
+        let own = ProjectCopy {
+            project_dir: dir.clone(),
+            repo_root: root.replace('\\', "/"),
+            ..copy("b1b2c3", "own")
+        };
+        store.begin_copy(&own).unwrap();
+        store.enter_copy("b1b2c3", Some(&ground("b"))).unwrap();
+
         store.leave_copy("a1b2c3", None, Utc::now()).unwrap();
+        for (chat, dir, there) in &others {
+            let there = if there.is_empty() { dir } else { *there };
+            assert_eq!(dir_of(&store, chat).unwrap(), there);
+        }
         assert_eq!(dir_of(&store, "imported").unwrap(), r"C:\work\shop\app");
+        assert_eq!(dir_of(&store, "own").unwrap(), own.work_dir);
+        let row = store.project_copy("b1b2c3").unwrap().unwrap();
+        assert_eq!(row.repo_root, "C:/work/shop");
+        store.leave_copy("b1b2c3", None, Utc::now()).unwrap();
+        assert_eq!(dir_of(&store, "own").unwrap(), r"C:\work\shop\app");
         store.upsert_imported_session(&input).unwrap();
         let chat = store.get_thread("imported").unwrap().unwrap();
         assert_eq!(chat.folder, "F");

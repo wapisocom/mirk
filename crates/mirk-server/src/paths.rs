@@ -1,6 +1,7 @@
 //! Validation of user supplied directories (`working_dir`, scan paths).
 
 use mirk_bridge::is_path_hygienic;
+use mirk_bridge::path_norm::{plain_name, real_name};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -53,28 +54,25 @@ pub fn check_path_lexically(raw: &str) -> Result<(), String> {
 /// `canonicalize` on Windows yields `\\?\C:\...` (verbatim) paths, which the hygiene check
 /// deliberately refuses. Convert them back to the plain form so canonical paths can round-trip.
 pub(crate) fn canonical(p: &Path) -> std::io::Result<PathBuf> {
-    let c = p.canonicalize()?;
-    #[cfg(windows)]
-    {
-        if let Some(s) = c.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-                return Ok(PathBuf::from(format!(r"\\{rest}")));
-            }
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                let b = rest.as_bytes();
-                if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-                    return Ok(PathBuf::from(rest));
-                }
-            }
-        }
-    }
-    Ok(c)
+    Ok(plain_name(p.canonicalize()?))
 }
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+/// The person's own folder, where the tools keep their files. On Windows `HOME` can name another one.
+pub(crate) fn profile_dir() -> PathBuf {
+    let dir = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    dir.map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Where the copies of all projects lie. By the real name, as Git and the agents name them: the folder of
+/// the person can be a link.
+pub(crate) fn copies_in(home: &Path) -> PathBuf {
+    real_name(&home.join("mirk-copies"))
 }
 
 /// Directories the daemon may be pointed at: the user's home, the daemon's working
@@ -181,11 +179,19 @@ pub struct Places {
 }
 
 impl Places {
-    /// The home folder and what `MIRK_ALLOWED_ROOTS` names.
+    /// The home folder, the folder of the copies, and what `MIRK_ALLOWED_ROOTS` names.
     pub fn usual() -> Self {
+        Self::usual_for(&profile_dir())
+    }
+
+    fn usual_for(profile: &Path) -> Self {
+        let mut fixed = default_allowed_roots();
+        // It can be a link, and never to a whole drive.
+        let copies = Some(copies_in(profile));
+        fixed.extend(copies.filter(|folder| folder.parent().is_some()));
         Self {
             home: home_dir().and_then(|home| canonical(&home).ok()),
-            fixed: default_allowed_roots(),
+            fixed,
             ..Self::default()
         }
     }
@@ -210,6 +216,11 @@ impl Places {
             return validate_user_dir(raw, &self.roots());
         }
         is_fine
+    }
+
+    /// Whether a chat could work in this folder, which does not have to be there yet.
+    pub(crate) fn holds(&self, folder: &Path) -> bool {
+        self.roots().iter().any(|root| folder.starts_with(root))
     }
 
     /// Allows a folder that the person chose. Only for what a window of the system tells.
@@ -388,6 +399,28 @@ mod tests {
         assert!(nowhere.choose(&other).is_err() && nowhere.choose(&other).is_err());
         assert!(nowhere.check(other.to_str().unwrap()).is_err());
         for dir in [home, elsewhere, data] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn copies_may_lie_outside_the_home_folder() {
+        let (home, profile) = (tmp(), tmp());
+        let copies = copies_in(&profile);
+        let places = Places {
+            home: Some(home.clone()),
+            fixed: vec![copies.clone()],
+            ..Places::default()
+        };
+        assert!(places.holds(&copies.join("a1b2c3")));
+        assert!(!places.holds(&profile.join("work")));
+        // It was not there when Mirk started.
+        let copy = copies.join("a1b2c3").join("shop");
+        std::fs::create_dir_all(&copy).unwrap();
+        assert_eq!(places.check(copy.to_str().unwrap()).unwrap(), copy);
+        assert!(places.check(profile.to_str().unwrap()).is_err());
+        assert!(Places::usual_for(&profile).fixed.contains(&copies));
+        for dir in [home, profile] {
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

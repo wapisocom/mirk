@@ -6,6 +6,8 @@ use super::*;
 use crate::folders::Hold;
 use crate::pictures::is_folder_name;
 use axum::response::Response;
+use mirk_bridge::file_swap;
+use mirk_bridge::path_norm::real_name;
 use mirk_bridge::providers::Seen;
 use mirk_bridge::saved_changes::{self, FileView, Listed, Turn};
 use mirk_core::file_changes::{SavedFile, Sight};
@@ -262,10 +264,10 @@ impl AppState {
             write(&mut file)?;
             let file = file.into_inner()?;
             if is_durable {
-                file.sync_all()?;
+                file_swap::sync(&file)?;
                 // Its name too. Windows does not open folders for this.
                 #[cfg(unix)]
-                File::open(&folder)?.sync_all()?;
+                file_swap::sync(&File::open(&folder)?)?;
             }
             Ok(())
         });
@@ -366,7 +368,10 @@ impl AppState {
             // In its copy the chat goes on with the files of the project.
             for turn in &mut turns {
                 if let Some(place) = self.store.place_in_copy(&turn.folder)? {
-                    turn.folder = place.in_project.replace('\\', "/");
+                    // Answers in the project itself have its real name.
+                    let folder = paths::stored_dir_input(&place.in_project);
+                    let folder = real_name(std::path::Path::new(&*folder));
+                    turn.folder = folder.to_string_lossy().replace('\\', "/");
                 }
             }
             let joined = self.store.written_for(thread_id, Aim::Join)?;
@@ -845,6 +850,66 @@ mod tests {
         assert_eq!(files.collect::<Vec<_>>(), ["C:/shop/a.txt", "a.txt"]);
         assert!(chat.is_shown("C:/shop/a.txt"));
         assert_eq!(chat.list(Some("k")).files[0].path, "a.txt");
+    }
+
+    /// A tool can name the folder of the project in its own way, and the chat keeps that name.
+    #[tokio::test]
+    async fn a_file_that_was_changed_in_the_project_and_in_the_copy_is_one() {
+        let chat = Chat::new();
+        let store = &chat.state.store;
+        let project = chat.folder.join("shop");
+        std::fs::create_dir_all(&project).unwrap();
+        let real = paths::canonical(&project).unwrap();
+        let named = chat.folder.join("other name");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&project, &named).unwrap();
+        // Everybody can make this kind of link.
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&named, &project])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let room = chat.folder.join("mirk-copies").join("a1b2c3");
+        let copy = room.join("shop");
+        let row = mirk_store::ProjectCopy {
+            id: "a1b2c3".to_string(),
+            thread_id: "t".to_string(),
+            project: "F".to_string(),
+            project_dir: text(&named),
+            repo_root: text(&real),
+            room: text(&room),
+            root: text(&copy),
+            work_dir: text(&copy),
+            branch: "mirk/chat-a1b2c3".to_string(),
+            start_commit: "s".to_string(),
+            ground: Default::default(),
+            last: None,
+            files: 0,
+            is_brought: false,
+            joins: 0,
+            state: mirk_store::CopyState::Making,
+            then: None,
+            made_at: Utc::now().to_rfc3339(),
+            removed_at: None,
+            kept_until: None,
+        };
+        assert!(store.begin_copy(&row).unwrap());
+        assert!(store.enter_copy("a1b2c3", None).unwrap());
+        for (task, folder) in [("k1", &real), ("k2", &copy)] {
+            let keeper = Chat::keeper_of(&chat.state, task, &text(folder));
+            keeper.begins(None);
+            keeper.add(made("a.txt")).await;
+        }
+        let known = chat.state.changed_by("t", None).unwrap();
+        let files = known.turns.iter().flat_map(|turn| &turn.files);
+        let names: Vec<&str> = files.map(|file| file.path.as_str()).collect();
+        assert_eq!(names, ["a.txt", "a.txt"]);
+        #[cfg(windows)]
+        std::fs::remove_dir(&named).unwrap();
     }
 
     #[test]

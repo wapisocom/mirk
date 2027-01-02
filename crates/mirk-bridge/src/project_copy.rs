@@ -6,6 +6,7 @@
 //! on no branch. Nothing of the person's is changed: no index, no branch, no stash, no setting.
 
 use crate::file_swap::{has_only_folders, look_at_all, read, Content, Found, Swap};
+use crate::path_norm;
 use crate::providers::is_commit;
 use crate::restore_files::{free_ends, with_ends_of};
 use crate::sdk_bin::apply_no_window_tokio;
@@ -827,8 +828,17 @@ pub async fn forget(place: &Place) -> Done<()> {
     Ok(())
 }
 
-/// A name for the branch of a copy, from the first words of the chat.
-pub fn branch_for(title: &str, id: &str) -> String {
+/// A name for the branch of a copy in the repository `root`, from the first words of the chat.
+pub async fn branch_for(root: &Path, title: &str, id: &str) -> String {
+    let name = named_after(title, id);
+    // Git keeps branches like files: below one called `mirk` there can be no other.
+    match commit_at(root, &head_ref("mirk")).await {
+        Some(_) => name.replacen('/', "-", 1),
+        None => name,
+    }
+}
+
+fn named_after(title: &str, id: &str) -> String {
     let mut words = String::new();
     for c in title.chars() {
         // ç, ğ and ü have no place in every tool. The letter below them does.
@@ -953,9 +963,24 @@ pub async fn unmake(place: &Place, room: &Path, branch: &str) -> Done<()> {
 /// Git forgets a working tree whose folder is gone. Those of the person that are not there at this moment,
 /// such as on a disk that is not connected, stay known: nothing is pruned.
 async fn let_go_of(place: &Place, folder: &Path) {
-    let folder = folder.to_string_lossy();
-    let args = ["worktree", "remove", "--force", "--force", &folder];
-    let _ = git(&place.project).run(&args).await;
+    // Git has the one that was the real name when the copy was made. A link can lead there now.
+    let real = path_norm::real_name(folder);
+    for name in [real.as_path(), folder] {
+        let name = for_git(name);
+        let args = ["worktree", "remove", "--force", "--force", &name];
+        if git(&place.project).run(&args).await.is_ok() || real == folder {
+            return;
+        }
+    }
+}
+
+/// A full name as Git writes it.
+fn for_git(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    match cfg!(windows) {
+        true => name.replace('\\', "/"),
+        false => name.into_owned(),
+    }
 }
 
 /// Compares the copy with the project. Writes nothing to either.
@@ -1833,9 +1858,15 @@ async fn swaps(place: &Place, sides: Sides<'_>, tree: &str, changes: Vec<Differs
                             .remove(path)
                             .map_or(Found::No(Why::TooLarge), Found::File),
                     };
-                    let is_program = mode == "100755";
                     match found {
-                        Found::File(Content { bytes, .. }) => {
+                        Found::File(Content { bytes, is_program }) => {
+                            // Where Git does not look at it, only the files themselves know. On some disks
+                            // all of them look as if they could be started.
+                            let is_script = *is_same && is_program && bytes.starts_with(b"#!");
+                            let is_program = match &before {
+                                Ok(Some(before)) if !keeps_rights => before.is_program,
+                                _ => mode == "100755" || !keeps_rights && is_script,
+                            };
                             Ok(Some(Content { bytes, is_program }))
                         }
                         Found::Nothing => Err(Why::ChangedJustNow),
@@ -2522,11 +2553,55 @@ pub fn rename_room(room: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Tells Git where the copy lies after [`rename_room`].
+/// Tells Git where the copy lies after [`rename_room`], and the copy where its project is. `git worktree
+/// repair` does that for all working trees of the project at once: it also writes into the folder of one
+/// that somebody deleted, and fails when another repository lies there now.
 pub async fn find_again(place: &Place) -> Done<()> {
-    let copy = place.copy.to_string_lossy();
-    let args = ["worktree", "repair", &copy];
-    git(&place.project).run(&args).await.map(drop)
+    let args = ["rev-parse", "--git-common-dir"];
+    let shared = git(&place.project).line(&args).await?;
+    let trees = path_norm::real_name(&place.project.join(shared)).join("worktrees");
+    note_place(&trees, &place.copy).map_err(|err| No::Git(err.to_string()))
+}
+
+/// `trees`: where Git keeps what it knows of the working trees of the project.
+fn note_place(trees: &Path, copy: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let unknown = || std::io::Error::other("it does not know this copy any more");
+    // What the file `.git` of a working tree names.
+    let named_in = |link: &Path| {
+        let text = fs::read_to_string(link).ok()?;
+        let name = text.strip_prefix("gitdir:")?.trim();
+        (!name.is_empty()).then(|| PathBuf::from(name))
+    };
+    let link = copy.join(".git");
+    let named = named_in(&link).ok_or_else(unknown)?;
+    let id = named.file_name().ok_or_else(unknown)?;
+    let tree = trees.join(id);
+    let note = tree.join("gitdir");
+    let before = fs::read_to_string(&note).map_err(|_| unknown())?;
+    let real = path_norm::real_name(&link);
+    // When Git has forgotten one, another can get its name.
+    let holder = path_norm::real_name(&tree.join(before.trim_end_matches(['\r', '\n'])));
+    let is_taken = || named_in(&holder).is_some_and(|other| other.file_name() == Some(id));
+    // A copy lies only in its own room or, under the same id, in the trash.
+    let room = |link: &Path| Some(link.ancestors().nth(2)?.file_name()?.to_owned());
+    let is_own = before.trim().is_empty() || room(&holder) == room(&link);
+    if holder != real && (!is_own || is_taken()) {
+        return Err(unknown());
+    }
+    let here = format!("{}\n", for_git(&real));
+    if before != here {
+        fs::write(&note, here)?;
+    }
+    if path_norm::real_name(&copy.join(&named)) != tree {
+        // It is a hidden file, and Windows makes none of these anew. It gets its length at the end: one
+        // that is empty after an error would not tell any more which copy this is.
+        let mut file = fs::OpenOptions::new().write(true).open(&link)?;
+        let line = format!("gitdir: {}\n", for_git(&tree));
+        file.write_all(line.as_bytes())?;
+        file.set_len(line.len() as u64)?;
+    }
+    Ok(())
 }
 
 /// The branch that is checked out, if any, and the commit.
@@ -2768,7 +2843,7 @@ pub async fn keep_stashes(root: &Path, before: &[(String, String)]) -> Done<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_swap::swap;
+    use crate::file_swap::{swap, tests::link_folder};
     use crate::providers::arbiter_review_tests::Repo;
     use std::time::SystemTime;
 
@@ -4874,6 +4949,32 @@ mod tests {
         assert_eq!(files(&work.plan().await), files(&plan));
     }
 
+    /// The folder of the copies lies on another disk since then, and a link leads there.
+    #[tokio::test]
+    async fn a_deleted_copy_is_made_again_when_its_place_is_a_link_now() {
+        let Some(mut work) = Work::begin("false", |_| {}).await else {
+            return;
+        };
+        let rooms = path_norm::real_name(&work.rooms);
+        work.place.copy = rooms.join("a1b2c3").join("shop");
+        find_again(&work.place).await.unwrap();
+        work.write("new.js", "new\n");
+        let plan = work.plan().await;
+        let moved = rooms.with_extension("moved");
+        rename_room(&rooms, &moved).unwrap();
+        link_folder(&rooms, &moved);
+        remove_folder(&moved.join("a1b2c3")).unwrap();
+        let again = make_again(&work.place, BRANCH, &work.start, &plan.copy.commit).await;
+        let text = work.in_copy("new.js");
+        #[cfg(windows)]
+        fs::remove_dir(&rooms).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&rooms).unwrap();
+        remove_folder(&moved).unwrap();
+        again.unwrap();
+        assert_eq!(text.unwrap(), "new\n");
+    }
+
     #[tokio::test]
     async fn in_the_middle_of_a_merge_nothing_goes_from_side_to_side() {
         let Some(work) = Work::begin("false", |_| {}).await else {
@@ -4953,11 +5054,115 @@ mod tests {
         assert_eq!(has_commit(place, &head).await, Ok(false));
     }
 
-    #[test]
-    fn a_branch_is_named_after_the_chat() {
-        assert_eq!(branch_for("Sepeti Düzelt!", "a1"), "mirk/sepeti-duzelt-a1");
-        assert_eq!(branch_for("修复", "a1"), "mirk/chat-a1");
-        let long = branch_for("Correct the totals in the checkout page", "a1");
+    #[tokio::test]
+    async fn a_branch_is_named_after_the_chat() {
+        assert_eq!(named_after("Sepeti Düzelt!", "a1"), "mirk/sepeti-duzelt-a1");
+        assert_eq!(named_after("修复", "a1"), "mirk/chat-a1");
+        let long = named_after("Correct the totals in the checkout page", "a1");
         assert_eq!(long, "mirk/correct-the-totals-in-the-chec-a1");
+
+        let Some(work) = Work::begin("false", |_| {}).await else {
+            return;
+        };
+        let root = &work.repo.0;
+        assert_eq!(branch_for(root, "Fix it", "a1").await, "mirk/fix-it-a1");
+        work.repo.git(&["branch", "-m", BRANCH, "elsewhere"]);
+        work.repo.git(&["branch", "mirk"]);
+        let name = branch_for(root, "Fix it", "a1").await;
+        assert_eq!(name, "mirk-fix-it-a1");
+        work.repo.git(&["branch", &name]);
+    }
+
+    /// Git still knows two that somebody deleted, and something else lies in their places now.
+    #[tokio::test]
+    async fn a_copy_is_found_again_without_touching_another_working_tree() {
+        let Some(work) = Work::begin("false", |_| {}).await else {
+            return;
+        };
+        let other = |name: &str| work.rooms.join(name);
+        let add = |folder: &Path, branch: &str| {
+            let name = folder.to_string_lossy();
+            work.repo
+                .git(&["worktree", "add", "-q", "-b", branch, &name]);
+        };
+        let (edited, cloned) = (other("b1b2c3/shop"), other("cloned"));
+        for (nr, folder) in [&edited, &cloned].into_iter().enumerate() {
+            add(folder, &format!("other-{nr}"));
+            remove_folder(folder).unwrap();
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("a.js"), "of an editor\n").unwrap();
+        }
+        work.repo.git(&["init", "-q", &cloned.to_string_lossy()]);
+
+        let (room, trash) = (other("a1b2c3"), other(".trash/a1b2c3"));
+        let there = Place {
+            copy: trash.join("shop"),
+            ..work.place.clone()
+        };
+        rename_room(&room, &trash).unwrap();
+        find_again(&there).await.unwrap();
+        let (branch, head) = free_branches(&there, BRANCH, &work.start).await.unwrap();
+        assert_eq!(branch.as_deref(), Some(BRANCH));
+        rename_room(&trash, &room).unwrap();
+        find_again(&work.place).await.unwrap();
+        take_branch(&work.place, BRANCH, &head).await.unwrap();
+        assert_eq!(files(&work.plan().await), []);
+        assert!(!is_laid_out(&edited));
+        assert!(cloned.join(".git").is_dir());
+
+        // Git has forgotten the copy, and then another gets its name.
+        let shared = work.said(&work.repo.0, &["rev-parse", "--absolute-git-dir"]);
+        let named = fs::read_to_string(work.place.copy.join(".git")).unwrap();
+        let name = Path::new(named.trim()).file_name().unwrap();
+        let tree = Path::new(shared.trim()).join("worktrees").join(name);
+        fs::remove_dir_all(&tree).unwrap();
+        assert!(find_again(&work.place).await.is_err());
+        let next = other("next/shop");
+        add(&next, "next");
+        assert!(find_again(&work.place).await.is_err());
+        let head = work.said(&next, &["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(head.trim(), "next");
+        // Nor while the folder of that one is away, such as on a disk that is not connected.
+        let noted = fs::read_to_string(tree.join("gitdir")).unwrap();
+        rename_room(&next, &other("next/away")).unwrap();
+        assert!(find_again(&work.place).await.is_err());
+        assert_eq!(fs::read_to_string(tree.join("gitdir")).unwrap(), noted);
+    }
+
+    /// The person set this, and their files differ from what Git has: `chmod` in the project stays theirs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn where_git_does_not_look_at_rights_the_files_keep_theirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |file: PathBuf, mode| {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let may_start =
+            |file: PathBuf| fs::metadata(file).unwrap().permissions().mode() & 0o111 != 0;
+        let work = Work::begin("false", |repo| {
+            repo.git(&["config", "core.fileMode", "false"]);
+            repo.old_commit("run.sh", "#!/bin/sh\necho 1\n");
+            set(repo.0.join("run.sh"), 0o755);
+        });
+        let Some(mut work) = work.await else { return };
+        work.write("run.sh", "#!/bin/sh\necho 2\n");
+        work.write("new.sh", "#!/bin/sh\n");
+        work.write("new.txt", "text\n");
+        for name in ["new.sh", "new.txt"] {
+            set(work.place.copy.join(name), 0o755);
+        }
+        assert_eq!(work.bring().await, ["new.sh", "new.txt", "run.sh"]);
+        let in_project = |name: &str| may_start(work.repo.0.join(name));
+        assert!(in_project("run.sh") && in_project("new.sh"));
+        assert!(!in_project("new.txt"));
+        assert_eq!(work.in_project("run.sh").unwrap(), "#!/bin/sh\necho 2\n");
+        assert_eq!(files(&work.plan().await), []);
+
+        // The other way round.
+        work.repo.write("run.sh", "#!/bin/sh\necho 3\n");
+        set(work.place.copy.join("run.sh"), 0o644);
+        work.take_in().await;
+        assert_eq!(work.in_copy("run.sh").unwrap(), "#!/bin/sh\necho 3\n");
+        assert!(!may_start(work.place.copy.join("run.sh")));
     }
 }

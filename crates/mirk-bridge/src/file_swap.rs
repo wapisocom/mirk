@@ -103,6 +103,16 @@ fn is_program(_: &Metadata) -> bool {
     false
 }
 
+/// Whether one of the folders above the file is a link. Git does not look behind it.
+pub fn is_behind_link(root: &Path, path: &str) -> bool {
+    let folders = path.rsplit_once('/').map(|(folders, _)| folders.split('/'));
+    let mut at = root.to_path_buf();
+    folders.into_iter().flatten().any(|folder| {
+        at.push(folder);
+        fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_symlink())
+    })
+}
+
 /// Reads a file that has at most `most` bytes, and that may be written.
 pub fn look(root: &Path, path: &str, most: u64) -> Found {
     match meta_of(root, path) {
@@ -292,7 +302,22 @@ fn write_new(temp: &Path, content: &Content, old: Option<&Metadata>) -> std::io:
     let mut file = options.open(temp)?;
     file.write_all(&content.bytes)?;
     give_rights(&file, content, old)?;
-    file.sync_all()
+    sync(&file)
+}
+
+/// Waits until a file is on the disk. Not every disk can tell, such as a network folder on macOS, and
+/// then what was written is there all the same.
+pub fn sync(file: &File) -> std::io::Result<()> {
+    file.sync_all().or_else(|err| match cannot_tell(&err) {
+        true => Ok(()),
+        false => Err(err),
+    })
+}
+
+fn cannot_tell(err: &std::io::Error) -> bool {
+    // ENOTTY and ENOTSUP there. Rust has no kind for them.
+    let is_of_apple = cfg!(target_vendor = "apple") && matches!(err.raw_os_error(), Some(25 | 45));
+    is_of_apple || matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
 }
 
 #[cfg(unix)]
@@ -367,8 +392,20 @@ fn remove_empty_folders<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_disk_that_cannot_tell_is_believed_without_a_word() {
+        for kind in [ErrorKind::Unsupported, ErrorKind::InvalidInput] {
+            assert!(cannot_tell(&kind.into()));
+        }
+        for kind in [ErrorKind::StorageFull, ErrorKind::PermissionDenied] {
+            assert!(!cannot_tell(&kind.into()));
+        }
+        let of_mac = std::io::Error::from_raw_os_error(45);
+        assert_eq!(cannot_tell(&of_mac), cfg!(target_vendor = "apple"));
+    }
 
     struct Folder(PathBuf);
 
@@ -591,7 +628,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn link_folder(link: &Path, to: &Path) {
+    pub(crate) fn link_folder(link: &Path, to: &Path) {
         // A junction: everybody may make one.
         let mut cmd = std::process::Command::new("cmd");
         // `mklink` does not take the long form of a name.
@@ -601,7 +638,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn link_folder(link: &Path, to: &Path) {
+    pub(crate) fn link_folder(link: &Path, to: &Path) {
         std::os::unix::fs::symlink(to, link).unwrap();
     }
 
@@ -703,7 +740,7 @@ mod tests {
         };
         assert_eq!(folder.swap(&[replaced]), [Ok(())]);
         assert_eq!(mode(), 0o750);
-        assert_eq!(folder.swap(&[deleted.clone()]), [Ok(())]);
+        assert_eq!(folder.swap(std::slice::from_ref(&deleted)), [Ok(())]);
         assert_eq!(folder.swap(&[deleted.back()]), [Ok(())]);
         assert_eq!(mode() & 0o100, 0o100);
     }

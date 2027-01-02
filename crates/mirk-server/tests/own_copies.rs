@@ -55,6 +55,12 @@ impl Shop {
     }
 
     /// The folder that the chat works in.
+    /// By its real name, as Mirk notes it.
+    fn project(&self) -> PathBuf {
+        let project = self.app.root.join("demo").canonicalize().unwrap();
+        PathBuf::from(project.to_string_lossy().replace(r"\\?\", ""))
+    }
+
     fn folder(&self) -> PathBuf {
         let thread = self.app.store.get_thread(&self.chat).unwrap().unwrap();
         PathBuf::from(thread.working_dir.unwrap())
@@ -103,7 +109,7 @@ async fn the_work_of_a_copy_comes_into_the_project_and_can_be_taken_back() {
         program(false, &[work(&ids[3], &[], "In the copy.")]),
     ])
     .await;
-    let project = shop.app.root.join("demo");
+    let project = shop.project();
     shop.write("login.js", "mine\n");
     shop.say_in(&shop.chat, "What is this?").await;
     let before = shop.copy().await;
@@ -115,7 +121,8 @@ async fn the_work_of_a_copy_comes_into_the_project_and_can_be_taken_back() {
     let (status, thread) = shop.post("", json!({"words": "Paint the cart"})).await;
     assert_eq!(status, 200, "{thread}");
     let folder = shop.folder();
-    assert!(folder.starts_with(shop.app.root.join("home")), "{folder:?}");
+    let home = project.parent().unwrap().join("home");
+    assert!(folder.starts_with(home), "{folder:?}");
     assert!(folder.ends_with("demo"), "{folder:?}");
     assert_eq!(thread["copy"]["files"], 0);
     assert_eq!(thread["folder"], "demo", "it stays at its project");
@@ -390,7 +397,7 @@ async fn a_chat_is_not_deleted_together_with_work_that_is_nowhere_else() {
     let (status, thread) = shop.app.call(Method::POST, "/threads", body).await;
     assert!(status < 300, "{thread}");
     let dir = PathBuf::from(thread["working_dir"].as_str().unwrap());
-    assert_eq!(dir, shop.app.root.join("demo"));
+    assert_eq!(dir, shop.project());
 
     let path = format!("/threads/{}", shop.chat);
     let (status, body) = shop.app.call(Method::DELETE, &path, json!({})).await;
