@@ -386,10 +386,20 @@ impl RunningTurn {
             Err(error @ RpcError::Remote { .. }) => return Err(plain_error(error)),
             Err(error) => return Err(error.while_sending()),
         };
-        Ok(TurnOutcome {
+        let turn = TurnOutcome {
             status,
             usage,
             ..self.stopped()
+        };
+        let plans = self.access == Access::Plan && status == TurnStatus::Completed;
+        let plan = plans.then(|| mirk_core::planning::plan_in(&turn.reply));
+        Ok(match plan.flatten() {
+            Some(plan) => TurnOutcome {
+                reply: plan.plan.clone(),
+                plan: Some(plan),
+                ..turn
+            },
+            None => turn,
         })
     }
 
@@ -399,6 +409,7 @@ impl RunningTurn {
             session_id: Some(self.session.id.clone()),
             status: TurnStatus::Stopped,
             usage: None,
+            plan: None,
         }
     }
 
@@ -499,7 +510,7 @@ impl RunningTurn {
         // The person has decided these before the turn. Questions are always theirs.
         let decided = match self.access {
             Access::FullAuto => Some(Decision::Allow),
-            Access::ReadOnly => Some(Decision::Deny),
+            Access::ReadOnly | Access::Plan => Some(Decision::Deny),
             Access::Ask | Access::AutoEdit | Access::Auto => None,
         };
         if let Some(decision) = decided.filter(|_| open.is_permission()) {

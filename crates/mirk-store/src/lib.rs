@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
+use mirk_core::planning::{plan_states, Marked, PlanMark, PlanState};
 use mirk_core::steps::AnswerWork;
 use mirk_core::{
     embedded_benchlm_catalog, AgentPlan, ArbiterReport, ChatTurn, ClientOrigin, DispatchOutcome,
@@ -8,7 +9,7 @@ use mirk_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,8 +18,12 @@ use std::time::Duration;
 mod agent_sessions;
 mod backup;
 mod chat_parts;
+mod chat_versions;
 mod cloud;
+mod file_writes;
 mod message_search;
+mod pins;
+mod project_copies;
 mod remote_chats;
 mod session_sync;
 mod token_use;
@@ -27,8 +32,11 @@ mod turn_files;
 mod turn_steps;
 pub use agent_sessions::{AgentSession, RemoteMark};
 pub use chat_parts::{AppSession, ChatPart};
+pub use chat_versions::{ChatVersion, Corrected, Correction, FilesThen, NewTitle};
 pub use cloud::CloudThread;
+pub use file_writes::{ElsewhereChanged, FileWrite, GroundThen, Since, WriteState, WritingStep};
 pub use message_search::{FoundChat, FoundInMessages, SearchLimits};
+pub use project_copies::{path_below, CopyInList, CopyPlace, CopyState, ProjectCopy};
 pub use remote_chats::{NewRemoteChat, RemoteMerge, CLAUDE_REMOTE};
 pub use session_sync::{Covered, LinkedSession, OwnTurn};
 pub use token_use::{ChatTokens, LastCall, TokenReport, TokenShare, TokenSums, TokenUse};
@@ -47,7 +55,7 @@ const BUSY_LIMIT: Duration = Duration::from_secs(5);
 const MIGRATION_LIMIT: Duration = Duration::from_secs(60);
 
 /// Highest schema version this build knows about (tracked in `PRAGMA user_version`).
-pub const LATEST_SCHEMA_VERSION: i64 = 16;
+pub const LATEST_SCHEMA_VERSION: i64 = 17;
 
 pub struct SettledTransition {
     pub session: SessionMachine,
@@ -156,6 +164,12 @@ pub struct ChatThreadSummary {
     /// The person put it away.
     #[serde(default)]
     pub archived: bool,
+    /// It works in a copy of its project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopyInList>,
+    /// Since when the person keeps it at the top of the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<String>,
 }
 
 /// A chat that was opened with "New chat" and never used.
@@ -176,12 +190,16 @@ fn thread_columns() -> String {
          {REMOTE_THREAD_SQL}, computer,
          (SELECT p.main_id FROM chat_parts p WHERE p.thread_id = chat_threads.thread_id),
          (SELECT p.part FROM chat_parts p WHERE p.thread_id = chat_threads.thread_id),
-         {ARCHIVED_SQL}"
+         {ARCHIVED_SQL}, {}, {}",
+        project_copies::IN_LIST_SQL,
+        pins::PINNED_SQL
     )
 }
 
 fn read_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatThreadSummary> {
     let part: Option<String> = row.get(15)?;
+    let copy: Option<String> = row.get(17)?;
+    let copy = copy.map(|copy| serde_json::from_str(&copy));
     Ok(with_origin(ChatThreadSummary {
         thread_id: row.get(0)?,
         folder: row.get(1)?,
@@ -201,6 +219,8 @@ fn read_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatThreadSummary> {
         main_id: row.get(14)?,
         part: part.as_deref().map(ChatPart::of),
         archived: row.get(16)?,
+        copy: copy.transpose().map_err(|e| json_column_error(17, e))?,
+        pinned_at: row.get(18)?,
     }))
 }
 
@@ -281,6 +301,8 @@ pub struct ThreadFilter<'a> {
     pub archived: Option<bool>,
     /// Only those of this project.
     pub folder: Option<&'a str>,
+    /// Only those that the person keeps at the top.
+    pub pinned: bool,
 }
 
 /// The chats of a project that the list shows as rows of their own.
@@ -711,6 +733,12 @@ pub struct ChatMessageRecord {
     /// What was done for this answer. `None`: Mirk does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<AnswerWork>,
+    /// What it has to do with a plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning: Option<PlanMark>,
+    /// What became of the plan. It follows from the messages after it, so it is never saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_state: Option<PlanState>,
     pub needs_approval: bool,
     pub created_at: String,
 }
@@ -718,18 +746,27 @@ pub struct ChatMessageRecord {
 impl ChatMessageRecord {
     /// The message for a tool that only gets text.
     pub fn as_text(&self) -> String {
+        let text = match &self.planning {
+            // That can be the answer to a question about the plan.
+            Some(PlanMark::Proposed { said: Some(said) }) => format!("{said}\n\n{}", self.content),
+            _ => self.content.clone(),
+        };
         match self.pictures.len() {
-            0 => self.content.clone(),
-            1 => format!(
-                "{}\n[With a picture, which is not shown here.]",
-                self.content
-            ),
-            n => format!(
-                "{}\n[With {n} pictures, which are not shown here.]",
-                self.content
-            ),
+            0 => text,
+            1 => format!("{text}\n[With a picture, which is not shown here.]"),
+            n => format!("{text}\n[With {n} pictures, which are not shown here.]"),
         }
     }
+}
+
+/// The end of a chat, for a page that has the rest.
+#[derive(Debug, Default)]
+pub struct LastMessages {
+    pub messages: Vec<ChatMessageRecord>,
+    /// How many there are in the chat.
+    pub all: usize,
+    /// What became of each plan of the chat by now, also of those further up.
+    pub plans: BTreeMap<String, PlanState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -995,6 +1032,19 @@ fn apply_migration(tx: &Transaction<'_>, version: i64) -> Result<()> {
             }
             tx.execute_batch(turn_steps::TABLE)?;
             tx.execute_batch(turn_files::TABLES)?;
+        }
+        17 => {
+            if !column_exists(tx, "chat_messages", "planning_json")? {
+                tx.execute_batch("ALTER TABLE chat_messages ADD COLUMN planning_json TEXT NULL")?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS chat_messages_planning ON chat_messages (thread_id, seq)
+                  WHERE planning_json IS NOT NULL",
+            )?;
+            tx.execute_batch(file_writes::TABLE)?;
+            tx.execute_batch(&chat_versions::tables())?;
+            tx.execute_batch(project_copies::TABLE)?;
+            tx.execute_batch(pins::TABLES)?;
         }
         other => anyhow::bail!("unknown schema migration {other}"),
     }
@@ -1867,7 +1917,13 @@ impl MirkStore {
             Some(false) => format!("NOT {ARCHIVED_SQL}"),
             None => "1".to_string(),
         };
-        let listed_sql = format!("{shown_sql} AND {origin_sql} AND {archived_sql}");
+        let pinned_sql = match filter.pinned {
+            true if is_remote => format!("{} IS NOT NULL", pins::PINNED_SQL),
+            true => pins::FAMILY_SQL.to_string(),
+            false => "1".to_string(),
+        };
+        let listed_sql =
+            format!("{shown_sql} AND {origin_sql} AND {archived_sql} AND {pinned_sql}");
         let total = count(&listed_sql)?;
         let cloud_total = count(&format!(
             "{MAIN_SQL} AND {CLOUD_THREAD_SQL} AND {archived_sql}"
@@ -1896,7 +1952,7 @@ impl MirkStore {
                 (limit + 1) as i64,
                 filter.folder
             ],
-            |row| Ok((read_thread(row)?, row.get::<_, String>(17)?)),
+            |row| Ok((read_thread(row)?, row.get::<_, String>("active")?)),
         )?;
         let mut mains = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let next_cursor = if mains.len() > limit {
@@ -3075,9 +3131,20 @@ impl MirkStore {
     ///   older build.
     /// * Deleted (tombstoned) and Mirk-linked sessions are skipped unless `force` is set.
     /// * An unchanged session is only read: no write lock, no write.
+    /// * A session of a copy is one of its project.
     pub fn upsert_imported_session(&self, input: &ImportedThreadInput) -> Result<ImportOutcome> {
-        let digest = input.source_digest();
         let mut guard = self.lock();
+        let of_copy = match (&input.working_dir, &input.computer) {
+            (Some(dir), None) => project_copies::place_of_folder(&guard, dir)?,
+            _ => None,
+        };
+        let of_copy = of_copy.map(|place| ImportedThreadInput {
+            folder: place.project,
+            working_dir: Some(place.here),
+            ..input.clone()
+        });
+        let input = of_copy.as_ref().unwrap_or(input);
+        let digest = input.source_digest();
         if !input.force {
             // Deferred: one consistent view, without taking the write lock.
             let view = guard.transaction()?;
@@ -3126,6 +3193,21 @@ impl MirkStore {
                 |r| r.get(0),
             )
             .optional()?;
+        // The person corrected a message there, so the session and the chat went different ways.
+        if let Some(chat) = &existing_tid {
+            let has_left: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_versions JOIN linked_external_sessions l
+                    USING (thread_id) WHERE thread_id = ?1 AND l.external_session_id = ?2)",
+                params![chat, ext],
+                |r| r.get(0),
+            )?;
+            if has_left {
+                return Ok(ImportOutcome {
+                    skipped_reason: Some("linked".to_string()),
+                    ..Default::default()
+                });
+            }
+        }
         let created = existing_tid.is_none();
         let tid = match existing_tid {
             Some(t) => t,
@@ -3459,6 +3541,7 @@ impl MirkStore {
             |r| r.get(0),
         )?;
         if is_empty {
+            pins::goes_back_to_session(&tx, thread_id)?;
             Self::delete_thread_in_tx(&tx, thread_id, false)?;
             tx.commit()?;
             drop(guard);
@@ -3506,6 +3589,7 @@ impl MirkStore {
             )?;
             agent_sessions::keep_remote_names(tx, thread_id, &now)?;
         }
+        pins::stays_with_main_chat(tx, thread_id)?;
         let session_id: Option<String> = tx
             .query_row(
                 "SELECT session_id FROM chat_threads WHERE thread_id = ?1",
@@ -3584,6 +3668,15 @@ impl MirkStore {
     /// including all derived session data (see [`Self::delete_thread`]).
     /// Returns the number of threads removed.
     pub fn delete_threads_by_sources(&self, sources: &[&str]) -> Result<usize> {
+        self.delete_threads_by_sources_but(sources, &HashSet::new())
+    }
+
+    /// The same, except for the chats in `keep`.
+    pub fn delete_threads_by_sources_but(
+        &self,
+        sources: &[&str],
+        keep: &HashSet<String>,
+    ) -> Result<usize> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = 0usize;
@@ -3594,8 +3687,8 @@ impl MirkStore {
                 let rows = stmt.query_map(params![src], |r| r.get::<_, String>(0))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
-            for id in ids {
-                Self::delete_thread_in_tx(&tx, &id, false)?;
+            for id in ids.iter().filter(|id| !keep.contains(*id)) {
+                Self::delete_thread_in_tx(&tx, id, false)?;
                 removed += 1;
             }
         }
@@ -3736,9 +3829,15 @@ impl MirkStore {
             .context("failed to serialize pictures")?;
         // Whoever saves an answer only names its task. The numbers are counted here.
         let work = msg.work.as_ref();
-        let work = work.map(|work| turn_steps::count(tx, &msg.thread_id, &work.task));
+        let work = work.map(|work| {
+            let by_mirk = work.by_mirk.clone();
+            turn_steps::count(tx, &msg.thread_id, &work.task)
+                .map(|counted| AnswerWork { by_mirk, ..counted })
+        });
         let work = work.transpose()?;
         let work_json = work.as_ref().map(serde_json::to_string).transpose()?;
+        let planning = msg.planning.as_ref().map(serde_json::to_string);
+        let planning_json = planning.transpose()?;
 
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE thread_id = ?1",
@@ -3749,8 +3848,9 @@ impl MirkStore {
             "INSERT INTO chat_messages (
                 message_id, thread_id, seq, role, content, model_slug, model_name,
                 effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                arbiter_json, needs_approval, created_at, pictures_json, work_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                arbiter_json, needs_approval, created_at, pictures_json, work_json, planning_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18)",
             params![
                 msg.message_id,
                 msg.thread_id,
@@ -3769,6 +3869,7 @@ impl MirkStore {
                 msg.created_at,
                 pictures_json,
                 work_json,
+                planning_json,
             ],
         )?;
         if let Some(work) = &work {
@@ -3805,7 +3906,7 @@ impl MirkStore {
         }
         let guard = self.lock();
         let mut stmt = guard.prepare(
-            "SELECT pictures_json FROM chat_messages
+            "SELECT pictures_json FROM all_chat_messages
              WHERE thread_id = ?1 AND pictures_json IS NOT NULL",
         )?;
         let lists = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))?;
@@ -3815,12 +3916,8 @@ impl MirkStore {
         Ok(names)
     }
 
-    /// The last so many messages, and how many there are in all.
-    pub fn last_messages(
-        &self,
-        thread_id: &str,
-        count: usize,
-    ) -> Result<(Vec<ChatMessageRecord>, usize)> {
+    /// The last so many messages.
+    pub fn last_messages(&self, thread_id: &str, count: usize) -> Result<LastMessages> {
         let mut guard = self.lock();
         let view = guard.transaction()?;
         let all: i64 = view.query_row(
@@ -3828,8 +3925,45 @@ impl MirkStore {
             params![thread_id],
             |r| r.get(0),
         )?;
-        let last = Self::messages_in(&view, thread_id, Some(count))?;
-        Ok((last, all as usize))
+        let mut messages = Self::messages_in(&view, thread_id, Some(count))?;
+        let plans = Self::plans_of(&view, thread_id)?;
+        for message in &mut messages {
+            message.plan_state = plans.get(&message.message_id).copied();
+        }
+        Ok(LastMessages {
+            messages,
+            all: all as usize,
+            plans,
+        })
+    }
+
+    /// What became of each plan of the chat. Few chats have one.
+    fn plans_of(conn: &Connection, thread_id: &str) -> Result<BTreeMap<String, PlanState>> {
+        let first: Option<i64> = conn.query_row(
+            "SELECT MIN(seq) FROM chat_messages WHERE thread_id = ?1 AND planning_json IS NOT NULL",
+            [thread_id],
+            |row| row.get(0),
+        )?;
+        let Some(first) = first else {
+            return Ok(BTreeMap::new());
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT message_id, role, planning_json FROM chat_messages
+              WHERE thread_id = ?1 AND seq >= ?2 AND selection_reason IS NOT ?3 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![thread_id, first, READ_DURING_ANSWER], |row| {
+            let mark = row.get::<_, Option<String>>(2)?;
+            let mark = mark.and_then(|mark| serde_json::from_str::<PlanMark>(&mark).ok());
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, mark))
+        })?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let states = plan_states(rows.iter().map(|(id, role, mark)| Marked {
+            id,
+            is_person: role == "user",
+            mark: mark.as_ref(),
+        }));
+        let states = states.into_iter();
+        Ok(states.map(|(id, state)| (id.to_string(), state)).collect())
     }
 
     fn messages_in(
@@ -3837,19 +3971,31 @@ impl MirkStore {
         thread_id: &str,
         last: Option<usize>,
     ) -> Result<Vec<ChatMessageRecord>> {
-        let mut stmt = conn.prepare_cached(
+        // SQLite takes a negative limit for none.
+        let limit = last.map_or(-1, |last| last as i64);
+        Self::messages_from(
+            conn,
+            "chat_messages WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2",
+            params![thread_id, limit],
+        )
+    }
+
+    /// `place`: a table like that of the messages, and which of its rows.
+    fn messages_from(
+        conn: &Connection,
+        place: &str,
+        values: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<ChatMessageRecord>> {
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT * FROM (
                 SELECT message_id, thread_id, seq, role, content, model_slug, model_name,
                     effort, selection_reason, saved_tokens_pct, code_diff_json, handoff_json,
-                    arbiter_json, needs_approval, created_at, pictures_json, work_json
-                FROM chat_messages
-                WHERE thread_id = ?1
-                ORDER BY seq DESC LIMIT ?2
-             ) ORDER BY seq ASC",
-        )?;
-        // SQLite takes a negative limit for none.
-        let limit = last.map_or(-1, |last| last as i64);
-        let rows = stmt.query_map(params![thread_id, limit], |row| {
+                    arbiter_json, needs_approval, created_at, pictures_json, work_json,
+                    planning_json
+                FROM {place}
+             ) ORDER BY seq ASC"
+        ))?;
+        let rows = stmt.query_map(values, |row| {
             let diff_str: Option<String> = row.get(10)?;
             let code_diff = diff_str
                 .map(|s| serde_json::from_str(&s))
@@ -3869,6 +4015,8 @@ impl MirkStore {
             let pictures = pictures.map(|s| serde_json::from_str(&s)).transpose();
             let work = row.get::<_, Option<String>>(16)?;
             let work = work.map(|s| serde_json::from_str(&s)).transpose();
+            let planning = row.get::<_, Option<String>>(17)?;
+            let planning = planning.map(|s| serde_json::from_str(&s)).transpose();
             Ok(ChatMessageRecord {
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -3887,6 +4035,8 @@ impl MirkStore {
                     .map_err(|e| json_column_error(15, e))?
                     .unwrap_or_default(),
                 work: work.map_err(|e| json_column_error(16, e))?,
+                planning: planning.map_err(|e| json_column_error(17, e))?,
+                plan_state: None,
                 needs_approval: row.get::<_, i32>(13)? != 0,
                 created_at: row.get(14)?,
             })
@@ -3895,7 +4045,27 @@ impl MirkStore {
         for r in rows {
             out.push(r?);
         }
+        Self::tell_plan_states(&mut out);
         Ok(out)
+    }
+
+    /// What became of the plans in these messages. The last ones may be missing.
+    pub fn tell_plan_states(messages: &mut [ChatMessageRecord]) {
+        let talk = messages.iter().filter(|message| {
+            // It belongs to the message before it.
+            message.selection_reason.as_deref() != Some(READ_DURING_ANSWER)
+        });
+        let states: HashMap<String, PlanState> = plan_states(talk.map(|message| Marked {
+            id: &message.message_id,
+            is_person: message.role == "user",
+            mark: message.planning.as_ref(),
+        }))
+        .into_iter()
+        .map(|(id, state)| (id.to_string(), state))
+        .collect();
+        for message in messages.iter_mut().filter(|_| !states.is_empty()) {
+            message.plan_state = states.get(&message.message_id).copied();
+        }
     }
 
     pub fn replace_thread_tasks(&self, thread_id: &str, tasks: &[ThreadTaskItem]) -> Result<()> {
@@ -3993,8 +4163,11 @@ impl MirkStore {
     }
 
     pub fn list_thread_tasks(&self, thread_id: &str) -> Result<Vec<ThreadTaskItem>> {
-        let guard = self.lock();
-        let mut stmt = guard.prepare(
+        Self::thread_tasks_in(&self.lock(), thread_id)
+    }
+
+    fn thread_tasks_in(conn: &Connection, thread_id: &str) -> Result<Vec<ThreadTaskItem>> {
+        let mut stmt = conn.prepare(
             "SELECT task_id, thread_id, step_index, title, status, model_name, effort
              FROM thread_tasks
              WHERE thread_id = ?1
@@ -4159,11 +4332,10 @@ impl MirkStore {
             Self::insert_message(tx, &note)
         };
         let thread_exists = |thread_id: &str| Self::has_thread(tx, thread_id);
-        if let Some((task, chat)) = machine
-            .active_task
-            .as_ref()
-            .and_then(|t| t.chat.as_ref().map(|c| (t, c)))
-        {
+        // A task that is over is only there because messages wait behind it.
+        let lost = machine.active_task.as_ref();
+        let lost = lost.filter(|_| !machine.state.is_terminal_cycle_end());
+        if let Some((task, chat)) = lost.and_then(|t| t.chat.as_ref().map(|c| (t, c))) {
             if thread_exists(&chat.thread_id)? {
                 // Taken from the queue while Mirk was closing, but not started.
                 let never_started = machine.state == SessionState::Planning && !chat.claimed;
@@ -4173,6 +4345,7 @@ impl MirkStore {
                     let id = format!("restart-{}", task.task_id);
                     note(Self::prompt_of(chat, id, &task.prompt))?;
                 }
+                Self::start_was_cut(tx, &task.task_id)?;
                 let unsaved = task.unsaved_answer.clone();
                 let unsaved: Option<ChatMessageRecord> = unsaved
                     .and_then(|answer| serde_json::from_value(answer).ok())
@@ -4250,12 +4423,14 @@ impl MirkStore {
     fn prompt_of(chat: &ChatTurn, message_id: String, prompt: &str) -> ChatMessageRecord {
         ChatMessageRecord {
             pictures: chat.pictures(),
+            // The person who sends it again still wants a plan first.
+            planning: chat.plans().then_some(PlanMark::Asked),
             ..Self::note_of(&chat.thread_id, message_id, "user", prompt.to_string())
         }
     }
 
     /// A chat row without the details of a model's answer.
-    fn note_of(
+    pub fn note_of(
         thread_id: &str,
         message_id: String,
         role: &str,
@@ -4277,6 +4452,8 @@ impl MirkStore {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         }
@@ -4292,7 +4469,7 @@ impl MirkStore {
 
     fn is_taken(tx: &Transaction<'_>, message_id: &str) -> Result<bool> {
         Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE message_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM all_chat_messages WHERE message_id = ?1)",
             params![message_id],
             |r| r.get(0),
         )?)
@@ -4330,29 +4507,97 @@ impl MirkStore {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
         let prev_hist_len = machine.history.len();
+        Self::reset_in_tx(&tx, &mut machine, clear_queue, reason, answer)?;
+        let promoted = machine.drain_next_queued_if_ready()?;
+        Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
+        tx.commit()?;
+        Ok((machine, promoted))
+    }
 
+    /// The person wants the messages to go on that waited for them. Nothing is stopped for it: while
+    /// something runs they come after it.
+    pub fn run_held(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionMachine, Option<(PendingCommand, TransitionRecord)>)> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let prev_hist_len = machine.history.len();
+        machine.release_queue();
+        let promoted = match machine.state.is_locked() {
+            true => None,
+            false => machine.drain_next_queued_if_ready()?,
+        };
+        Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
+        tx.commit()?;
+        Ok((machine, promoted))
+    }
+
+    /// Stops what runs, and the messages that wait go on waiting until the person says so.
+    pub fn stop_and_pause(
+        &self,
+        session_id: &str,
+        reason: &str,
+        answer: Option<(&str, &ChatMessageRecord)>,
+    ) -> Result<SessionMachine> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
+        let prev_hist_len = machine.history.len();
+        machine.hold_queue();
+        Self::reset_in_tx(&tx, &mut machine, false, reason, answer)?;
+        Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
+        tx.commit()?;
+        Ok(machine)
+    }
+
+    /// Ends what runs in the session. Nothing of the queue begins.
+    fn reset_in_tx(
+        tx: &Transaction<'_>,
+        machine: &mut SessionMachine,
+        clear_queue: bool,
+        reason: &str,
+        answer: Option<(&str, &ChatMessageRecord)>,
+    ) -> Result<()> {
         // Stopped so early that the turn has not saved the person's message yet.
         if let Some(task) = machine.active_task.as_ref() {
             if let Some(chat) = &task.chat {
-                if Self::has_thread(&tx, &chat.thread_id)?
-                    && !Self::has_prompt_of(&tx, &task.task_id)?
+                if Self::has_thread(tx, &chat.thread_id)?
+                    && !Self::has_prompt_of(tx, &task.task_id)?
                 {
                     let id = format!("user-{}", task.task_id);
-                    Self::insert_message(&tx, &Self::prompt_of(chat, id, &task.prompt))?;
+                    Self::insert_message(tx, &Self::prompt_of(chat, id, &task.prompt))?;
                 }
             }
         }
-        if let Some((_, message)) = answer.filter(|(task_id, message)| {
-            let active = machine.active_task.as_ref();
-            machine.state.is_locked()
-                && active.is_some_and(|active| {
-                    let chat = active.chat.as_ref();
-                    active.task_id == *task_id
-                        && chat.is_some_and(|chat| chat.thread_id == message.thread_id)
-                })
-        }) {
-            Self::insert_message(&tx, message)?;
+        let active = machine.active_task.as_ref();
+        if let Some(active) = active.filter(|_| machine.state.is_locked()) {
+            let chat = active.chat.as_ref();
+            let is_of_chat = |message: &ChatMessageRecord| {
+                chat.is_some_and(|chat| chat.thread_id == message.thread_id)
+            };
+            let given = answer.filter(|(task_id, _)| active.task_id == *task_id);
+            let given = given.map(|(_, message)| message).cloned();
+            let answer = match given.filter(is_of_chat) {
+                Some(message) => Some(message),
+                // Stopped before, for something that did not happen then.
+                None => {
+                    let unsaved = active.unsaved_answer.clone();
+                    let unsaved = unsaved.map(serde_json::from_value).transpose()?;
+                    unsaved.filter(is_of_chat)
+                }
+            };
+            if let Some(message) = answer {
+                Self::insert_message(tx, &message)?;
+            }
         }
+        if let Some(task) = machine.active_task.as_ref() {
+            if machine.state.is_locked() {
+                Self::start_was_cut(tx, &task.task_id)?;
+            }
+        }
+        let session_id = &machine.session_id;
         tx.execute(
             "UPDATE chat_messages SET needs_approval = 0
              WHERE needs_approval != 0
@@ -4378,8 +4623,8 @@ impl MirkStore {
         if clear_queue {
             machine.pending_queue.clear();
         }
-        if machine.state != SessionState::Idle || machine.active_task.is_some() || clear_queue {
-            let from = machine.state;
+        let from = machine.state;
+        if from != SessionState::Idle || machine.active_task.is_some() || clear_queue {
             machine.active_task = None;
             machine.verification_attempts = 0;
             machine.unverified_escalation = false;
@@ -4394,15 +4639,25 @@ impl MirkStore {
                 timestamp: Utc::now(),
             });
         }
+        Ok(())
+    }
 
-        let promoted = if !clear_queue && !machine.pending_queue.is_empty() {
-            machine.drain_next_queued_if_ready()?
-        } else {
-            None
-        };
-        Self::persist_machine_and_deltas(&tx, &machine, prev_hist_len)?;
-        tx.commit()?;
-        Ok((machine, promoted))
+    /// The work on a plan was cut off, so the plan can be started again.
+    fn start_was_cut(tx: &Transaction<'_>, task_id: &str) -> Result<()> {
+        tx.execute(
+            "UPDATE chat_messages SET planning_json = json_set(planning_json, '$.cut', json('true'))
+              WHERE message_id = ?1 AND json_extract(planning_json, '$.is') = 'started'",
+            [format!("user-{task_id}")],
+        )?;
+        Ok(())
+    }
+
+    /// The same after the turn ended in a way that Mirk did not expect.
+    pub fn note_cut_start(&self, task_id: &str) -> Result<()> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::start_was_cut(&tx, task_id)?;
+        Ok(tx.commit()?)
     }
 
     /// Keeps what the running answer of `task_id` has shown, so that the next start can write it into
@@ -4433,10 +4688,20 @@ impl MirkStore {
         session_id: &str,
         change: impl FnOnce(&Transaction<'_>, &mut VecDeque<PendingCommand>) -> Result<bool>,
     ) -> Result<Option<SessionMachine>> {
+        self.change_session(session_id, |tx, machine| {
+            change(tx, &mut machine.pending_queue)
+        })
+    }
+
+    fn change_session(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&Transaction<'_>, &mut SessionMachine) -> Result<bool>,
+    ) -> Result<Option<SessionMachine>> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut machine = Self::load_or_init_in_tx(&tx, session_id)?;
-        if !change(&tx, &mut machine.pending_queue)? {
+        if !change(&tx, &mut machine)? {
             return Ok(None);
         }
         Self::persist_machine_and_deltas(&tx, &machine, machine.history.len())?;
@@ -4510,7 +4775,10 @@ impl MirkStore {
         session_id: &str,
         queue_id: &str,
     ) -> Result<Option<SessionMachine>> {
-        self.change_queue(session_id, |_, queue| {
+        self.change_session(session_id, |_, machine| {
+            // Only what runs can take it, and no work slips into a plan.
+            let listens = machine.state.is_locked().then(|| machine.plans());
+            let queue = &mut machine.pending_queue;
             let at = queue.iter().position(|next| next.queue_id == queue_id);
             let Some(mut next) = at.and_then(|at| queue.remove(at)) else {
                 return Ok(false);
@@ -4520,6 +4788,7 @@ impl MirkStore {
             }
             if let Some(chat) = &mut next.chat {
                 chat.request["now"] = true.into();
+                next.held &= listens != Some(chat.plans());
             }
             let first = queue.iter().take_while(|next| next.handed).count();
             queue.insert(first, next);
@@ -5766,6 +6035,8 @@ mod tests {
                     arbiter: None,
                     pictures: Vec::new(),
                     work: None,
+                    planning: None,
+                    plan_state: None,
                     needs_approval: false,
                     created_at: "2024-01-01T00:00:00+00:00".into(),
                 })
@@ -5814,6 +6085,8 @@ mod tests {
                 arbiter: None,
                 pictures: Vec::new(),
                 work: None,
+                planning: None,
+                plan_state: None,
                 needs_approval: false,
                 created_at: at.to_string(),
             };
@@ -6320,8 +6593,10 @@ mod tests {
 
         // A list from before pictures has none, and takes them after the update.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE chat_messages DROP COLUMN pictures_json")
-            .unwrap();
+        conn.execute_batch(
+            "DROP VIEW all_chat_messages; ALTER TABLE chat_messages DROP COLUMN pictures_json",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
         drop(conn);
         let store = MirkStore::open(&path).unwrap();
@@ -6409,6 +6684,8 @@ mod tests {
                 arbiter: None,
                 pictures: Vec::new(),
                 work: None,
+                planning: None,
+                plan_state: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -6460,6 +6737,8 @@ mod tests {
                 arbiter: None,
                 pictures: Vec::new(),
                 work: None,
+                planning: None,
+                plan_state: None,
                 needs_approval: false,
                 created_at: Utc::now().to_rfc3339(),
             })
@@ -6517,6 +6796,8 @@ mod tests {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         }
@@ -6897,6 +7178,8 @@ mod tests {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -7867,6 +8150,191 @@ mod tests {
         assert!(promoted_machine.pending_queue.is_empty());
     }
 
+    /// A chat in which a plan is made while work waits for it.
+    fn planning_chat() -> (MirkStore, String) {
+        let store = MirkStore::open_in_memory().unwrap();
+        let sid = store.create_thread("chat", "proj", "").unwrap().session_id;
+        for (task, plans) in [("t-1", true), ("t-2", false)] {
+            let mut chat = waiting_chat(task, &[]);
+            chat.as_mut().unwrap().request["plan_first"] = plans.into();
+            let from = ClientOrigin::DesktopStudio;
+            store
+                .submit_with_chat(&sid, task, task, from, false, chat)
+                .unwrap();
+        }
+        (store, sid)
+    }
+
+    fn ids(store: &MirkStore) -> Vec<String> {
+        let messages = store.list_messages("chat").unwrap().into_iter();
+        messages.map(|message| message.message_id).collect()
+    }
+
+    #[test]
+    fn work_that_waits_for_a_plan_does_not_begin_when_it_is_stopped() {
+        let (store, sid) = planning_chat();
+        let stop = || {
+            store
+                .force_reset_session(&sid, false, "Stop", None)
+                .unwrap()
+        };
+        // A Stop that comes late, or from a second window, starts nothing either.
+        for _ in 0..2 {
+            let (machine, next) = stop();
+            assert!(next.is_none());
+            assert_eq!(machine.pending_queue.len(), 1);
+            assert_eq!(machine.state, SessionState::Idle);
+            assert_eq!(ids(&store), ["user-t-1"]);
+        }
+        let run = || store.run_held(&sid).unwrap();
+        assert_eq!(run().1.unwrap().0.task_id, "t-2");
+        // The same click from a second window stops nothing.
+        let (machine, next) = run();
+        assert!(next.is_none());
+        assert_eq!(machine.active_task.unwrap().task_id, "t-2");
+
+        let (store, sid) = planning_chat();
+        let (machine, next) = store.force_reset_session(&sid, true, "Stop", None).unwrap();
+        assert!(next.is_none());
+        assert_eq!(machine.state, SessionState::Idle);
+        assert!(machine.pending_queue.is_empty());
+    }
+
+    #[test]
+    fn a_plan_stays_after_a_restart_and_the_work_behind_it_is_named() {
+        let (store, sid) = planning_chat();
+        let mark = |id: &str, role: &str, mark: PlanMark| {
+            let text = "1. A".to_string();
+            let message = MirkStore::note_of("chat", id.to_string(), role, text);
+            let planning = Some(mark);
+            let message = ChatMessageRecord {
+                planning,
+                ..message
+            };
+            store.append_message(&message).unwrap();
+        };
+        mark("user-t-1", "user", PlanMark::Asked);
+        mark("m-1", "assistant", PlanMark::Proposed { said: None });
+        let state = |id: &str| {
+            let messages = store.list_messages("chat").unwrap();
+            let message = messages.into_iter().find(|m| m.message_id == id);
+            message.unwrap().plan_state
+        };
+        assert_eq!(state("m-1"), Some(PlanState::Waiting));
+        assert_eq!(state("user-t-1"), None);
+        // What the tool read while it made the plan is a part of that.
+        store
+            .force_reset_session(&sid, true, "the plan is done", None)
+            .unwrap();
+        for (task, chat) in [("t-3", true), ("t-4", false)] {
+            let mut turn = waiting_chat(task, &[]);
+            turn.as_mut().unwrap().request["plan_first"] = chat.into();
+            let from = ClientOrigin::DesktopStudio;
+            store
+                .submit_with_chat(&sid, task, task, from, false, turn)
+                .unwrap();
+        }
+        mark("user-t-3", "user", PlanMark::Asked);
+        mark("m-3", "assistant", PlanMark::Proposed { said: None });
+        assert_eq!(state("m-1"), Some(PlanState::Changed));
+        {
+            let mut guard = store.lock();
+            let tx = guard.transaction().unwrap();
+            let mut machine = MirkStore::load_or_init_in_tx(&tx, &sid).unwrap();
+            machine.state = SessionState::Completed;
+            assert!(!machine.has_next());
+            MirkStore::persist_machine_and_deltas(&tx, &machine, machine.history.len()).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.recover_interrupted_sessions_on_boot().unwrap(), 1);
+        let ids = ids(&store);
+        // Nothing is said about the plan: it was finished.
+        assert!(!ids.iter().any(|id| id == "error-restart-t-3"), "{ids:?}");
+        assert!(ids.iter().any(|id| id == "error-restart-t-4"), "{ids:?}");
+        assert_eq!(state("m-3"), Some(PlanState::Left));
+        let start = || PlanMark::Started {
+            plan: "m-3".to_string(),
+            cut: false,
+        };
+        mark("user-t-5", "user", start());
+        assert_eq!(state("m-3"), Some(PlanState::Started));
+
+        // Whoever stops the work can start the plan again, also after something was shown, and also
+        // when Mirk was closed.
+        let begin = |task: &str| {
+            let mut turn = waiting_chat(task, &[]);
+            turn.as_mut().unwrap().request["starts_plan"] = "m-3".into();
+            let from = ClientOrigin::DesktopStudio;
+            store
+                .submit_with_chat(&sid, task, task, from, false, turn)
+                .unwrap();
+            mark(&format!("user-{task}"), "user", start());
+        };
+        for (task, shown) in [("t-6", false), ("t-7", true)] {
+            begin(task);
+            assert_eq!(state("m-3"), Some(PlanState::Started), "{task}");
+            let text = "It begins.".to_string();
+            let answer = MirkStore::note_of("chat", format!("m-{task}"), "assistant", text);
+            let answer = shown.then_some((task, &answer));
+            store
+                .force_reset_session(&sid, false, "Stop", answer)
+                .unwrap();
+            assert_eq!(state("m-3"), Some(PlanState::Unfinished), "{task}");
+        }
+        begin("t-8");
+        let text = "It begins.".to_string();
+        let answer = MirkStore::note_of("chat", "m-8".to_string(), "assistant", text);
+        store.keep_unsaved_answer(&sid, "t-8", &answer).unwrap();
+        store.recover_interrupted_sessions_on_boot().unwrap();
+        assert_eq!(state("m-3"), Some(PlanState::Unfinished));
+
+        // A page that only asks for the last messages hears of it too.
+        let end = store.last_messages("chat", 1).unwrap();
+        assert_eq!(end.messages.len(), 1);
+        assert!(end.all > 5 && end.messages[0].plan_state.is_none());
+        let all = store.list_messages("chat").unwrap().into_iter();
+        let plans = all.filter_map(|m| Some((m.message_id, m.plan_state?)));
+        assert_eq!(end.plans, plans.collect());
+        assert_eq!(end.plans.get("m-3"), Some(&PlanState::Unfinished));
+    }
+
+    #[test]
+    fn a_held_message_can_be_handed_to_an_answer_of_its_kind() {
+        let (store, sid) = planning_chat();
+        let send = |task: &str| {
+            let from = ClientOrigin::DesktopStudio;
+            let chat = waiting_chat(task, &[]);
+            store
+                .submit_with_chat(&sid, task, task, from, false, chat)
+                .unwrap();
+        };
+        let held = || {
+            let machine = store.get_or_create_session(&sid).unwrap();
+            let queue = machine.pending_queue.into_iter();
+            queue
+                .map(|next| (next.task_id, next.held))
+                .collect::<Vec<_>>()
+        };
+        let id = {
+            let machine = store.get_or_create_session(&sid).unwrap();
+            machine.pending_queue[0].queue_id.clone()
+        };
+        // No work goes into a plan, nor to nobody.
+        store.send_waiting_now(&sid, &id).unwrap().unwrap();
+        assert_eq!(held(), [("t-2".to_string(), true)]);
+        store
+            .force_reset_session(&sid, false, "Stop", None)
+            .unwrap();
+        store.send_waiting_now(&sid, &id).unwrap().unwrap();
+        assert_eq!(held(), [("t-2".to_string(), true)]);
+        send("t-3");
+        send("t-4");
+        let (two, four) = ("t-2".to_string(), "t-4".to_string());
+        assert_eq!(held(), [(two.clone(), true), (four.clone(), false)]);
+        store.send_waiting_now(&sid, &id).unwrap().unwrap();
+        assert_eq!(held(), [(two, false), (four, false)]);
+    }
+
     #[test]
     fn a_stopped_answer_is_saved_only_while_its_task_runs() {
         let store = MirkStore::open_in_memory().unwrap();
@@ -7900,6 +8368,8 @@ mod tests {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };

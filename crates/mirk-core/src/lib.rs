@@ -6,7 +6,10 @@ pub mod comments;
 pub mod decomposition;
 pub mod file_changes;
 pub mod followup;
+pub mod notes;
+pub mod planning;
 pub mod protocol;
+pub mod restore;
 pub mod router;
 pub mod saver;
 pub mod skills;
@@ -41,6 +44,7 @@ pub use followup::{
     asks_to_try_again, classify_in_chat, is_fault_report, message_kind, says_still_wrong,
     still_fails, MessageKind,
 };
+pub use notes::Note;
 pub use router::{
     asks_for_changes, classify_task, infer_model_archetype, is_real_work, outcome,
     requires_approval_for_mode, score_task_categories, should_invoke_arbiter, ArbiterCandidate,

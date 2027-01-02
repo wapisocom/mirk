@@ -21,8 +21,8 @@ use tokio::process::Command;
 
 use crate::agents::child::{inherited_api_key_vars, use_own_sign_in};
 use crate::agents::{
-    self, AgentError, AgentEvent, AgentKind, Decision, TurnHandle, TurnOutcome, TurnRequest,
-    TurnStatus,
+    self, Access, AgentError, AgentEvent, AgentKind, Decision, TurnHandle, TurnOutcome,
+    TurnRequest, TurnStatus,
 };
 use crate::sdk_bin::{cli_command, ProcessTreeGuard};
 use crate::session_importer::redact_sensitive_text;
@@ -1806,13 +1806,13 @@ async fn run_claude_print(
     resume_id: Option<&str>,
     effort: Option<&str>,
     fork: bool,
-    permission_mode: mirk_core::PermissionMode,
+    access: Access,
 ) -> Result<(String, Option<String>, bool, String)> {
-    match permission_mode {
-        mirk_core::PermissionMode::Ask => {
+    match access {
+        Access::ReadOnly | Access::Plan | Access::Ask => {
             run_claude_print_once(bin, dir, model_id, prompt, resume_id, effort, fork, None).await
         }
-        mirk_core::PermissionMode::AutoEdit | mirk_core::PermissionMode::Auto => {
+        Access::AutoEdit | Access::Auto => {
             let res = run_claude_print_once(
                 bin,
                 dir,
@@ -1831,7 +1831,7 @@ async fn run_claude_print(
                 Ok(res)
             }
         }
-        mirk_core::PermissionMode::FullAuto => {
+        Access::FullAuto => {
             let res = run_claude_print_once(
                 bin,
                 dir,
@@ -1868,6 +1868,44 @@ async fn run_claude_print(
     }
 }
 
+/// Without a terminal Gemini CLI leaves its plan mode by itself once the plan is done, and carries it
+/// out with full access. These rules keep it there, and the plan in the answer.
+const GEMINI_PLAN_RULES: &str = r#"# Mirk passes this file to Gemini CLI for a message that only makes a plan.
+[[rule]]
+toolName = ["exit_plan_mode", "enter_plan_mode", "write_file", "replace", "run_shell_command"]
+decision = "deny"
+priority = 999
+denyMessage = "This message only makes a plan. Write the whole plan in your answer: the person reads it there and starts the work."
+"#;
+
+/// A file with [`GEMINI_PLAN_RULES`] for as long as one answer takes.
+struct PlanRules {
+    /// The person's own rules are there too: a file given to Gemini CLI takes their place otherwise.
+    paths: Vec<String>,
+}
+
+impl PlanRules {
+    fn save() -> Result<Self> {
+        let name = format!("mirk-plan-rules-{}.toml", uuid::Uuid::new_v4());
+        let file = std::env::temp_dir().join(name);
+        let mut new = std::fs::File::create_new(&file)?;
+        std::io::Write::write_all(&mut new, GEMINI_PLAN_RULES.as_bytes())?;
+        let own = user_home_dir().join(".gemini").join("policies");
+        let all = [Some(file), own.is_dir().then_some(own)];
+        let all = all.iter().flatten();
+        let paths = all.map(|path| path.to_string_lossy().into_owned());
+        Ok(Self {
+            paths: paths.collect(),
+        })
+    }
+}
+
+impl Drop for PlanRules {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.paths[0]);
+    }
+}
+
 /// One non-interactive Gemini CLI turn. The prompt goes through **stdin** (never argv): a
 /// multi-line prompt cannot be passed to a Windows `.cmd` launcher at all, and long histories
 /// would hit command-line limits. `--prompt= ` (one space) only switches the CLI to headless
@@ -1880,16 +1918,26 @@ async fn run_gemini_print(
     dir: &Path,
     model_id: &str,
     prompt: &str,
-    permission_mode: mirk_core::PermissionMode,
+    access: Access,
     own_sign_in: bool,
 ) -> Result<String> {
     ensure_safe_model_id(model_id)?;
-    let extra_args: &[&str] = match permission_mode {
-        mirk_core::PermissionMode::Ask => &["--prompt= ", "-m", model_id],
-        mirk_core::PermissionMode::AutoEdit | mirk_core::PermissionMode::Auto => {
+    let rules = (access == Access::Plan).then(PlanRules::save).transpose();
+    let rules = rules.context("The rules for a plan could not be saved")?;
+    let paths = rules.iter().flat_map(|rules| &rules.paths);
+    // Gemini would take it for two files, and then it would not know the rules.
+    if paths.clone().any(|path| path.contains(',')) {
+        anyhow::bail!(cannot_plan("Gemini CLI"));
+    }
+    let mut plan_args = vec!["--prompt= ", "--approval-mode", "plan", "-m", model_id];
+    plan_args.extend(paths.flat_map(|path| ["--policy", path.as_str()]));
+    let extra_args: &[&str] = match access {
+        Access::ReadOnly | Access::Ask => &["--prompt= ", "-m", model_id],
+        Access::Plan => &plan_args,
+        Access::AutoEdit | Access::Auto => {
             &["--prompt= ", "--approval-mode", "auto_edit", "-m", model_id]
         }
-        mirk_core::PermissionMode::FullAuto => &["--prompt= ", "-y", "-m", model_id],
+        Access::FullAuto => &["--prompt= ", "-y", "-m", model_id],
     };
     let command = |args: &[&str]| -> Result<Command> {
         let mut cmd = cli_command(bin, args)?;
@@ -1906,10 +1954,13 @@ async fn run_gemini_print(
     let mut stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
 
-    if !out.status.success()
-        && permission_mode != mirk_core::PermissionMode::Ask
-        && is_unknown_cli_flag_error(&stderr, &stdout)
-    {
+    let is_unknown = !out.status.success() && is_unknown_cli_flag_error(&stderr, &stdout);
+    // An old version names the values that it knows.
+    let is_unknown_mode = !out.status.success() && stderr.contains("approval-mode");
+    if access == Access::Plan && (is_unknown || is_unknown_mode) {
+        anyhow::bail!(cannot_plan("Gemini CLI"));
+    }
+    if is_unknown && !matches!(access, Access::ReadOnly | Access::Ask) {
         let retry_cmd = command(&["--prompt= ", "-m", model_id])?;
         out = run_cli_with_timeout(retry_cmd, Some(prompt), CLI_TURN_TIMEOUT, "the Gemini CLI")
             .await?;
@@ -1963,14 +2014,18 @@ async fn run_agy_turn(request: TurnRequest, limit: Duration) -> Result<Option<Tu
         .context("Antigravity did not finish in time")?
 }
 
+/// Nothing was sent: this way, or this version, could change files.
+fn cannot_plan(tool: &str) -> String {
+    format!(
+        "This version of {tool} cannot plan first, so nothing was sent. Update it under Providers, \
+         or choose another model."
+    )
+}
+
 /// Arguments of one non-interactive Codex turn; the prompt goes through stdin.
-fn codex_exec_args(
-    model_id: &str,
-    effort: Option<&str>,
-    permission_mode: mirk_core::PermissionMode,
-) -> Vec<String> {
+fn codex_exec_args(model_id: &str, effort: Option<&str>, access: Access) -> Vec<String> {
     let mut args = vec!["exec"];
-    if permission_mode != mirk_core::PermissionMode::Ask {
+    if !matches!(access, Access::ReadOnly | Access::Plan | Access::Ask) {
         args.extend(["--sandbox", "workspace-write"]);
     }
     args.extend(["--skip-git-repo-check", "-m", model_id]);
@@ -2867,11 +2922,12 @@ impl WorkingTreeSnapshot {
         // that it left out, and none at all when they were too many.
         let has_other_rules = self.has_other_rules(&now, &after);
         let was_left_out = self.left_out_before(&now, has_other_rules);
-        let may_be_old = |name: &str| {
+        let is_unseen = |name: &str| {
             let path = name.strip_prefix(&*place.folder);
-            let is_unseen = self.untracked.is_none() || path.is_none_or(&was_left_out);
-            is_unseen && self.is_older(&place.root.join(name))
+            self.untracked.is_none() || path.is_none_or(&was_left_out)
         };
+        let may_be_old = |name: &str| is_unseen(name) && self.is_older(&place.root.join(name));
+        let has_lost_text = self.has_lost_text(working_dir, &now);
         let is_as_before = same_as_before(&self.tracked, &now.tracked);
         let mut unsure = Vec::new();
         for (header, section) in sections_of(&now.tracked) {
@@ -2889,6 +2945,8 @@ impl WorkingTreeSnapshot {
             if file.has_older && file.kind == FileKind::New {
                 file.was_there();
             }
+            let is_new = is_new_file(section) && !file.has_older;
+            file.is_exact = is_new && !has_lost_text && name.is_some_and(|name| !is_unseen(name));
             if is_new_file(section) && name.is_some_and(may_be_old) {
                 unsure.push(file);
             } else {
@@ -2964,6 +3022,22 @@ impl WorkingTreeSnapshot {
         }
     }
 
+    /// Whether a file is gone that git did not know and whose text was not kept. It may have been moved,
+    /// and a new file may hold the only copy of it.
+    fn has_lost_text(&self, working_dir: &Path, now: &Self) -> bool {
+        let folder = &self.kept.place.folder;
+        let mut before = self.untracked.iter().flat_map(HashMap::keys);
+        before.any(|path| {
+            let is_there = || {
+                let files = now.untracked.as_ref();
+                files.is_some_and(|files| files.contains_key(path))
+                    || std::fs::symlink_metadata(working_dir.join(path)).is_ok()
+            };
+            let name = format!("{folder}{path}");
+            !self.kept.files.contains_key(&name) && !is_there()
+        })
+    }
+
     /// Whether a file is older than the turn.
     fn is_older(&self, file: &Path) -> bool {
         let meta = std::fs::symlink_metadata(file).ok();
@@ -2986,6 +3060,7 @@ impl WorkingTreeSnapshot {
         let has_other_rules = self.has_other_rules(now, after);
         let was_left_out = self.left_out_before(now, has_other_rules);
         let changed_before: Compared = sections_of(&self.tracked).into_iter().collect();
+        let has_lost_text = self.has_lost_text(working_dir, now);
         let mut room = MAX_KEPT_BYTES as u64;
         let mut files = Vec::new();
         for (path, size) in new_files {
@@ -3027,7 +3102,8 @@ impl WorkingTreeSnapshot {
             if was_there {
                 file.was_there();
             }
-            file.is_exact = !was_there;
+            // One that git left out before may be older than the answer.
+            file.is_exact = !was_there && !is_unseen && !has_lost_text;
             files.push(file);
         }
         files
@@ -3915,7 +3991,7 @@ pub async fn execute_provider_chat_turn_streaming_with_tasks(
         creds,
         initial_tasks,
         auto_finish,
-        mirk_core::PermissionMode::Ask,
+        Access::Ask,
         on_morse_progress,
     )
     .await
@@ -3936,7 +4012,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
     creds: &ProviderCredentials,
     initial_tasks: &[crate::morse_agent::MorseTaskStep],
     auto_finish: bool,
-    permission_mode: mirk_core::PermissionMode,
+    access: Access,
     on_morse_progress: Option<crate::morse_agent::MorseProgressCallback<'_>>,
 ) -> Result<ProviderTurnOutput> {
     if !working_dir.is_absolute() || !working_dir.is_dir() {
@@ -3944,6 +4020,12 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
             "The project directory is unavailable: {}",
             working_dir.display()
         );
+    }
+    // The others could only be told not to change anything.
+    let plans = [ProviderId::GoogleGemini, ProviderId::MorseApi];
+    if access == Access::Plan && !plans.contains(&report.provider_id) {
+        let kind = AgentKind::from_provider(report.provider_id);
+        anyhow::bail!(cannot_plan(kind.map_or("this tool", AgentKind::name)));
     }
     let safe_dir = working_dir.to_path_buf();
     let native_effort = native_effort(model, effort)?;
@@ -4043,7 +4125,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                     Some(sid),
                     native_effort,
                     r.fork,
-                    permission_mode,
+                    access,
                 )
                 .await?;
                 let lost_session = !ok && text.is_empty() && missing_claude_session(&stderr);
@@ -4062,7 +4144,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                         None,
                         native_effort,
                         false,
-                        permission_mode,
+                        access,
                     )
                     .await?
                 }
@@ -4083,7 +4165,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 .context("Codex is still being set up. Try again in a moment.")?;
 
             ensure_safe_model_id(&model.api_model_id)?;
-            let args = codex_exec_args(&model.api_model_id, native_effort, permission_mode);
+            let args = codex_exec_args(&model.api_model_id, native_effort, access);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let mut cmd = cli_command(&bin, &args)?;
             use_own_sign_in(&mut cmd);
@@ -4126,7 +4208,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 &safe_dir,
                 &model.api_model_id,
                 &contextual_prompt,
-                permission_mode,
+                access,
                 false,
             )
             .await?
@@ -4147,7 +4229,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 user_prompt,
                 initial_tasks,
                 auto_finish,
-                permission_mode == mirk_core::PermissionMode::Ask,
+                access,
                 on_morse_progress,
             )
             .await?;
@@ -4167,7 +4249,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                 prompt: contextual_prompt.clone(),
                 model: Some(model.api_model_id.clone()),
                 effort: native_effort.map(str::to_string),
-                access: permission_mode.into(),
+                access,
                 session_id: None,
                 fork: false,
                 client_id: String::new(),
@@ -4195,7 +4277,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                     None,
                     None,
                     false,
-                    permission_mode,
+                    access,
                 )
                 .await?;
                 checked_cli_reply("Claude Code", ok, text, &stderr)?
@@ -4211,7 +4293,7 @@ pub async fn execute_provider_chat_turn_streaming_with_perms(
                     &safe_dir,
                     &model.api_model_id,
                     &contextual_prompt,
-                    permission_mode,
+                    access,
                     true,
                 )
                 .await?
@@ -5229,7 +5311,7 @@ mod discovery_integration_tests {
 }
 
 #[cfg(test)]
-mod arbiter_review_tests {
+pub(crate) mod arbiter_review_tests {
     use super::*;
     use crate::agents::Access;
     use crate::judge::tests::judge_spec;
@@ -5351,29 +5433,31 @@ mod arbiter_review_tests {
     }
 
     /// A folder of its own for a test, which goes away with it.
-    struct Repo(PathBuf);
+    pub(crate) struct Repo(pub(crate) PathBuf);
 
     impl Repo {
         const OLD: Option<&'static str> = Some("2020-01-01T00:00:00Z");
 
         /// `None` without git.
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             let repo = Self(std::env::temp_dir().join(format!("mirk-r-{}", uuid::Uuid::new_v4())));
             std::fs::create_dir_all(&repo.0).unwrap();
             git_at(&repo.0, &["init", "-q", "-b", "main"], None).then_some(repo)
         }
 
-        fn git(&self, args: &[&str]) {
-            assert!(git_at(&self.0, args, None), "{args:?}");
+        pub(crate) fn git(&self, args: &[&str]) {
+            // On Windows a virus scanner can hold a new object, and Git does not try again.
+            let is_done = (0..4).any(|_| git_at(&self.0, args, None));
+            assert!(is_done, "{args:?}");
         }
 
-        fn write(&self, name: &str, text: &str) {
+        pub(crate) fn write(&self, name: &str, text: &str) {
             std::fs::create_dir_all(self.0.join(name).parent().unwrap()).unwrap();
             std::fs::write(self.0.join(name), text).unwrap();
         }
 
         /// A commit made long ago, with `text` in the file `name`.
-        fn old_commit(&self, name: &str, text: &str) {
+        pub(crate) fn old_commit(&self, name: &str, text: &str) {
             self.write(name, text);
             self.git(&["add", "-A"]);
             assert!(git_at(&self.0, &["commit", "-qm", name], Self::OLD));
@@ -6270,12 +6354,14 @@ mod arbiter_review_tests {
 
     #[test]
     fn codex_gets_write_access_only_when_the_person_chose_it() {
-        use mirk_core::PermissionMode::{Ask, AutoEdit, FullAuto};
+        use Access::{Ask, AutoEdit, FullAuto, Plan};
         let args = |mode| codex_exec_args("gpt-5", Some("high"), mode);
         for mode in [AutoEdit, FullAuto] {
             assert_eq!(args(mode)[..3], ["exec", "--sandbox", "workspace-write"]);
         }
-        assert!(!args(Ask).contains(&"--sandbox".to_string()));
+        for mode in [Ask, Plan] {
+            assert!(!args(mode).contains(&"--sandbox".to_string()));
+        }
         let effort = "model_reasoning_effort='high'";
         assert_eq!(args(Ask)[4..], ["-c", effort, "-"]);
         crate::sdk_bin::check_launch_args(
@@ -6340,17 +6426,16 @@ mod arbiter_review_tests {
         assert_eq!(fake.off_script(), Vec::<String>::new());
     }
 
-    /// An old Codex must not run without the access the person chose.
-    #[tokio::test]
-    async fn codex_is_not_started_again_without_write_access() {
-        let fake = crate::agents::fake_agent::FakeAgent::new(&[
-            serde_json::json!({"stderr": "error: unexpected argument '--sandbox' found\n"}),
-            serde_json::json!({"exit": 2}),
-        ]);
+    /// One message to a program that Mirk only starts.
+    async fn one_shot(
+        fake: &crate::agents::fake_agent::FakeAgent,
+        provider_id: ProviderId,
+        access: Access,
+    ) -> Result<String> {
         let report = ProviderProbeReport {
-            provider_id: ProviderId::OpenAiCodex,
-            company_name: "OpenAI".into(),
-            sdk_label: "Codex".into(),
+            provider_id,
+            company_name: String::new(),
+            sdk_label: String::new(),
             installed: true,
             authenticated: true,
             enabled: true,
@@ -6366,7 +6451,7 @@ mod arbiter_review_tests {
             has_api_key: false,
             api_key_prefix: None,
         };
-        let error = execute_provider_chat_turn_streaming_with_perms(
+        let out = execute_provider_chat_turn_streaming_with_perms(
             &report,
             &judge_spec(),
             "auto",
@@ -6378,13 +6463,64 @@ mod arbiter_review_tests {
             &ProviderCredentials::default(),
             &[],
             false,
-            mirk_core::PermissionMode::AutoEdit,
+            access,
             None,
         )
-        .await
-        .unwrap_err();
+        .await?;
+        Ok(out.content)
+    }
+
+    /// An old Codex must not run without the access the person chose.
+    #[tokio::test]
+    async fn codex_is_not_started_again_without_write_access() {
+        let fake = crate::agents::fake_agent::FakeAgent::new(&[
+            serde_json::json!({"stderr": "error: unexpected argument '--sandbox' found\n"}),
+            serde_json::json!({"exit": 2}),
+        ]);
+        let error = one_shot(&fake, ProviderId::OpenAiCodex, Access::AutoEdit).await;
+        let error = error.unwrap_err();
         assert!(error.to_string().contains("Update Codex"), "{error:#}");
         assert_eq!(fake.starts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_tool_that_cannot_change_files_makes_a_plan() {
+        use crate::agents::fake_agent::FakeAgent;
+        use serde_json::json;
+        for provider in [ProviderId::OpenAiCodex, ProviderId::ClaudeCode] {
+            let fake = FakeAgent::new(&[]);
+            let error = one_shot(&fake, provider, Access::Plan).await.unwrap_err();
+            assert!(error.to_string().contains("cannot plan first"), "{error:#}");
+            assert!(fake.starts().is_empty());
+        }
+        let gemini = |steps: &[Value]| {
+            let mut all = vec![json!({"read_text": true})];
+            all.extend(steps.iter().cloned());
+            FakeAgent::new(&all)
+        };
+        let fake = gemini(&[json!({"raw": "1. A"}), json!({"exit": 0})]);
+        let reply = one_shot(&fake, ProviderId::GoogleGemini, Access::Plan).await;
+        assert_eq!(reply.unwrap(), "1. A");
+        let args = fake.starts()[0].args.join(" ");
+        assert!(args.contains("--approval-mode plan"), "{args}");
+        // Without these it would leave the plan mode by itself and do the work.
+        let rules = args.split("--policy ").nth(1).unwrap().trim();
+        assert!(rules.ends_with(".toml"), "{args}");
+        assert!(!Path::new(rules).exists(), "it is gone with the answer");
+        let saved = PlanRules::save().unwrap();
+        let rules = std::fs::read_to_string(&saved.paths[0]).unwrap();
+        assert_eq!(rules, GEMINI_PLAN_RULES);
+        for old in [
+            "Unknown argument: approval-mode",
+            "Unknown argument: policy",
+            "Invalid values:\n  Argument: approval-mode, Given: \"plan\"",
+        ] {
+            let fake = gemini(&[json!({"stderr": old}), json!({"exit": 1})]);
+            let error = one_shot(&fake, ProviderId::GoogleGemini, Access::Plan).await;
+            let error = error.unwrap_err();
+            assert!(error.to_string().contains("cannot plan first"), "{error:#}");
+            assert_eq!(fake.starts().len(), 1, "not without the flag");
+        }
     }
 
     /// A dev server the agent left running must not hold back the answer, or lose it.
@@ -6822,6 +6958,57 @@ mod arbiter_review_tests {
         let work = before.changes_since(&repo.0).await.unwrap();
         let a = file(&work, "a.txt");
         assert_eq!((a.0, a.1), (false, text("zero\none\nby the person\n")));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_git_left_out_before_may_be_older() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit(".gitignore", "local.env\n");
+        repo.write("local.env", "NAME=value\n");
+        let before = repo.snapshot().await;
+        repo.write(".gitignore", "*.log\n");
+        repo.write("local.env", "NAME=other\n");
+        repo.write("new.txt", "new\n");
+        let work = before.changes_since(&repo.0).await.unwrap();
+        let is_exact = |path: &str| {
+            work.files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap()
+                .is_exact
+        };
+        assert_eq!(["local.env", "new.txt"].map(is_exact), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_is_called_new_only_when_it_cannot_be_older() {
+        let Some(repo) = Repo::new() else { return };
+        repo.old_commit("app/a.txt", "a\n");
+        repo.write("docs/notes.md", "by the person\n");
+        let app = repo.0.join("app");
+        let before = WorkingTreeSnapshot::take(&app).await.unwrap();
+        repo.write("app/new.txt", "new\n");
+        repo.write("docs/notes.md", "by the agent\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "all"]);
+        let work = before.changes_since(&app).await.unwrap();
+        let exact = |work: &RealGitDiff| -> Vec<(String, bool)> {
+            let files = work.files.iter();
+            files
+                .map(|file| (file.path.clone(), file.is_exact))
+                .collect()
+        };
+        let named = |name: &str, is_exact| (name.to_string(), is_exact);
+        let expected = [named("../docs/notes.md", false), named("new.txt", true)];
+        assert_eq!(exact(&work), expected);
+
+        // A text that was not kept may have gone into one of the new files.
+        repo.write("app/own.md", "by the person\n");
+        let mut before = WorkingTreeSnapshot::take(&app).await.unwrap();
+        before.kept.files.clear();
+        std::fs::rename(app.join("own.md"), app.join("moved.md")).unwrap();
+        let work = before.changes_since(&app).await.unwrap();
+        assert!(exact(&work).contains(&named("moved.md", false)), "{work:?}");
     }
 
     #[tokio::test]

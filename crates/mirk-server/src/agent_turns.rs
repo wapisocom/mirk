@@ -17,6 +17,7 @@ use mirk_bridge::morse_agent::{MorseProgressCallback, MorseTaskStep};
 use mirk_bridge::providers::{self, ClaudeResume, Seen, WorkingTreeSnapshot};
 use mirk_bridge::{MorseLiveProgress, ProviderTurnOutput};
 use mirk_core::file_changes::Sight;
+use mirk_core::planning::{plan_in, PlanMark, Proposal, BETWEEN_LINES};
 use mirk_core::state_machine::PendingCommand;
 use mirk_core::{PlanNews, TestReport, TestRuns, TestStatus};
 use std::collections::BTreeMap;
@@ -74,6 +75,12 @@ fn stamp(report: &ProviderProbeReport) -> String {
 }
 
 impl AgentTurns {
+    /// Whether an answer in this chat waits for the person.
+    pub(crate) fn asks_in(&self, thread_id: &str) -> bool {
+        let open = locked(&self.open);
+        open.iter().any(|ask| ask.thread_id == thread_id)
+    }
+
     /// Whether this provider can ask the person during a turn.
     pub(crate) fn can_ask(&self, report: &ProviderProbeReport) -> bool {
         AgentKind::from_provider(report.provider_id).is_some()
@@ -187,6 +194,10 @@ pub(crate) struct TurnScope<'a> {
     /// The person wants to be asked before changes and was not asked yet, because the tool does it
     /// during the turn. Nothing else may take over then.
     pub ask_during_turn: bool,
+    /// Only a plan is wanted, and nothing may be changed.
+    pub plans: bool,
+    /// The answer is one: its mark.
+    pub found_plan: Mutex<Option<PlanMark>>,
     pub saver: mirk_core::TokenSaver,
     /// Said once to the person, above the answer.
     pub note: Mutex<Option<String>>,
@@ -196,6 +207,11 @@ pub(crate) struct TurnScope<'a> {
     pub said: Mutex<Vec<String>>,
     /// The pictures that go with the message.
     pub pictures: Vec<PathBuf>,
+    /// Those that came with the request for the plan which is carried out now. Only a session that
+    /// has not seen them gets them.
+    pub plan_pictures: Vec<PathBuf>,
+    /// Whoever made the plan has heard nothing since.
+    pub is_plan_fresh: bool,
     /// The session that has them already.
     pub pictures_in: Mutex<Option<String>>,
     /// What the last call changed, also one that ended with an error. `None`: it never started, or
@@ -297,6 +313,33 @@ pub(crate) fn must_stay_here(err: &anyhow::Error) -> bool {
 }
 
 impl TurnScope<'_> {
+    fn access(&self) -> Access {
+        match self.plans {
+            true => Access::Plan,
+            false => Access::from(self.permission),
+        }
+    }
+
+    pub(crate) fn found_plan(&self) -> Option<PlanMark> {
+        locked(&self.found_plan).clone()
+    }
+
+    fn keep_plan(&self, plan: Option<&Proposal>) {
+        let mark = plan.map(|plan| PlanMark::Proposed {
+            said: plan.said.as_deref().map(redact_sensitive_text),
+        });
+        *locked(&self.found_plan) = mark;
+    }
+
+    /// `prompt` with what the tool has to know for a plan.
+    fn for_a_plan(&self, prompt: String, has_signal: bool) -> String {
+        match (self.plans, has_signal) {
+            (false, _) => prompt,
+            (true, true) => format!("{prompt}\n\n{}", planning::ONLY_PLAN),
+            (true, false) => format!("{prompt}\n\n{}\n{BETWEEN_LINES}", planning::ONLY_PLAN),
+        }
+    }
+
     pub(crate) async fn run(&self, call: Call<'_>) -> Result<ProviderTurnOutput> {
         // Also the next pass or step of an answer. No other model may take over either.
         if self.state.is_closing() {
@@ -549,6 +592,7 @@ impl TurnScope<'_> {
             steps.tells_nothing();
         }
         self.time(call, TurnTimes::started);
+        let prompt = self.for_a_plan(call.prompt.to_string(), false);
         let before = WorkingTreeSnapshot::take(self.working_dir).await;
         self.changes
             .begins(before.as_ref().and_then(WorkingTreeSnapshot::commit));
@@ -559,12 +603,12 @@ impl TurnScope<'_> {
             self.working_dir,
             before.as_ref(),
             call.history,
-            call.prompt,
+            &prompt,
             resume,
             &self.state.discovery.creds(),
             call.tasks,
             call.auto_finish,
-            self.permission,
+            self.access(),
             Some(&watch),
         )
         .await;
@@ -577,7 +621,12 @@ impl TurnScope<'_> {
         };
         self.changes.add(seen.clone()).await;
         *locked(&self.left_behind) = Some(seen);
-        let out = out?;
+        let mut out = out?;
+        let plan = self.plans.then(|| plan_below(&out.content)).flatten();
+        self.keep_plan(plan.as_ref());
+        if let Some(plan) = plan {
+            out.content = plan.plan;
+        }
         if let (true, Some(id)) = (claude, &out.provider_session_id) {
             let new = resume.is_none_or(|r| r.session_id != id);
             self.link(AgentKind::Claude, call.place).save(id, new);
@@ -632,7 +681,7 @@ impl TurnScope<'_> {
             prompt: String::new(),
             model: Some(call.spec.api_model_id.clone()),
             effort: effort.map(str::to_string),
-            access: Access::from(self.permission),
+            access: self.access(),
             session_id: None,
             fork: false,
             client_id: self.task_id.to_string(),
@@ -649,6 +698,8 @@ impl TurnScope<'_> {
                 call.tasks,
                 resume.and_then(|r| r.news).unwrap_or(call.prompt),
             );
+            // Codex gets the rest in the bridge, when it has no mode for it.
+            let prompt = self.for_a_plan(prompt, kind != AgentKind::Antigravity);
             request.prompt = providers::build_contextual_prompt(known, &prompt);
             request.session_id = resume.map(|r| r.session_id.to_string());
             let has_pictures =
@@ -657,6 +708,10 @@ impl TurnScope<'_> {
                 true => Vec::new(),
                 false => self.pictures.clone(),
             };
+            let made_the_plan = self.is_plan_fresh && resume.is_some_and(|r| r.news.is_some());
+            if !has_pictures && !made_the_plan {
+                request.images.extend(self.plan_pictures.iter().cloned());
+            }
             let look = Look {
                 keeper: self.changes.clone(),
                 before: before.clone(),
@@ -685,6 +740,7 @@ impl TurnScope<'_> {
             }
         };
         let outcome = outcome.and_then(|outcome| finished(kind, outcome))?;
+        self.keep_plan(outcome.plan.as_ref());
         if matches!(call.place, Place::Chat(_)) {
             locked(&self.pictures_in).clone_from(&outcome.session_id);
         }
@@ -796,7 +852,7 @@ impl TurnScope<'_> {
             // The others wait for the end of the answer, and hold up nothing.
             let chat = next.chat.as_ref();
             let is_for_now = chat.is_some_and(|chat| chat.request["now"] == true);
-            is_for_now && !locked(handed).contains_key(&next.task_id)
+            is_for_now && !next.held && !locked(handed).contains_key(&next.task_id)
         })?;
         let pictures = next.chat.as_ref().map(|chat| chat.pictures());
         let pictures = pictures.unwrap_or_default();
@@ -841,6 +897,10 @@ impl TurnScope<'_> {
         let Ok(body) = body else {
             return false;
         };
+        // Work must not slip into a plan, and no plan into work.
+        if body.plan_first != self.plans || body.starts_plan.is_some() {
+            return false;
+        }
         let same_model = match body.model_override.as_deref() {
             None | Some("" | "auto") => true,
             Some(slug) => slug == call.spec.slug,
@@ -850,10 +910,11 @@ impl TurnScope<'_> {
             .is_none_or(|effort| effort.label() == call.effort);
         // In "Ask First" the tool asks during the turn. In the others a dangerous message waits for
         // an approval before it begins.
-        let is_allowed = exec_permission(body.permission_mode, ExecutionApproval::NotRequested)
-            == self.permission
-            && (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
-                || !next.requires_approval_on_commit && !needs_approval(&next.prompt, &body));
+        let is_allowed = self.plans
+            || exec_permission(body.permission_mode, ExecutionApproval::NotRequested)
+                == self.permission
+                && (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+                    || !next.requires_approval_on_commit && !needs_approval(&next.prompt, &body));
         let has_skills = body
             .attached_skills
             .is_some_and(|skills| !skills.is_empty());
@@ -1033,6 +1094,12 @@ const NO_WORK: [&str; 4] = [
 ];
 
 /// Whether the tool has begun to work on the message, so that nobody else may get it.
+/// The plan in an answer of a tool that has no word for it. Morse puts its steps and thoughts above the
+/// answer, and they are no part of a plan.
+fn plan_below(answer: &str) -> Option<Proposal> {
+    plan_in(&split_thought_and_prose(answer).1)
+}
+
 fn shows_work(event: &AgentEvent) -> bool {
     match event {
         AgentEvent::Text(text) => !text.trim().is_empty(),
@@ -1531,6 +1598,20 @@ pub(crate) async fn decide_approval_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_steps_above_an_answer_are_no_plan() {
+        let steps = "<think>\n• Read cart.js\n• Searched for sum\n1. Look\n2. Write</think>\n\n";
+        let question = plan_below(&format!("{steps}Should it round?"));
+        assert_eq!(question, None);
+        let plan = plan_below(&format!(
+            "{steps}1. Round it in cart.js\n2. Test it\n3. Say so"
+        ))
+        .unwrap();
+        assert_eq!(plan.plan, "1. Round it in cart.js\n2. Test it\n3. Say so");
+        let draft = "<think><plan>1. Drop it\n2. Done</plan></think>It is not clear which one.";
+        assert_eq!(plan_below(draft), None);
+    }
 
     #[test]
     fn the_times_are_those_of_the_first_attempt_that_showed_something() {

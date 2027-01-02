@@ -60,7 +60,7 @@ impl SessionOptions {
     pub(super) async fn set_access(&mut self, access: Access) -> Result<(), AgentError> {
         let wanted = match access {
             // Mirk itself answers what agy asks in these modes.
-            Access::ReadOnly | Access::Ask => "default",
+            Access::ReadOnly | Access::Plan | Access::Ask => "default",
             Access::AutoEdit | Access::Auto | Access::FullAuto => "accept-edits",
         };
         let Some(mode) = self.find("mode") else {

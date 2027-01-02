@@ -62,6 +62,11 @@ fn former_agent(source_agent: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether the messages of this chat came from the cloud, at least the first ones.
+pub(crate) fn is_cloud_chat(thread: &ChatThreadSummary) -> bool {
+    is_codex(thread) || former_agent(&thread.source_agent).is_some()
+}
+
 /// Why this chat takes no message, or `None` when it does. After a hand-off it goes on here.
 pub(crate) fn read_only(state: &AppState, thread: &ChatThreadSummary) -> Option<String> {
     let why = match former_agent(&thread.source_agent) {
@@ -77,11 +82,6 @@ pub(crate) fn read_only(state: &AppState, thread: &ChatThreadSummary) -> Option<
         return None;
     }
     Some(why)
-}
-
-pub(crate) fn refuse_read_only(why: &str) -> axum::response::Response {
-    let body = serde_json::json!({ "error": why, "code": "cloud_chat_read_only" });
-    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 pub(crate) fn reply_message(
@@ -106,6 +106,8 @@ pub(crate) fn reply_message(
         arbiter: None,
         pictures: Vec::new(),
         work: None,
+        planning: None,
+        plan_state: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }

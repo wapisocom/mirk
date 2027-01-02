@@ -52,6 +52,8 @@ pub(super) struct Server {
     routes: Mutex<Routes>,
     /// How many [`Listing`]s there are.
     listings: AtomicUsize,
+    /// See [`Self::has_plan_mode`].
+    plan_mode: tokio::sync::OnceCell<bool>,
 }
 
 /// A user of the server that only reads its list of sessions. That does not count as use: a page
@@ -368,9 +370,23 @@ impl Server {
             sign_in,
             routes: Mutex::default(),
             listings: AtomicUsize::new(0),
+            plan_mode: tokio::sync::OnceCell::new(),
         });
         tokio::spawn(serve(Arc::downgrade(&server), slot, incoming, idle));
         Ok(server)
+    }
+
+    /// Whether this version can work in a mode of its own for plans, and says then what the plan is.
+    pub(super) async fn has_plan_mode(&self) -> bool {
+        let ask = || async {
+            let modes = self
+                .rpc
+                .request("collaborationMode/list", json!({}), Some(QUICK));
+            let modes = modes.await.unwrap_or_default();
+            let mut modes = modes["data"].as_array().into_iter().flatten();
+            modes.any(|mode| mode["mode"] == "plan")
+        };
+        *self.plan_mode.get_or_init(ask).await
     }
 
     /// The thread that started this helper.

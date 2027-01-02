@@ -9,10 +9,8 @@ mod tools_app;
 
 use claude_work::*;
 use mirk_core::protocol::ServerWsEvent;
-use mirk_store::MirkStore;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use tools_app::{new_id, until, App};
 
 async fn steps_of(app: &App, chat: &str, answer: &Value) -> Vec<Value> {
@@ -191,30 +189,7 @@ async fn a_relay_says_whose_step_it_was() {
     assert!(steps[1].ends_with(ends), "{}", steps[1]);
 }
 
-/// A shop whose database is a file, so that the changed files are kept beside it.
-struct Shop {
-    app: App,
-    chat: String,
-    data: PathBuf,
-}
-
 impl Shop {
-    async fn open(programs: &[Vec<Value>]) -> Self {
-        let data = std::env::temp_dir().join(format!("mirk-data-{}", new_id()));
-        std::fs::create_dir_all(&data).unwrap();
-        let store = MirkStore::open(data.join("mirk.db")).unwrap();
-        let app = app_with(store, &[OPUS, SONNET], programs).await;
-        let chat = open_shop(&app).await;
-        Self { app, chat, data }
-    }
-
-    async fn close(self) {
-        let Self { mut app, data, .. } = self;
-        app.close().await;
-        drop(app);
-        let _ = std::fs::remove_dir_all(data);
-    }
-
     /// The changes of one answer, or of the whole chat.
     async fn changes(&self, answer: Option<&Value>) -> Value {
         let task = answer.map(|answer| answer["work"]["task"].as_str().unwrap());
@@ -233,10 +208,6 @@ impl Shop {
     fn archives(&self) -> usize {
         let folder = self.data.join("mirk.db.changes").join(&self.chat);
         folder.read_dir().map_or(0, Iterator::count)
-    }
-
-    fn write(&self, path: &str, text: &str) {
-        std::fs::write(self.app.root.join("demo").join(path), text).unwrap();
     }
 }
 
@@ -349,24 +320,6 @@ async fn the_changes_of_an_answer_over_http() {
     let (status, body) = app.call(Method::DELETE, &path, json!({})).await;
     assert_eq!((status, shop.archives()), (200, 0), "{body}");
     shop.close().await;
-}
-
-/// Works, says that it does, and ends with `last` steps when the person stops it.
-fn stopped_work(session: &str, steps: Vec<Value>, last: Vec<Value>) -> Vec<Value> {
-    let mut turn = work(session, &steps, "");
-    turn.truncate(turn.len() - 2);
-    turn.extend([
-        json!({"note": "it works"}),
-        json!({"expect": {"type": "control_request", "request": {"subtype": "interrupt"}},
-            "skip_others": true}),
-    ]);
-    turn.extend(last);
-    turn.push(
-        json!({"send": {"type": "result", "subtype": "error_during_execution",
-        "is_error": true, "terminal_reason": "aborted_streaming",
-        "user_message_uuids": ["$message/uuid"]}}),
-    );
-    turn
 }
 
 #[tokio::test]

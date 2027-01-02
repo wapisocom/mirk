@@ -628,6 +628,9 @@ impl AppState {
                 }
                 // Not at the start: it has done so by a time that a wrong clock cannot change.
                 store.remove_old_copies();
+                if let Err(err) = state.tidy_copies().await {
+                    warn!("tidying the copies of projects failed: {err:#}");
+                }
                 let tidied = state.clone();
                 drop(tokio::task::spawn_blocking(move || {
                     if let Err(err) = tidied.tidy_changes() {

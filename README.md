@@ -95,6 +95,8 @@ imported from a small sample Claude Code transcript.
 - **One row per conversation.** The tools keep several files for one conversation: older copies, forks, parts from
   before a new session. Mirk shows the conversation once, with its forks and earlier parts below it. Names and
   the archive come from the Claude app; chats can be renamed (double-click) and archived in Mirk too.
+- **Pin a chat** of any tool, and it stays at the top of the list. The right mouse button shows what else can be done with a
+  chat, a project, a message or code.
 - **Talk to the agent while it works.** Enter hands a message to Claude or Codex during the answer; Alt+Enter sends it
   afterwards. Pictures can go with a message.
 - **See every step.** Each answer has a line such as "14 steps, 3 commands, 1 failed". Open it to see what was done,
@@ -105,6 +107,12 @@ imported from a small sample Claude Code transcript.
   open beside the chat and follow every change.
 - **Changes.** See file by file what an answer or a whole chat changed, line by line. Comment on lines and send all
   comments as one message. Mirk keeps the lines for up to 30 days.
+- **Restore files.** Every message of yours can take the files back to how they were before it, with a list first and an
+  *Undo* afterwards. What you or something else changed stays, unless you say otherwise. Needs Git.
+- **Edit a message** and send it again. What came after it stays as an earlier version that you can use again.
+- **Plan first.** The agent says what it would do, and begins when you say so.
+- **Two agents, one project.** A chat can work in its own copy of the project, a Git worktree, so that two agents do not
+  change the same files. *Add to the project* brings its work in, beside your own changes and without a commit.
 - **Open in Claude / resume.** Jump back into the original tool with the right session id.
 
 ### Sessions and tasks

@@ -68,6 +68,102 @@ fn expect(conn: &Connection, thread_id: &str, task_id: &str, folder: &str) -> Re
     )?)
 }
 
+/// Writes the row of an entry and those of its files, in place of what was saved for it. Whether the
+/// chat is still there.
+pub(crate) fn put_changes(conn: &Connection, thread_id: &str, turn: &TurnChanges) -> Result<bool> {
+    if expect(conn, thread_id, &turn.task_id, &turn.folder)? == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE turn_changes SET at = ?3, folder = ?4, sight = ?5, base = ?6, mark = ?7,
+             files = ?8 WHERE thread_id = ?1 AND task_id = ?2",
+        params![
+            thread_id,
+            turn.task_id,
+            turn.at,
+            turn.folder,
+            enum_to_string(&turn.sight)?,
+            turn.base,
+            turn.mark,
+            turn.count,
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM turn_files WHERE thread_id = ?1 AND task_id = ?2",
+        [thread_id, &turn.task_id],
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO turn_files (thread_id, task_id, nr, path, kind, from_nr, additions,
+             deletions, before_sum, after_sum, is_exact, has_older)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    for file in &turn.files {
+        stmt.execute(params![
+            thread_id,
+            turn.task_id,
+            file.nr,
+            file.path,
+            enum_to_string(&file.kind)?,
+            file.from_nr,
+            file.additions,
+            file.deletions,
+            file.sums[0],
+            file.sums[1],
+            file.is_exact,
+            file.has_older,
+        ])?;
+    }
+    Ok(true)
+}
+
+/// In the order of the answers: that of one task, or all from a number on.
+pub(crate) fn changes_of(
+    conn: &Connection,
+    thread_id: &str,
+    task_id: Option<&str>,
+    from_seq: i64,
+) -> Result<Vec<TurnChanges>> {
+    let mut turns = conn.prepare_cached(
+        "SELECT task_id, at, folder, sight, base, mark, files FROM turn_changes
+          WHERE thread_id = ?1 AND (?2 IS NULL OR task_id = ?2) AND seq >= ?3 ORDER BY seq",
+    )?;
+    let turns = turns.query_map(params![thread_id, task_id, from_seq], |row| {
+        Ok(TurnChanges {
+            task_id: row.get(0)?,
+            at: row.get(1)?,
+            folder: row.get(2)?,
+            sight: enum_in(row, 3)?,
+            base: row.get(4)?,
+            mark: row.get(5)?,
+            count: row.get(6)?,
+            files: Vec::new(),
+        })
+    })?;
+    let mut turns = turns.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut files = conn.prepare_cached(
+        "SELECT nr, path, kind, from_nr, additions, deletions, before_sum, after_sum, is_exact,
+                has_older
+           FROM turn_files WHERE thread_id = ?1 AND task_id = ?2 ORDER BY nr",
+    )?;
+    for turn in &mut turns {
+        let rows = files.query_map([thread_id, &turn.task_id], |row| {
+            Ok(SavedFile {
+                nr: row.get(0)?,
+                path: row.get(1)?,
+                kind: enum_in(row, 2)?,
+                from_nr: row.get(3)?,
+                additions: row.get(4)?,
+                deletions: row.get(5)?,
+                sums: [row.get(6)?, row.get(7)?],
+                is_exact: row.get(8)?,
+                has_older: row.get(9)?,
+            })
+        })?;
+        turn.files = rows.collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(turns)
+}
+
 impl MirkStore {
     /// A tool starts for this answer; until its changes are saved, nobody knows them. `is_first`: its
     /// first call. What an earlier try of the same message changed stays, under another name.
@@ -96,49 +192,8 @@ impl MirkStore {
     pub fn save_changes(&self, thread_id: &str, turn: &TurnChanges) -> Result<Option<bool>> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if expect(&tx, thread_id, &turn.task_id, &turn.folder)? == 0 {
+        if !put_changes(&tx, thread_id, turn)? {
             return Ok(None);
-        }
-        tx.execute(
-            "UPDATE turn_changes SET at = ?3, folder = ?4, sight = ?5, base = ?6, mark = ?7,
-                 files = ?8 WHERE thread_id = ?1 AND task_id = ?2",
-            params![
-                thread_id,
-                turn.task_id,
-                turn.at,
-                turn.folder,
-                enum_to_string(&turn.sight)?,
-                turn.base,
-                turn.mark,
-                turn.count,
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM turn_files WHERE thread_id = ?1 AND task_id = ?2",
-            [thread_id, &turn.task_id],
-        )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO turn_files (thread_id, task_id, nr, path, kind, from_nr, additions,
-                     deletions, before_sum, after_sum, is_exact, has_older)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?;
-            for file in &turn.files {
-                stmt.execute(params![
-                    thread_id,
-                    turn.task_id,
-                    file.nr,
-                    file.path,
-                    enum_to_string(&file.kind)?,
-                    file.from_nr,
-                    file.additions,
-                    file.deletions,
-                    file.sums[0],
-                    file.sums[1],
-                    file.is_exact,
-                    file.has_older,
-                ])?;
-            }
         }
         let is_answered = tell_answer(&tx, thread_id, &turn.task_id)? > 0;
         tx.commit()?;
@@ -150,45 +205,7 @@ impl MirkStore {
         let mut guard = self.lock();
         // Rows and files of the same moment.
         let view = guard.transaction()?;
-        let mut turns = view.prepare_cached(
-            "SELECT task_id, at, folder, sight, base, mark, files FROM turn_changes
-              WHERE thread_id = ?1 AND (?2 IS NULL OR task_id = ?2) ORDER BY seq",
-        )?;
-        let turns = turns.query_map(params![thread_id, task_id], |row| {
-            Ok(TurnChanges {
-                task_id: row.get(0)?,
-                at: row.get(1)?,
-                folder: row.get(2)?,
-                sight: enum_in(row, 3)?,
-                base: row.get(4)?,
-                mark: row.get(5)?,
-                count: row.get(6)?,
-                files: Vec::new(),
-            })
-        })?;
-        let mut turns = turns.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut files = view.prepare_cached(
-            "SELECT nr, path, kind, from_nr, additions, deletions, before_sum, after_sum, is_exact,
-                    has_older
-               FROM turn_files WHERE thread_id = ?1 AND task_id = ?2 ORDER BY nr",
-        )?;
-        for turn in &mut turns {
-            let rows = files.query_map([thread_id, &turn.task_id], |row| {
-                Ok(SavedFile {
-                    nr: row.get(0)?,
-                    path: row.get(1)?,
-                    kind: enum_in(row, 2)?,
-                    from_nr: row.get(3)?,
-                    additions: row.get(4)?,
-                    deletions: row.get(5)?,
-                    sums: [row.get(6)?, row.get(7)?],
-                    is_exact: row.get(8)?,
-                    has_older: row.get(9)?,
-                })
-            })?;
-            turn.files = rows.collect::<rusqlite::Result<_>>()?;
-        }
-        Ok(turns)
+        changes_of(&view, thread_id, task_id, 0)
     }
 
     /// The names of the archives that belong to the chat.
@@ -217,15 +234,18 @@ impl MirkStore {
 /// Puts `files` and `sight` into the message that answers the task, if both are there by now. How many
 /// messages: 0 or 1.
 pub(crate) fn tell_answer(conn: &Connection, thread_id: &str, task_id: &str) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE chat_messages
-            SET work_json = json_set(work_json, '$.files', c.files, '$.sight', c.sight)
-           FROM turn_changes c
-          WHERE c.thread_id = ?1 AND c.task_id = ?2 AND chat_messages.thread_id = ?1
-            AND json_valid(chat_messages.work_json)
-            AND json_extract(chat_messages.work_json, '$.task') = ?2",
-        [thread_id, task_id],
-    )?)
+    let tell = |table: &str| {
+        let sql = format!(
+            "UPDATE {table}
+                SET work_json = json_set(work_json, '$.files', c.files, '$.sight', c.sight)
+               FROM turn_changes c
+              WHERE c.thread_id = ?1 AND c.task_id = ?2 AND {table}.thread_id = ?1
+                AND json_valid({table}.work_json)
+                AND json_extract({table}.work_json, '$.task') = ?2"
+        );
+        conn.execute(&sql, [thread_id, task_id])
+    };
+    Ok(tell("chat_messages")? + tell("earlier_messages")?)
 }
 
 #[cfg(test)]

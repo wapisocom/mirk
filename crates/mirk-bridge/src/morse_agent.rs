@@ -7,7 +7,7 @@
 //! direct questions AND reading, searching, creating, editing files, and running commands inside
 //! the active project workspace without needing any external CLI or Python setup.
 
-use crate::agents::{StepNews, StepWhat};
+use crate::agents::{Access, StepNews, StepWhat};
 use crate::providers::{ProviderId, ProviderModelSpec, RealGitDiff};
 use crate::sdk_bin::apply_no_window_tokio;
 use crate::session_importer::{
@@ -861,6 +861,8 @@ struct WorkspaceEditTracker {
     tasks: Vec<MorseTaskStep>,
     /// "Ask First" without an approval: nothing on this computer may change.
     read_only: bool,
+    /// Only a plan is wanted.
+    plans: bool,
     /// A command can change files that nobody here has seen.
     ran_command: bool,
 }
@@ -1514,7 +1516,14 @@ async fn execute_workspace_tool(
     if tracker.read_only && !only_reads(name) {
         return json!({
             "ok": false,
-            "error": "Ask First is on: this request may only read. Say what you would change and that the user can ask for it directly to approve it."
+            "error": "This request may only read. Say what you would change."
+        });
+    }
+    if tracker.plans && step_of(name, args, workspace_root).is_none() {
+        // The steps of a plan that nobody has started are no open work.
+        return json!({
+            "ok": false,
+            "error": "Nothing is carried out yet, so there is no checklist. Write the whole plan in your answer."
         });
     }
     match name {
@@ -2871,11 +2880,19 @@ fn finalize_answer_with_save_audit(
     }
 }
 
+/// Whether the model gets the tools that change something.
+fn only_reads_with(access: Access) -> bool {
+    matches!(access, Access::ReadOnly | Access::Plan | Access::Ask)
+}
+
 /// What changes from turn to turn, for the end of the newest message: in the system prompt it
 /// would make the whole conversation after it cost the full price again.
-fn turn_note(read_only: bool, tasks: &[MorseTaskStep], auto_finish: bool) -> Option<String> {
+fn turn_note(access: Access, tasks: &[MorseTaskStep], auto_finish: bool) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    if read_only {
+    if access == Access::Plan {
+        return Some("PLAN FIRST MODE (overrides WORKSPACE AUTO-PERMISSIONS and the CRITICAL FILE-SAVE RULE): this request only makes a plan. Only read and search.".to_string());
+    }
+    if only_reads_with(access) {
         parts.push("ASK FIRST MODE (overrides WORKSPACE AUTO-PERMISSIONS): the user has not approved changes for this request. Only read and search. If a change is needed, describe it and say that asking for it directly will show an approval button.".to_string());
     }
     if !tasks.is_empty() {
@@ -2924,7 +2941,7 @@ pub async fn execute_morse_agent_turn_streaming_with_diff(
         user_prompt,
         &[],
         false,
-        false,
+        Access::FullAuto,
         on_progress,
     )
     .await
@@ -2943,9 +2960,10 @@ pub async fn execute_morse_agent_turn_streaming_with_tasks(
     user_prompt: &str,
     initial_tasks: &[MorseTaskStep],
     auto_finish: bool,
-    read_only: bool,
+    access: Access,
     on_progress: Option<MorseProgressCallback<'_>>,
 ) -> Result<MorseTurnOutcome> {
+    let read_only = only_reads_with(access);
     let base = normalize_morse_base_url(Some(base_url));
     let key = validate_api_key_input(api_key)?;
     let client = morse_http_client();
@@ -3017,7 +3035,7 @@ Rules:\n\
     // The user's own words first: the next turn sends them again without the note.
     messages.push(json!({
         "role": "user",
-        "content": match turn_note(read_only, initial_tasks, auto_finish) {
+        "content": match turn_note(access, initial_tasks, auto_finish) {
             Some(note) => format!("{user_prompt}\n\n{note}"),
             None => user_prompt.to_string(),
         },
@@ -3047,6 +3065,7 @@ Rules:\n\
     let mut tracker = WorkspaceEditTracker {
         tasks: initial_tasks.to_vec(),
         read_only,
+        plans: access == Access::Plan,
         ..Default::default()
     };
     let mut save_gate_nudged = false;
@@ -4763,8 +4782,14 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
         let mut tracker = WorkspaceEditTracker {
             read_only: true,
+            plans: true,
             ..Default::default()
         };
+        // The steps of a plan are no open work of the chat.
+        let steps = json!({ "steps": ["Drop the table"] });
+        let result = execute_workspace_tool(&dir, "plan_tasks", &steps, &mut tracker, None).await;
+        assert!(result["error"].as_str().unwrap().contains("in your answer"));
+        assert!(tracker.tasks.is_empty());
         for (tool, args) in [
             ("write_file", json!({ "path": "a.txt", "content": "x" })),
             ("delete_file", json!({ "path": "a.txt" })),
@@ -5522,7 +5547,7 @@ mod tests {
                 &prompt,
                 &tasks,
                 true,
-                false,
+                Access::FullAuto,
                 None,
             )
             .await
@@ -5671,12 +5696,13 @@ mod tests {
                 status: status.to_string(),
             }]
         };
-        for (tasks, auto_finish, read_only) in [
-            (step("pending"), true, false),
-            (step("completed"), true, false),
-            (Vec::new(), true, false),
-            (Vec::new(), false, true),
-            (Vec::new(), false, false),
+        for (tasks, auto_finish, access) in [
+            (step("pending"), true, Access::AutoEdit),
+            (step("completed"), true, Access::AutoEdit),
+            (Vec::new(), true, Access::AutoEdit),
+            (Vec::new(), false, Access::Ask),
+            (Vec::new(), false, Access::FullAuto),
+            (Vec::new(), false, Access::Plan),
         ] {
             execute_morse_agent_turn_streaming_with_tasks(
                 &base,
@@ -5688,14 +5714,14 @@ mod tests {
                 "What is next?",
                 &tasks,
                 auto_finish,
-                read_only,
+                access,
                 None,
             )
             .await
             .unwrap();
         }
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 5);
+        assert_eq!(bodies.len(), 6);
         assert!(bodies
             .iter()
             .all(|b| messages_of(b)[0] == messages_of(&bodies[0])[0]));
@@ -5709,6 +5735,7 @@ mod tests {
         assert!(last[2].contains("AUTO-FINISH GOAL MODE"));
         assert!(last[3].contains("ASK FIRST MODE") && last[3].contains("Only read and search"));
         assert_eq!(last[4], "What is next?");
+        assert!(last[5].contains("PLAN FIRST MODE") && !last[5].contains("ASK FIRST"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

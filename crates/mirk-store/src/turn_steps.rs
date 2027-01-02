@@ -45,6 +45,16 @@ pub(crate) fn enum_in<T: DeserializeOwned>(
 }
 
 impl MirkStore {
+    /// Whether a command of the answer has this word in it.
+    pub fn task_ran(&self, thread_id: &str, task_id: &str, word: &str) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_steps
+              WHERE thread_id = ?1 AND task_id = ?2 AND instr(title, ?3) > 0)",
+            [thread_id, task_id, word],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The message begins to run: what a first try of it did does not count.
     pub fn begin_steps(&self, thread_id: &str, task_id: &str) -> Result<()> {
         self.lock().execute(
@@ -379,7 +389,8 @@ pub(crate) mod tests {
         drop(store);
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "ALTER TABLE chat_messages DROP COLUMN work_json;
+            "DROP VIEW all_chat_messages;
+             ALTER TABLE chat_messages DROP COLUMN work_json;
              DROP TABLE turn_steps; DROP TABLE turn_files; DROP TABLE turn_changes;
              PRAGMA user_version = 15;",
         )

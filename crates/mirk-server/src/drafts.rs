@@ -235,6 +235,8 @@ impl Draft {
                 .then(|| stopped_verdict(steps, self.reworked)),
             pictures: Vec::new(),
             work: Some(AnswerWork::of(&self.task_id)),
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         })

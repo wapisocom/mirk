@@ -319,9 +319,24 @@ body.is-desktop-app .app-titlebar {
 }
 
 .crumb-folder {
-  color: var(--text-secondary);
-  font-weight: 500;
   flex-shrink: 0;
+  margin: 0 -4px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.crumb-folder:not(:disabled) {
+  cursor: pointer;
+}
+
+.crumb-folder:not(:disabled):hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
 }
 
 .crumb-sep {
@@ -340,11 +355,18 @@ body.is-desktop-app .app-titlebar {
 @media (max-width: 600px) {
   /* The name of the chat needs the room of all other words. */
   .titlebar-wordmark,
-  .crumb-folder,
-  .crumb-sep,
+  .crumb-folder:disabled,
+  .crumb-folder:disabled + .crumb-sep,
   .open-claude-btn span,
   #immersive-stage-btn-label {
     display: none;
+  }
+  /* It is a button as well: here is where a copy of the project is removed or put back. */
+  .crumb-folder {
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .titlebar-center {
     padding: 0 4px;
@@ -1666,9 +1688,11 @@ body.is-desktop-app .app-titlebar {
   transition: opacity 160ms var(--ease-apple);
 }
 
+/* What can be done with one's own message is always in sight. */
 .msg-actions.is-user {
   justify-content: flex-end;
   margin-top: 2px;
+  opacity: 1;
 }
 
 .msg-ai-wrap:hover .msg-actions,
@@ -1679,6 +1703,20 @@ body.is-desktop-app .app-titlebar {
 
 .msg-act {
   padding: 0 7px;
+  color: var(--text-muted);
+}
+
+.msg-act[hidden] {
+  display: none;
+}
+
+.msg-act[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.msg-act[aria-disabled="true"]:hover {
+  background: none;
   color: var(--text-muted);
 }
 
@@ -5068,6 +5106,164 @@ html.theme-switching *::after {
   max-width: 220px;
 }
 
+/* ---------- A message that is edited, and what stood in its place before ---------- */
+.msg-user-wrap.is-edited > :not(.msg-edit) {
+  display: none;
+}
+
+.msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background-color: var(--bg-composer);
+  box-shadow: var(--shadow-composer);
+}
+
+.msg-edit .composer-textarea {
+  min-height: 24px;
+  max-height: 50vh;
+}
+
+.msg-edit-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.msg-edit-notes:empty,
+.msg-edit-problem:empty {
+  display: none;
+}
+
+.msg-edit-notes p,
+.msg-edit-problem {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.msg-edit-notes b {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.msg-edit-problem {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--status-err);
+}
+
+.msg-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.files-too {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.files-too > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.files-too strong {
+  display: block;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.files-too .apple-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.versions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  width: 100%;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.earlier-version {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: rgba(127, 127, 138, 0.04);
+}
+
+.earlier-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.earlier-when {
+  margin-inline-start: auto;
+}
+
+.earlier-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: min(420px, 60vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.earlier-messages:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.earlier-user {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: 8px 12px;
+  border-radius: 14px 14px 4px 14px;
+  background-color: var(--bg-user-bubble);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.earlier-answer {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.earlier-answer > span:first-child {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
 /* ---------- Steps of an answer ---------- */
 .work-line {
   display: flex;
@@ -5299,6 +5495,14 @@ html.theme-switching *::after {
   border-radius: 999px;
   background-color: var(--status-ok);
   flex-shrink: 0;
+}
+#toggle-terminal-top-btn {
+  position: relative;
+}
+#toggle-terminal-top-btn .terminal-pill-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
 }
 .terminal-pill-dot.is-running {
   background-color: var(--status-warn);
@@ -5676,6 +5880,11 @@ html.theme-switching *::after {
 .selector-pill.is-autofinish-on {
   border-color: rgba(52, 211, 153, 0.36);
   color: var(--text-primary);
+}
+
+.selector-pill.is-plan-on {
+  border-color: color-mix(in srgb, var(--focus-ring) 55%, var(--border-strong));
+  background-color: color-mix(in srgb, var(--focus-ring) 13%, var(--bg-elevated));
 }
 
 .selector-pill.is-autofinish-on .autofinish-pill-dot {
@@ -6857,6 +7066,237 @@ html.theme-switching *::after {
   animation: msgInAi 420ms var(--ease-out-soft) both;
 }
 
+/* ---------- Plan first ---------- */
+.proposal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 16px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background-color: var(--bg-composer);
+}
+
+.proposal.is-over {
+  border-color: var(--border-subtle);
+  background-color: transparent;
+}
+
+.proposal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.proposal-head strong {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.proposal-note {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--status-warn);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.proposal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 4px;
+}
+
+.proposal-actions[hidden] {
+  display: none;
+}
+
+.proposal-how {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Restore files ---------- */
+/* What Mirk did with files, as a quiet line of the chat. */
+.files-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.files-line .work-files {
+  color: var(--text-secondary);
+}
+
+.restore-sheet {
+  max-width: 520px;
+}
+
+.restore-body {
+  gap: 10px;
+  min-height: 84px;
+  font-size: 12.5px;
+}
+
+.restore-when,
+.restore-notice {
+  margin: 0;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.restore-when b {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.restore-notice {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.restore-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.restore-files li,
+.restore-files label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+}
+
+.restore-files li {
+  padding: 3px 0;
+}
+
+.restore-files label {
+  flex: 1;
+}
+
+.restore-name {
+  flex: 1 1 0;
+  min-width: 0;
+  /* Cut at the end, several files of one folder would look the same. */
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.restore-more {
+  align-self: flex-start;
+}
+
+.restore-name > span,
+.restore-why,
+.restore-kind {
+  color: var(--text-muted);
+}
+
+.restore-kind {
+  flex-shrink: 0;
+  font-size: 11.5px;
+}
+
+.restore-kind.is-delete {
+  color: var(--diff-del-fg);
+}
+
+.restore-why {
+  flex-basis: 100%;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.restore-files label .restore-why {
+  padding-inline-start: 21px;
+}
+
+.restore-sheet input[type="checkbox"] {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--btn-solid-bg);
+  align-self: center;
+}
+
+.restore-all {
+  display: flex;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.restore-all input[type="checkbox"] {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+.restore-all b {
+  display: block;
+  font-weight: 600;
+}
+
+.restore-all span span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.restore-busy {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.restore-busy.is-holding {
+  border-color: var(--border-strong);
+}
+
+.restore-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.restore-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.restore-foot [hidden] {
+  display: none;
+}
+
 /* An agent works in this chat's session somewhere else. */
 .chat-column.outside-work {
   flex-direction: row;
@@ -6897,6 +7337,38 @@ html.theme-switching *::after {
   gap: 8px;
   min-width: 0;
   min-height: 32px;
+}
+
+/* What the person has to decide, with its buttons: these go below it when there is no room. */
+.background-row.is-asking {
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 3px 0;
+}
+
+.background-words {
+  flex: 1 1 220px;
+  min-width: 0;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.background-words b {
+  font-weight: 600;
+}
+
+.background-words > span {
+  display: block;
+  color: var(--text-muted);
+}
+
+.background-words > .is-problem {
+  color: var(--status-err);
+}
+
+.msg-edit [data-edit-folder]:empty {
+  display: none;
 }
 
 .background-title {
@@ -8240,6 +8712,11 @@ body.is-session-page .mirk-toast {
   direction: ltr;
   unicode-bidi: isolate;
   tab-size: 4;
+}
+
+.approval-plan {
+  max-height: 420px;
+  overflow: auto;
 }
 
 .approval-detail .is-add {
@@ -9910,4 +10387,131 @@ button.diff-more:hover {
   font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+/* ---------- The menu of the right button ---------- */
+.app-menu {
+  position: fixed;
+  z-index: 9000;
+  display: none;
+  flex-direction: column;
+  min-width: 188px;
+  max-width: 320px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background-color: var(--bg-sidebar);
+  box-shadow: var(--shadow-modal);
+  outline: none;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-menu.is-open {
+  display: flex;
+}
+
+.app-menu-item {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 27px;
+  padding: 0 9px;
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.app-menu-item.is-at {
+  background-color: var(--bg-active);
+}
+
+.app-menu-item[aria-disabled="true"] {
+  opacity: 0.45;
+}
+
+.app-menu-item.is-danger.is-at,
+.app-menu-item.is-armed {
+  color: var(--status-err);
+}
+
+.app-menu-item.is-armed {
+  background-color: color-mix(in srgb, var(--status-err) 14%, transparent);
+  font-weight: 600;
+}
+
+.app-menu-item kbd {
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.5px;
+}
+
+.app-menu-line {
+  flex-shrink: 0;
+  height: 1px;
+  margin: 4px 9px;
+  background-color: var(--border-subtle);
+}
+
+@media (hover: none) {
+  .app-menu-item {
+    min-height: 40px;
+  }
+}
+
+/* ---------- Pinned chats ---------- */
+.pinned-group {
+  margin-bottom: 8px;
+}
+
+/* A third button at the end of a row. */
+.thread-pin-btn {
+  right: 52px;
+}
+
+.thread-row:not(.can-archive) .thread-pin-btn {
+  right: 28px;
+}
+
+.thread-row:not(:has([data-del-thread])) .thread-pin-btn {
+  right: 4px;
+}
+
+.thread-pin-btn:hover {
+  color: var(--text-primary);
+}
+
+.can-pin:hover .thread-select-btn,
+.can-pin:focus-within .thread-select-btn {
+  padding-right: 78px;
+}
+
+.can-pin:not(.can-archive):hover .thread-select-btn,
+.can-pin:not(.can-archive):focus-within .thread-select-btn {
+  padding-right: 54px;
+}
+
+.can-pin:not(:has([data-del-thread])):hover .thread-select-btn,
+.can-pin:not(:has([data-del-thread])):focus-within .thread-select-btn {
+  padding-right: 30px;
+}
+
+.can-pin:hover .thread-time,
+.can-pin:focus-within .thread-time {
+  display: none;
+}
+
+.can-pin:has(.is-confirming) .thread-pin-btn {
+  display: none;
+}
+
+.can-pin:has(.is-confirming) .thread-select-btn {
+  padding-right: 64px;
 }

@@ -427,7 +427,7 @@ pub(crate) async fn list_handler(
         Err(refused) => return refused,
     };
     let messages = state.store.last_messages(&thread_id, LAST_MESSAGES);
-    let (messages, _) = messages.unwrap_or_default();
+    let messages = messages.unwrap_or_default().messages;
     let mut texts = Vec::new();
     for message in messages {
         let changed = message.code_diff.map(|diff| diff.file_path);

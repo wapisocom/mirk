@@ -1,6 +1,7 @@
 //! What the tools do for an answer, step by step.
 
 use crate::file_changes::Sight;
+use crate::restore::FilesNote;
 use serde::{Deserialize, Serialize};
 
 /// So many steps of an answer are kept with their words. The others are only counted.
@@ -83,6 +84,9 @@ pub struct AnswerWork {
     pub files: u32,
     #[serde(default)]
     pub sight: Sight,
+    /// This is no answer: Mirk itself wrote the files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_mirk: Option<Box<FilesNote>>,
 }
 
 impl AnswerWork {

@@ -135,8 +135,10 @@ impl MirkStore {
                 let mut count = 0;
                 read(&mut |conn| {
                     let mut stmt = conn.prepare_cached(
+                        // What Mirk tells the agent about restored files stands nowhere in the chat.
                         "SELECT seq, content, message_id, role, created_at FROM chat_messages
-                          WHERE thread_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+                          WHERE thread_id = ?1 AND seq < ?2 AND message_id NOT GLOB 'restore-*'
+                          ORDER BY seq DESC LIMIT ?3",
                     )?;
                     let mut rows = stmt.query(params![thread.thread_id, before, AT_ONCE as i64])?;
                     while let Some(row) = rows.next()? {
@@ -388,6 +390,20 @@ mod tests {
             hits_of(&excerpt_of("cafe\u{301} noir", "café")),
             ["cafe\u{301}"]
         );
+    }
+
+    #[test]
+    fn what_mirk_tells_only_the_agent_is_not_found() {
+        let store = store_with(&[("t1", &["Make it blue"])]);
+        let words = "Read a file again before you edit it.";
+        let id = format!("{}1", mirk_core::notes::Note::FILES);
+        let note = MirkStore::note_of("t1", id, "assistant", words.to_string());
+        store.append_message(&note).unwrap();
+        let find = |words: &str| {
+            let found = store.search_messages(words, None, &LIMITS, &|| true);
+            found.unwrap().chats.len()
+        };
+        assert_eq!([find("blue"), find("again")], [1, 0]);
     }
 
     #[test]

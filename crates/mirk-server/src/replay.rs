@@ -211,6 +211,8 @@ fn record(role: &str, at: usize, content: &str) -> ChatMessageRecord {
         arbiter: None,
         pictures: Vec::new(),
         work: None,
+        planning: None,
+        plan_state: None,
         needs_approval: false,
         created_at: String::new(),
     }

@@ -63,7 +63,7 @@
       <div id="titlebar-drag-zone" class="titlebar-center" data-win-drag="1">
         <div class="titlebar-crumb-pill" data-win-drag="1">
           <span id="session-live-dot" class="state-dot"></span>
-          <span id="crumb-folder-text" class="crumb-folder">Workspace</span>
+          <button id="crumb-folder-text" type="button" class="crumb-folder" disabled>Workspace</button>
           <span id="crumb-computer" class="crumb-computer" hidden></span>
           <span class="crumb-sep">/</span>
           <span id="crumb-thread-text" class="crumb-thread">Ready</span>
@@ -109,6 +109,7 @@
 
         <button id="toggle-terminal-top-btn" type="button" class="tb-icon-btn" title="Toggle workspace terminal (Ctrl+`)" aria-label="Toggle workspace terminal" aria-controls="workspace-terminal-dock" aria-expanded="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span id="terminal-pill-dot" class="terminal-pill-dot" style="display:none;" aria-hidden="true"></span>
         </button>
 
         <button id="toggle-right-btn" type="button" class="tb-icon-btn" title="Toggle tasks &amp; workflow panel (Ctrl+J)" aria-label="Toggle tasks panel" aria-controls="drawer-right" aria-expanded="true">
@@ -269,6 +270,8 @@
                 <div id="skill-suggest-chips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
               </div>
 
+              <div id="folder-busy" class="background-work" role="group" aria-label="Another chat works in this folder" hidden></div>
+              <div id="copy-row" class="background-work" role="group" aria-label="The copy of the project" hidden></div>
               <div id="background-work" class="background-work" role="group" aria-label="Running in the background" hidden></div>
 
               <div id="comments-note" class="background-work" role="group" aria-label="Comments on the changes" hidden>
@@ -310,6 +313,11 @@
                       <span id="permissions-pill-label">Auto-Edit</span>
                     </button>
 
+                    <button id="plan-first-pill-btn" type="button" class="selector-pill" aria-pressed="false">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><line x1="4" y1="6" x2="4" y2="6"/><line x1="4" y1="12" x2="4" y2="12"/><line x1="4" y1="18" x2="4" y2="18"/></svg>
+                      <span>Plan first</span>
+                    </button>
+
                     <button id="autofinish-pill-btn" type="button" class="selector-pill is-autofinish-on" aria-pressed="true" title="Auto-Finish Goal Mode: plans checklist steps and keeps running API continuation passes until every task step is completed">
                       <span class="autofinish-pill-dot" aria-hidden="true"></span>
                       <span>Auto-Finish</span>
@@ -323,12 +331,6 @@
                     <button id="connect-pill-btn" type="button" class="selector-pill connect-pill" aria-haspopup="dialog" title="Work on another computer through your ssh">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7" y2="7.5"/><line x1="7" y1="16.5" x2="7" y2="16.5"/></svg>
                       <span id="connect-pill-label">Connect</span>
-                    </button>
-
-                    <button id="toggle-terminal-pill-btn" type="button" class="selector-pill" title="Toggle AI-synced workspace terminal (Ctrl+`)" aria-controls="workspace-terminal-dock" aria-expanded="false">
-                      <span id="terminal-pill-dot" class="terminal-pill-dot" style="display:none;" aria-hidden="true"></span>
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-                      <span>Terminal</span>
                     </button>
 
                     <div id="model-popover" class="popover-menu model-popover-menu" role="group" aria-label="Model"></div>
@@ -704,6 +706,45 @@
         <input id="folder-search" class="remote-input" type="text" spellcheck="false" aria-label="Search projects or paste a path" placeholder="Search projects or paste a path" />
       </form>
       <div id="folder-body" class="modal-body folder-body"></div>
+    </div>
+  </div>
+
+  <!-- What goes back to before a message. Nothing is written until the button is pressed. -->
+  <div id="restore-backdrop" class="modal-backdrop">
+    <div class="modal-sheet restore-sheet" role="dialog" aria-modal="true" aria-labelledby="restore-title" tabindex="-1">
+      <div class="modal-header">
+        <strong id="restore-title">Restore files</strong>
+        <button id="restore-close" type="button" class="tb-icon-btn" aria-label="Close dialog"><span aria-hidden="true">✕</span></button>
+      </div>
+      <div id="restore-body" class="modal-body restore-body"></div>
+      <div class="restore-foot">
+        <p id="restore-problem" class="remote-hint remote-error" role="alert"></p>
+        <p id="restore-safe" class="remote-hint">Mirk keeps the files as they are now. You can undo this for 30 days.</p>
+        <div class="restore-buttons">
+          <button id="restore-cancel" type="button" class="quiet-btn">Cancel</button>
+          <button id="restore-go" type="button" class="quiet-btn is-solid">Restore files</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- The copy of the project that a chat works in -->
+  <div id="copy-backdrop" class="modal-backdrop">
+    <div class="modal-sheet restore-sheet" role="dialog" aria-modal="true" aria-labelledby="copy-title" tabindex="-1">
+      <div class="modal-header">
+        <strong id="copy-title">Copy of the project</strong>
+        <button id="copy-close" type="button" class="tb-icon-btn" aria-label="Close dialog"><span aria-hidden="true">✕</span></button>
+      </div>
+      <div id="copy-body" class="modal-body restore-body"></div>
+      <div class="restore-foot">
+        <p id="copy-problem" class="remote-hint remote-error" role="alert"></p>
+        <p id="copy-safe" class="remote-hint"></p>
+        <div class="restore-buttons">
+          <button id="copy-cancel" type="button" class="quiet-btn">Cancel</button>
+          <button id="copy-other" type="button" class="quiet-btn" hidden></button>
+          <button id="copy-go" type="button" class="quiet-btn is-solid"></button>
+        </div>
+      </div>
     </div>
   </div>
 

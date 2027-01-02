@@ -2,7 +2,7 @@
 //! want (the tool `AskUserQuestion`, which comes the same way).
 
 use super::super::{ApprovalRequest, Decision, Question};
-use super::words::{cut, mcp_tool, one_line, short_path};
+use super::words::{cut, is_plan_file, mcp_tool, one_line, short_path};
 use crate::session_importer::plain;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ const MAX_SCOPE: usize = 600;
 pub(super) const NOT_ALLOWED: &str = "The person did not allow this.";
 pub(super) const CLOSED: &str =
     "The person closed the question without an answer. Go on without it, or stop here.";
+pub(super) const ONLY_PLANS: &str = "This message only makes a plan: nothing is changed and no \
+     command runs now. Put it into the plan.";
 
 /// An open question.
 pub(super) struct Ask {
@@ -113,6 +115,22 @@ impl Ask {
             Decision::Allow => Ok(self.allow(self.input.clone(), &[])),
             Decision::AllowForSession => Ok(self.allow(self.input.clone(), &self.session_rules)),
         }
+    }
+
+    /// Claude hears why and goes on.
+    pub(super) fn refused(&self, why: &str) -> Value {
+        self.deny(why, false)
+    }
+
+    /// The plan that Claude has made.
+    pub(super) fn plan(&self) -> Option<String> {
+        let plan = self.input["plan"].as_str()?.trim();
+        (!plan.is_empty()).then(|| plan.to_string())
+    }
+
+    /// Whether Claude wants to write a plan of its own, which is no file of the project.
+    pub(super) fn is_about_a_plan_file(&self) -> bool {
+        self.input["file_path"].as_str().is_some_and(is_plan_file)
     }
 
     /// The answer when the person stops the turn.
@@ -241,7 +259,7 @@ fn title(tool: &str, request: &Value) -> String {
         "Glob" | "Grep" => "Search in files",
         "WebFetch" => "Open a web page",
         "WebSearch" => "Search the web",
-        "ExitPlanMode" => "Start with this plan",
+        "ExitPlanMode" => "Plan",
         "AskUserQuestion" => "Claude has a question",
         _ => {
             let name = request["display_name"].as_str();

@@ -317,13 +317,14 @@ impl MirkStore {
     /// in `imported_sources`, so older versions can still open the database. Its `imported_title`
     /// holds the names that the vendor's list gives the session, separated by commas. Of a session
     /// without a chat only the names are kept, see [`Self::remote_names_without_chat`]. Nothing
-    /// else of the chat changes. Returns how many marks and names are new.
+    /// else of the chat changes, except that it gets the pin of its session. Returns how many marks,
+    /// names and pins are new.
     pub fn mark_remote_sessions(&self, sessions: &[RemoteMark]) -> Result<usize> {
         let mut new = 0;
         // A scan names the same sessions each time, so this mostly only reads. One lock per
         // session lets others in between.
         for RemoteMark { tool, id, names } in sessions {
-            let conn = self.lock();
+            let mut conn = self.lock();
             let Some(thread_id) = thread_of_session_in(&conn, id)? else {
                 let names = names.iter().map(String::as_str);
                 let names = names.filter(|name| is_plain(name));
@@ -339,6 +340,11 @@ impl MirkStore {
                     all.push(name);
                 }
             }
+            let is_same_chat = known.as_ref().is_some_and(|(of, _)| *of == thread_id);
+            let old: Vec<&str> = old.split(',').filter(|_| is_same_chat).collect();
+            let added = all.iter().copied().filter(|name| !old.contains(name));
+            let added: Vec<&str> = added.collect();
+            new += pins::go_to_own_chat(&mut conn, &all, &added, &thread_id)?;
             let all = all.join(",");
             if known
                 .as_ref()

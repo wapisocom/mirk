@@ -10,7 +10,7 @@ mod tools_app;
 use fake_agent::FakeAgent;
 use mirk_bridge::ProviderId;
 use mirk_core::protocol::ServerWsEvent;
-use mirk_store::{ImportedMessageInput, MirkStore, NewRemoteChat};
+use mirk_store::{ImportedMessageInput, MirkStore, NewRemoteChat, RemoteMark};
 use reqwest::Method;
 use serde_json::{json, Value};
 use tools_app::{claude, codex, new_id, says, until, App};
@@ -387,6 +387,103 @@ async fn a_session_in_the_cloud_is_one_chat_that_follows_it() {
     let local = app.chat().await;
     assert_eq!(refresh(&app, &local).await.0, 409);
     assert_eq!(app.claude.off_script(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_session_is_pinned_also_before_it_has_a_chat() {
+    let steps = [
+        listed(&[session("A", "Fix", 5, json!({}))]),
+        read("A", &[said("user", "u1", 1, "Fix it")]),
+    ];
+    let mut app = App::start(claude(&[helper(&steps)]), codex(&[]), CLAUDE).await;
+    let tool = sessions(&mut app, true).await;
+    assert_eq!(row(&tool, "A")["pinned_at"], Value::Null);
+    let pin = |is_pinned: bool| json!({ "session": "A", "pinned": is_pinned });
+    assert_eq!(app.call(Method::POST, "/pins", pin(true)).await.0, 204);
+    let tool = sessions(&mut app, false).await;
+    assert!(row(&tool, "A")["pinned_at"].is_string(), "{tool}");
+
+    let chat = opened(&app, "A").await;
+    let tool = sessions(&mut app, false).await;
+    assert_eq!(row(&tool, "A")["pinned_at"], Value::Null);
+    let found = app.get("/threads?origin=remote&pinned=true").await;
+    assert_eq!(found["threads"][0]["thread_id"], chat, "{found}");
+    // The page that asks does not know the chat.
+    assert_eq!(app.call(Method::POST, "/pins", pin(false)).await.0, 204);
+    let found = app.get("/threads?pinned=true").await;
+    assert_eq!(found["threads"], json!([]));
+    app.close().await;
+}
+
+/// It was opened for other devices again, and has no chat here yet.
+#[tokio::test]
+async fn a_pin_stays_when_a_session_gets_another_name() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let marked = |names: &[&str]| {
+        let names = names.iter().map(ToString::to_string).collect();
+        let (tool, id) = ("claude".to_string(), "s".to_string());
+        vec![RemoteMark { tool, id, names }]
+    };
+    store.mark_remote_sessions(&marked(&["One"])).unwrap();
+    let both = [bridge("Two", 5), bridge("One", 4)];
+    let tool = claude(&[helper(&[listed(&both[1..]), listed(&both)])]);
+    let mut app = App::start_with(store, tool, codex(&[]), CLAUDE).await;
+    sessions(&mut app, true).await;
+    let pin = |name: &str, pinned: bool| json!({ "session": name, "pinned": pinned });
+    let done = app.call(Method::POST, "/pins", pin("One", true)).await;
+    assert_eq!(done.0, 204);
+    let names = marked(&["One", "Two"]);
+    app.store.mark_remote_sessions(&names).unwrap();
+    let tool = sessions(&mut app, true).await;
+    assert_eq!(tool["sessions"].as_array().unwrap().len(), 1, "{tool}");
+    assert!(row(&tool, "Two")["pinned_at"].is_string(), "{tool}");
+    let done = app.call(Method::POST, "/pins", pin("Two", true)).await;
+    assert_eq!(done.0, 204);
+    assert_eq!(app.store.pinned_sessions().unwrap().len(), 1);
+    let done = app.call(Method::POST, "/pins", pin("Two", false)).await;
+    assert_eq!(done.0, 204);
+    assert!(app.store.pinned_sessions().unwrap().is_empty());
+    app.close().await;
+}
+
+/// Mirk had only a copy of the session, or nothing but its name.
+#[tokio::test]
+async fn the_pin_of_a_session_goes_to_the_chat_that_it_gets() {
+    let store = MirkStore::open_in_memory().unwrap();
+    let copy = copy_of(&store, "Copied");
+    let list = [bridge("Copied", 5), bridge("Named", 4)];
+    let tool = claude(&[helper(&[listed(&list), listed(&list)])]);
+    let mut app = App::start_with(store, tool, codex(&[]), CLAUDE).await;
+    sessions(&mut app, false).await;
+    for body in [
+        json!({ "threads": [copy], "pinned": true }),
+        json!({ "session": "Named", "pinned": true }),
+    ] {
+        assert_eq!(app.call(Method::POST, "/pins", body).await.0, 204);
+    }
+    // With the same words at the same minute they would be one chat.
+    let own = [(1, "Copied"), (2, "Named")].map(|(at, name)| transcript(&app, at, name));
+    scan(&app).await;
+    let own = own.map(|id| chat_of(&app, &id));
+    let tool = sessions(&mut app, true).await;
+    assert_eq!(row(&tool, "Named")["pinned_at"], Value::Null, "{tool}");
+    let found = app.get("/threads?pinned=true").await;
+    let found = found["threads"].as_array().unwrap().iter();
+    let mut found: Vec<_> = found.map(|chat| chat["thread_id"].clone()).collect();
+    found.sort_by_key(ToString::to_string);
+    let mut expected = own.clone().map(Value::from);
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(found, expected);
+
+    // A page with an older list does not know that there is a chat.
+    for is_pinned in [false, true] {
+        let body = json!({ "session": "Named", "pinned": is_pinned });
+        assert_eq!(app.call(Method::POST, "/pins", body).await.0, 204);
+        let chat = app.store.get_thread(&own[1]).unwrap().unwrap();
+        assert_eq!(chat.pinned_at.is_some(), is_pinned);
+    }
+    assert!(app.store.pinned_sessions().unwrap().is_empty());
+    app.close().await;
 }
 
 #[tokio::test]

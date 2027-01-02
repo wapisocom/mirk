@@ -111,6 +111,15 @@ pub fn look_script() -> String {
     )
 }
 
+/// The browser's own menu offers to save or to print the page, which is nothing that one does in Mirk. It
+/// stays in text fields, for the clipboard, and a page may have a menu of its own. Reads nothing there.
+/// A box to tick or a button is no `:read-write`.
+pub const MENU_SCRIPT: &str = "addEventListener('contextmenu', (ev) => { \
+     const fields = 'textarea, input:read-write, input[readonly], \
+     [contenteditable]:not([contenteditable=\"false\"])'; \
+     const isField = (el) => el instanceof Element && el.matches(fields); \
+     if (!ev.composedPath().some(isField)) ev.preventDefault(); });";
+
 /// Brings the person to the session after signing in, because Claude does not always do that itself.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
@@ -285,6 +294,11 @@ pub struct Keyboard {
 impl Keyboard {
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Also when it was the page's until Mirk covered it.
+    pub fn was_remote(&self) -> bool {
+        self.remote || self.before_cover
     }
 
     pub fn set_remote(&mut self, remote: bool) {
@@ -476,6 +490,15 @@ pub fn new_window(url: &str, sized: bool) -> NewWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_of_the_browser_stays_only_where_one_writes() {
+        let fields = "'textarea, input:read-write, input[readonly], [contenteditable]:not(";
+        assert!(MENU_SCRIPT.contains(fields));
+        assert!(!MENU_SCRIPT.contains('\n'));
+        // At the end, so that a page can show a menu of its own.
+        assert!(!MENU_SCRIPT.contains("true)"));
+    }
 
     #[test]
     fn the_look_reaches_only_claude_and_only_its_app() {
@@ -745,6 +768,7 @@ mod tests {
             keyboard.set_remote(had);
             keyboard.cover();
             assert!(!keyboard.is_remote());
+            assert_eq!(keyboard.was_remote(), had);
             // Hiding the page gives the keyboard to the Mirk page, which reports it.
             keyboard.set_remote(false);
             keyboard.uncover(mirk_unused);

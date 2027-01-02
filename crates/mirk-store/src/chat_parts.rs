@@ -144,7 +144,7 @@ fn is_within(conn: &Connection, copy: &str, whole: &str) -> Result<bool> {
     let mut stmt = conn.prepare_cached(
         "SELECT role, created_at, content FROM chat_messages b
           WHERE thread_id = ?1
-            AND NOT EXISTS(SELECT 1 FROM chat_messages a WHERE a.thread_id = ?2
+            AND NOT EXISTS(SELECT 1 FROM all_chat_messages a WHERE a.thread_id = ?2
                             AND a.external_message_key = b.external_message_key)",
     )?;
     let mut others = stmt.query([copy, whole])?;
@@ -154,7 +154,7 @@ fn is_within(conn: &Connection, copy: &str, whole: &str) -> Result<bool> {
     let first = hash_of(first)?;
     // Compared here: SQLite would go through the whole chat for each message.
     let mut stmt = conn.prepare_cached(
-        "SELECT role, created_at, content FROM chat_messages WHERE thread_id = ?1",
+        "SELECT role, created_at, content FROM all_chat_messages WHERE thread_id = ?1",
     )?;
     let there = stmt.query_map([whole], hash_of)?;
     let there: HashSet<u64> = there.collect::<rusqlite::Result<_>>()?;
@@ -178,11 +178,17 @@ fn hash_of(message: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
     Ok(hash.finish())
 }
 
-/// How a conversation begins: when, by whom and with which words. A branch begins like its original.
+/// How a conversation begins: when, by whom and with which words. A branch begins like its original,
+/// also when the first message was corrected since.
 fn beginning(conn: &Connection, id: &str) -> Result<Option<u64>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT role, created_at, content FROM chat_messages
-          WHERE thread_id = ?1 ORDER BY seq LIMIT 1",
+        "SELECT role, created_at, content FROM (
+            SELECT * FROM (SELECT role, created_at, content, seq FROM chat_messages
+                            WHERE thread_id = ?1 ORDER BY seq LIMIT 1)
+            UNION ALL
+            SELECT * FROM (SELECT role, created_at, content, seq FROM earlier_messages
+                            WHERE thread_id = ?1 ORDER BY seq, created_at LIMIT 1)
+         ) ORDER BY seq, created_at LIMIT 1",
     )?;
     Ok(stmt.query_row([id], hash_of).optional()?)
 }
@@ -205,7 +211,7 @@ fn requests_in(conn: &Connection) -> Result<Requests> {
     // CROSS JOIN: SQLite would read the messages of all other chats too.
     let mut stmt = conn.prepare(
         "SELECT t.thread_id, m.created_at, m.content
-           FROM chat_threads t CROSS JOIN chat_messages m ON m.thread_id = t.thread_id
+           FROM chat_threads t CROSS JOIN all_chat_messages m ON m.thread_id = t.thread_id
           WHERE t.source_agent IN ('mirk', 'morse_api') AND m.role = 'user'
           ORDER BY t.created_at, m.seq",
     )?;
@@ -361,7 +367,7 @@ fn work_out(conn: &Connection) -> Result<Parts> {
             let is_main = of_app.map_or(!chat.is_claude, |session| session.part_of.is_none());
             let is_in_sight = is_main && is_away(chat) != Some(true);
             let messages: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM chat_messages WHERE thread_id = ?1",
+                "SELECT COUNT(*) FROM all_chat_messages WHERE thread_id = ?1",
                 [&chat.id],
                 |r| r.get(0),
             )?;
@@ -1185,6 +1191,46 @@ mod tests {
         store.set_chat_archived(&long, false).unwrap();
         store.refresh_chat_parts().unwrap();
         assert_eq!(rows(&store, false), both);
+    }
+
+    #[test]
+    fn a_copy_stays_hidden_when_a_message_of_its_chat_is_corrected() {
+        let store = MirkStore::open_in_memory().unwrap();
+        let all = [START[0], START[1], ("u2", 2, "Again"), ("a2", 3, "Done")];
+        import_of(&store, "codex", "long", &all);
+        import_of(&store, "codex", "copy", &all[..3]);
+        let chat = chat_of(&store, "long");
+        // First the second question, then the first one.
+        for (at, task) in [(2, "b"), (0, "c")] {
+            let messages = store.list_messages(&chat.thread_id).unwrap();
+            let session = store.get_or_create_session(&chat.session_id).unwrap();
+            let done = store.correct_message(crate::Correction {
+                version_id: task,
+                thread_id: &chat.thread_id,
+                message_id: &messages[at].message_id,
+                seen: session.transition_seq,
+                stopped: None,
+                files: crate::FilesThen::Stay,
+                title: None,
+                task_id: task,
+                prompt: "Something else",
+                requires_approval_on_commit: false,
+                chat: ChatTurn {
+                    thread_id: chat.thread_id.clone(),
+                    request: serde_json::json!({}),
+                    approval: Default::default(),
+                    claimed: false,
+                    needs_resubmission: false,
+                },
+            });
+            assert!(matches!(done.unwrap(), crate::Corrected::Done(..)));
+            // The tool still has its session as it was, and the import finds it again.
+            import_of(&store, "codex", "long", &all);
+            store.refresh_chat_parts().unwrap();
+            assert_eq!(rows(&store, false), [row("long", None)], "{task}");
+            let messages = store.list_messages(&chat.thread_id).unwrap();
+            assert_eq!(messages.len(), at + 1);
+        }
     }
 
     #[test]

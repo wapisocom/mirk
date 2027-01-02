@@ -2,6 +2,7 @@
 
 use super::*;
 use mirk_bridge::JudgedRequest;
+use mirk_core::planning::PlanMark;
 use mirk_core::{
     asks_to_try_again, classify_in_chat, is_fault_report, message_kind, says_still_wrong,
     MessageKind, TaskProfile,
@@ -36,7 +37,7 @@ pub(crate) fn look_at(
 ) -> Ongoing {
     let asked: Vec<&str> = earlier
         .iter()
-        .filter(|message| message.role == "user")
+        .filter(|message| message.role == "user" && !starts_a_plan(message))
         .map(|message| message.content.as_str())
         .collect();
     let mut profile = classify_in_chat(prompt, &asked, context_tokens);
@@ -66,9 +67,28 @@ pub(crate) fn look_at(
     }
 }
 
+/// Such a message stands for the one that asked for the plan.
+fn starts_a_plan(message: &ChatMessageRecord) -> bool {
+    matches!(message.planning, Some(PlanMark::Started { .. }))
+}
+
+fn kind_of(message: &ChatMessageRecord) -> MessageKind {
+    match starts_a_plan(message) {
+        true => MessageKind::GoOn,
+        false => message_kind(&message.content),
+    }
+}
+
 fn is_note(message: &ChatMessageRecord) -> bool {
-    let id = message.message_id.as_str();
-    id.starts_with("gate-") || id.starts_with("compact-")
+    Note::of(&message.message_id).is_some_and(|note| note != Note::Error)
+}
+
+fn is_error(message: &ChatMessageRecord) -> bool {
+    Note::of(&message.message_id) == Some(Note::Error)
+}
+
+fn is_answer(message: &ChatMessageRecord) -> bool {
+    message.role == "assistant" && Note::of(&message.message_id).is_none()
 }
 
 /// Whether the task at hand got more than an error.
@@ -77,13 +97,14 @@ fn was_answered(earlier: &[ChatMessageRecord]) -> bool {
     let mut errors_only = false;
     for message in newest {
         if message.role == "assistant" {
-            if !message.message_id.starts_with("error-") {
+            if !is_error(message) {
                 return true;
             }
             errors_only = true;
         } else if errors_only
-            && message_kind(&message.content) == MessageKind::Own
-            && !is_fault_report(&message.content)
+            && (starts_a_plan(message)
+                || message_kind(&message.content) == MessageKind::Own
+                    && !is_fault_report(&message.content))
         {
             return false;
         }
@@ -92,39 +113,31 @@ fn was_answered(earlier: &[ChatMessageRecord]) -> bool {
 }
 
 /// What the person wrote since the newest answer, the newest first.
-fn unanswered(earlier: &[ChatMessageRecord]) -> impl Iterator<Item = &str> {
-    let is_answer = |message: &&ChatMessageRecord| {
-        message.role == "assistant"
-            && !is_note(message)
-            && !message.message_id.starts_with("error-")
-    };
+fn unanswered(earlier: &[ChatMessageRecord]) -> impl Iterator<Item = &ChatMessageRecord> {
+    let is_answer = |message: &&ChatMessageRecord| is_answer(message);
     let since = earlier.iter().rev().take_while(move |m| !is_answer(m));
-    let asked = since.filter(|message| {
+    since.filter(|message| {
         message.role == "user"
             && message.selection_reason.as_deref() != Some(mirk_store::READ_DURING_ANSWER)
-    });
-    asked.map(|message| message.content.as_str())
+    })
 }
 
 /// Whether the newest task of the person has no answer: it was stopped at once, or it failed.
 fn is_unanswered(earlier: &[ChatMessageRecord]) -> bool {
-    unanswered(earlier).any(|text| message_kind(text) == MessageKind::Own)
+    unanswered(earlier).any(|m| starts_a_plan(m) || message_kind(&m.content) == MessageKind::Own)
 }
 
 /// The newest message about the work, when it is a complaint that got no answer.
 fn unanswered_complaint(earlier: &[ChatMessageRecord]) -> Option<&str> {
     let is_about_it = |text: &&str| is_fault_report(text) || message_kind(text) == MessageKind::Own;
-    let newest = unanswered(earlier).find(is_about_it);
+    let mut texts = unanswered(earlier).map(|message| message.content.as_str());
+    let newest = texts.find(is_about_it);
     newest.filter(|text| is_fault_report(text))
 }
 
 /// The newest real answer: no error, no approval card and no note.
 fn newest_answer(earlier: &[ChatMessageRecord]) -> Option<&ChatMessageRecord> {
-    earlier.iter().rev().find(|message| {
-        message.role == "assistant"
-            && !is_note(message)
-            && !message.message_id.starts_with("error-")
-    })
+    earlier.iter().rev().find(|message| is_answer(message))
 }
 
 /// The task of the last message that was about the work.
@@ -132,8 +145,10 @@ fn last_task(earlier: &[ChatMessageRecord]) -> Option<String> {
     let about_the_work = |message: &&ChatMessageRecord| {
         message.role == "user"
             && message.selection_reason.as_deref() != Some(mirk_store::READ_DURING_ANSWER)
+            // A plan is no work yet.
+            && message.planning != Some(PlanMark::Asked)
             && !matches!(
-                message_kind(&message.content),
+                kind_of(message),
                 MessageKind::SmallTalk | MessageKind::Aside
             )
     };
@@ -171,7 +186,7 @@ pub(crate) fn words_of_the_task(prompt: &str, earlier: &[ChatMessageRecord]) -> 
     for message in asked.take(LOOK_BACK) {
         let text = message.content.as_str();
         let added = message.selection_reason.as_deref() == Some(mirk_store::READ_DURING_ANSWER);
-        match message_kind(text) {
+        match kind_of(message) {
             _ if added || is_fault_report(text) => {}
             MessageKind::Own => {
                 later.push(redact_sensitive_text(text));
@@ -200,7 +215,7 @@ fn last_answer(earlier: &[ChatMessageRecord]) -> Option<Kept> {
             continue;
         }
         if message.role == "user" {
-            match message_kind(&message.content) {
+            match kind_of(message) {
                 MessageKind::SmallTalk | MessageKind::Aside => {}
                 MessageKind::GoOn if found.is_none() => {}
                 _ => return found.or(tried),
@@ -211,7 +226,7 @@ fn last_answer(earlier: &[ChatMessageRecord]) -> Option<Kept> {
         if message.role != "assistant" || is_note(message) {
             continue;
         }
-        let place = if message.message_id.starts_with("error-") {
+        let place = if is_error(message) {
             &mut tried
         } else {
             &mut found
@@ -261,6 +276,8 @@ mod tests {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: String::new(),
         }
@@ -367,6 +384,39 @@ mod tests {
         chat.drain(..2);
         chat.truncate(4);
         assert_eq!(look_at("Şimdi uygula", &chat, 0).kept, None);
+    }
+
+    #[test]
+    fn a_started_plan_stands_for_the_message_that_asked_for_it() {
+        let marked = |id: &str, role: &str, content: &str, planning| ChatMessageRecord {
+            planning: Some(planning),
+            ..message(role, id, content, "opus", "High")
+        };
+        // What the person wrote to start it is no task, whatever it says.
+        let started = PlanMark::Started {
+            plan: "m1".into(),
+            cut: false,
+        };
+        let task = "Fix the discount in src/cart.js";
+        let mut chat = vec![
+            marked("user-1", "user", task, PlanMark::Asked),
+            marked(
+                "m1",
+                "assistant",
+                "1. Count it",
+                PlanMark::Proposed { said: None },
+            ),
+            marked("user-2", "user", "Write it with tests", started),
+        ];
+        assert!(look_at("devam et", &chat, 0).is_unanswered);
+        chat.push(message("assistant", "m2", "Done", "opus", "High"));
+        let next = words_of_the_task("devam et", &chat);
+        assert_eq!(next.task.as_deref(), Some(task));
+        assert_eq!(next.before.as_deref(), Some("Done"));
+        // The work is what did not go well, not the plan.
+        let next = look_at("hâlâ çalışmıyor", &chat, 0);
+        assert!(next.profile.is_second_try);
+        assert_eq!(next.still_wrong.as_deref(), Some("2"));
     }
 
     #[test]

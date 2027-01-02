@@ -151,12 +151,16 @@ impl MirkStore {
         })
     }
 
+    /// The last one that the chat still shows: a corrected message is not a part of it any more.
     pub fn last_call(&self, thread_id: &str, provider: &str) -> Result<Option<LastCall>> {
         let row = self
             .lock()
             .query_row(
                 "SELECT at, model, context FROM token_use WHERE thread_id = ?1 AND provider = ?2
-                    AND purpose IN ('answer', 'rework') ORDER BY context > 0 DESC, id DESC LIMIT 1",
+                    AND purpose IN ('answer', 'rework')
+                    AND NOT EXISTS (SELECT 1 FROM earlier_messages e
+                                     WHERE e.message_id = 'user-' || token_use.task_id)
+                  ORDER BY context > 0 DESC, id DESC LIMIT 1",
                 [thread_id, provider],
                 |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get::<_, i64>(2)?)),
             )

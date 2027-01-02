@@ -22,6 +22,13 @@ pub(super) enum Ask {
     Form(Map<String, Value>),
 }
 
+impl Ask {
+    /// Whether the person is asked for words, and not whether Codex may do something.
+    pub(super) fn is_question(&self) -> bool {
+        matches!(self, Self::Questions | Self::Form(_))
+    }
+}
+
 /// Reads one of Codex's requests. `changes` are those of the item it is about, for file changes.
 /// `None` for a request that Mirk does not know.
 pub(super) fn read(

@@ -253,6 +253,33 @@ async fn a_chat_can_be_named_put_away_and_taken_back() {
 }
 
 #[tokio::test]
+async fn a_chat_can_be_pinned_and_let_go() {
+    let mut app = quiet_app().await;
+    let (a, b) = (app.chat().await, app.chat().await);
+    while app.events.try_recv().is_ok() {}
+    let wish = json!({ "threads": [a], "pinned": true });
+    assert_eq!(app.call(Method::POST, "/pins", wish).await.0, 204);
+    assert_eq!(listed(&app, "pinned=true").await, [a.as_str()]);
+    assert_eq!(listed(&app, "").await.len(), 2);
+    let thread = app.get(&format!("/threads/{a}")).await["thread"].clone();
+    assert!(thread["pinned_at"].is_string(), "{thread}");
+    let other = app.get(&format!("/threads/{b}")).await["thread"].clone();
+    assert!(other.get("pinned_at").is_none(), "{other}");
+    // Other windows hear of it.
+    let mut news = std::iter::from_fn(|| app.events.try_recv().ok());
+    assert!(news.any(|event| matches!(event, ServerWsEvent::ChatsChanged)));
+
+    let gone = json!({ "threads": ["th-0"], "pinned": true });
+    assert_eq!(app.call(Method::POST, "/pins", gone).await.0, 404);
+    let no_session = json!({ "session": "../x", "pinned": true });
+    assert_eq!(app.call(Method::POST, "/pins", no_session).await.0, 400);
+    let both = json!({ "threads": [a, "th-0"], "pinned": false });
+    assert_eq!(app.call(Method::POST, "/pins", both).await.0, 204);
+    assert_eq!(listed(&app, "pinned=true").await, [] as [String; 0]);
+    app.close().await;
+}
+
+#[tokio::test]
 async fn new_chat_opens_the_one_that_is_still_empty() {
     let mut app = quiet_app().await;
     let body =

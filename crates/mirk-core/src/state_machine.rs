@@ -142,6 +142,16 @@ impl ChatTurn {
             .filter_map(|name| name.as_str().map(str::to_string))
             .collect()
     }
+
+    /// Whether the message only asks for a plan, see [`crate::planning`].
+    pub fn plans(&self) -> bool {
+        self.request["plan_first"] == true
+    }
+
+    /// Whether it starts a plan.
+    pub fn starts_plan(&self) -> bool {
+        self.request["starts_plan"].is_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +178,20 @@ pub struct PendingCommand {
     /// The tool that works on the message before it has this one, but has not read it yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handed: bool,
+    /// It begins only when the person says so: it is work behind a plan that they have not started,
+    /// or they stopped an answer to change an earlier message. Later messages go ahead of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// It is held only because an answer was stopped, and not because of a plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
+}
+
+impl PendingCommand {
+    fn is_work(&self) -> bool {
+        let chat = self.chat.as_ref();
+        !chat.is_some_and(|chat| chat.plans() || chat.starts_plan())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +336,76 @@ impl SessionMachine {
         }
     }
 
+    /// Whether the turn at hand, or the one that just ended, is there to make a plan.
+    pub fn plans(&self) -> bool {
+        let chat = self
+            .active_task
+            .as_ref()
+            .and_then(|task| task.chat.as_ref());
+        chat.is_some_and(ChatTurn::plans)
+    }
+
+    /// Whether something waits that begins by itself.
+    pub fn has_next(&self) -> bool {
+        self.pending_queue.iter().any(|next| !next.held)
+    }
+
+    /// Nothing of what waits begins before the person says so.
+    pub fn hold_queue(&mut self) {
+        for next in &mut self.pending_queue {
+            next.paused |= !next.held;
+            next.held = true;
+        }
+    }
+
+    /// What waits goes on by itself again.
+    pub fn release_queue(&mut self) {
+        for next in &mut self.pending_queue {
+            (next.held, next.paused) = (false, false);
+        }
+    }
+
+    /// A turn of this kind begins. Work never begins right after a plan: the person decides first.
+    fn begins(&mut self, chat: Option<ChatTurn>) {
+        if chat.as_ref().is_some_and(ChatTurn::starts_plan) {
+            self.release_queue();
+        } else if chat.as_ref().is_some_and(ChatTurn::plans) {
+            for next in self.pending_queue.iter_mut().filter(|next| next.is_work()) {
+                (next.held, next.paused) = (true, false);
+            }
+        }
+        if let Some(task) = &mut self.active_task {
+            task.chat = chat;
+        }
+    }
+
+    /// Begins this task ahead of those that wait: it stands in the place of an older one. Only while
+    /// nothing runs.
+    pub fn submit_first(
+        &mut self,
+        task_id: impl Into<String>,
+        prompt: impl Into<String>,
+        origin: ClientOrigin,
+        requires_approval_on_commit: bool,
+        chat: ChatTurn,
+    ) -> Result<TransitionRecord, StateMachineError> {
+        if self.state.is_terminal_cycle_end() {
+            let _ = self.apply_event(SessionEvent::ResetToIdle)?;
+        }
+        let record = self.apply_event(SessionEvent::SubmitTask {
+            task_id: task_id.into(),
+            prompt: prompt.into(),
+            origin,
+            requires_approval_on_commit,
+        })?;
+        // Not what waits for a plan: that the person has not agreed to yet.
+        for next in self.pending_queue.iter_mut().filter(|next| next.paused) {
+            (next.held, next.paused) = (false, false);
+        }
+        self.begins(Some(chat));
+        Ok(record)
+    }
+
     /// Submits a task from any client (CLI, Desktop, Mobile, Web).
     /// If the session is locked (`EXECUTING`, `VERIFYING`, etc.), appends deterministically
     /// to `PENDING_QUEUE` in strict FIFO order.
@@ -342,12 +436,12 @@ impl SessionMachine {
         }
 
         // Strict FIFO: a fresh command must never overtake commands that are already queued.
-        let must_queue = self.state.is_locked()
-            || (self.state == SessionState::Idle && !self.pending_queue.is_empty());
+        let must_queue =
+            self.state.is_locked() || (self.state == SessionState::Idle && self.has_next());
         if must_queue {
             let seq_no = self.next_queue_seq;
             self.next_queue_seq += 1;
-            let cmd = PendingCommand {
+            let mut cmd = PendingCommand {
                 queue_id: format!("q-{}-{}", self.session_id, seq_no),
                 seq_no,
                 session_id: self.session_id.clone(),
@@ -358,7 +452,10 @@ impl SessionMachine {
                 enqueued_at: Utc::now(),
                 chat,
                 handed: false,
+                held: false,
+                paused: false,
             };
+            cmd.held = self.state.is_locked() && self.plans() && cmd.is_work();
             self.pending_queue.push_back(cmd.clone());
             // The session is idle but had a backlog (e.g. after FAILED): start the oldest item now.
             if self.state == SessionState::Idle {
@@ -383,9 +480,7 @@ impl SessionMachine {
             origin,
             requires_approval_on_commit,
         })?;
-        if let Some(task) = &mut self.active_task {
-            task.chat = chat;
-        }
+        self.begins(chat);
 
         Ok(DispatchOutcome::Transitioned {
             record,
@@ -763,13 +858,16 @@ impl SessionMachine {
     pub fn drain_next_queued_if_ready(
         &mut self,
     ) -> Result<Option<(PendingCommand, TransitionRecord)>, StateMachineError> {
+        let Some(at) = self.pending_queue.iter().position(|next| !next.held) else {
+            return Ok(None);
+        };
         if self.state.is_terminal_cycle_end() {
             let _ = self.apply_event(SessionEvent::ResetToIdle)?;
         }
         if self.state != SessionState::Idle {
             return Ok(None);
         }
-        let Some(next_cmd) = self.pending_queue.pop_front() else {
+        let Some(next_cmd) = self.pending_queue.remove(at) else {
             return Ok(None);
         };
         let record = self.apply_event(SessionEvent::SubmitTask {
@@ -778,9 +876,7 @@ impl SessionMachine {
             origin: next_cmd.origin,
             requires_approval_on_commit: next_cmd.requires_approval_on_commit,
         })?;
-        if let Some(task) = &mut self.active_task {
-            task.chat = next_cmd.chat.clone();
-        }
+        self.begins(next_cmd.chat.clone());
         Ok(Some((next_cmd, record)))
     }
 }
@@ -788,6 +884,116 @@ impl SessionMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chat message; one that begins with "plan" asks for a plan, and "start" starts one.
+    fn send(machine: &mut SessionMachine, prompt: &str) -> bool {
+        let mut request = serde_json::json!({ "plan_first": prompt.starts_with("plan") });
+        if prompt == "start" {
+            request["starts_plan"] = "m-1".into();
+        }
+        let chat = ChatTurn {
+            thread_id: "t".to_string(),
+            request,
+            approval: ExecutionApproval::NotRequested,
+            claimed: false,
+            needs_resubmission: false,
+        };
+        let origin = ClientOrigin::DesktopStudio;
+        let sent = machine.submit_with_chat(prompt, prompt, origin, false, Some(chat));
+        matches!(sent.unwrap(), DispatchOutcome::Transitioned { .. })
+    }
+
+    fn end(machine: &mut SessionMachine, state: SessionState) -> Option<String> {
+        machine.state = state;
+        let next = machine.settle().unwrap();
+        next.map(|(next, _)| next.prompt)
+    }
+
+    #[test]
+    fn work_that_waits_does_not_begin_right_after_a_plan() {
+        for how in [SessionState::Completed, SessionState::Failed] {
+            let mut sm = SessionMachine::new("s");
+            assert!(send(&mut sm, "plan it"));
+            assert!(!send(&mut sm, "then test"));
+            assert_eq!(end(&mut sm, how), None, "{how:?}");
+            // It is still so after a restart.
+            let saved = serde_json::to_string(&sm).unwrap();
+            let mut sm: SessionMachine = serde_json::from_str(&saved).unwrap();
+            assert!(!sm.has_next());
+            assert!(send(&mut sm, "plan it otherwise"), "a change goes ahead");
+            assert!(!send(&mut sm, "and push"));
+            assert_eq!(end(&mut sm, how), None);
+            // A question is no yes, and what was said after it does not wait for the plan.
+            assert!(send(&mut sm, "what is step 2?"), "a question goes ahead");
+            assert!(!send(&mut sm, "and step 3?"));
+            assert_eq!(end(&mut sm, how).as_deref(), Some("and step 3?"));
+            assert_eq!(end(&mut sm, how), None);
+            assert!(send(&mut sm, "start"), "and so does the start");
+            assert_eq!(end(&mut sm, how).as_deref(), Some("then test"));
+            assert_eq!(end(&mut sm, how).as_deref(), Some("and push"));
+        }
+        // A corrected message lets go what waited because of a stop, and nothing that waits for a plan.
+        let chat = || ChatTurn {
+            thread_id: "t".to_string(),
+            request: serde_json::json!({}),
+            approval: ExecutionApproval::NotRequested,
+            claimed: false,
+            needs_resubmission: false,
+        };
+        let correct = |sm: &mut SessionMachine| {
+            let origin = ClientOrigin::DesktopStudio;
+            sm.submit_first("new", "new", origin, false, chat())
+                .unwrap();
+        };
+        let mut sm = SessionMachine::new("s");
+        send(&mut sm, "plan it");
+        send(&mut sm, "then push");
+        assert_eq!(end(&mut sm, SessionState::Completed), None);
+        send(&mut sm, "what is step 2?");
+        send(&mut sm, "and step 3?");
+        sm.hold_queue();
+        sm.state = SessionState::Idle;
+        assert!(!sm.has_next());
+        correct(&mut sm);
+        let next = end(&mut sm, SessionState::Completed);
+        assert_eq!(next.as_deref(), Some("and step 3?"));
+        assert_eq!(end(&mut sm, SessionState::Completed), None);
+
+        let mut sm = SessionMachine::new("s");
+        send(&mut sm, "plan it");
+        send(&mut sm, "plan more");
+        send(&mut sm, "then test");
+        let next = end(&mut sm, SessionState::Completed);
+        assert_eq!(next.as_deref(), Some("plan more"));
+        assert_eq!(end(&mut sm, SessionState::Completed), None);
+        // A plan holds the work that waited before it began, and waits for none itself.
+        let mut sm = SessionMachine::new("s");
+        for prompt in ["work", "then test", "plan it"] {
+            send(&mut sm, prompt);
+        }
+        let next = end(&mut sm, SessionState::Completed);
+        assert_eq!(next.as_deref(), Some("then test"));
+        send(&mut sm, "and push");
+        let next = end(&mut sm, SessionState::Completed);
+        assert_eq!(next.as_deref(), Some("plan it"));
+        assert!(!send(&mut sm, "plan more"));
+        let next = end(&mut sm, SessionState::Completed);
+        assert_eq!(
+            next.as_deref(),
+            Some("plan more"),
+            "it goes ahead of the push"
+        );
+        assert_eq!(end(&mut sm, SessionState::Completed), None);
+        sm.release_queue();
+        let (next, _) = sm.drain_next_queued_if_ready().unwrap().unwrap();
+        assert_eq!(next.prompt, "and push");
+        // Without a plan everything goes on by itself.
+        let mut sm = SessionMachine::new("s");
+        send(&mut sm, "work");
+        send(&mut sm, "then test");
+        let next = end(&mut sm, SessionState::Completed);
+        assert_eq!(next.as_deref(), Some("then test"));
+    }
 
     #[test]
     fn old_pre_execution_gate_requires_the_request_to_be_resubmitted() {

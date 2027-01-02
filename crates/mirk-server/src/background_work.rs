@@ -14,13 +14,26 @@ use tracing::warn;
 impl AppState {
     /// The sessions of a chat in which something runs or has just ended. A chat can have gone on in
     /// another session since.
-    fn sessions_with_background_work(&self, thread_id: &str) -> Vec<String> {
+    pub(crate) fn sessions_with_background_work(&self, thread_id: &str) -> Vec<String> {
         let mut sessions = agents::sessions_with_background_tasks();
         sessions.retain(|session| {
             let thread = self.store.thread_of_agent_session(session);
             thread.ok().flatten().as_deref() == Some(thread_id)
         });
         sessions
+    }
+
+    /// Where something runs or has just ended.
+    pub(crate) fn chats_with_background_work(&self) -> Vec<String> {
+        let sessions = agents::sessions_with_background_tasks();
+        let chats = sessions.iter().filter_map(|session| {
+            let thread = self.store.thread_of_agent_session(session);
+            thread.ok().flatten()
+        });
+        let mut chats: Vec<String> = chats.collect();
+        chats.sort_unstable();
+        chats.dedup();
+        chats
     }
 
     pub(crate) fn background_work(&self, thread_id: &str) -> Vec<BackgroundTask> {

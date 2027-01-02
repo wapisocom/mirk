@@ -1,6 +1,7 @@
 //! What the answers of a chat changed, kept for as long as the texts are there: one archive for each
 //! answer. The lines are made, cleaned and numbered when somebody asks for them.
 
+use crate::file_swap::{Content, Swap};
 use crate::session_importer::visible;
 use crate::turn_diff::{
     is_same, left_out_in, moves, with_both, FileChange, Move, RealGitDiff, Texts, CHANGED_UNSEEN,
@@ -13,14 +14,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 /// Files of one answer that get a row.
 pub const MOST_FILES: usize = 5_000;
 /// Kept of a file before or after an answer, and of all files of an answer.
-const MOST_OF_A_SIDE: usize = 2 * 1024 * 1024;
-const MOST_OF_ALL: usize = 64 * 1024 * 1024;
+pub const MOST_OF_A_SIDE: usize = 2 * 1024 * 1024;
+pub const MOST_OF_ALL: usize = 64 * 1024 * 1024;
 /// Given to the page of one file.
 const MOST_LINES: usize = 50_000;
 /// More than all lines of a file that is kept.
@@ -53,7 +54,25 @@ fn sum(text: &str) -> i64 {
         sum.update(line);
         sum.update("\n");
     }
-    let [a, b, c, d, e, f, g, h, ..] = <[u8; 32]>::from(sum.finalize());
+    first_of(sum.finalize().into())
+}
+
+/// The same for any file. Of one without text every byte counts.
+pub fn sum_of(bytes: &[u8]) -> i64 {
+    match text_in(bytes) {
+        Some(text) => sum(text),
+        None => first_of(Sha256::digest(bytes).into()),
+    }
+}
+
+/// `None`: it is no text for Mirk.
+pub fn text_in(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok();
+    text.filter(|text| !text.contains('\0'))
+}
+
+fn first_of(sum: [u8; 32]) -> i64 {
+    let [a, b, c, d, e, f, g, h, ..] = sum;
     i64::from_be_bytes([a, b, c, d, e, f, g, h])
 }
 
@@ -113,13 +132,112 @@ pub fn cut(files: &mut Vec<SavedFile>) {
     files.retain(|file| !old.contains(&file.nr) && file.from_nr.is_none_or(is_kept));
 }
 
+/// The rows of files that Mirk itself writes. `names`: how the chat calls them.
+pub fn rows_of_swaps(swaps: &[Swap], names: &[String]) -> Vec<SavedFile> {
+    let rows = swaps.iter().zip(names).zip(0..);
+    let rows = rows.map(|((swap, name), nr)| {
+        let sides = [&swap.before, &swap.after].map(|side| side.as_ref().map(|now| &*now.bytes));
+        let kind = match sides {
+            [None, _] => FileKind::New,
+            [_, None] => FileKind::Deleted,
+            _ => FileKind::Changed,
+        };
+        let is_text = sides.iter().flatten().all(|bytes| text_in(bytes).is_some());
+        let lines = is_text.then(|| {
+            let [before, after] = sides.map(|bytes| bytes.and_then(text_in).map(str::to_string));
+            let change = FileChange::of_texts(name, Texts { before, after });
+            change.map_or((0, 0), |change| (change.additions, change.deletions))
+        });
+        SavedFile {
+            nr,
+            path: visible(name),
+            kind,
+            from_nr: None,
+            additions: lines.and_then(|(added, _)| number(added)),
+            deletions: lines.and_then(|(_, deleted)| number(deleted)),
+            sums: sides.map(|bytes| bytes.map(sum_of)),
+            is_exact: true,
+            has_older: false,
+        }
+    });
+    rows.collect()
+}
+
+fn options() -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(1))
+}
+
+const PROGRAM: u32 = 0o755;
+
+/// Writes the archive that belongs to [`rows_of_swaps`], with everything that is in the files.
+pub fn write_swaps(swaps: &[Swap], to: impl Write + Seek) -> anyhow::Result<()> {
+    let mut archive = ZipWriter::new(to);
+    for (nr, swap) in swaps.iter().enumerate() {
+        for (what, side) in SIDES.into_iter().zip([&swap.before, &swap.after]) {
+            let Some(content) = side else { continue };
+            let mode = if content.is_program { PROGRAM } else { 0o644 };
+            let options = options()
+                .unix_permissions(mode)
+                .large_file(content.bytes.len() as u64 >= u64::from(u32::MAX));
+            archive.start_file(format!("{nr}/{what}"), options)?;
+            archive.write_all(&content.bytes)?;
+        }
+        let sides = [&swap.before, &swap.after].into_iter().flatten();
+        if sides
+            .clone()
+            .any(|content| text_in(&content.bytes).is_none())
+        {
+            let note = match (&swap.before, &swap.after) {
+                (None, _) => NEW_UNSEEN,
+                (_, None) => GONE_UNSEEN,
+                _ => CHANGED_UNSEEN,
+            };
+            archive.start_file(format!("{nr}/lines"), options())?;
+            archive.write_all(note.as_bytes())?;
+        }
+    }
+    archive.finish()?;
+    Ok(())
+}
+
+const SIDES: [&str; 2] = ["before", "after"];
+
+/// Reads one archive after the other, byte for byte.
+pub struct SavedBytes(Option<Archive>);
+
+impl SavedBytes {
+    /// A missing or damaged archive has no files.
+    pub fn open(archive: &Path) -> Self {
+        let file = File::open(archive).ok();
+        Self(file.and_then(|file| ZipArchive::new(BufReader::new(file)).ok()))
+    }
+
+    /// What was in a file before (`side` 0) or after the change. `None`: it is not in there.
+    pub fn read(&mut self, nr: u32, side: usize) -> Option<Content> {
+        let name = format!("{nr}/{}", SIDES[side]);
+        let mut entry = self.0.as_mut()?.by_name(&name).ok()?;
+        let mut bytes = Vec::new();
+        // The checksum is compared at its end.
+        entry.read_to_end(&mut bytes).ok()?;
+        Some(Content {
+            bytes,
+            is_program: entry.unix_mode().is_some_and(|mode| mode & 0o100 != 0),
+        })
+    }
+}
+
 /// Writes the archive that belongs to [`rows_of`]. No name of a project is a name in there.
 pub fn write(diff: &RealGitDiff, to: impl Write + Seek) -> anyhow::Result<()> {
     let mut archive = ZipWriter::new(to);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(1));
+    let options = options();
     let mut put = |nr: usize, what: &str, text: &str| -> anyhow::Result<()> {
+        // Nobody noted its rights, but a file that begins like this is there to be started.
+        let options = match text.starts_with("#!") {
+            true => options.unix_permissions(PROGRAM),
+            false => options,
+        };
         archive.start_file(format!("{nr}/{what}"), options)?;
         Ok(archive.write_all(text.as_bytes())?)
     };
@@ -316,7 +434,7 @@ impl<'a> History<'a> {
         match link.file.sums {
             [None, None] => None,
             sums if sums[side].is_none() => Some(None),
-            _ => self.read(link, ["before", "after"][side]).map(Some),
+            _ => self.read(link, SIDES[side]).map(Some),
         }
     }
 
@@ -809,6 +927,24 @@ mod tests {
         );
         assert_eq!(view(&turn, "../crlf.txt", None), None);
         assert_eq!(view(&turn, "", None), None);
+    }
+
+    #[test]
+    fn a_script_comes_back_as_something_that_can_be_started() {
+        let folder = Folder::new();
+        let script = "#!/bin/sh\necho hi\n";
+        let files = [
+            change("run.sh", Some(script), None),
+            change("a.txt", Some("# no script\n"), None),
+        ];
+        let turn = folder.turn(&diff(files.to_vec()));
+        let mut saved = SavedBytes::open(turn.archive.as_deref().unwrap());
+        let content = saved.read(0, 0).unwrap();
+        assert_eq!(content.bytes, script.as_bytes());
+        // Windows has no such right, and the archive does not say it there.
+        assert_eq!(content.is_program, cfg!(unix));
+        assert!(!saved.read(1, 0).unwrap().is_program);
+        assert!(saved.read(0, 1).is_none());
     }
 
     #[test]

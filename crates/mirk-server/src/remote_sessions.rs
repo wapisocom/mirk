@@ -12,7 +12,7 @@ use crate::known_providers::KnownTool;
 use mirk_bridge::agents::claude_cloud::{self, CloudError, CloudSession, CloudState, Place};
 use mirk_bridge::ImportedTurn;
 use mirk_store::{
-    ChatThreadSummary, CloudThread, NewRemoteChat, RemoteMark, RemoteMerge, CLAUDE_REMOTE,
+    ChatPart, ChatThreadSummary, CloudThread, NewRemoteChat, RemoteMark, RemoteMerge, CLAUDE_REMOTE,
 };
 
 /// A page gets a new list when the known one is older than this.
@@ -399,7 +399,9 @@ impl AppState {
                 names: names.clone(),
             })
             .collect();
-        agent_sessions::mark_remote(&self.store, &marks);
+        if agent_sessions::mark_remote(&self.store, &marks) {
+            self.tell_chats_changed();
+        }
         let running = running.into_iter();
         running
             .flat_map(|(id, names)| names.into_iter().map(move |name| (name, id.clone())))
@@ -473,6 +475,23 @@ impl AppState {
         Ok(own)
     }
 
+    /// What Claude's list calls this session, now and before. Names of one that has a chat are not all
+    /// here.
+    pub(crate) fn names_of_session(&self, name: &str) -> Result<Vec<String>> {
+        let there = self.known_names_there();
+        let here = self.sessions_without_chat()?;
+        // The same one can be listed by two computers, as in `remote_rows`.
+        let id_there = there.get(name).map(|(_, id)| id);
+        let ids: Vec<&String> = id_there.into_iter().chain(here.get(name)).collect();
+        let all = there.iter().map(|(name, (_, id))| (name, id)).chain(&here);
+        let same = all.filter(|(_, id)| ids.contains(id));
+        let mut names: Vec<String> = same.map(|(name, _)| name.clone()).collect();
+        names.push(name.to_string());
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
+
     /// The chats that have the listed sessions themselves, by their names in the list. The one in
     /// which Claude works now comes first, else the newest.
     fn chats_by_remote_name(&self) -> Result<HashMap<String, Vec<String>>> {
@@ -506,6 +525,15 @@ impl AppState {
                 .iter()
                 .map(|(name, chats)| (name.clone(), chats[0].clone())),
         );
+        // The pin stays when the session gets another name.
+        let pins = self.store.pinned_sessions()?;
+        let mut pinned: HashMap<&String, &String> = HashMap::new();
+        for (name, at) in &pins {
+            let first = pinned.entry(owners.get(name).unwrap_or(name));
+            first
+                .and_modify(|first| *first = at.min(first))
+                .or_insert(at);
+        }
         let mut copies = HashMap::new();
         for record in self.store.cloud_threads_of(CLAUDE_REMOTE)? {
             let Some(reference) = Reference::of(&record) else {
@@ -540,6 +568,11 @@ impl AppState {
                 let thread_id = thread_id.or(others.first().copied()).cloned();
                 others.retain(|chat| Some(*chat) != thread_id.as_ref());
                 let of_thread = own.and_then(|id| self.store.get_thread(id).ok().flatten());
+                // No list has a chat whose messages are all in a newer one.
+                let copied = of_thread
+                    .as_ref()
+                    .filter(|t| t.part == Some(ChatPart::Same));
+                let same_as = copied.and_then(|thread| thread.main_id.clone());
                 let computer = of_thread.and_then(|thread| thread.computer);
                 let computer = computer.or_else(|| Some(there.get(&session.id)?.0.clone()));
                 let place = if computer.is_some() {
@@ -569,6 +602,10 @@ impl AppState {
                     // that were begun in it before.
                     "others": others,
                     "earlier": earlier.contains(&session.id),
+                    // The chat that has all of it, and the pin.
+                    "same_as": same_as,
+                    // Of one without a chat. Else the chat is pinned.
+                    "pinned_at": pinned.get(owner),
                     "readable": session.place == Place::Cloud || thread_id.is_some(),
                 })
             })
@@ -974,6 +1011,17 @@ impl AppState {
     }
 }
 
+/// How Mirk names a session of the list.
+pub(crate) fn session_id_of(name: &str) -> Option<String> {
+    let full = format!("session_{name}");
+    let id = claude_cloud::bare_id(name).or_else(|| claude_cloud::bare_id(&full));
+    id.map(str::to_string)
+}
+
+pub(crate) fn not_a_session() -> axum::response::Response {
+    json_error(StatusCode::BAD_REQUEST, "This is not a Claude session.")
+}
+
 #[derive(Deserialize)]
 pub(crate) struct OpenBody {
     id: String,
@@ -983,10 +1031,8 @@ pub(crate) async fn open_handler(
     State(state): State<AppState>,
     Json(body): Json<OpenBody>,
 ) -> axum::response::Response {
-    let full = format!("session_{}", body.id);
-    let id = claude_cloud::bare_id(&body.id).or_else(|| claude_cloud::bare_id(&full));
-    let Some(id) = id.map(str::to_string) else {
-        return json_error(StatusCode::BAD_REQUEST, "This is not a Claude session.");
+    let Some(id) = session_id_of(&body.id) else {
+        return not_a_session();
     };
     // It goes on when the page is closed or reloaded meanwhile.
     let work = tokio::spawn(async move {

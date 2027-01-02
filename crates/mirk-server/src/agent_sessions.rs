@@ -96,6 +96,7 @@ impl AppState {
                 .collect();
             if mark_remote(&state.store, &sessions) && kind == AgentKind::Claude {
                 state.tell_remote_sessions_changed();
+                state.tell_chats_changed();
             }
             (answer, remote)
         });
@@ -275,8 +276,13 @@ pub(crate) async fn open_handler(
         }
     };
     let dir = paths::stored_dir_input(&dir);
-    let folder = Path::new(dir.as_ref()).file_name();
-    let folder = folder.map_or("Project".into(), |name| name.to_string_lossy());
+    let of_copy = state.store.place_in_copy(&dir).ok().flatten();
+    let folder = match &of_copy {
+        Some(copy) => copy.project.as_str().into(),
+        None => Path::new(dir.as_ref())
+            .file_name()
+            .map_or("Project".into(), |name| name.to_string_lossy()),
+    };
     let title: String = match session.title.trim() {
         "" => "New chat".to_string(),
         title => title.chars().take(80).collect(),
@@ -300,11 +306,14 @@ pub(crate) async fn open_handler(
     }
 }
 
+/// How the id of the note below begins.
+pub(crate) const EARLIER_MESSAGES: &str = "error-earlier-";
+
 /// Without it the chat would look as if the session were empty. An `error-` message is Mirk's own
 /// and is never sent to a tool.
 pub(crate) fn earlier_messages_note(thread_id: &str, kind: AgentKind) -> ChatMessageRecord {
     ChatMessageRecord {
-        message_id: format!("error-earlier-{thread_id}"),
+        message_id: format!("{EARLIER_MESSAGES}{thread_id}"),
         thread_id: thread_id.to_string(),
         seq: 0,
         role: "assistant".to_string(),
@@ -323,6 +332,8 @@ pub(crate) fn earlier_messages_note(thread_id: &str, kind: AgentKind) -> ChatMes
         arbiter: None,
         pictures: Vec::new(),
         work: None,
+        planning: None,
+        plan_state: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }

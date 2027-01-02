@@ -351,7 +351,11 @@ async fn the_person_decides_with_the_offered_answers() {
 
 #[tokio::test]
 async fn what_was_decided_before_the_turn_is_not_asked() {
-    for (access, option) in [(Access::FullAuto, "yes-1"), (Access::ReadOnly, "no-1")] {
+    for (access, option) in [
+        (Access::FullAuto, "yes-1"),
+        (Access::ReadOnly, "no-1"),
+        (Access::Plan, "no-1"),
+    ] {
         let mut steps = greeting("1.6.2");
         steps.extend([
             expect("session/new"),
@@ -377,6 +381,23 @@ async fn what_was_decided_before_the_turn_is_not_asked() {
         };
         assert_eq!(mode, expected);
         assert_eq!(fake.off_script(), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_plan_is_read_from_the_answer() {
+    let text = "I looked.\n<plan>\n1. A\n2. B\n</plan>\n";
+    for (access, plan) in [(Access::Plan, Some("1. A\n2. B")), (Access::Ask, None)] {
+        let fake = script(&[
+            greeting("1.6.2"),
+            begin("s1"),
+            vec![said("s1", "m1", text), end("end_turn")],
+        ]);
+        let mut wanted = request(&fake);
+        wanted.access = access;
+        let (_, outcome) = run(wanted).await.unwrap();
+        assert_eq!(outcome.plan_text(), plan);
+        assert_eq!(outcome.reply.trim(), plan.unwrap_or(text.trim()));
     }
 }
 

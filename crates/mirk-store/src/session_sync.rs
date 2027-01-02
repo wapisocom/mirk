@@ -224,7 +224,7 @@ mod tests {
             role: "assistant".into(),
             content: content.into(),
             model_name: Some("Claude Code".into()),
-            created_at: Some("2027-01-01T10:00:00+00:00".into()),
+            created_at: Some("2099-01-01T10:00:00+00:00".into()),
         }
     }
 
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "One, two");
         let thread = store.get_thread("t1").unwrap().unwrap();
-        assert_eq!(thread.updated_at, "2027-01-01T10:00:00+00:00");
+        assert_eq!(thread.updated_at, "2099-01-01T10:00:00+00:00");
         assert_eq!(thread.title, "Chat");
 
         // A turn began meanwhile.
@@ -326,7 +326,7 @@ mod tests {
             .unwrap();
         let c1 = session("c1");
         let at = |key: &str, minute: u32| ImportedMessageInput {
-            created_at: Some(format!("2027-01-01T10:{minute:02}:00+00:00")),
+            created_at: Some(format!("2099-01-01T10:{minute:02}:00+00:00")),
             ..message(key, key)
         };
         let until = |minute: u32| {

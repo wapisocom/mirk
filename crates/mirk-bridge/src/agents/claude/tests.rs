@@ -498,6 +498,190 @@ fn does(request: Value, response: Value) -> Vec<Value> {
     ]
 }
 
+/// As [`begin`], in a turn that only makes a plan.
+fn begin_to_plan(session: &str, mode: &str) -> Vec<Value> {
+    let settings = json!({"useAutoModeDuringPlan": false});
+    let own_check = json!({"subtype": "apply_flag_settings", "settings": settings});
+    let mut steps = vec![json!({"expect": {"type": "control_request", "request": own_check}})];
+    steps.extend(begin(session));
+    steps.last_mut().unwrap()["send"]["permissionMode"] = mode.into();
+    steps
+}
+
+/// Waits for what Mirk says to the request `id`.
+fn gets(id: &str, answer: Value) -> Value {
+    json!({"expect": {"type": "control_response",
+        "response": {"request_id": id, "response": answer}}})
+}
+
+fn to_plan(fake: &FakeAgent) -> TurnRequest {
+    TurnRequest {
+        access: Access::Plan,
+        ..request(fake)
+    }
+}
+
+#[tokio::test]
+async fn a_turn_ends_with_the_plan_and_the_work_goes_on_in_the_same_program() {
+    let id = new_id();
+    let write = |path: &str| json!({"tool_name": "Write", "input": {"file_path": path}});
+    let no = json!({"behavior": "deny", "message": ask::ONLY_PLANS, "interrupt": false});
+    let mode = json!({"subtype": "set_permission_mode", "mode": "acceptEdits"});
+    let fake = script(&[
+        greeting(),
+        begin_to_plan(&id, "plan"),
+        vec![
+            said("It rounds at the end."),
+            may_i(
+                "a",
+                json!({"tool_name": "Bash", "input": {"command": "npm test"}}),
+            ),
+            gets("a", no.clone()),
+            may_i("b", write("/work/shop/cart.js")),
+            gets("b", no),
+            may_i("c", write("/home/me/.claude/plans/a.md")),
+            gets("c", json!({"behavior": "allow"})),
+            may_i(
+                "d",
+                json!({"tool_name": "ExitPlanMode", "input": {"plan": "1. A\n2. B\n"}}),
+            ),
+            gets("d", json!({"behavior": "deny", "interrupt": true})),
+            json!({"expect": {"type": "control_request", "request": {"subtype": "interrupt"}}}),
+            json!({"send": {"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "errors": ["aborted"], "terminal_reason": "aborted_tools",
+                "user_message_uuids": ["$message/uuid"], "num_turns": 3,
+                "usage": {"input_tokens": 3, "output_tokens": 7}}}),
+        ],
+        does(mode, json!({"mode": "acceptEdits"})),
+        applied("claude-opus-5-5", "high"),
+        begin(&id),
+        vec![result("Done.")],
+    ]);
+    let (events, outcome) = play(to_plan(&fake)).await;
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.plan_text(), Some("1. A\n2. B"));
+    // That can be the answer to a question about the last plan.
+    let said = outcome.plan.unwrap().said;
+    assert_eq!(said.as_deref(), Some("It rounds at the end."));
+    assert_eq!(outcome.reply, "1. A\n2. B");
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(outcome.usage.unwrap().requests, 3);
+    let asked = |event: &AgentEvent| matches!(event, AgentEvent::Approval(_));
+    assert!(!events.iter().any(asked));
+
+    let work = TurnRequest {
+        access: Access::AutoEdit,
+        ..continued(&fake, &id)
+    };
+    let done = play(work).await.1.unwrap();
+    assert_eq!((done.reply.as_str(), done.plan), ("Done.", None));
+    end_idle(&id).await;
+    assert_eq!(fake.off_script(), Vec::<String>::new());
+    assert_eq!(fake.starts().len(), 1);
+    let args = fake.starts()[0].args.join(" ");
+    assert!(args.contains("--permission-mode plan"), "{args}");
+}
+
+#[tokio::test]
+async fn the_plan_is_kept_when_claude_ends_with_it() {
+    let plan = json!({"tool_name": "ExitPlanMode", "input": {}});
+    let fake = script(&[
+        greeting(),
+        begin_to_plan(&new_id(), "plan"),
+        vec![
+            said("1. All in one step."),
+            may_i("a", plan),
+            json!({"expect": {"type": "control_response"}}),
+            json!({"exit": 0}),
+        ],
+    ]);
+    let outcome = play(to_plan(&fake)).await.1.unwrap();
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(outcome.plan_text(), Some("1. All in one step."));
+}
+
+#[tokio::test]
+async fn a_question_back_is_no_plan() {
+    let id = new_id();
+    let text = "Postgres or SQLite?\n\n1. Postgres\n2. SQLite";
+    let fake = script(&[
+        greeting(),
+        begin_to_plan(&id, "plan"),
+        vec![said(text), result(text)],
+    ]);
+    let outcome = play(to_plan(&fake)).await.1.unwrap();
+    assert_eq!((outcome.reply.as_str(), outcome.plan), (text, None));
+    end_idle(&id).await;
+}
+
+#[tokio::test]
+async fn a_claude_that_would_work_at_once_is_stopped() {
+    // It would finish what it has begun before it ends.
+    let stays = vec![json!({"wait_ms": 20_000})];
+    let fake = script(&[greeting(), begin_to_plan(&new_id(), "acceptEdits"), stays]);
+    let began = Instant::now();
+    let error = play(to_plan(&fake)).await.1.unwrap_err();
+    assert!(
+        error.to_string().contains("did not go into plan mode"),
+        "{error}"
+    );
+    assert!(began.elapsed() < Duration::from_secs(10), "it is over");
+}
+
+/// Claude asks nobody in plan mode when its program was started with full access, and nobody about what
+/// was allowed "for this chat".
+#[tokio::test]
+async fn a_program_that_does_not_ask_makes_no_plan() {
+    let rules = json!([{"type": "addRules", "behavior": "allow", "destination": "session",
+        "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]}]);
+    let may_i = may_i(
+        "a",
+        json!({"tool_name": "Bash", "input": {"command": "npm test"},
+            "permission_suggestions": rules}),
+    );
+    let allowed = gets("a", json!({"behavior": "allow"}));
+    for (access, asks) in [
+        (Access::FullAuto, Vec::new()),
+        (Access::AutoEdit, vec![may_i, allowed]),
+    ] {
+        let id = new_id();
+        let fake = script(&[
+            vec![json!({"args": ["--resume"]})],
+            greeting(),
+            begin_to_plan(&id, "plan"),
+            vec![said("Which one?"), result("Which one?")],
+            vec![json!({"args": ["-p"]})],
+            greeting(),
+            begin(&id),
+            asks,
+            vec![result("Done.")],
+        ]);
+        let first = TurnRequest {
+            access,
+            ..request(&fake)
+        };
+        let (handle, mut events, turn) = start_turn(first).await.unwrap();
+        while let Some(event) = events.recv().await {
+            if let AgentEvent::Approval(_) = event {
+                handle.decide("a", Decision::AllowForSession).await.unwrap();
+            }
+        }
+        assert_eq!(turn.await.unwrap().unwrap().reply, "Done.");
+        let plan = TurnRequest {
+            access: Access::Plan,
+            ..continued(&fake, &id)
+        };
+        assert_eq!(play(plan).await.1.unwrap().reply, "Which one?");
+        end_idle(&id).await;
+        let starts = fake.starts();
+        assert_eq!(starts.len(), 2, "{access:?}");
+        let args = starts[1].args.join(" ");
+        assert!(args.contains("--permission-mode plan"), "{args}");
+        assert!(args.contains("--resume"), "{args}");
+        assert_eq!(fake.off_script(), Vec::<String>::new());
+    }
+}
+
 fn applied(model: &str, effort: &str) -> Vec<Value> {
     let settings = json!({"applied": {"model": model, "effort": effort}});
     does(json!({"subtype": "get_settings"}), settings)

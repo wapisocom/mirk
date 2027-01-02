@@ -217,6 +217,8 @@ mod tests {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };

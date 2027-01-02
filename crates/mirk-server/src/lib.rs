@@ -6,8 +6,10 @@ mod background_work;
 mod changes;
 mod cloud;
 mod computers;
+mod corrections;
 mod discovery;
 mod drafts;
+mod folders;
 mod history_import;
 mod known_providers;
 mod live_chat;
@@ -17,13 +19,17 @@ mod message_search;
 mod ongoing_task;
 pub mod paths;
 mod pictures;
+mod pins;
+mod planning;
 mod preview;
+mod project_copies;
 mod project_files;
 mod provider_jobs;
 mod remote_sessions;
 mod repeats;
 #[cfg(test)]
 mod replay;
+mod restore;
 mod session_sync;
 mod sign_ins;
 mod staying;
@@ -79,14 +85,14 @@ use mirk_core::{
     protocol::{AgentWsMessage, ClientWsRequest, ServerToAgentCommand, ServerWsEvent},
     should_invoke_arbiter, synthesize_multi_agent_reply, ArbiterMode, BenchLmModelProfile,
     ClientOrigin, CompletedStepRelay, ContextFileInput, DispatchOutcome, EffortLevel, EngineId,
-    MirkArbiter, RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter,
+    MirkArbiter, Note, RoutingMode, SessionEvent, SessionState, SkillEngine, SmartRouter,
     TurnExecutionMetrics, WorkflowBlueprint,
 };
 use mirk_store::NEEDS_CHANGES;
 use mirk_store::{
     AnswerCourse, ArbiterVerdictData, ChatMessageRecord, CodeDiffSnippet, HandoffCardData,
-    ImportOutcome, ImportedMessageInput, ImportedThreadInput, MirkStore, PipelineStepSummary,
-    RemoteMark, ThreadCursor, ThreadFilter, ThreadTaskItem,
+    ImportOutcome, ImportedMessageInput, ImportedThreadInput, LastMessages, MirkStore,
+    PipelineStepSummary, RemoteMark, ThreadCursor, ThreadFilter, ThreadTaskItem,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -108,7 +114,7 @@ pub use auth::{
 };
 pub use discovery::{discovery_summary, router_runnable, ProviderRefresh};
 pub use measure::{evaluate_measured, self_check_inputs, MeasuredInputs, MeasuredReport};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +270,8 @@ pub struct AppState {
     desktop_hook: Option<DesktopHook>,
     /// Turns that run through the tools' own protocols, and what they ask.
     agent_turns: Arc<agent_turns::AgentTurns>,
+    folders: Arc<folders::Folders>,
+    copies: Arc<project_copies::Copies>,
     agent_sessions: Arc<agent_sessions::AgentSessions>,
     remote_sessions: Arc<remote_sessions::RemoteSessions>,
     /// What the running answers have shown so far.
@@ -387,6 +395,8 @@ impl AppState {
             cloud_records: Arc::default(),
             desktop_hook: None,
             agent_turns: Arc::default(),
+            folders: Arc::default(),
+            copies: Arc::default(),
             agent_sessions: Arc::default(),
             remote_sessions: Arc::default(),
             drafts: Arc::default(),
@@ -796,6 +806,30 @@ impl AppState {
         }
         // Last: a message still being sent sees that its turn is gone and stops its own run.
         self.stop_cloud_run(session_id, chat_goes_away);
+    }
+
+    /// The same for a turn of this computer, with what it had written. Nobody has saved that yet.
+    fn stop_answer(
+        &self,
+        session_id: &str,
+        chat_goes_away: bool,
+    ) -> Option<(String, ChatMessageRecord)> {
+        // The ending turn forgets its draft, so it is read on both sides of the stop.
+        let before = self.drafts.get(session_id);
+        self.stop_running_turn(session_id, chat_goes_away);
+        let draft = self.drafts.get(session_id).or(before);
+        // The message counts them.
+        self.steps.end(session_id, None);
+        let draft = draft?;
+        let task_id = draft.task_id().to_string();
+        Some((task_id, draft.stopped()?))
+    }
+
+    /// The question whether a message may run is off the screen.
+    fn forget_approval(&self, session_id: &str) {
+        if let Ok(mut nonces) = self.approval_nonces.lock() {
+            nonces.remove(session_id);
+        }
     }
 
     fn note_model_failure(&self, slug: &str) {
@@ -1771,6 +1805,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/agent-sessions/open",
             post(agent_sessions::open_handler),
         )
+        .route("/api/v1/pins", post(pins::pin_handler))
         .route("/api/v1/remote/status", get(cloud::remote_status_handler))
         .route(
             "/api/v1/remote/codex/threads",
@@ -1882,6 +1917,46 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/threads/:thread_id/changes/file",
             get(changes::file_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/restore",
+            get(restore::plan_handler).post(restore::restore_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/copy",
+            get(project_copies::shown_handler).post(project_copies::make_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/copy/back",
+            post(project_copies::back_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/copy/plan",
+            get(project_copies::plan_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/copy/add",
+            post(project_copies::add_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/copy/join",
+            post(project_copies::join_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/copy/remove",
+            post(project_copies::remove_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/messages/:message_id/correct",
+            get(corrections::open_handler).post(corrections::correct_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/versions/:version_id",
+            get(corrections::version_handler),
+        )
+        .route(
+            "/api/v1/threads/:thread_id/versions/:version_id/use",
+            post(corrections::use_handler),
         )
         .route(
             "/api/v1/threads/:thread_id/steps",
@@ -2015,6 +2090,11 @@ fn request_timeout(path: &str) -> Duration {
         || path.starts_with("/api/v1/models/sync")
         || path == "/api/v1/agent-sessions/open"
         || path.starts_with("/api/v1/remote/claude/")
+        // Git reads all files of the project for these, and deleting a chat may need that too.
+        || path.strip_prefix("/api/v1/threads/").is_some_and(|rest| {
+            let mut rest = rest.split('/').skip(1);
+            matches!(rest.next(), None | Some("copy" | "restore" | "versions" | "messages"))
+        })
         || path.ends_with("/open-in-claude");
     if long {
         Duration::from_secs(20 * 60)
@@ -2256,7 +2336,14 @@ where
     if recovered > 0 {
         info!("mirkd boot recovery unlocked {recovered} interrupted session(s)");
     }
+    state.settle_file_writes();
     state.settle_cloud_runs();
+    let copies = state.clone();
+    drop(tokio::spawn(async move {
+        if let Err(err) = copies.tidy_copies().await {
+            warn!("tidying the copies of projects failed: {err:#}");
+        }
+    }));
     state.follow_background_work();
     state.import_history_without_a_page();
     let tidied = state.clone();
@@ -2814,7 +2901,9 @@ async fn delete_provider_history_handler(
     };
     // A turn still running in one of these chats would keep working for a chat that is gone.
     let chats = state.store.chats_by_sources(pid.history_sources());
-    let chats = chats.unwrap_or_default();
+    let mut chats = chats.unwrap_or_default();
+    let keep = state.keep_work_in_copies(&chats).await;
+    chats.retain(|(thread_id, _)| !keep.contains(thread_id));
     for (thread_id, session_id) in &chats {
         state.stop_running_turn(session_id, true);
         state.end_background_work(thread_id);
@@ -2827,7 +2916,8 @@ async fn delete_provider_history_handler(
     state.history.break_off();
     let deleted = {
         let _nothing_is_stored = state.history.storing();
-        let deleted = state.store.delete_threads_by_sources(pid.history_sources());
+        let store = &state.store;
+        let deleted = store.delete_threads_by_sources_but(pid.history_sources(), &keep);
         if deleted.is_ok() {
             state.history.known.forget(Some(pid.history_sources()));
         }
@@ -2837,6 +2927,7 @@ async fn delete_provider_history_handler(
         Ok(n) => {
             state.forget_copies(copies);
             for (thread_id, _) in &chats {
+                state.terminals.remove_thread(thread_id);
                 state.forget_pictures(thread_id);
                 state.forget_changes(thread_id);
             }
@@ -2849,7 +2940,7 @@ async fn delete_provider_history_handler(
             );
             (
                 StatusCode::OK,
-                Json(serde_json::json!({ "removed_threads": n })),
+                Json(serde_json::json!({ "removed_threads": n, "kept_threads": keep.len() })),
             )
                 .into_response()
         }
@@ -3165,7 +3256,10 @@ async fn create_folder_handler(
         Err(err) => return internal_error("Creating the folder", &err),
     };
     match state.store.attach_project_folder(&clean_name, &dir) {
-        Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
+        Ok(rec) => {
+            state.copies_follow(&dir).await;
+            (StatusCode::CREATED, Json(rec)).into_response()
+        }
         Err(err) => internal_error("Creating the folder", &err),
     }
 }
@@ -3266,6 +3360,9 @@ struct RoutePreviewBody {
     token_saver: mirk_core::TokenSaver,
     #[serde(default)]
     permission_mode: Option<mirk_core::PermissionMode>,
+    /// Only a plan is wanted, see [`planning`].
+    #[serde(default)]
+    plan_first: bool,
     /// `false` leaves the full model list out of the answer.
     include_models: Option<bool>,
 }
@@ -3296,20 +3393,25 @@ async fn route_preview_handler(
     let session_id = thread
         .as_ref()
         .map_or("preview", |thread| thread.session_id.as_str());
+    let plans = body.plan_first;
+    let mut ongoing = ongoing_task::look_at(&body.prompt, &earlier, context_tokens);
+    if let Ok(mut aim) = planning::Aim::of(plans, None, &earlier) {
+        aim.settle(&mut ongoing);
+    }
     let ongoing_task::Ongoing {
         mut profile,
         kept,
         is_unanswered,
         stands_for,
         ..
-    } = ongoing_task::look_at(&body.prompt, &earlier, context_tokens);
+    } = ongoing;
     let perm_mode = body
         .permission_mode
         .unwrap_or(mirk_core::PermissionMode::Ask);
-    profile.requires_human_approval =
-        mirk_core::requires_approval_for_mode(&body.prompt, perm_mode)
+    profile.requires_human_approval = !plans
+        && (mirk_core::requires_approval_for_mode(&body.prompt, perm_mode)
             || (body.permission_mode == Some(mirk_core::PermissionMode::Ask)
-                && mirk_core::asks_for_changes(&body.prompt));
+                && mirk_core::asks_for_changes(&body.prompt)));
     let saver = body.token_saver;
     let mode = saver.routing_mode(body.mode);
     let budget = body.budget_usd.unwrap_or(CHAT_TURN_BUDGET_USD);
@@ -3344,6 +3446,14 @@ async fn route_preview_handler(
         .as_deref()
         .is_some_and(|p| !p.is_empty() && p != "auto");
 
+    let planners = planning::planners(&state.agent_turns, &providers, &active_models);
+    let pinned = body.model_override.as_ref().filter(|_| is_pinned_override);
+    // `true` while nothing is connected: that is another problem.
+    let can_plan = match pinned {
+        Some(slug) => planners.contains(slug),
+        None => active_models.is_empty() || !planners.is_empty(),
+    };
+
     let far_judges = match state.computer.is_some() && arb_mode != ArbiterMode::Off {
         true => Some(here.judges().await),
         false => None,
@@ -3368,6 +3478,9 @@ async fn route_preview_handler(
                 allowed_slugs = single;
             }
         }
+        if plans {
+            allowed_slugs.retain(|slug| planners.contains(slug));
+        }
         prefer_requested_effort(&active_models, &mut allowed_slugs, body.effort_override);
         if !is_pinned_override {
             allowed_slugs = state.without_recent_failures(allowed_slugs);
@@ -3390,7 +3503,7 @@ async fn route_preview_handler(
             .lock()
             .ok()
             .map(|r| {
-                let decomp = if !is_pinned_override && kept.is_none() {
+                let decomp = if !is_pinned_override && kept.is_none() && !plans {
                     plan_task(
                         &r,
                         session_id,
@@ -3438,7 +3551,7 @@ async fn route_preview_handler(
                     if let Some(level) = same {
                         dec.selected_effort = level;
                     }
-                    if arb_mode == ArbiterMode::Off {
+                    if arb_mode == ArbiterMode::Off || plans {
                         dec.recommended_arbiter = None;
                     } else {
                         let pool = match &far_judges {
@@ -3515,6 +3628,7 @@ async fn route_preview_handler(
             "target_arbiter_score": MIN_ARBITER_SCORE,
             "arbiter_mode": arb_mode,
             "arbiter_will_run": arbiter_will_run,
+            "can_plan": can_plan,
             "ready_provider_count": ready_provider_count,
             "active_models": (body.include_models != Some(false)).then_some(active_models),
             "skills": skills,
@@ -3841,6 +3955,9 @@ struct ListThreadsQuery {
     archived: Option<bool>,
     /// Only the chats of this project.
     folder: Option<String>,
+    /// Only the chats that are pinned.
+    #[serde(default)]
+    pinned: bool,
 }
 
 async fn list_threads_handler(
@@ -3858,6 +3975,7 @@ async fn list_threads_handler(
         origin: q.origin.as_deref(),
         archived: q.archived,
         folder: q.folder.as_deref(),
+        pinned: q.pinned,
     };
     match state.store.list_chats(limit, cursor.as_ref(), filter) {
         Ok(page) => (
@@ -3907,7 +4025,13 @@ async fn create_thread_handler(
     let project = state.store.get_project_folder(&folder).ok().flatten();
     let is_far = project.as_ref().is_some_and(|p| p.computer.is_some());
     let folder_dir = project.and_then(|p| p.working_dir);
-    let working_dir = match body.working_dir.filter(|s| !s.trim().is_empty()) {
+    let asked = body.working_dir.filter(|s| !s.trim().is_empty());
+    // The page names the folder of the open chat. A copy is for that chat alone.
+    let asked = asked.map(|dir| match state.store.place_in_copy(&dir) {
+        Ok(Some(copy)) => copy.in_project,
+        _ => dir,
+    });
+    let working_dir = match asked {
         // The project is on another computer, and so are its chats.
         _ if is_far => folder_dir,
         // The studio echoes the folder's own, already stored directory, or that of the open chat (it
@@ -3994,6 +4118,13 @@ async fn change_thread_handler(
         return json_error(StatusCode::BAD_REQUEST, "The name is too long");
     }
     if let Some(dir) = &body.working_dir {
+        if thread.copy.is_some() {
+            return json_error(
+                StatusCode::CONFLICT,
+                "This chat works in a copy of its project. Remove the copy first, then choose another \
+                 folder.",
+            );
+        }
         let dir = if let Some(host) = &thread.computer {
             match state.folder_there(host, dir).await {
                 Ok(folder) => folder.path,
@@ -4021,6 +4152,7 @@ async fn change_thread_handler(
             if let Err(err) = state.store.attach_project_folder(&thread.folder, &dir) {
                 return internal_error("Moving the project", &err);
             }
+            state.copies_follow(&dir).await;
         }
     }
     if let Some(title) = title {
@@ -4065,9 +4197,10 @@ async fn get_thread_detail_handler(
             Some(last) => state.store.last_messages(&thread_id, last),
             None => {
                 let messages = state.store.list_messages(&thread_id);
-                messages.map(|messages| {
-                    let count = messages.len();
-                    (messages, count)
+                messages.map(|messages| LastMessages {
+                    all: messages.len(),
+                    messages,
+                    plans: Default::default(),
                 })
             }
         };
@@ -4079,14 +4212,14 @@ async fn get_thread_detail_handler(
     let seq =
         |session: &Option<mirk_core::SessionMachine>| session.as_ref().map(|s| s.transition_seq);
     let mut session = session_now();
-    let (mut messages, mut message_count) = messages_now();
+    let mut shown = messages_now();
     for _ in 0..3 {
         let now = session_now();
         if seq(&now) == seq(&session) {
             break;
         }
         session = now;
-        (messages, message_count) = messages_now();
+        shown = messages_now();
     }
     let tasks = state
         .store
@@ -4107,11 +4240,13 @@ async fn get_thread_detail_handler(
         StatusCode::OK,
         Json(serde_json::json!({
             "thread": thread,
-            "messages": messages,
-            "message_count": message_count,
+            "messages": shown.messages,
+            "message_count": shown.all,
+            "plan_states": shown.plans,
             "outside_work": state.live_chats.work_in(&thread_id),
             "background_work": state.background_work(&thread_id),
             "tasks": tasks,
+            "versions": state.store.chat_versions(&thread_id).unwrap_or_default(),
             "plan": state.store.agent_plan(&thread_id).ok().flatten(),
             "session": session,
             "draft": draft.map(|draft| draft.live()),
@@ -4121,10 +4256,18 @@ async fn get_thread_detail_handler(
         .into_response()
 }
 
+/// `sure`: also when the chat works in a copy of its project, and that has something that is nowhere else.
+#[derive(Deserialize)]
+struct DeleteQuery {
+    #[serde(default)]
+    sure: bool,
+}
+
 async fn delete_thread_handler(
     AxumPath(thread_id): AxumPath<String>,
     State(state): State<AppState>,
-) -> impl IntoResponse {
+    Query(query): Query<DeleteQuery>,
+) -> axum::response::Response {
     // The list shows the chat once, so what it stands for goes with it. A copy in which somebody went
     // on a moment ago is none any more. The page learns which chats that were.
     if let Err(err) = state.store.refresh_chat_parts() {
@@ -4136,8 +4279,23 @@ async fn delete_thread_handler(
     };
     let threads = ids.iter().filter_map(|id| state.store.get_thread(id).ok()?);
     let threads: Vec<_> = threads.collect();
+    for thread in threads.iter().filter(|_| !query.sure) {
+        if let Err(why) = state.may_lose_copy(thread).await {
+            return why.into_response();
+        }
+    }
+    // First those for which something can still come in between: then nothing has happened to the others.
+    let (in_copies, others): (Vec<_>, Vec<_>) =
+        threads.iter().partition(|thread| thread.copy.is_some());
+    for thread in &in_copies {
+        let stopped = state.stop_for_good(thread);
+        if let Err(why) = state.remove_copy_with_chat(thread, query.sure).await {
+            state.give_up(thread, &stopped);
+            return why.stopped(stopped.is_some()).into_response();
+        }
+    }
     let mut copies = Vec::new();
-    for thread in &threads {
+    for thread in others.into_iter().chain(in_copies) {
         // A turn that is still running would keep changing files for a chat that no longer exists.
         state.stop_running_turn(&thread.session_id, true);
         state.end_background_work(&thread.thread_id);
@@ -4301,6 +4459,15 @@ struct PostThreadMessageBody {
     /// The names of its pictures, see [`pictures`].
     #[serde(default)]
     pictures: Vec<String>,
+    /// Only a plan is wanted, see [`planning`].
+    #[serde(default)]
+    plan_first: bool,
+    /// The message with the plan that is to be carried out.
+    #[serde(default)]
+    starts_plan: Option<String>,
+    /// When another chat works in the same folder. Without this it begins at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beside: Option<project_copies::Beside>,
 }
 
 /// Whether the person has to approve a message before it runs. "Ask First", chosen in the app, also
@@ -4362,6 +4529,9 @@ struct CancelThreadBody {
     /// Empties the queue and leaves the running turn alone.
     #[serde(default)]
     queue_only: bool,
+    /// "Run now": what waits for the person goes on. Nothing is stopped.
+    #[serde(default)]
+    run_held: bool,
     #[serde(default)]
     queue_id: Option<String>,
     /// The id of the message that is meant, when the page has no answer to it yet (see [`repeats`]).
@@ -4453,47 +4623,33 @@ async fn cancel_thread_turn_handler(
             .into_response();
     }
 
-    if let Some(id) = body.message_request.filter(|id| repeats::is_id(id)) {
-        state.repeats.stop(&id).await;
-    }
-
-    // The ending turn forgets its draft, so it is read on both sides of the stop.
-    let before = state.drafts.get(&thread.session_id);
-    state.stop_running_turn(&thread.session_id, false);
-    let draft = state.drafts.get(&thread.session_id).or(before);
-    // The message below counts them.
-    state.steps.end(&thread.session_id, None);
-    let task_id = draft.as_ref().map(|d| d.task_id().to_string());
-    let answer = draft.and_then(drafts::Draft::stopped);
-
-    let (machine, promoted) = match state.store.force_reset_session(
-        &thread.session_id,
-        body.clear_queue,
-        "Stopped by user",
-        task_id.as_deref().zip(answer.as_ref()),
-    ) {
-        Ok(res) => res,
-        Err(err) => return internal_error("Cancelling active turn", &err),
-    };
-    if let Ok(mut nonces) = state.approval_nonces.lock() {
-        nonces.remove(&thread.session_id);
-    }
-    state.broadcast_session_snapshot(&machine);
-    if answer.is_some() {
-        state.tell_chat_changed(&thread);
-    }
-
-    if let Some((next_cmd, next_rec)) = promoted {
-        let _ = state.events_tx.send(ServerWsEvent::StateTransitioned {
-            session_id: thread.session_id.clone(),
-            record: next_rec,
-            state: machine.state,
-            pending_count: machine.pending_queue.len(),
-        });
-        if next_cmd.chat.is_some() {
-            drop(state.spawn_chat_turn(thread.session_id.clone(), next_cmd.task_id));
+    let (machine, promoted) = if body.run_held {
+        match state.store.run_held(&thread.session_id) {
+            Ok(res) => res,
+            Err(err) => return internal_error("Running the waiting message", &err),
         }
-    }
+    } else {
+        if let Some(id) = body.message_request.filter(|id| repeats::is_id(id)) {
+            state.repeats.stop(&id).await;
+        }
+        let answer = state.stop_answer(&thread.session_id, false);
+        let stopped = match state.store.force_reset_session(
+            &thread.session_id,
+            body.clear_queue,
+            "Stopped by user",
+            answer.as_ref().map(|(task, answer)| (&**task, answer)),
+        ) {
+            Ok(res) => res,
+            Err(err) => return internal_error("Cancelling active turn", &err),
+        };
+        state.forget_approval(&thread.session_id);
+        if answer.is_some() {
+            state.tell_chat_changed(&thread);
+        }
+        stopped
+    };
+    state.broadcast_session_snapshot(&machine);
+    state.begin_promoted(&machine, promoted);
 
     let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
     let messages = state.store.list_messages(&thread_id).unwrap_or_default();
@@ -4560,11 +4716,7 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
         .unwrap_or(0);
     let pairs: Vec<(String, String)> = all_msgs[slice_start..]
         .iter()
-        .filter(|m| {
-            !m.message_id.starts_with("gate-")
-                && !m.message_id.starts_with("error-")
-                && (m.role == "user" || m.role == "assistant")
-        })
+        .filter(|m| Note::is_talk(&m.message_id) && (m.role == "user" || m.role == "assistant"))
         .map(|m| (m.role.clone(), m.as_text()))
         .collect();
 
@@ -4664,6 +4816,8 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
         arbiter: None,
         pictures: Vec::new(),
         work: None,
+        planning: None,
+        plan_state: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -4700,7 +4854,7 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
 async fn submit_chat_message(
     thread_id: String,
     state: AppState,
-    body: PostThreadMessageBody,
+    mut body: PostThreadMessageBody,
     wait: bool,
     id: Option<String>,
 ) -> axum::response::Response {
@@ -4711,24 +4865,8 @@ async fn submit_chat_message(
         )
             .into_response();
     };
-    if body.prompt.trim().is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "The message is empty");
-    }
-    let length = body.prompt.chars().count();
-    if length > MAX_PROMPT_CHARS {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "This message has {length} characters, and {MAX_PROMPT_CHARS} is the most. Save the \
-                 text as a file and write its path here."
-            ),
-        );
-    }
-    if let Some(why) = cloud::read_only(&state, &thread).filter(|_| !body.handoff) {
-        return cloud::refuse_read_only(&why);
-    }
-    if let Err(why) = state.picture_files(&thread_id, &body.pictures) {
-        return json_error(StatusCode::BAD_REQUEST, why);
+    if let Err(why) = state.accepts(&thread, &body) {
+        return why.into_response();
     }
     if body.prompt.trim().eq_ignore_ascii_case("/compact") {
         if cloud::is_codex(&thread) {
@@ -4767,6 +4905,28 @@ async fn submit_chat_message(
             Ok(true) => return started(&task_id),
             Err(err) => return internal_error("Looking for the message", &err),
         }
+    }
+    let session = state.store.get_or_create_session(&thread.session_id);
+    let settled = session.and_then(|session| Ok((session, state.store.list_messages(&thread_id)?)));
+    match settled {
+        Ok((session, messages)) => {
+            if let Err(why) = planning::settle(&mut body, &session, &messages) {
+                return why.into_response();
+            }
+            // One for an answer that works there already goes along with it.
+            let goes_along = body.plan_first || session.active_task.is_some();
+            let beside = state.settle_beside(&thread, body.beside, goes_along);
+            if let Err(why) = beside.await {
+                return why.into_response();
+            }
+            if planning::changes_plan(&body, &messages) && thread.computer.is_none() {
+                if let Some(why) = state.why_not_planned(&body).await {
+                    let answer = serde_json::json!({ "code": "cannot_plan", "error": why });
+                    return (StatusCode::CONFLICT, Json(answer)).into_response();
+                }
+            }
+        }
+        Err(err) => return internal_error("Reading the chat", &err),
     }
     let chat = ChatTurn {
         thread_id: thread_id.clone(),
@@ -4850,6 +5010,42 @@ async fn submit_chat_message(
                 .into_response()
         }
         Err(err) => internal_error("Running the chat request", &err),
+    }
+}
+
+impl AppState {
+    /// Whether a chat takes this message at all. Nothing has been done for it until then, so every way
+    /// in which a message arrives asks here first.
+    fn accepts(
+        &self,
+        thread: &mirk_store::ChatThreadSummary,
+        body: &PostThreadMessageBody,
+    ) -> Result<(), restore::Refused> {
+        use restore::Refused;
+        if body.prompt.trim().is_empty() {
+            return Err(Refused::bad_request("The message is empty"));
+        }
+        let length = body.prompt.chars().count();
+        if length > MAX_PROMPT_CHARS {
+            return Err(Refused::bad_request(format!(
+                "This message has {length} characters, and {MAX_PROMPT_CHARS} is the most. Save the \
+                 text as a file and write its path here."
+            )));
+        }
+        if let Some(why) = cloud::read_only(self, thread).filter(|_| !body.handoff) {
+            return Err(Refused::new("cloud_chat_read_only", why));
+        }
+        self.picture_files(&thread.thread_id, &body.pictures)
+            .map_err(Refused::bad_request)?;
+        let is_elsewhere = cloud::is_codex(thread)
+            || remote_sessions::is_claude(thread) && !remote_sessions::is_gone(self, thread);
+        if is_elsewhere && (body.plan_first || body.starts_plan.is_some()) {
+            return Err(Refused::new(
+                "runs_elsewhere",
+                "This chat runs elsewhere, and Mirk cannot ask for a plan first there.",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -4958,6 +5154,9 @@ impl AppState {
                 ..failed_turn_message(&thread, task_id, status, reason)
             });
             let item = failed_turn_item(&thread, task_id, &task.prompt);
+            if let Err(err) = self.store.note_cut_start(task_id) {
+                warn!("Could not note that the work on a plan was cut off: {err:#}");
+            }
             if self
                 .record_chat_step(session_id, &item, &message, failed.clone())
                 .is_ok()
@@ -4973,6 +5172,19 @@ impl AppState {
         let _ = self.events_tx.send(ServerWsEvent::ChatChanged {
             session_id: thread.session_id.clone(),
             thread_id: thread.thread_id.clone(),
+        });
+    }
+
+    /// Says what happens before a model has the message.
+    fn tell_stage(&self, thread: &mirk_store::ChatThreadSummary, detail: &str) {
+        let _ = self.events_tx.send(ServerWsEvent::AgentStageActivity {
+            session_id: thread.session_id.clone(),
+            agent_source: String::new(),
+            model_name: String::new(),
+            phase: "thinking".to_string(),
+            detail: detail.to_string(),
+            subagent_label: None,
+            progress_pct: 10,
         });
     }
 
@@ -5046,7 +5258,7 @@ impl AppState {
                 | SessionState::Executing
                 | SessionState::Verifying
         );
-        let stranded_idle_backlog = !machine.state.is_locked() && !machine.pending_queue.is_empty();
+        let stranded_idle_backlog = !machine.state.is_locked() && machine.has_next();
         if !stranded_active && !stranded_idle_backlog {
             return;
         }
@@ -5057,18 +5269,43 @@ impl AppState {
             None,
         ) {
             self.broadcast_session_snapshot(&healed);
-            if let Some((next_cmd, next_rec)) = promoted {
-                let _ = self.events_tx.send(ServerWsEvent::StateTransitioned {
-                    session_id: session_id.to_string(),
-                    record: next_rec,
-                    state: healed.state,
-                    pending_count: healed.pending_queue.len(),
-                });
-                if next_cmd.chat.is_some() {
-                    drop(self.spawn_chat_turn(session_id.to_string(), next_cmd.task_id));
-                }
-            }
+            self.begin_promoted(&healed, promoted);
         }
+    }
+
+    /// The next message of a queue has taken the session, so its turn begins.
+    fn begin_promoted(
+        &self,
+        machine: &mirk_core::SessionMachine,
+        promoted: Option<(
+            mirk_core::state_machine::PendingCommand,
+            mirk_core::state_machine::TransitionRecord,
+        )>,
+    ) {
+        let Some((next, record)) = promoted else {
+            return;
+        };
+        let _ = self.events_tx.send(ServerWsEvent::StateTransitioned {
+            session_id: machine.session_id.clone(),
+            record,
+            state: machine.state,
+            pending_count: machine.pending_queue.len(),
+        });
+        if next.chat.is_some() {
+            drop(self.spawn_chat_turn(machine.session_id.clone(), next.task_id));
+        }
+    }
+
+    /// Whoever has it locked is the only one who works in the chat.
+    fn chat_worker(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut workers = self.chat_workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers.retain(|_, worker| worker.strong_count() != 0);
+        let entry = workers.entry(session_id.to_string()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
     }
 
     /// Serialize transcript writes and provider work for an individual session. A dropped
@@ -5086,16 +5323,7 @@ impl AppState {
             .or_default()
             .insert(task_id.clone());
         self.tell_chats_working(None);
-        let lock = {
-            let mut workers = self.chat_workers.lock().unwrap_or_else(|e| e.into_inner());
-            workers.retain(|_, worker| worker.strong_count() != 0);
-            let entry = workers.entry(session_id.clone()).or_default();
-            entry.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                *entry = Arc::downgrade(&lock);
-                lock
-            })
-        };
+        let lock = self.chat_worker(&session_id);
         let abort_map = Arc::clone(&self.chat_abort_handles);
         let session_for_abort = session_id.clone();
         let task_for_abort = task_id.clone();
@@ -5207,6 +5435,8 @@ fn failed_turn_message(
         arbiter: None,
         pictures: Vec::new(),
         work: None,
+        planning: None,
+        plan_state: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     }
@@ -5276,12 +5506,21 @@ async fn run_chat_message(
     let saved = prior_messages.iter().find(|m| m.message_id == user_id);
     let written_at = saved.and_then(|m| utc_time(&m.created_at));
     let saved = saved.is_some();
-    prior_messages.retain(|m| m.message_id != user_id && m.message_id != gate_id);
+    let own = [user_id.clone(), gate_id.clone()];
+    let is_earlier = |m: &ChatMessageRecord| !own.contains(&m.message_id);
+    prior_messages.retain(is_earlier);
+    let plan_id = body.starts_plan.as_deref().filter(|_| !body.handoff);
+    let aim = planning::Aim::of(body.plan_first, plan_id, &prior_messages);
+    let (mut aim, not_begun) = match aim {
+        Ok(aim) => (aim, None),
+        Err(why) => (planning::Aim::Work, Some(why)),
+    };
+    let title = aim.title(&body.prompt);
     // The title of a remote session comes from claude.ai.
     let has_no_name = ["New chat", "Yeni Sohbet"].contains(&thread.title.as_str());
-    let title = mirk_bridge::chat_title(&body.prompt);
-    if has_no_name && !title.is_empty() && !remote_sessions::is_claude(&thread) {
-        let _ = state.store.update_thread_title(&thread_id, &title);
+    let chat_title = mirk_bridge::chat_title(&body.prompt);
+    if has_no_name && !chat_title.is_empty() && !remote_sessions::is_claude(&thread) {
+        let _ = state.store.update_thread_title(&thread_id, &chat_title);
         state.tell_chats_changed();
     }
 
@@ -5302,6 +5541,8 @@ async fn run_chat_message(
             arbiter: None,
             pictures: body.pictures.clone(),
             work: None,
+            planning: aim.mark(),
+            plan_state: None,
             needs_approval: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -5310,6 +5551,10 @@ async fn run_chat_message(
         }
         // One from the queue left it when the turn began; until now it was in neither of the two.
         state.tell_chat_changed(&thread);
+    }
+    if let Some(why) = not_begun {
+        let conflict = StatusCode::CONFLICT;
+        return reject_chat_turn(&state, &thread, &task_id, &title, conflict, why.error);
     }
 
     // A hand-off asks for a model of this computer.
@@ -5323,25 +5568,9 @@ async fn run_chat_message(
         // Still in the queue from an earlier version, or from before the session was gone.
         if let Some(why) = cloud::read_only(&state, &thread) {
             let conflict = StatusCode::CONFLICT;
-            return reject_chat_turn(&state, &thread, &task_id, &body.prompt, conflict, &why);
+            return reject_chat_turn(&state, &thread, &task_id, &title, conflict, &why);
         }
     }
-
-    let context_tokens = context_of(&prior_messages);
-    let ongoing_task::Ongoing {
-        profile,
-        kept,
-        still_wrong,
-        is_unanswered,
-        stands_for,
-    } = ongoing_task::look_at(&body.prompt, &prior_messages, context_tokens);
-    if let Some(task) = still_wrong {
-        state.learn_that_it_is_wrong(&task);
-    }
-    let kept = kept.filter(|_| !body.handoff);
-    let saver = body.token_saver;
-    let mode = saver.routing_mode(body.mode);
-    let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
 
     let (state, working_dir) = match state.place_of(&thread).await {
         Ok(place) => place,
@@ -5350,12 +5579,59 @@ async fn run_chat_message(
                 &state,
                 &thread,
                 &task_id,
-                &body.prompt,
+                &title,
                 StatusCode::CONFLICT,
                 &err.to_string(),
             );
         }
     };
+    let place = folders::place_of(thread.computer.as_deref(), &working_dir);
+    let mut has_waited = false;
+    let waits = |chat: &str, what| {
+        has_waited = true;
+        let other = state.store.get_thread(chat).ok().flatten();
+        let words = match other.filter(|_| what == folders::Use::Works) {
+            Some(other) => format!("Waiting for \"{}\" to finish", other.title),
+            None => "Waiting until Mirk has written the files".to_string(),
+        };
+        state.tell_stage(&thread, &words);
+    };
+    let folders = Arc::clone(&state.folders);
+    let what = match aim.plans() {
+        true => folders::Use::Looks,
+        false => folders::Use::Works,
+    };
+    let after_others = !aim.plans() && state.comes_after_others(&thread, body.beside);
+    let hold = folders.enter(&place, &thread_id, what, after_others, waits);
+    let hold = hold.await;
+    let _watch = state.watch_copy(&thread, &task_id).await;
+    if has_waited {
+        prior_messages = match state.store.list_messages(&thread_id) {
+            Ok(messages) => messages,
+            Err(err) => return internal_error("Loading chat history", &err),
+        };
+        prior_messages.retain(is_earlier);
+    }
+
+    let context_tokens = context_of(&prior_messages);
+    let subject = aim.subject(&body.prompt).to_string();
+    let mut ongoing = ongoing_task::look_at(&subject, &prior_messages, context_tokens);
+    aim.settle(&mut ongoing);
+    let ongoing_task::Ongoing {
+        profile,
+        kept,
+        still_wrong,
+        is_unanswered,
+        stands_for,
+    } = ongoing;
+    if let Some(task) = still_wrong {
+        state.learn_that_it_is_wrong(&task);
+    }
+    let kept = kept.filter(|_| !body.handoff);
+    let saver = body.token_saver;
+    let mode = saver.routing_mode(body.mode);
+    let arb_mode = body.arbiter_mode.unwrap_or(ArbiterMode::Auto);
+
     // The terminal and the skills of a chat are of this computer.
     let is_far = state.computer.is_some();
     let (providers, active_models) = refresh_live_providers_and_router(&state).await;
@@ -5364,7 +5640,7 @@ async fn run_chat_message(
             &state,
             &thread,
             &task_id,
-            &body.prompt,
+            &title,
             StatusCode::SERVICE_UNAVAILABLE,
             "No connected provider is available. Connect a provider before sending this request.",
         );
@@ -5436,7 +5712,7 @@ async fn run_chat_message(
         Ok(files) => files,
         Err(why) => {
             let gone = StatusCode::GONE;
-            return reject_chat_turn(&state, &thread, &task_id, &body.prompt, gone, why);
+            return reject_chat_turn(&state, &thread, &task_id, &title, gone, why);
         }
     };
     if !pictures.is_empty() {
@@ -5453,7 +5729,22 @@ async fn run_chat_message(
             let why = "The chosen model cannot look at pictures here. Choose Auto or a model of \
                        Claude, Codex or Antigravity, or send the message without pictures.";
             let status = StatusCode::UNPROCESSABLE_ENTITY;
-            return reject_chat_turn(&state, &thread, &task_id, &body.prompt, status, why);
+            return reject_chat_turn(&state, &thread, &task_id, &title, status, why);
+        }
+    }
+
+    if aim.plans() {
+        let planners = planning::planners(&state.agent_turns, &providers, &active_models);
+        let pinned = body
+            .model_override
+            .as_deref()
+            .filter(|_| allowed_slugs.len() == 1);
+        let pinned = pinned.and_then(|slug| active_models.iter().find(|m| m.slug == slug));
+        allowed_slugs.retain(|slug| planners.contains(slug));
+        if allowed_slugs.is_empty() {
+            let why = planning::nobody_plans(pinned.map(|model| model.name.as_str()));
+            let status = StatusCode::UNPROCESSABLE_ENTITY;
+            return reject_chat_turn(&state, &thread, &task_id, &title, status, &why);
         }
     }
 
@@ -5496,7 +5787,9 @@ async fn run_chat_message(
         .lock()
         .ok()
         .map(|r| {
-            let decomp = if !is_pinned_active && !body.handoff && kept.is_none() {
+            // The model that makes a plan also carries it out.
+            let is_work = matches!(aim, planning::Aim::Work);
+            let decomp = if !is_pinned_active && !body.handoff && kept.is_none() && is_work {
                 plan_task(
                     &r,
                     &thread.session_id,
@@ -5570,7 +5863,7 @@ async fn run_chat_message(
             &state,
             &thread,
             &task_id,
-            &body.prompt,
+            &title,
             StatusCode::SERVICE_UNAVAILABLE,
             "No eligible model is available for this request.",
         );
@@ -5587,7 +5880,7 @@ async fn run_chat_message(
             &state,
             &thread,
             &task_id,
-            &body.prompt,
+            &title,
             StatusCode::SERVICE_UNAVAILABLE,
             "The selected model's provider is not connected. Pick another model.",
         );
@@ -5603,7 +5896,7 @@ async fn run_chat_message(
                 &state,
                 &thread,
                 &task_id,
-                &body.prompt,
+                &title,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 &err.to_string(),
             );
@@ -5643,7 +5936,7 @@ async fn run_chat_message(
         let live: Vec<String> = state
             .devsly
             .skill_index()
-            .map(|ix| ix.search(&body.prompt, 3))
+            .map(|ix| ix.search(&subject, 3))
             .unwrap_or_default()
             .into_iter()
             .map(|h| h.name)
@@ -5655,7 +5948,7 @@ async fn run_chat_message(
             .skills
             .lock()
             .ok()
-            .map(|s| s.recommend(&body.prompt, profile.category))
+            .map(|s| s.recommend(&subject, profile.category))
             .map(|sr| {
                 sr.recommended
                     .iter()
@@ -5680,8 +5973,16 @@ async fn run_chat_message(
         chosen_spec.name.clone()
     };
 
-    let requires_approval = needs_approval(&body.prompt, &body);
-    let exec_perm = exec_permission(body.permission_mode, approval);
+    let permission_mode = body.permission_mode;
+    let requires_approval = match &aim {
+        planning::Aim::Work => needs_approval(&body.prompt, &body),
+        planning::Aim::Plan { .. } => false,
+        // Whoever starts a plan has read what is going to happen.
+        planning::Aim::Start(_) => mirk_core::requires_approval_for_mode(
+            &body.prompt,
+            permission_mode.unwrap_or(mirk_core::PermissionMode::Ask),
+        ),
+    };
 
     // Claude Code, Codex and Antigravity ask during the turn, where the person sees what for.
     let can_ask = |provider: ProviderId| {
@@ -5696,15 +5997,23 @@ async fn run_chat_message(
         }),
         None => can_ask(chosen_spec.provider_id),
     };
-    let needs_gate = requires_approval && approval != ExecutionApproval::Granted;
-    let ask_during_turn = needs_gate
-        && body.permission_mode == Some(mirk_core::PermissionMode::Ask)
+    let is_open = approval != ExecutionApproval::Granted;
+    let needs_gate = requires_approval && is_open;
+    let starts = aim.started().is_some();
+    let ask_during_turn = (needs_gate || starts && is_open)
+        && permission_mode == Some(mirk_core::PermissionMode::Ask)
         && planned_can_ask;
-    if ask_during_turn {
+    let exec_perm = match starts && !ask_during_turn && !needs_gate {
+        true => exec_permission(permission_mode, ExecutionApproval::Granted),
+        false => exec_permission(permission_mode, approval),
+    };
+    if ask_during_turn || aim.plans() {
         let session_id = &thread.session_id;
         if let Err(err) = state.store.drop_final_approval(session_id, &task_id) {
             return internal_error("Starting the turn", &err);
         }
+    }
+    if ask_during_turn {
         // Another model may take over only if it asks as well.
         let askers = active_models.iter().filter(|m| can_ask(m.provider_id));
         let askers: HashSet<String> = askers.map(|m| m.slug.clone()).collect();
@@ -5716,7 +6025,7 @@ async fn run_chat_message(
             task_id: task_id.clone(),
             thread_id: thread_id.clone(),
             step_index: 1,
-            title: body.prompt.chars().take(72).collect(),
+            title: title.chars().take(72).collect(),
             status: "waiting_approval".to_string(),
             model_name: planned_display_label.clone(),
             effort: chosen_effort.clone(),
@@ -5742,6 +6051,8 @@ async fn run_chat_message(
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: true,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -5798,17 +6109,15 @@ async fn run_chat_message(
     let history_pairs: Vec<(String, String)> = prior_messages[compact_start..]
         .iter()
         .filter(|m| {
-            if m.message_id.starts_with("gate-") {
-                return false;
-            }
-            if !body.handoff && m.message_id.starts_with("error-") {
+            let note = Note::of(&m.message_id);
+            if note == Some(Note::Gate) || !body.handoff && note == Some(Note::Error) {
                 return false;
             }
             let control_message = m.role == "user" && m.content == DEFAULT_HANDOFF_REQUEST;
             !body.handoff || !control_message
         })
         .map(|m| {
-            let role = if body.handoff && m.message_id.starts_with("error-") {
+            let role = if body.handoff && Note::of(&m.message_id) == Some(Note::Error) {
                 "status".to_string()
             } else {
                 m.role.clone()
@@ -5907,7 +6216,10 @@ async fn run_chat_message(
         .collect();
     let mut extra_context = String::new();
     // The Judge sees the same live data, so it can check the answer against it.
-    let mut judged_request = ongoing_task::words_of_the_task(&body.prompt, &prior_messages);
+    let mut judged_request = match aim.started() {
+        Some(plan) => plan.judged(&body.prompt),
+        None => ongoing_task::words_of_the_task(&body.prompt, &prior_messages),
+    };
     if !devsly_lookups.is_empty() {
         judged_request.lookups = mirk_bridge::devsly::lookup_context_block(&devsly_lookups);
     }
@@ -5916,6 +6228,16 @@ async fn run_chat_message(
             "\n[Pictures came with this request. If you cannot see them, do not hold that against \
              the answer.]",
         );
+    }
+    // Only until the chat has an answer that saw the files.
+    let is_answer =
+        |m: &&ChatMessageRecord| m.role == "assistant" && Note::of(&m.message_id).is_none();
+    let last_answer = prior_messages.iter().rfind(is_answer);
+    let last_answer = last_answer.map(|answer| answer.created_at.as_str());
+    match state.store.files_differ_since(&thread_id, last_answer) {
+        Ok(true) => extra_context.push_str(corrections::FILES_DIFFER),
+        Ok(false) => {}
+        Err(err) => warn!("Looking for earlier versions of a chat failed: {err:#}"),
     }
     if !devsly_lookups.is_empty() {
         extra_context.push_str(&mirk_bridge::devsly::lookup_context_block(&devsly_lookups));
@@ -5954,6 +6276,11 @@ on GitHub if your tools allow and follow what applies; never install anything wi
             }
         }
     }
+    // Only a tool that begins a session has to hear it. Nobody goes on in one of another folder.
+    if let Some(words) = state.words_about_copy(&thread) {
+        let whole = terminal_context_capsule.take().unwrap_or_default();
+        terminal_context_capsule = Some(format!("{words}{whole}"));
+    }
     if !extra_context.is_empty() {
         let with_extra = |capsule: Option<String>| match capsule {
             Some(t) => format!("{extra_context}\n{t}"),
@@ -5963,7 +6290,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         terminal_context_capsule = Some(with_extra(terminal_context_capsule));
     }
 
-    let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff;
+    let auto_finish = body.auto_finish.unwrap_or(false) && !body.handoff && !aim.plans();
     let used_checklist_in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Questions that were answered before are no steps of this request. Steps that get done during
     // this turn stay in the list, so that the numbers of the others do not change.
@@ -6104,16 +6431,28 @@ on GitHub if your tools allow and follow what applies; never install anything wi
         working_dir: &working_dir,
         permission: exec_perm,
         ask_during_turn,
+        plans: aim.plans(),
+        found_plan: Default::default(),
         saver,
         note: Mutex::default(),
         checks: Mutex::default(),
         said: Mutex::default(),
         pictures,
+        plan_pictures: aim
+            .started()
+            .and_then(|plan| state.picture_files(&thread_id, &plan.pictures).ok())
+            .unwrap_or_default(),
+        is_plan_fresh: aim.started().is_some_and(|plan| plan.is_fresh()),
         pictures_in: Mutex::default(),
         left_behind: Mutex::default(),
         times: Mutex::default(),
         steps,
-        changes: changes::Keeper::new(&state, &thread, &task_id, &working_dir),
+        changes: changes::Keeper::new(&state, &thread, &task_id, &working_dir, hold),
+    };
+    // What the model is to do, for one that knows nothing of the chat.
+    let whole_request = match aim.started() {
+        Some(plan) => plan.words(&body.prompt, false),
+        None => body.prompt.clone(),
     };
     // The session this message's own answer ran in: what follows it goes on there.
     let mut pass_session: Option<String> = None;
@@ -6536,7 +6875,10 @@ Write in the exact same human language as the Overarching User Request.\n",
                 agent_source: chosen_provider.provider_id.as_str().to_string(),
                 model_name: chosen_spec.name.clone(),
                 phase: "writing".to_string(),
-                detail: format!("Working with {}…", chosen_spec.name),
+                detail: match aim.plans() {
+                    true => format!("Planning with {}…", chosen_spec.name),
+                    false => format!("Working with {}…", chosen_spec.name),
+                },
                 subagent_label: user_picked_skills.first().map(|s| format!("Skill · {s}")),
                 progress_pct: 55,
             });
@@ -6574,21 +6916,26 @@ Write in the exact same human language as the Overarching User Request.\n",
                 }
             }
 
-            let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&body.prompt);
-            let with_context = |context: Option<&str>| {
+            let base_single_prompt = handoff_prompt.as_deref().unwrap_or(&whole_request);
+            let with_context = |context: Option<&str>, request: &str| {
                 let mut prompt = match context {
-                    Some(context) => format!("{context}\n[USER REQUEST]\n{base_single_prompt}"),
-                    None => base_single_prompt.to_string(),
+                    Some(context) => format!("{context}\n[USER REQUEST]\n{request}"),
+                    None => request.to_string(),
                 };
-                if let Some(note) = saver.note() {
+                for note in [aim.note(), saver.note()].into_iter().flatten() {
                     prompt.push_str("\n\n");
                     prompt.push_str(note);
                 }
                 prompt
             };
-            let effective_single_prompt = with_context(terminal_context_capsule.as_deref());
+            let context = terminal_context_capsule.as_deref();
+            let effective_single_prompt = with_context(context, base_single_prompt);
             // The same for the session that goes on: it knows the rest.
-            let mut news_prompt = news_capsule.as_ref().map(|c| with_context(c.as_deref()));
+            let known_plan = aim.started().map(|plan| plan.words(&body.prompt, true));
+            let news = known_plan.as_deref().unwrap_or(base_single_prompt);
+            let mut news_prompt = news_capsule
+                .as_ref()
+                .map(|context| with_context(context.as_deref(), news));
 
             const MAX_AUTO_FINISH_PASSES: usize = 8;
             let max_passes = if auto_finish {
@@ -6654,7 +7001,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                             &chosen_provider,
                             &chosen_spec,
                             &chosen_effort,
-                            true,
+                            !aim.plans(),
                         )),
                     })
                     .await;
@@ -6677,7 +7024,10 @@ Write in the exact same human language as the Overarching User Request.\n",
                         // of starting it all over with another model.
                         let timed_out = err_str.contains(" timed out after ");
                         let stays = agent_turns::must_stay_here(first_err);
-                        if hit_limit.is_none() && !stays {
+                        // One that only cannot plan is as good as before for everything else.
+                        let cannot_plan = scope.plans
+                            && !planning::can_plan(&state.agent_turns, &chosen_provider);
+                        if hit_limit.is_none() && !stays && !cannot_plan {
                             state.note_model_failure(&chosen_spec.slug);
                         }
                         if !is_pinned_active && !body.handoff && !timed_out && !stays {
@@ -6686,7 +7036,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                 slug == chosen_spec.slug
                                     || fresh_limits.get(slug).is_some_and(|s| s.exhausted)
                             });
-                            if ask_during_turn {
+                            if ask_during_turn || scope.plans {
                                 rem.retain(|slug| may_take_over.contains(slug));
                             }
                             // A missing CLI or an expired sign-in affects all of its models, and
@@ -6761,7 +7111,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                                                     &alt_prov,
                                                     &alt_spec,
                                                     &alt_effort,
-                                                    true,
+                                                    !aim.plans(),
                                                 )),
                                             })
                                             .await;
@@ -7013,6 +7363,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
     let mut found = Findings::default();
 
     let (reply_text, task_status, display_model_name) = match turn_execution {
+        // Nothing was done yet that could be tested or judged.
+        Ok(text) if scope.plans => (text, "completed", chosen_spec.name.clone()),
         Ok(current_content) => {
             let worker_attribution = if is_multi_agent && !pipeline_steps_summary.is_empty() {
                 pipeline_steps_summary
@@ -7045,7 +7397,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
                 mode: arb_mode,
                 profile: &profile,
                 request,
-                prompt: scope.with_said(&body.prompt),
+                prompt: scope.with_said(&whole_request),
                 history: &history_pairs,
                 earlier: &prior_messages,
                 judges: (!is_far).then_some((
@@ -7407,7 +7759,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
         task_id: task_id.clone(),
         thread_id: thread_id.clone(),
         step_index: 0,
-        title: body.prompt.chars().take(72).collect(),
+        title: title.chars().take(72).collect(),
         status: task_status.to_string(),
         model_name: display_model_name.clone(),
         effort: chosen_effort.clone(),
@@ -7449,6 +7801,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
         arbiter: arbiter_verdict,
         pictures: Vec::new(),
         work: Some(AnswerWork::of(&task_id)),
+        planning: scope.found_plan().filter(|_| task_status == "completed"),
+        plan_state: None,
         needs_approval: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -7506,10 +7860,8 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
     }
     let times = *scope.times.lock().unwrap_or_else(|e| e.into_inner());
     let [started_ms, ready_ms, first_ms] = times.since(began);
-    let before = prior_messages.iter().rev().find(|m| {
-        let is_note = |start| m.message_id.starts_with(start);
-        m.role == "assistant" && !["gate-", "error-", "compact-"].into_iter().any(is_note)
-    });
+    let mut before = prior_messages.iter().rev();
+    let before = before.find(|m| m.role == "assistant" && Note::of(&m.message_id).is_none());
     let facts = mirk_store::TurnFacts {
         task_id: task_id.clone(),
         thread_id: thread_id.clone(),
@@ -7543,10 +7895,13 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
         rework: found.rework,
         ended: task_status,
     };
-    if let Err(err) = state.store.add_turn(&facts) {
-        warn!("Could not note how long the answer took: {err:#}");
+    // The time for a plan says nothing about the time for work.
+    if !scope.plans {
+        if let Err(err) = state.store.add_turn(&facts) {
+            warn!("Could not note how long the answer took: {err:#}");
+        }
     }
-    if task_status == "completed" {
+    if task_status == "completed" && !scope.plans {
         close_fixed_tasks(&state, &thread, &prior_messages, &scope);
     }
     if task_status == "completed"
@@ -7598,9 +7953,7 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
             let persisted_turns: Vec<MorsePersistedTurn> = messages
                 .iter()
                 .filter(|m| {
-                    (m.role == "user" || m.role == "assistant")
-                        && !m.message_id.starts_with("gate-")
-                        && !m.message_id.starts_with("error-")
+                    (m.role == "user" || m.role == "assistant") && Note::is_talk(&m.message_id)
                 })
                 .map(|m| MorsePersistedTurn {
                     message_id: m.message_id.clone(),
@@ -7741,11 +8094,7 @@ impl OwnReplies {
     /// Relay steps, replies whose rework only the chat or only the session has, and Mirk's notes
     /// were not written there.
     fn contain(&self, m: &ChatMessageRecord) -> bool {
-        if m.role != "assistant"
-            || ["error-", "gate-", "compact-"]
-                .iter()
-                .any(|p| m.message_id.starts_with(p))
-        {
+        if m.role != "assistant" || Note::of(&m.message_id).is_some() {
             return false;
         }
         if m.arbiter.as_ref().is_some_and(|a| {
@@ -7775,8 +8124,7 @@ impl OwnReplies {
             if self.contain(m) {
                 break;
             }
-            // Errors and approval cards are Mirk's own notes, not part of the conversation.
-            if !m.message_id.starts_with("error-") && !m.message_id.starts_with("gate-") {
+            if Note::is_talk(&m.message_id) {
                 tail.push((m.role.clone(), m.as_text()));
             }
         }
@@ -8172,6 +8520,9 @@ async fn handoff_thread_handler(
         handoff: true,
         now: false,
         pictures: body.pictures,
+        plan_first: false,
+        starts_plan: None,
+        beside: None,
     };
     // A handoff is a chat turn. It uses the same FIFO, approval and provider execution
     // path, with a strict target and a compressed copy of the previous agent's context.
@@ -8257,8 +8608,7 @@ fn handoff_source(
         m.role == "assistant"
             && !m.needs_approval
             && m.model_slug.is_some()
-            && !m.message_id.starts_with("error-")
-            && !m.message_id.starts_with("gate-")
+            && Note::is_talk(&m.message_id)
     });
     let source_provider = last_reply
         .and_then(|m| m.model_slug.as_deref())
@@ -8771,6 +9121,9 @@ async fn post_command_handler(
             handoff: false,
             now: false,
             pictures: Vec::new(),
+            plan_first: false,
+            starts_plan: None,
+            beside: None,
         };
         let id = repeats::id_of(&headers);
         return submit_chat_message(thread_id, state, message, false, id).await;
@@ -9481,6 +9834,8 @@ mod own_reply_tests {
             arbiter: None,
             pictures: Vec::new(),
             work: None,
+            planning: None,
+            plan_state: None,
             needs_approval: false,
             created_at: "2026-12-20T10:00:00Z".to_string(),
         }
@@ -9824,6 +10179,16 @@ mod hardening_tests {
         // Longer than the longest turn, or a healthy turn is reported as failed.
         for route in ["/api/v1/threads/x/messages", "/api/v1/threads/x/handoff"] {
             assert!(request_timeout(route) > Duration::from_secs(2 * 60 * 60));
+        }
+        for what in ["", "/copy", "/copy/add", "/restore", "/messages/m/correct"] {
+            let route = format!("/api/v1/threads/x{what}");
+            assert!(
+                request_timeout(&route) > Duration::from_secs(300),
+                "{route}"
+            );
+        }
+        for route in ["/api/v1/threads", "/api/v1/threads/x/terminal"] {
+            assert!(request_timeout(route) < Duration::from_secs(300), "{route}");
         }
         assert!(request_timeout("/api/v1/threads/x/messages") > request_timeout("/api/v1/threads"));
         assert!(request_timeout("/api/v1/providers/probe") > Duration::from_secs(300));

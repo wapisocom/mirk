@@ -422,9 +422,29 @@ pub(super) fn is_own_note(path: &str) -> bool {
     false
 }
 
+/// Whether this file is one of the plans that Claude keeps in its own folder.
+pub(super) fn is_plan_file(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    path.contains("/.claude/plans/") && path.split('/').all(|part| part != "..")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_below_the_plans_is_a_plan() {
+        assert!(is_plan_file("C:\\Users\\me\\.claude\\plans\\a.md"));
+        assert!(is_plan_file("/home/me/.claude/plans/a/b.md"));
+        for other in [
+            "/home/me/.claude/plans/../settings.json",
+            "/work/plans/a.md",
+            "/home/me/.claude/settings.json",
+            "",
+        ] {
+            assert!(!is_plan_file(other), "{other}");
+        }
+    }
 
     #[test]
     fn files_of_a_worktree_are_no_notes() {

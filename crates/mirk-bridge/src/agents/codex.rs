@@ -12,6 +12,7 @@ use super::{
 };
 use crate::morse_agent::MorseUsage;
 use crate::session_importer::{is_remote_codex_originator, redact_sensitive_text};
+use mirk_core::planning::Proposal;
 use mirk_core::steps::{StepKind, StepState};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -49,11 +50,24 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
     };
     // The channel is new, so there is room.
     let _ = events.try_send(session);
+    let mut message = turn_params(&place.thread, &req, &setup);
+    message["approvalsReviewer"] = reviewer;
+    let planning = match req.access {
+        Access::Plan => Some(Planning::begin(&server, &req, &setup, &mut message).await),
+        _ => {
+            // Somebody left the session in this mode: the person in their own Codex, or a crash.
+            if setup["collaborationMode"]["mode"] == "plan" {
+                message["collaborationMode"] = mode("default", &req, &setup);
+            }
+            None
+        }
+    };
     let run = Run {
         place,
         incoming,
         events,
         access: req.access,
+        planning,
         project: req.cwd.clone(),
         far: req.program.as_deref().is_some_and(crate::ssh::is_address),
         live: LiveText::default(),
@@ -71,8 +85,6 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         stop_until: None,
         unconfirmed: false,
     };
-    let mut message = turn_params(&run.place.thread, &req, &setup);
-    message["approvalsReviewer"] = reviewer;
     let task = tokio::spawn(run.play(message, commands));
     Ok((handle, receiver, task))
 }
@@ -176,6 +188,9 @@ fn access_words(access: Access) -> (&'static str, &'static str, &'static str) {
     match access {
         Access::ReadOnly => ("read-only", "readOnly", "never"),
         Access::Ask => ("read-only", "readOnly", "on-request"),
+        // The work that follows goes on in the open session, and on Windows it could not get more
+        // access than it was opened with; see `turn_params`.
+        Access::Plan => ("workspace-write", "readOnly", "never"),
         // Codex keeps its sandbox. What it asks for beyond that, `approvals::allowed_by` decides.
         Access::AutoEdit | Access::Auto | Access::FullAuto => {
             ("workspace-write", "workspaceWrite", "on-request")
@@ -383,6 +398,58 @@ fn turn_params(thread: &str, req: &TurnRequest, setup: &Value) -> Value {
     params
 }
 
+/// Codex's own way of working. `null` as instructions are those of the mode.
+fn mode(name: &str, req: &TurnRequest, setup: &Value) -> Value {
+    let model = req
+        .model
+        .as_ref()
+        .map_or(setup["model"].clone(), |m| json!(m));
+    let settings = json!({
+        "model": model,
+        "reasoning_effort": req.effort,
+        "developer_instructions": null,
+    });
+    json!({"mode": name, "settings": settings})
+}
+
+/// A turn that only makes a plan.
+struct Planning {
+    /// Whether Codex itself says what the plan is.
+    has_mode: bool,
+    plan: Option<String>,
+    /// Access and mode of a turn stay for the next ones, so this puts them back.
+    back: Value,
+}
+
+impl Planning {
+    async fn begin(server: &Server, req: &TurnRequest, setup: &Value, message: &mut Value) -> Self {
+        let has_mode = server.has_plan_mode().await;
+        let mut back = json!({"threadId": message["threadId"], "sandboxPolicy": setup["sandbox"]});
+        if has_mode {
+            message["collaborationMode"] = mode("plan", req, setup);
+            back["collaborationMode"] = mode("default", req, setup);
+        } else if let Some(text) = message["input"][0].get_mut("text") {
+            let note = mirk_core::planning::BETWEEN_LINES;
+            *text = format!("{}\n\n{note}", text.as_str().unwrap_or_default()).into();
+        }
+        Self {
+            has_mode,
+            plan: None,
+            back,
+        }
+    }
+
+    fn found(self, reply: &str) -> Option<Proposal> {
+        match self.has_mode {
+            true => {
+                let plan = self.plan.filter(|plan| !plan.trim().is_empty());
+                plan.map(|plan| Proposal::new(&plan, reply))
+            }
+            false => mirk_core::planning::plan_in(reply),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The running turn
 
@@ -480,6 +547,7 @@ struct Run {
     incoming: mpsc::UnboundedReceiver<Incoming>,
     events: mpsc::Sender<AgentEvent>,
     access: Access,
+    planning: Option<Planning>,
     project: PathBuf,
     /// Codex runs on another computer, whose files Mirk cannot look at.
     far: bool,
@@ -545,6 +613,14 @@ impl Run {
             self.emit(AgentEvent::ApprovalGone(ask.id)).await;
         }
         let (server, thread) = (self.place.server.clone(), self.place.thread.clone());
+        if let Some(planning) = &self.planning {
+            let method = "thread/settings/update";
+            // If it fails, the next turn leaves the mode by itself.
+            let back = server
+                .rpc
+                .request(method, planning.back.clone(), Some(QUICK));
+            let _ = back.await;
+        }
         if self.unconfirmed {
             tokio::spawn(stop_late_turn(self.place, self.incoming));
         } else {
@@ -553,11 +629,16 @@ impl Run {
         if matches!(status, Err(AgentError::NotSignedIn(_))) {
             server::forget(&server).await;
         }
+        let status = status?;
+        let reply = self.live.text().trim().to_string();
+        let planning = self.planning.filter(|_| status == TurnStatus::Completed);
+        let plan = planning.and_then(|planning| planning.found(&reply));
         Ok(TurnOutcome {
-            status: status?,
-            reply: self.live.text().trim().to_string(),
+            status,
+            reply: plan.as_ref().map_or(reply, |plan| plan.plan.clone()),
             session_id: Some(thread),
             usage: (self.usage.requests > 0).then_some(self.usage),
+            plan,
         })
     }
 
@@ -767,7 +848,7 @@ impl Run {
             "item/started" | "item/completed" if own && item["type"] == "userMessage" => {
                 self.recorded(item);
             }
-            "item/agentMessage/delta" if own => {
+            "item/agentMessage/delta" | "item/plan/delta" if own => {
                 self.goes_on().await;
                 let id = params["itemId"].as_str().unwrap_or_default();
                 self.add_text(id, params["delta"].as_str().unwrap_or_default())
@@ -780,6 +861,12 @@ impl Run {
                 }
                 match item["type"].as_str() {
                     Some("agentMessage") if own && done => self.set_text(item).await,
+                    Some("plan") => {
+                        if own && done {
+                            self.set_text(item).await;
+                            self.note_plan(item);
+                        }
+                    }
                     Some("agentMessage") if done => {
                         let text = item["text"].as_str().unwrap_or_default().to_string();
                         self.helper_words.insert(thread.to_string(), text);
@@ -825,6 +912,9 @@ impl Run {
                 for item in turn["items"].as_array().into_iter().flatten() {
                     if item["type"] == "agentMessage" {
                         self.set_text(item).await;
+                    }
+                    if item["type"] == "plan" {
+                        self.note_plan(item);
                     }
                 }
                 return Some(match turn["status"].as_str() {
@@ -944,6 +1034,12 @@ impl Run {
         }
     }
 
+    fn note_plan(&mut self, item: &Value) {
+        if let (Some(planning), Some(plan)) = (&mut self.planning, item["text"].as_str()) {
+            planning.plan = Some(plan.trim().to_string());
+        }
+    }
+
     /// Every request to the model reports its own numbers; helpers count too.
     fn count(&mut self, params: &Value) {
         let of_earlier_turn = params["threadId"].as_str() == Some(self.place.thread.as_str())
@@ -974,7 +1070,8 @@ impl Run {
         if self.open.iter().any(known) {
             return;
         }
-        let decision = if self.stop_until.is_some() {
+        let only_plans = self.access == Access::Plan && !ask.is_question();
+        let decision = if self.stop_until.is_some() || only_plans {
             Some(Decision::Deny)
         } else {
             let access = match self.access {
@@ -1505,6 +1602,111 @@ mod tests {
             turns[1]["input"][1],
             json!({"type": "localImage", "path": "shot.png"})
         );
+    }
+
+    fn to_plan(fake: &FakeAgent) -> TurnRequest {
+        TurnRequest {
+            access: Access::Plan,
+            ..request(fake)
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_plans_in_its_own_mode_and_can_work_after_that() {
+        let thread = json!({"id": "t1", "status": {"type": "idle"}});
+        let plans = json!({"collaborationMode": {"mode": "plan",
+            "settings": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}},
+            "sandboxPolicy": {"type": "readOnly"}, "approvalPolicy": "never"});
+        let works = json!({"mode": "default", "settings": {"model": "gpt-6.3-astra"}});
+        let back = json!({"threadId": "t1", "sandboxPolicy": {"type": "workspaceWrite"},
+            "collaborationMode": works});
+        let plan = json!({"id": "p1", "type": "plan", "text": "1. A\n2. B\n"});
+        let text = json!({"id": "m1", "type": "agentMessage", "text": "I looked."});
+        let may_i = json!({"threadId": "t1", "turnId": "u1", "itemId": "c1",
+            "command": "npm test"});
+        let fake = fake(&[
+            hello(),
+            signed_in(),
+            vec![
+                json!({"expect": {"method": "thread/start",
+                    "params": {"sandbox": "workspace-write"}}}),
+                reply(json!({"thread": thread, "sandbox": {"type": "workspaceWrite"}})),
+                json!({"expect": {"method": "collaborationMode/list"}}),
+                reply(json!({"data": [{"name": "Plan", "mode": "plan"}, {"name": "Default"}]})),
+                json!({"expect": {"method": "turn/start", "params": plans}}),
+                reply(json!({"turn": {"id": "u1", "status": "inProgress"}})),
+                json!({"send": {"id": 77, "method": "item/commandExecution/requestApproval",
+                    "params": may_i}}),
+                json!({"expect": {"id": 77, "result": {"decision": "decline"}}}),
+                item("completed", "t1", text),
+                item("completed", "t1", plan),
+                end("completed")[0].clone(),
+                json!({"expect": {"method": "thread/settings/update", "params": back}}),
+                reply(json!({})),
+            ],
+            end("completed")[1..].to_vec(),
+            signed_in(),
+            vec![
+                // As if putting the mode back had failed.
+                json!({"expect": {"method": "thread/resume"}}),
+                reply(
+                    json!({"thread": thread, "sandbox": {"type": "workspaceWrite"},
+                    "collaborationMode": {"mode": "plan"}}),
+                ),
+                json!({"expect": {"method": "turn/start",
+                    "params": {"collaborationMode": works}}}),
+                reply(json!({"turn": {"id": "u1", "status": "inProgress"}})),
+            ],
+            end("completed"),
+        ]);
+        let (events, outcome) = finish(start_turn(to_plan(&fake)).await.unwrap()).await;
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.plan_text(), Some("1. A\n2. B"));
+        assert_eq!(outcome.reply, "1. A\n2. B");
+        let asked = |event: &AgentEvent| matches!(event, AgentEvent::Approval(_));
+        assert!(!events.iter().any(asked));
+        let mut work = resume(&fake, "t1");
+        work.access = Access::AutoEdit;
+        let outcome = finish(start_turn(work).await.unwrap()).await.1.unwrap();
+        assert_eq!(outcome.plan, None);
+        assert_eq!(fake.off_script(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_older_codex_writes_its_plan_between_two_lines() {
+        let thread = json!({"id": "t1", "status": {"type": "idle"}});
+        let text = "I looked.\n<plan>\n1. A\n</plan>";
+        let text = json!({"id": "m1", "type": "agentMessage", "text": text});
+        let unknown = json!({"code": -32601, "message": "Method not found"});
+        let fake = fake(&[
+            hello(),
+            signed_in(),
+            vec![
+                json!({"expect": {"method": "thread/start"}}),
+                reply(json!({"thread": thread, "sandbox": {"type": "readOnly"}})),
+                json!({"expect": {"method": "collaborationMode/list"}}),
+                json!({"send": {"id": "$last/id", "error": unknown}}),
+                json!({"expect": {"method": "turn/start"}, "as": "turn"}),
+                reply(json!({"turn": {"id": "u1", "status": "inProgress"}})),
+                item("completed", "t1", text),
+                end("completed")[0].clone(),
+                json!({"expect": {"method": "thread/settings/update"}}),
+                json!({"send": {"id": "$last/id", "error": unknown}}),
+            ],
+            end("completed")[1..].to_vec(),
+        ]);
+        let turn = start_turn(to_plan(&fake)).await.unwrap();
+        let outcome = finish(turn).await.1.unwrap();
+        assert_eq!(outcome.plan_text(), Some("1. A"));
+        assert_eq!(fake.off_script(), Vec::<String>::new());
+        let sent = fake.received();
+        let of = |method: &str| sent.iter().find(|m| m["method"] == method).unwrap();
+        let params = &of("turn/start")["params"];
+        assert!(params["collaborationMode"].is_null());
+        let text = params["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("<plan>"), "{text}");
+        let back = &of("thread/settings/update")["params"];
+        assert!(back.get("collaborationMode").is_none(), "{back}");
     }
 
     #[tokio::test]

@@ -148,6 +148,7 @@ impl Run {
             session_id: self.session.clone(),
             status,
             usage: self.usage.take(),
+            plan: None,
         }
     }
 

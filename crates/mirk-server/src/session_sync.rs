@@ -23,6 +23,7 @@ use mirk_bridge::{
     parse_generic_agent_jsonl_file, parse_raw_transcript_payload, read_claude_code_jsonl_file,
     TooLarge,
 };
+use mirk_core::planning::{PlanMark, APPROVED};
 use mirk_store::{Covered, LinkedSession, OwnTurn};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{MutexGuard, PoisonError, TryLockError};
@@ -986,7 +987,12 @@ impl AppState {
                     let messages = store.list_messages(&session.thread_id)?;
                     let ours = |m: &&ChatMessageRecord| m.message_id.starts_with("user-");
                     let last = messages.iter().rev().find(ours);
-                    broken_turn(&rows, seen, last.map_or("", |m| m.content.as_str()))
+                    // The tool got other words when the person started a plan.
+                    let words = last.map_or("", |last| match last.planning {
+                        Some(PlanMark::Started { .. }) => APPROVED,
+                        _ => &last.content,
+                    });
+                    broken_turn(&rows, seen, words)
                 }
                 _ => Vec::new(),
             };

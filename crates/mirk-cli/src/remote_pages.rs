@@ -8,7 +8,7 @@
 
 use crate::remote_rules::{
     host_of, look_script, may_navigate, new_window, page_title, Area, Arrival, Keyboard, NewWindow,
-    Place, RemoteError, RemoteRequest, RemoteState, SessionId, SignIn,
+    Place, RemoteError, RemoteRequest, RemoteState, SessionId, SignIn, MENU_SCRIPT,
 };
 use crate::{app_icon, open_in_system_browser, write_studio_log, DesktopCmd};
 use std::{
@@ -364,6 +364,7 @@ impl RemotePage {
             .with_additional_browser_args(BROWSER_ARGS)
             .with_url(session.address())
             .with_initialization_script(look_script())
+            .with_initialization_script(MENU_SCRIPT)
             .with_theme(theme(self.dark))
             .with_visible(false)
             .with_focused(false)
@@ -491,7 +492,8 @@ impl RemotePage {
                     self.keyboard.arrive();
                     page.show(place, self.keyboard.is_remote() && main.is_focused());
                 }
-                None => page.hide(main.is_focused()),
+                // Mirk's own page would lose the keyboard for a moment, and close its menu.
+                None => page.hide(self.keyboard.was_remote() && main.is_focused()),
             }
         }
         self.note_changes();
@@ -764,6 +766,7 @@ impl WindowOpener {
             // The same environment as the page is what connects the two.
             .with_environment(features.opener.environment.clone())
             .with_bounds(whole(window.inner_size()))
+            .with_initialization_script(MENU_SCRIPT)
             .with_hotkeys_zoom(true)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(|url| may_navigate(&url))

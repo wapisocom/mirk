@@ -68,12 +68,9 @@ impl Seat {
     /// `None`: not an answer. So are Mirk's own notes, and what several models shared: the last of
     /// them did not work in the chat's own session.
     fn from(message: &ChatMessageRecord) -> Option<Self> {
-        let id = message.message_id.as_str();
         let review = message.arbiter.as_ref();
         if message.role != "assistant"
-            || ["error-", "gate-", "compact-"]
-                .iter()
-                .any(|own| id.starts_with(own))
+            || Note::of(&message.message_id).is_some()
             || review.is_some_and(|review| !review.pipeline_steps.is_empty())
         {
             return None;

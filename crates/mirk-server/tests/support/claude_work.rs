@@ -6,6 +6,7 @@ use super::tools_app::{claude_menu, codex, new_id, says, until, App};
 use mirk_bridge::ProviderId;
 use mirk_store::MirkStore;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 pub const CLAUDE: &[ProviderId] = &[ProviderId::ClaudeCode];
 pub const OPUS: &str = "claude-opus-4-8";
@@ -157,7 +158,9 @@ pub async fn open_shop(app: &App) -> String {
         let person = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
         let mut git = std::process::Command::new("git");
         let done = git.current_dir(&folder).args(person).args(args).output();
-        assert!(done.unwrap().status.success(), "{args:?}");
+        let done = done.unwrap();
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?}: {} {said}", done.status);
     };
     git(&["init", "-q"]);
     git(&["add", "."]);
@@ -201,4 +204,55 @@ pub async fn stop_when(app: &App, chat: &str, is_time: impl Fn(&App) -> bool) ->
     let _ = sending.await;
     let detail = app.get(&format!("/threads/{chat}")).await;
     last(&detail).clone()
+}
+
+/// Works, says that it does, and ends with `last` steps when the person stops it.
+pub fn stopped_work(session: &str, steps: Vec<Value>, last: Vec<Value>) -> Vec<Value> {
+    let mut turn = work(session, &steps, "");
+    turn.truncate(turn.len() - 2);
+    turn.extend([
+        json!({"note": "it works"}),
+        json!({"expect": {"type": "control_request", "request": {"subtype": "interrupt"}},
+            "skip_others": true}),
+    ]);
+    turn.extend(last);
+    turn.push(
+        json!({"send": {"type": "result", "subtype": "error_during_execution",
+        "is_error": true, "terminal_reason": "aborted_streaming",
+        "user_message_uuids": ["$message/uuid"]}}),
+    );
+    turn
+}
+
+/// A shop whose database is a file, so that the changed files are kept beside it.
+pub struct Shop {
+    pub app: App,
+    pub chat: String,
+    pub data: PathBuf,
+}
+
+impl Shop {
+    pub async fn open(programs: &[Vec<Value>]) -> Self {
+        let data = std::env::temp_dir().join(format!("mirk-data-{}", new_id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let store = MirkStore::open(data.join("mirk.db")).unwrap();
+        let app = app_with(store, &[OPUS, SONNET], programs).await;
+        let chat = open_shop(&app).await;
+        Self { app, chat, data }
+    }
+
+    pub async fn close(self) {
+        let Self { mut app, data, .. } = self;
+        app.close().await;
+        drop(app);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    pub fn write(&self, path: &str, text: &str) {
+        std::fs::write(self.app.root.join("demo").join(path), text).unwrap();
+    }
+
+    pub fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.app.root.join("demo").join(path)).unwrap_or_default()
+    }
 }

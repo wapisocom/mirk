@@ -41,7 +41,7 @@ fn time_of(text: &str) -> Option<DateTime<Utc>> {
     Some(time.with_timezone(&Utc))
 }
 
-fn remote_chat_in(conn: &Connection, session_id: &str) -> Result<Option<String>> {
+pub(crate) fn remote_chat_in(conn: &Connection, session_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT thread_id FROM cloud_threads
@@ -88,6 +88,7 @@ impl MirkStore {
             "INSERT INTO cloud_threads (thread_id, engine, reference, url) VALUES (?1, ?2, ?3, ?4)",
             params![new.thread_id, CLAUDE_REMOTE, new.reference, new.url],
         )?;
+        pins::goes_to_chat(&tx, new.session_id, new.thread_id)?;
         tx.commit()?;
         Ok(new.thread_id.to_string())
     }

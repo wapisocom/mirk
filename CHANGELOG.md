@@ -6,6 +6,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Restore files.** Every message of yours has *Restore files*: the files go back to how they were before that message.
+  Mirk shows the list first and keeps what lies there now, so you can undo it for 30 days. It leaves a file alone, or asks
+  you about it, when you, a command or another chat may have changed it too. It knows the changes of its own answers
+  since 0.10.0, in projects with Git on this computer.
+- **Edit a message and send it again.** The corrected message stands in its place, and the files can go back with it.
+  What came after it stays as an earlier version that you can read, and use again together with its files.
+- **Plan first.** With the switch next to the message box, the agent only looks and says what it would do. You discuss the
+  plan, and the work begins with *Start* or when you answer "ok". It works with Claude, Codex, Antigravity, Gemini and
+  Morse, not with Ollama. Mirk starts the tools so that they only read, but a tool can still make a mistake. In a project
+  with Git, the plan says so if files changed.
+- **A copy of the project for a chat.** When another chat works in the same folder, Mirk asks: *Wait*, *Use a copy* or
+  *Send anyway*. In a copy the chat works beside the others, with your files as they are now. *Add to the project* shows
+  what comes in, leaves your own changes alone, commits nothing, and can be undone. When both sides changed the same
+  lines, or one moved a file that the other changed, the chat joins them in its copy first. The name of the project
+  above the chat shows where a chat works.
+  - It needs a project with Git 2.38 or newer and at least one commit, without submodules. What Git ignores, such as
+    `node_modules`, is not in the copy, except `.env` files and what a `.worktreeinclude` file in the project names.
+    Copies lie in `mirk-copies` in your home folder.
+  - A removed copy can be put back for 30 days (2 days when everything was in the project), as long as the chat has no
+    newer one. On Windows and macOS a name that only got other capital letters stays as it is in the project; Mirk
+    names it.
+- **Pin a chat.** Pinned chats stay at the top of the list, however old they are and whatever they came from: Claude, Codex,
+  Gemini, Antigravity, Cursor, Mirk itself or, under *Remote*, a session in the cloud or on another computer. A pin stays
+  when the chat goes on in a new session.
+- **The right mouse button shows what Mirk can do** with the chat, the project, the message, the code or the text field
+  under the pointer. The menu also opens with Shift+F10.
+
+### Changed
+- Mirk changes the form of its database. It keeps a copy of the old one, as before every such change.
+- The browser's own menu with *Save as*, *Print* and *Back* does not open in Mirk any more. On Claude's own pages it stays
+  only in text fields. Inside a preview the right button does nothing; copy and paste there with the keys.
+- A chat is not deleted together with work that is only in its copy before you have seen what that is. When you remove all
+  imported chats of a tool at once, chats with such work stay, and so do chats whose copy is in use.
+
 ## [0.10.0] - 2027-01-01
 
 ### Added

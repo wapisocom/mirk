@@ -26,6 +26,7 @@ use crate::morse_agent::MorseUsage;
 use crate::providers::{ensure_safe_model_id, is_safe_session_id};
 use ask::Ask;
 use base64::Engine;
+use mirk_core::planning::Proposal;
 use mirk_core::steps::StepState;
 use pool::{Hold, Kept, Taken};
 use process::Process;
@@ -160,6 +161,12 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         None => (start(&launch, continued, req.fork, req.access).await?, None),
     };
     process.watch.is_working = true;
+    if req.access == Access::Plan {
+        // Claude asks Mirk before a command, and no model decides that it may run. Versions that do
+        // not know the setting refuse it, which changes nothing.
+        let settings = json!({"useAutoModeDuringPlan": false});
+        process.request(json!({"subtype": "apply_flag_settings", "settings": settings}));
+    }
 
     let message_id = uuid::Uuid::new_v4().to_string();
     process.send(user_message(content, &message_id));
@@ -175,6 +182,7 @@ pub(super) async fn start_turn(req: TurnRequest) -> Result<Turn, AgentError> {
         message_id,
         events,
         answer: Answer::default(),
+        plan: None,
         open: BTreeMap::new(),
         error_kind: String::new(),
         commands: BTreeMap::new(),
@@ -240,6 +248,7 @@ fn arguments(req: &TurnRequest) -> Result<(Vec<String>, Choice), AgentError> {
             ]);
             "dontAsk"
         }
+        Access::Plan => ONLY_PLANS,
         Access::Ask => "default",
         Access::Auto if checks_commands(req.model.as_deref()) => OWN_CHECK,
         Access::AutoEdit | Access::Auto => EDITS_ONLY,
@@ -262,6 +271,7 @@ fn arguments(req: &TurnRequest) -> Result<(Vec<String>, Choice), AgentError> {
 }
 
 /// Claude's names for what it may do without a question.
+const ONLY_PLANS: &str = "plan";
 const FULL_ACCESS: &str = "bypassPermissions";
 const EDITS_ONLY: &str = "acceptEdits";
 /// Claude looks at each command first and stops the risky ones.
@@ -392,7 +402,10 @@ async fn continue_session(
         Taken::Idle(mut kept) => {
             let elsewhere = kept.went_on_elsewhere();
             let has_commands = kept.process.watch.has_commands();
+            // Otherwise it would not even ask before it changes something.
+            let can_plan = kept.process.asks_for_all || access != Access::Plan;
             if !elsewhere
+                && can_plan
                 && kept.launch.differs_only_in_choice(launch, has_commands)
                 && change(&mut kept.process, &kept.launch.choice, &launch.choice).await
             {
@@ -400,6 +413,8 @@ async fn continue_session(
             }
             kept.process.watch.why_ended = if elsewhere {
                 "The chat went on in another window."
+            } else if !can_plan {
+                "Claude Code had to start afresh to only plan."
             } else {
                 "Claude Code had to start afresh."
             };
@@ -607,6 +622,7 @@ async fn start(
 
 async fn start_with(launch: &Launch, args: &[String]) -> Result<Process, AgentError> {
     let mut process = Process::spawn(&launch.program, args, &launch.cwd).await?;
+    process.asks_for_all = args.iter().all(|arg| arg != FULL_ACCESS);
     let request = process.request(json!({"subtype": "initialize"}));
     let hello = tokio::time::timeout(START_LIMIT, first_answer(&mut process, &request)).await;
     let account = match hello {
@@ -763,6 +779,8 @@ struct Running {
     message_id: String,
     events: mpsc::Sender<AgentEvent>,
     answer: Answer,
+    /// Claude has made the plan, and the turn ends with it.
+    plan: Option<String>,
     /// Open approvals by request id.
     open: BTreeMap<String, Ask>,
     /// The kind of error in Claude's last message; empty when there was none.
@@ -822,6 +840,8 @@ enum End {
     Close(TurnResult),
     /// The program did not react to Stop.
     Kill,
+    /// The program may do what the person did not allow, so it has no time left.
+    Forbid(AgentError),
     /// The program has ended by itself.
     Gone,
 }
@@ -904,6 +924,11 @@ impl Running {
                 self.process.kill().await;
                 return Ok(stopped);
             }
+            End::Forbid(why) => {
+                watch.why_ended = "Claude Code was closed, because it did not only plan.";
+                self.process.kill().await;
+                return Err(why);
+            }
             End::Gone => {
                 // Then only a helper was still at work, or Claude wrote about its news.
                 let is_done = self.is_over();
@@ -966,6 +991,11 @@ impl Running {
             self.is_idle = false;
         }
         match message["type"].as_str()? {
+            "system" if self.access == Access::Plan && begins_work(message) => {
+                let why = "Claude Code did not go into plan mode, so Mirk stopped it. Turn Plan \
+                           first off, or choose another model.";
+                return Some(End::Forbid(AgentError::Failed(why.to_string())));
+            }
             "system" => self.on_system(message).await,
             "stream_event" => {
                 self.arrived = true;
@@ -1196,7 +1226,9 @@ impl Running {
         let (code, text) = words::command_result(result);
         let code_of_command = code.filter(|_| is_command);
         if result["is_error"] == true {
-            let is_refusal = text.contains(ask::NOT_ALLOWED) || text.contains(ask::CLOSED);
+            let is_refusal = [ask::NOT_ALLOWED, ask::CLOSED, ask::ONLY_PLANS]
+                .iter()
+                .any(|no| text.contains(no));
             if is_refusal || self.refused.contains(id) {
                 return StepNews::ends(id, StepState::Refused, None, "");
             }
@@ -1282,10 +1314,43 @@ impl Running {
             if let Ok(answer) = ask.answer(Decision::Deny) {
                 self.process.respond(id, answer);
             }
+        } else if let Some(while_planning) = self.while_planning(&request["tool_name"], &ask) {
+            match while_planning {
+                WhilePlanning::Answer(answer) => self.process.respond(id, answer),
+                WhilePlanning::Ends(plan) => {
+                    self.plan = Some(plan);
+                    self.open.insert(id.to_string(), ask);
+                    self.stop().await;
+                }
+            }
         } else {
             self.open.insert(id.to_string(), ask);
             self.emit(AgentEvent::Approval(approval)).await;
         }
+    }
+
+    /// What Mirk itself says to a tool that Claude wants to use while it only plans. `None`: the
+    /// person decides.
+    fn while_planning(&mut self, tool: &Value, ask: &Ask) -> Option<WhilePlanning> {
+        if self.access != Access::Plan {
+            return None;
+        }
+        let answer = match tool.as_str()? {
+            "ExitPlanMode" => {
+                let plan = ask.plan().unwrap_or_else(|| self.answer.finish(""));
+                if !plan.trim().is_empty() {
+                    return Some(WhilePlanning::Ends(plan));
+                }
+                ask.refused("Mirk could not read the plan. Write it as your answer.")
+            }
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" if !ask.is_about_a_plan_file() => {
+                ask.refused(ask::ONLY_PLANS)
+            }
+            "Bash" | "PowerShell" => ask.refused(ask::ONLY_PLANS),
+            "Edit" | "MultiEdit" | "Write" | "WebSearch" => ask.answer(Decision::Allow).ok()?,
+            _ => return None,
+        };
+        Some(WhilePlanning::Answer(answer))
     }
 
     async fn decide(
@@ -1300,6 +1365,7 @@ impl Running {
         };
         match ask.answer(decision) {
             Ok(answer) => {
+                self.process.asks_for_all &= answer.get("updatedPermissions").is_none();
                 self.process.respond(&id, answer);
                 self.open.remove(&id);
                 // Whoever asked goes on only now.
@@ -1517,8 +1583,12 @@ impl Running {
         status: TurnStatus,
         usage: Option<MorseUsage>,
     ) -> TurnOutcome {
+        let reply = self.answer.finish(result);
+        // Mirk stopped the turn because the plan was there.
+        let plan = self.plan.take().map(|plan| Proposal::new(&plan, &reply));
+        let status = plan.as_ref().map_or(status, |_| TurnStatus::Completed);
         TurnOutcome {
-            reply: self.answer.finish(result),
+            reply: plan.as_ref().map_or(reply, |plan| plan.plan.clone()),
             session_id: self.session_id.clone().or_else(|| {
                 // Stopped before Claude named it; the message is in no other session.
                 let hold = self.hold.as_ref();
@@ -1526,8 +1596,21 @@ impl Running {
             }),
             status,
             usage,
+            plan,
         }
     }
+}
+
+enum WhilePlanning {
+    Answer(Value),
+    /// The turn ends with this plan. The person decides later, maybe after days.
+    Ends(String),
+}
+
+/// Whether Claude says at the beginning of a turn that it does more than plan.
+fn begins_work(message: &Value) -> bool {
+    let mode = message["permissionMode"].as_str();
+    message["subtype"] == "init" && mode.is_some_and(|mode| mode != ONLY_PLANS)
 }
 
 fn with_note(mut outcome: TurnOutcome, why: &str) -> TurnOutcome {

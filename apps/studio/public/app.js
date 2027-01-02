@@ -17,6 +17,9 @@ const state = {
   activeFolder: null,
   collapsedFolders: new Set(JSON.parse(localStorage.getItem("mirk-collapsed-projects") || "[]")),
   messages: [],
+  /** What stood in the chat before the person edited a message: { id, at, messages, set_aside_at }. `at` is the
+      message that stands there now. */
+  versions: [],
   tasks: [],
   /** The task list the agent keeps for itself: { steps, model_name }. */
   plan: null,
@@ -62,6 +65,10 @@ const state = {
   recommendedSkills: [],
   attachedSkills: new Set(),
   attachedSkillMeta: new Map(),
+  /** Whether the message in the box only asks for a plan, once the person has chosen it. */
+  planFirst: undefined,
+  /** False when no model that can answer now can make a plan. */
+  canPlan: true,
   workflowData: null,
   ws: null,
   searchQuery: "",
@@ -1590,6 +1597,8 @@ function pinnedModel(computer) {
 
 function pinModel(computer, slug) {
   pins.set(computer, slug);
+  // Whether this one can plan is not known yet. The service refuses by itself.
+  state.canPlan = true;
   try {
     localStorage.setItem(pinStore(computer), slug);
   } catch (_) {}
@@ -1638,6 +1647,7 @@ function syncComputer() {
   syncComputer.shown = computer;
   // An answer that is still on its way chose among the models of the other computer.
   livePreviewSeq += 1;
+  state.canPlan = true;
   state.livePreviewRouting = null;
   state.livePreviewDecomposition = null;
   state.livePreviewTaskProfile = null;
@@ -3336,7 +3346,8 @@ function renderConnectionsModal(remote) {
         ).catch(() => null);
         if (res?.ok) {
           const data = await res.json();
-          showSdkBanner(`${data.removed_threads || 0} imported chats removed.`);
+          const kept = data.kept_threads || 0;
+          showSdkBanner(`${data.removed_threads || 0} imported chats removed.${kept ? ` ${kept === 1 ? "1 stays because of its copy of the project. Delete it" : `${kept} stay because of their copies of the project. Delete one`} by itself to see why.` : ""}`);
           await loadFoldersAndThreads(false);
         } else {
           showSdkBanner(await responseErrorText(res, "Could not remove the chats"), true);
@@ -3716,6 +3727,9 @@ const chatLists = new Map([
   ["local", { query: { archived: "false" }, threads: [], next: null }],
   // Remote chats can be older than the first page of everything: load them on their own.
   ["remote", { query: { origin: "remote" }, threads: [], next: null }],
+  // These are always there, however old they are. Only this list says what is pinned, also of the chats that
+  // are put away here and still have their row in Remote.
+  ["pinned", { query: { pinned: "true" }, threads: [], next: null }],
 ]);
 const chatListTurn = { asked: 0, shown: 0 };
 const folderListKey = (folder) => `folder:${folder}`;
@@ -3781,6 +3795,8 @@ function gatherChats() {
   }
   state.threads = [...all.values()];
   listOpenChat();
+  const pins = new Map(chatLists.get("pinned").threads.map((t) => [t.thread_id, t.pinned_at]));
+  state.threads.forEach((t) => (t.pinned_at = pins.get(t.thread_id)));
   matchWorkingThreads();
 }
 
@@ -3809,11 +3825,13 @@ function noteWorkingSessions(ids, last) {
   if (!ended.length && before.size === state.workingSessions.size) return;
   matchWorkingThreads();
   paintAttention();
+  followFolderQuestions();
   if (!ended.length) return;
-  askAttention();
+  // Idle: Mirk only did something with its files.
+  if (ended.some((id) => id !== last?.session_id || last.state !== "IDLE")) askAttention();
   const endOf = (t) => (t.session_id === last?.session_id ? last.state : "");
   // A chat that waits for an answer has told so, or does it as soon as its question is loaded.
-  const isOver = (t) => ended.includes(t.session_id) && endOf(t) !== "WAITING_APPROVAL" && chatState(t.thread_id) !== "needs";
+  const isOver = (t) => ended.includes(t.session_id) && !["WAITING_APPROVAL", "IDLE"].includes(endOf(t)) && chatState(t.thread_id) !== "needs";
   state.threads.filter(isOver).forEach((t) => tellNews(t, endOf(t) === "FAILED" ? "Ended with an error" : "Finished"));
   refreshChatListSoon();
   // The limits may have changed.
@@ -3830,7 +3848,8 @@ function addFoldersOfChats(threads) {
     known.add(t.folder);
     state.folders.push({
       folder_name: t.folder,
-      working_dir: t.working_dir || null,
+      // A chat in a copy does not say where its project is.
+      working_dir: (!t.copy && t.working_dir) || null,
       computer: t.computer || null,
     });
   });
@@ -3938,7 +3957,10 @@ async function loadFoldersAndThreads(selectFirst = false, again = 0) {
 function followNamesOfChats() {
   const open = state.activeThread;
   const listed = open && state.threads.find((t) => t.thread_id === open.thread_id);
-  if (!listed || listed.title === open.title) return;
+  if (!listed) return;
+  open.copy = listed.copy;
+  followCopy();
+  if (listed.title === open.title) return;
   open.title = listed.title;
   syncCrumb();
 }
@@ -4239,7 +4261,9 @@ function syncCrumb() {
   const computer = document.getElementById("crumb-computer");
   if (!folder || !title || !origin || !computer) return;
   const host = thread ? openComputer() : computerOfFolder(state.activeFolder);
-  folder.textContent = projectLabel(thread?.folder || state.activeFolder, host) || "Workspace";
+  folder.textContent = `${projectLabel(thread?.folder || state.activeFolder, host) || "Workspace"}${thread?.copy ? " · copy" : ""}`;
+  folder.disabled = !canWorkInCopy(thread);
+  folder.title = folder.disabled ? "" : thread.copy ? "This chat works in its own copy of the project" : "Where this chat works";
   computer.hidden = !host;
   computer.innerHTML = host ? computerBadge(host) : "";
   // A chat of this computer can have another name here than in the list that it was opened from.
@@ -4308,7 +4332,7 @@ function historyTabCounts(rows = remoteRows()) {
     : 0;
   return {
     local: localChatCount(),
-    remote: rows.filter((row) => !remoteFolds[row.group]).length + older,
+    remote: rows.filter((row) => row.pinned || !remoteFolds[row.group]).length + older,
   };
 }
 
@@ -4486,6 +4510,8 @@ function approvalCard({ provider_id: providerId, approval, thread_id: threadId }
   const careful = detail.startsWith(CAREFUL_NOTE);
   if (careful) detail = detail.slice(CAREFUL_NOTE.length).trim();
   const lines = detail ? detail.split("\n") : [];
+  // Claude made one by itself and asks whether it may begin.
+  const isPlan = approval.title === "Plan" && detail;
   const isDiff = lines.some((l) => /^(@@ |diff --git |\+\+\+ |--- )/.test(l));
   const detailHtml = isDiff
     ? lines
@@ -4500,11 +4526,13 @@ function approvalCard({ provider_id: providerId, approval, thread_id: threadId }
     </div>
     ${careful ? `<p class="approval-careful">${CAREFUL_NOTE}</p>` : ""}
     ${
-      detail
+      isPlan
+        ? `<div class="ai-prose approval-plan" tabindex="0" aria-label="The plan of ${escapeHtml(brand.company)}">${cachedMessageMarkdown(detail)}</div>`
+        : detail
         ? `<pre class="approval-detail" tabindex="0" aria-label="Exactly what ${escapeHtml(brand.company)} asks for">${detailHtml}</pre>`
         : ""
     }
-    ${lines.length > 12 ? `<p class="approval-where">${lines.length} lines. Scroll to see all of them.</p>` : ""}
+    ${lines.length > 12 && !isPlan ? `<p class="approval-where">${lines.length} lines. Scroll to see all of them.</p>` : ""}
     ${approval.cwd ? `<p class="approval-where">In <code>${escapeHtml(visibleText(approval.cwd))}</code>${host ? ` on ${escapeHtml(host)}` : ""}</p>` : ""}
     <form class="approval-form" autocomplete="off" novalidate>
       ${questions.map((q, i) => questionHtml(q, `${titleId}-${i}`)).join("")}
@@ -4513,13 +4541,13 @@ function approvalCard({ provider_id: providerId, approval, thread_id: threadId }
           questions.length
             ? `<button type="submit" class="quiet-btn is-solid" data-decide="answers" disabled>Send answer</button>
                <button type="button" class="quiet-btn" data-decide="deny">Do not answer</button>`
-            : `<button type="button" class="quiet-btn" data-decide="allow">Allow</button>
+            : `<button type="button" class="quiet-btn${isPlan ? " is-solid" : ""}" data-decide="allow">${isPlan ? "Start" : "Allow"}</button>
                ${
                  approval.can_allow_session
                    ? `<button type="button" class="quiet-btn" data-decide="allow_for_session"${scope ? ` aria-describedby="${titleId}-scope"` : ""} title="Do not ask again for this while the tool keeps running">Allow for this chat</button>`
                    : ""
                }
-               <button type="button" class="quiet-btn" data-decide="deny">Deny</button>`
+               <button type="button" class="quiet-btn" data-decide="deny">${isPlan ? "Not yet" : "Deny"}</button>`
         }
         <span class="approval-status" role="status"></span>
       </div>
@@ -4949,6 +4977,9 @@ function chatFamilies(threads) {
     .sort(newestFirst);
 }
 
+/** Since when a chat or something that stands under it is pinned, "" if nothing is. */
+const pinOf = ({ main, parts }) => [main, ...parts].map((t) => t.pinned_at).filter(Boolean).sort()[0] || "";
+
 /** Whether the branches of a chat are shown: what the person chose, else when one of them is open. */
 const partsOpen = new Map();
 const arePartsOpen = ({ main, parts }) =>
@@ -4959,7 +4990,8 @@ const counted = (n, one, many = `${one}s`) => (n ? `${n} ${n === 1 ? one : many}
 /** A chat in Local with what belongs to it. `more` goes to its row. */
 function chatFamilyHtml(family, { open = arePartsOpen(family), ...more } = {}) {
   const { main, parts } = family;
-  const row = chatRowHtml({ ...rowOfThread(main), archived: Boolean(main.archived), ...more });
+  const pinned = main.archived ? undefined : Boolean(pinOf(family));
+  const row = chatRowHtml({ ...rowOfThread(main), archived: Boolean(main.archived), pinned, ...more });
   if (!parts.length) return row;
   const earlier = parts.filter((t) => t.part === "earlier").length;
   const label = joined(counted(parts.length - earlier, "branch", "branches"), counted(earlier, "earlier part"));
@@ -5016,14 +5048,15 @@ const PART_ICONS = {
     '<circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 3.6-5 4.3-9.4 5.4"/>',
   earlier: '<circle cx="12" cy="12" r="8.5"/><polyline points="12 7.5 12 12 15 14"/>',
 };
+const PIN_PATHS = '<path d="M9 3.5h6M10 3.5v6l-3 3.2V14h10v-1.3l-3-3.2v-6"/><path d="M12 14v6.5"/>';
 const ARCHIVE_PATHS = '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/>';
 
 /** One chat in the sidebar. The state is painted later, so that it alone never draws the list again.
     Rows of the Remote tab have a second line, `sub`, and an id of the session, `remoteId`. A row with
-    `archived` can be put away or taken back. */
+    `archived` can be put away or taken back, one with `pinned` can be kept at the top. */
 function chatRowHtml(row) {
   const { threadId, session, remoteId, title, source, updatedAt, where = "", sub = "", mark = "", busy = false } = row;
-  const { part, archived } = row;
+  const { part, archived, pinned } = row;
   const src = sourceAgentMeta(source);
   const when = relTime(updatedAt);
   const tip = [title, src.label, ...(row.facts || [row.cwd]), when && new Date(updatedAt).toLocaleString()];
@@ -5038,8 +5071,9 @@ function chatRowHtml(row) {
   // A session of the list stays there; only the copy of its messages can go.
   const removes = remoteId ? "Remove from Mirk" : "Delete chat";
   const puts = archived ? "Take back from the archive" : "Archive chat";
+  const pins = pinned ? "Unpin chat" : "Pin chat";
   return `
-    <div class="thread-row${sub ? " has-sub" : ""}${part ? " is-part" : ""}${archived === undefined ? "" : " can-archive"}${threadId && threadId === state.activeThreadId ? " is-active" : ""}"${
+    <div class="thread-row${sub ? " has-sub" : ""}${part ? " is-part" : ""}${archived === undefined ? "" : " can-archive"}${pinned === undefined ? "" : " can-pin"}${threadId && threadId === state.activeThreadId ? " is-active" : ""}"${
       threadId ? ` data-thread-id="${escapeHtml(threadId)}"` : ""
     }${mark ? ` data-state="${mark}"` : ""}>
       <button type="button" class="thread-select-btn" ${target} title="${escapeHtml(tip.filter(Boolean).join(" · "))}"${
@@ -5055,6 +5089,14 @@ function chatRowHtml(row) {
         ${timeHtml(updatedAt)}
       </button>
       ${
+        pinned === undefined
+          ? ""
+          : `<button type="button" class="thread-del-btn thread-pin-btn${pinned ? " is-pinned" : ""}" data-pin-row="${escapeHtml(
+              threadId || remoteId
+            )}" aria-label="${pins}: ${escapeHtml(title)}" title="${pins}">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="${pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PIN_PATHS}</svg>
+      </button>`
+      }${
         archived === undefined
           ? ""
           : `<button type="button" class="thread-del-btn thread-archive-btn" data-archive-thread="${escapeHtml(threadId)}" data-archived="${
@@ -5084,7 +5126,10 @@ let lastRunningNowHtml = "";
 function renderRunningNow() {
   const box = document.getElementById("running-now");
   if (!box) return;
-  const listed = new Set(state.threads.map((t) => t.thread_id));
+  const byId = new Map(state.threads.map((t) => [t.thread_id, t]));
+  // The closed archive shows no rows.
+  const isShown = (t) => archive.open || !(byId.get(t.main_id) || t).archived;
+  const listed = new Set(state.threads.filter(isShown).map((t) => t.thread_id));
   const running =
     state.historyTab === "local" && !state.searchQuery.trim()
       ? toolSessions.list.filter((s) => (s.state !== "idle" || s.open_elsewhere) && !listed.has(s.thread_id))
@@ -5392,6 +5437,8 @@ function rowOfListedSession(session, tool, threads) {
     // The list is Claude's: only a copy of the messages is Mirk's to remove.
     keep: !isRemoteCopy(threads.get(threadId)),
     earlier: session.earlier === true,
+    sameAs: session.same_as,
+    pinnedAt: session.pinned_at,
   };
 }
 
@@ -5430,13 +5477,25 @@ function remoteRows() {
         return { ...rowOfSession(s), kind: s.kind, sub: joined("This computer", folder), facts: ["This computer", folder, s.cwd] };
       }),
   ];
-  return rows.map((row) => {
+  const placed = rows.map((row) => {
     // What happens on this computer is known here first.
     const here = row.threadId ? chatState(row.threadId) : sessionState(row.session);
     const known = row.earlier || (!row.remoteId && others.has(row.threadId)) ? "earlier" : row.state;
     const group =
       REMOTE_GROUPS.find((g) => g.mark && g.mark === here) || REMOTE_GROUPS.find((g) => g.id === known) || REMOTE_GROUPS[2];
-    return { ...row, group: group.id, mark: group.mark };
+    const pinnedAt = threads.get(row.sameAs || row.threadId)?.pinned_at || row.pinnedAt || "";
+    // What its tool has put away stays there. A session that only runs has nothing yet that could be pinned.
+    const canPin = group.id !== "archived" && Boolean(threads.has(row.threadId) || row.remoteId);
+    return { ...row, group: group.id, mark: group.mark, pinnedAt, pinned: canPin ? Boolean(pinnedAt) : undefined };
+  });
+  // A chat that went on in a new session is pinned once, where it is now.
+  const pinned = new Set(placed.filter((row) => row.pinned && row.threadId).map((row) => row.threadId));
+  const mainOf = (row, t = threads.get(row.threadId)) => row.sameAs || (t?.part === "earlier" && t.main_id);
+  return placed.map((row) => {
+    if (pinned.has(mainOf(row))) return { ...row, pinned: undefined };
+    // Nor twice when two sessions are parts of a chat that stands in no list. The newest comes first.
+    if (row.pinned && row.sameAs) pinned.add(row.sameAs);
+    return row;
   });
 }
 
@@ -5507,7 +5566,11 @@ function remoteListHtml(all) {
         return remoteNoteHtml(tool.message || `Could not load the sessions of ${known?.name || "this tool"}.`, known);
       }),
   ];
-  const groups = REMOTE_GROUPS.map((group) => remoteGroupHtml(group, rows.filter((row) => row.group === group.id), q));
+  const pinned = rows.filter((row) => row.pinned).sort(firstPinnedFirst);
+  const groups = [
+    pinnedGroupHtml(pinned.map(chatRowHtml)),
+    ...REMOTE_GROUPS.map((group) => remoteGroupHtml(group, rows.filter((row) => row.group === group.id && !row.pinned), q)),
+  ];
   const skeleton = loading ? remoteSkeletonHtml(rows.length ? 2 : 4) : "";
   const foundHtml = foundInMessagesHtml();
   const isSearching = searchIsRunning || messageSearch;
@@ -5837,7 +5900,7 @@ function sessionPageIsCovered() {
   if (state.stageTakeover || document.getElementById("ide-root").classList.contains("nav-open")) return true;
   if (document.querySelector(".modal-backdrop.is-open")) return true;
   const area = document.getElementById("session-page-area").getBoundingClientRect();
-  return [...document.querySelectorAll(".popover-menu.is-open")].some((el) => {
+  return [...document.querySelectorAll(".popover-menu.is-open, .app-menu.is-open")].some((el) => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
   });
@@ -6302,13 +6365,15 @@ function syncCloudComposer() {
   }
   const session = openRemoteSessionOfChat();
   const takingOver = handedOver.has(state.activeThreadId) && !state.activeThread?.handoff_from;
-  input.placeholder = takingOver
-    ? "What should happen next? The model gets a summary of this chat."
-    : !agent
-      ? "Ask Mirk to build, fix or explain something… @ names a file"
+  document.getElementById("plan-first-pill-btn").hidden = takingOver;
+  if (isPlannedHere()) showPlanFirst();
+  else {
+    input.placeholder = takingOver
+      ? "What should happen next? The model gets a summary of this chat."
       : isRemoteCopy(state.activeThread) && session?.place !== "cloud"
         ? `Message ${agent.name}${session ? " on the other computer" : ""}…`
         : `Message ${agent.name} in the cloud…`;
+  }
   let tag = document.getElementById("cloud-chat-tag");
   if (!agent) {
     tag?.remove();
@@ -6360,7 +6425,8 @@ function searchFamily(family, words) {
   return { shown: isFound, open: isPartFound || undefined };
 }
 
-function folderGroupHtml(fObj, families, words) {
+/** `pinned`: so many chats of the project stand further up. */
+function folderGroupHtml(fObj, families, words, pinned = 0) {
   const folder = fObj.folder_name;
   const q = words.length > 0;
   const found = families.map((family) => ({ family, ...searchFamily(family, words) })).filter((one) => one.shown);
@@ -6368,8 +6434,10 @@ function folderGroupHtml(fObj, families, words) {
   const isCollapsed = state.collapsedFolders.has(folder) && !q;
   const label = projectLabel(folder, fObj.computer);
   const spoken = fObj.computer ? `${label} on ${fObj.computer}` : label;
-  const all = Math.max(Number(fObj.chat_count) || 0, families.length);
-  const older = q ? 0 : all - families.length;
+  const all = Math.max(Number(fObj.chat_count) || 0, families.length + pinned);
+  const listed = all - pinned;
+  // A search that found the project by its name and has none of its chats here yet offers them too.
+  const older = q && families.length ? 0 : listed - families.length;
   const isLoading = chatLists.get(folderListKey(folder))?.isLoading;
   const olderHtml = older
     ? `<button type="button" class="folder-more-btn" data-folder-more="${escapeHtml(folder)}"${isLoading ? ' aria-disabled="true"' : ""}>${
@@ -6391,7 +6459,7 @@ function folderGroupHtml(fObj, families, words) {
               <svg class="folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span class="folder-name">${escapeHtml(label)}</span>
               ${fObj.computer ? computerBadge(fObj.computer) : ""}
-              ${all ? `<span class="folder-count">${all}</span>` : ""}
+              ${listed ? `<span class="folder-count">${listed}</span>` : ""}
             </div>
             <button type="button" class="folder-add-btn" data-new-in-folder="${escapeHtml(
               folder
@@ -6409,9 +6477,34 @@ function folderGroupHtml(fObj, families, words) {
             }
           </div>
           <div class="folder-threads">
-            ${threadsMarkup + olderHtml || '<div class="folder-empty">No chats yet</div>'}
+            ${threadsMarkup + olderHtml || `<div class="folder-empty">${all ? "Its chats are pinned" : "No chats yet"}</div>`}
           </div>
         </div>`;
+}
+
+/** What was pinned first stays first, so that every chat keeps its place. */
+const firstPinnedFirst = (x, y) => (x.pinnedAt < y.pinnedAt ? -1 : x.pinnedAt > y.pinnedAt ? 1 : 0);
+
+const pinnedGroupHtml = (rows) =>
+  rows.length
+    ? `
+    <div class="remote-group pinned-group" role="group" aria-labelledby="pinned-title" data-remote-group="pinned">
+      <h2 id="pinned-title" class="remote-group-title">Pinned <span class="folder-count">${rows.length}</span></h2>
+      ${rows.join("")}
+    </div>`
+    : "";
+
+/** The pinned chats of all projects, above them. */
+function pinnedHtml(families, words) {
+  const found = families
+    .map((family) => ({ family, pinnedAt: pinOf(family), ...searchFamily(family, words) }))
+    .filter((one) => one.shown)
+    .sort(firstPinnedFirst);
+  return pinnedGroupHtml(
+    found.map(({ family, open }) =>
+      chatFamilyHtml(family, { where: projectLabel(family.main.folder, family.main.computer), ...(open ? { open } : {}) })
+    )
+  );
 }
 
 /** The chats that are put away, in a group of their own under the projects. */
@@ -6492,19 +6585,20 @@ function renderFolderTree(remote = remoteRows()) {
   const byFolder = new Map();
   shown.forEach((family) => {
     const { folder } = family.main;
-    if (!byFolder.has(folder)) byFolder.set(folder, []);
-    byFolder.get(folder).push(family);
+    if (!byFolder.has(folder)) byFolder.set(folder, { own: [], pinned: [] });
+    byFolder.get(folder)[pinOf(family) ? "pinned" : "own"].push(family);
   });
   const cloudFolders = foldersOfCloudChats();
   let listHtml = state.folders
     .map((fObj) => {
-      const own = byFolder.get(fObj.folder_name) || [];
+      const { own, pinned } = byFolder.get(fObj.folder_name) || { own: [], pinned: [] };
       // The folder of cloud chats is no project, and one whose chats are all elsewhere would only
       // look empty. One without any chat is a project.
-      if (!own.length && isElsewhere(fObj, cloudFolders)) return "";
-      return folderGroupHtml(fObj, own, words);
+      if (!own.length && !pinned.length && isElsewhere(fObj, cloudFolders)) return "";
+      return folderGroupHtml(fObj, own, words, pinned.length);
     })
     .join("");
+  listHtml = pinnedHtml(shown.filter(pinOf), words) + listHtml;
   const awayHtml = archiveHtml(families.filter(({ main }) => main.archived), words);
 
   const foundHtml = foundInMessagesHtml();
@@ -6624,6 +6718,107 @@ async function putAway(threadId, archived) {
   if (state.activeThread?.thread_id === threadId) state.activeThread.archived = archived;
   await loadFoldersAndThreads(false).catch(() => {});
   if (chat) showToast(`${archived ? "Archived" : "Took back"} “${stageClip(chat.title, 60)}”`);
+}
+
+/** After the person has confirmed it, with the button of the row. */
+async function removeProject(button) {
+  const name = button.getAttribute("data-remove-folder");
+  const givePlace = keepPlaceInList(button);
+  const res = await api(`/api/v1/folders/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
+  if (!res?.ok && res?.status !== 404) {
+    showToast(await responseErrorText(res, "Could not remove the project"), true);
+    disarmDestructive(button);
+    return;
+  }
+  showToast(`Removed “${folderLabel(name)}” from projects`);
+  state.folders = state.folders.filter((f) => f.folder_name !== name);
+  if (state.activeFolder === name) state.activeFolder = state.folders[0]?.folder_name || null;
+  await loadFoldersAndThreads(true);
+  givePlace();
+}
+
+async function deleteChat(button) {
+  const id = button.getAttribute("data-del-thread");
+  const thread = state.threads.find((t) => t.thread_id === id);
+  const title = thread?.title || "chat";
+  // To compare it with the project can take long.
+  const hasCopy = Boolean(thread?.copy);
+  const givePlace = keepPlaceInList(button);
+  const remove = (sure) => api(`/api/v1/threads/${encodeURIComponent(id)}${sure ? "?sure=true" : ""}`, { method: "DELETE" }, { patient: hasCopy }).catch(() => null);
+  let res = await remove(false);
+  const said = res?.status === 409 ? await res.clone().json().catch(() => null) : null;
+  if (said?.code === "would_lose") {
+    disarmDestructive(button);
+    const name = stageClip(title, 60);
+    // Another question stands there, and this one must not take its place under the pointer.
+    if (isCopySheetOpen()) return showToast(`“${name}” was not deleted: some of its work is only in its copy. Delete it again to see it.`, true);
+    // Work that is nowhere else: the person sees what it is.
+    const isSure = await new Promise((done) => {
+      openCopySheet("delete", { threadId: id, name, losing: said.losing, goOn: () => done(true), leave: () => done(false) });
+    });
+    if (!isSure) return;
+    res = await remove(true);
+  }
+  if (!res || (!res.ok && res.status !== 404)) {
+    showToast(res ? await responseErrorText(res, "Could not delete the chat") : "Could not delete the chat", true);
+    disarmDestructive(button);
+    return;
+  }
+  // Its copies and earlier parts went with it; its branches are chats of their own from now on.
+  const { deleted } = await res.json().catch(() => ({}));
+  (Array.isArray(deleted) ? deleted : [id]).forEach((gone) => {
+    // First the text: a chat that only closes hands it on.
+    dropDraft(gone);
+    setBoxPictures(gone, []);
+    dropComments(gone);
+    if (state.activeThreadId === gone) closeOpenChat();
+    stageLive.byChat.delete(gone);
+    openApprovals.delete(gone);
+    cardsPutAway.delete(gone);
+    gatedChats.delete(gone);
+    // Known here before the next look at the tools: its session must not come back as a row.
+    const session = toolSessions.byThread.get(gone);
+    if (session) session.deleted = true;
+    forgetRemoteCopy(gone);
+  });
+  showToast(`${button.dataset.verb}d “${title}”`);
+  await loadFoldersAndThreads(true);
+  givePlace();
+}
+
+/** What a row of the list stands for. */
+function chatOfRow(row) {
+  const { openThread, foundThread, remoteId } = row.querySelector(".thread-select-btn").dataset;
+  return { threadId: row.dataset.threadId || openThread || foundThread, session: remoteId };
+}
+
+/** Keeps a chat at the top of the list or lets it go. `session`: one that Claude lists, which has no chat here
+    until it is opened. */
+async function pinChat({ threadId: own, session }, pinned) {
+  const listed = allRemoteSessions().find((s) => s.id === session);
+  // No list has a chat that only holds the beginning of a newer one. They have one pin.
+  const threadId = listed?.same_as || own;
+  const key = threadId || session;
+  if (!key || movingChats.has(key)) return;
+  const thread = state.threads.find((t) => t.thread_id === threadId);
+  // In Local a chat stands at the top with everything under it, whichever of them was pinned.
+  const isUnder = (t) => t.main_id === threadId && t.pinned_at && state.historyTab === "local";
+  const threads = threadId ? [threadId, ...(pinned ? [] : state.threads.filter(isUnder).map((t) => t.thread_id))] : [];
+  const body = { threads, pinned, ...(listed && (!threadId || listed.pinned_at) ? { session } : {}) };
+  movingChats.add(key);
+  const problem = pinned ? "Could not pin the chat" : "Could not unpin the chat";
+  const res = await api("/api/v1/pins", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => null);
+  movingChats.delete(key);
+  if (!res?.ok) return showToast(await responseErrorText(res, problem), true);
+  if (listed) listed.pinned_at = pinned && !threadId ? new Date().toISOString() : null;
+  await loadFoldersAndThreads(false).catch(() => {});
+  // One that was only found by its messages is in the list now.
+  const title = (thread || listed || state.threads.find((t) => t.thread_id === threadId))?.title || "the chat";
+  showToast(`${pinned ? "Pinned" : "Unpinned"} “${stageClip(title, 60)}”`);
 }
 
 /* ---------- History sync status + sources panel ---------- */
@@ -6766,6 +6961,7 @@ function noteOpenedThread(thread) {
   ["title", "updated_at", "resume_cmd", "working_dir"].forEach((name) => {
     if (thread[name] !== undefined) known[name] = thread[name];
   });
+  known.copy = thread.copy;
 }
 
 /** Counts up when a message is sent, when its answer is there and when an event tells how far the chat is.
@@ -6827,7 +7023,7 @@ function applyThreadPayload(data) {
   const nextMsgs = data.messages || [];
   const nextQueue = data.session?.pending_queue || [];
   const lastM = nextMsgs[nextMsgs.length - 1];
-  const nextFp = `${data.thread.thread_id}:${nextMsgs.length}:${lastM?.message_id || ""}:${lastM?.needs_approval ? 1 : 0}:${nextQueue.length}:${nextQueue[0]?.queue_id || ""}:${filesOf(nextMsgs)}`;
+  const nextFp = `${data.thread.thread_id}:${nextMsgs.length}:${lastM?.message_id || ""}:${lastM?.needs_approval ? 1 : 0}:${nextQueue.length}:${nextQueue[0]?.queue_id || ""}:${filesOf(nextMsgs)}:${(data.versions || []).map((v) => v.id)}`;
   applyThreadPayload._fp = nextFp;
 
   state.activeThread = tidyThreadRecord(data.thread);
@@ -6835,6 +7031,9 @@ function applyThreadPayload(data) {
   noteOpenedThread(data.thread);
   syncComputer();
   noteArrival(data.thread.thread_id, data, prevThreadId === data.thread.thread_id);
+  // The dialog speaks of "this chat", and its buttons act on the open one.
+  if (isRestoreOpen() && restoring.threadId !== data.thread.thread_id) closeRestore();
+  if (isCopySheetOpen() && copySheet.mode !== "delete" && copySheet.threadId !== data.thread.thread_id) closeCopySheet();
   if (prevThreadId !== data.thread.thread_id) {
     changeDraft(prevThreadId || "", data.thread.thread_id, !nextMsgs.length && !nextQueue.length);
     // What was streaming belongs to the other chat.
@@ -6891,6 +7090,9 @@ function applyThreadPayload(data) {
     state.plan = data.plan || null;
     const isCurrent = Boolean(state.plan?.task_id) && data.session?.active_task?.task_id === state.plan.task_id;
     state.planIsLive = isCurrent && isSessionWorking();
+  }
+  if ("versions" in data || prevThreadId !== data.thread.thread_id) {
+    state.versions = data.versions || [];
   }
   if ("outside_work" in data || prevThreadId !== data.thread.thread_id) {
     state.outsideWork = data.outside_work || null;
@@ -6955,6 +7157,8 @@ function applyThreadPayload(data) {
   renderTasksDrawer();
   renderOutsideWork();
   renderBackgroundWork();
+  paintFolderQuestion();
+  followCopy();
   showPlanInWork();
   // Another chat, or something new was said or made in this one.
   if (prevThreadId !== data.thread.thread_id || prevMsgFp !== nextFp) previewsSoon();
@@ -7145,6 +7349,8 @@ function closeOpenChat() {
   state.outsideWork = null;
   state.backgroundWork = [];
   renderBackgroundWork();
+  paintFolderQuestion();
+  followCopy();
   state.pendingQueue = [];
   state.liveStreamDraft = null;
   loadPreviews();
@@ -7479,16 +7685,31 @@ const READ_DURING_ANSWER = "Read during the answer";
 /** `idx` is the place of the message in the whole chat. */
 function messageHtml(m, idx) {
   if (m.role === "user") {
+    const id = escapeHtml(m.message_id || "");
+    const restoreHtml = `<button type="button" class="msg-act" data-restore="${id}">Restore files</button>`;
+    // Nobody wrote that.
+    if (m.planning?.is === "started" && m.content === START_PLAN) {
+      return `
+      <div class="msg-user-wrap" data-message="${id}">
+        <div class="msg-user-note">You started the plan.</div>
+        <div class="msg-actions is-user">${restoreHtml}</div>
+      </div>`;
+    }
+    const note = { asked: "Plan first", started: "Started the plan" }[m.planning?.is] || (m.selection_reason === READ_DURING_ANSWER ? READ_DURING_ANSWER : "");
     return `
-      <div class="msg-user-wrap">
+      <div class="msg-user-wrap" data-message="${id}">
         ${picturesHtml(m.pictures)}
         <div class="msg-user-bubble">${userTextHtml(m.content)}</div>
-        ${m.selection_reason === READ_DURING_ANSWER ? '<div class="msg-user-note">Read during the answer</div>' : ""}
+        ${note ? `<div class="msg-user-note">${note}</div>` : ""}
         <div class="msg-actions is-user">
+          ${canEditMessage(m) ? `<button type="button" class="msg-act" data-edit-message="${id}" title="Edit this message and send it again">Edit</button>` : ""}
+          ${restoreHtml}
           <button type="button" class="msg-act" data-msg-copy="${idx}" title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
         </div>
       </div>`;
   }
+
+  if (m.work?.by_mirk) return filesLineHtml(m);
 
   // It reads as a quiet one-line note.
   const tools = onlyToolsOf(m);
@@ -7594,7 +7815,7 @@ function messageHtml(m, idx) {
       </div>`
       }
       ${pipelineBarHtml}
-      <div class="ai-prose">${formattedText}</div>
+      ${m.planning?.is === "proposed" ? besidePlanHtml(m.planning.said) + planHtml(m, formattedText) : `<div class="ai-prose">${formattedText}</div>`}
       ${workLineHtml(m.work)}
       ${needSdkBtn}
       ${m.model_name === "Mirk" && m.selection_reason === "Project directory unavailable"
@@ -7609,6 +7830,144 @@ function messageHtml(m, idx) {
       </div>
     </div>`;
 }
+
+/* ---------- Plan first ---------- */
+/** What the Start button sends. The service knows these words too. */
+const START_PLAN = "Start with the plan.";
+
+/** The plan that the person can still start, or that is waiting for them: always the newest one. */
+const newestPlan = () => state.messages.findLast((m) => m.planning?.is === "proposed");
+const planWaits = () => newestPlan()?.plan_state === "waiting";
+
+/** Whether the last message of the person was about a plan. What was read during an answer belongs to it. */
+const planGoesOn = () =>
+  state.messages.findLast((m) => m.role === "user" && m.selection_reason !== READ_DURING_ANSWER)?.planning?.is === "asked";
+
+/** A chat that runs elsewhere gets its messages as they are. */
+const isPlannedHere = () =>
+  !cloudAgentOf(state.activeThread) && !(handedOver.has(state.activeThreadId) && !state.activeThread?.handoff_from);
+
+/** Whether the message in the box only asks for a plan: as the person chose, else as it was before. */
+const plansFirst = () => isPlannedHere() && (state.planFirst ?? planGoesOn());
+
+/** Why the models that can answer now cannot make a plan, "" if one can. */
+function whyNoPlan() {
+  if (state.canPlan !== false) return "";
+  const model = state.modelOverride === "auto" ? null : activeModels().find((one) => one.slug === state.modelOverride)?.name || state.modelOverride;
+  return model
+    ? `${model} cannot plan first. Choose Auto or a model of Claude, Codex, Antigravity, Gemini or Morse`
+    : "No connected model can plan first. Connect Claude, Codex, Antigravity, Gemini or Morse";
+}
+
+/** What the agent wrote beside its plan: that can be the answer to a question. */
+const besidePlanHtml = (said) => (said ? `<div class="ai-prose">${cachedMessageMarkdown(said)}</div>` : "");
+
+/** The plan as a card. Its button and the line beside it follow in `showPlans`. */
+function planHtml(m, text) {
+  const word = { started: "Started", unfinished: "Not finished", changed: "There is a newer plan below" }[m.plan_state] || "";
+  const canStart = ["waiting", "left", "unfinished"].includes(m.plan_state) && m.message_id;
+  return `
+      <section class="proposal${canStart ? "" : " is-over"}" aria-label="Plan">
+        <div class="proposal-head"><strong>Plan</strong>${word ? `<span>${word}</span>` : ""}</div>
+        <div class="ai-prose">${text}</div>
+        ${canStart && m.work?.files > 0 ? '<p class="proposal-note">Files changed while this plan was made. Look at them before you start.</p>' : ""}
+        ${
+          canStart
+            ? `<div class="proposal-actions" data-plan="${escapeHtml(m.message_id)}" hidden>
+          <button type="button" class="quiet-btn is-solid" data-plan-start>${m.plan_state === "unfinished" ? "Start again" : "Start"}</button>
+          <span class="proposal-how"></span>
+        </div>`
+            : ""
+        }
+      </section>`;
+}
+
+/** Who would carry out the plan, and with which access. That is chosen in the message box, so the card
+    itself is not drawn again for it. */
+function showPlans() {
+  const isFree = !isSessionWorking() && state.sessionState !== "WAITING_APPROVAL" && isPlannedHere();
+  document.querySelectorAll("[data-plan]").forEach((row) => {
+    // While something is at work, the plan may be on its way to a better one.
+    row.hidden = !isFree;
+    const plan = state.messages.find((m) => m.message_id === row.dataset.plan);
+    if (!plan) return;
+    const pinned = state.modelOverride === "auto" ? null : activeModels().find((one) => one.slug === state.modelOverride);
+    const isOther = pinned && pinned.slug !== plan.model_slug;
+    const [access] = accessOf(state.permissionMode);
+    const how = `Starts with ${pinned?.name || plan.model_name || "the same model"} · ${access}`;
+    const more = plan.plan_state === "waiting" ? " Or write below what should change." : "";
+    const words = isOther ? `${how}. It gets this plan.${more}` : `${how}.${more}`;
+    const line = row.querySelector(".proposal-how");
+    if (line.textContent !== words) line.textContent = words;
+  });
+}
+
+/** The switch in the message box, and what the box asks for. */
+function showPlanFirst() {
+  const btn = document.getElementById("plan-first-pill-btn");
+  const input = document.getElementById("composer-input");
+  if (!btn || !input) return;
+  const isOn = plansFirst();
+  const why = whyNoPlan();
+  btn.classList.toggle("is-plan-on", isOn);
+  btn.setAttribute("aria-pressed", String(isOn));
+  // Whoever has it on must be able to turn it off.
+  btn.setAttribute("aria-disabled", String(Boolean(why) && !isOn));
+  btn.title = why
+    ? `${why}${isOn ? ", or turn this off" : ""}.`
+    : !isOn
+      ? "Plan first: you get a plan and read it. The work begins when you start it."
+      : planWaits()
+        ? 'Plan first is on: what you write changes the plan. Start, or "ok", begins the work.'
+        : "Plan first is on: this message only makes a plan. The work begins when you start it.";
+  if (!isPlannedHere()) return;
+  const last = state.messages.at(-1);
+  const isAsked = planGoesOn() && last?.role === "assistant" && !isSessionWorking() && !/^(gate|error|restore|compact)-/.test(last.message_id || "");
+  const words = !isOn
+    ? "Ask Mirk to build, fix or explain something… @ names a file"
+    : planWaits()
+      ? "What should change in the plan? Or press Start."
+      : isAsked
+        ? "Answer here. It goes on with the plan."
+        : "What should be planned?";
+  if (input.placeholder !== words) input.placeholder = words;
+}
+
+function switchPlanFirst() {
+  const isOn = plansFirst();
+  const why = whyNoPlan();
+  if (why && !isOn) return showToast(`${why}.`, true);
+  state.planFirst = !isOn;
+  keepDraft();
+  showPlanFirst();
+  updateLivePreview();
+  document.getElementById("composer-input")?.focus({ preventScroll: true });
+}
+
+async function startPlan(id) {
+  if (isSessionWorking()) return;
+  // Nothing is sent while the copy is made. The message box says so.
+  if (folderQuestions.get(state.activeThreadId || "")?.isMaking) return sendPrompt({ prompt: START_PLAN, startsPlan: id });
+  const input = document.getElementById("composer-input");
+  // The switch was about this plan. With a text in the box it belongs to that.
+  if (!input?.value.trim() && !boxPictures.get(state.activeThreadId || "")?.length) {
+    state.planFirst = undefined;
+    keepDraft();
+  }
+  // The button goes away, and with it the place of somebody who uses the keyboard.
+  const isHere = Boolean(document.activeElement?.closest?.("[data-plan]"));
+  const sending = sendPrompt({ prompt: START_PLAN, startsPlan: id });
+  if (isHere) input?.focus({ preventScroll: true });
+  announce("The plan is started.");
+  await sending;
+}
+
+/** The message that runs next by itself. One that is held begins only when the person says so: work that
+    came while a plan was made. */
+const nextToRun = () => state.pendingQueue?.find((q) => !q.handed && !q.held);
+/** Nothing goes on before the person has decided. */
+const isQueueHeld = () =>
+  !isSessionWorking() && state.sessionState !== "WAITING_APPROVAL" && !nextToRun() && Boolean(state.pendingQueue?.some((q) => q.held));
 
 /* ---------- The part of a long chat that is drawn ---------- */
 /* With thousands of messages in the page every frame, key and piece of an answer was slow. So a chat opens
@@ -7714,6 +8073,8 @@ function drawOlder(upTo = chatPart.from - OLDER_AT_ONCE) {
   placeOpenWork();
   showEarlierButton();
   showChatTokens();
+  showRestorable();
+  showPlans();
   markPreviewNames();
 }
 
@@ -7797,7 +8158,7 @@ function closeFind() {
 /** What is searched, by message: its text as it is drawn, without the marks for bold or code. */
 const searchedTexts = new WeakMap();
 /** The same parts in the page. */
-const SEARCHED_PARTS = ".msg-user-bubble, .msg-tools-line, .ai-prose, .diff-path, .diff-line";
+const SEARCHED_PARTS = ".msg-user-bubble, .msg-tools-line, .files-line > span:first-child, .ai-prose, .diff-path, .diff-line";
 const LINE_NAMES = "p li ul ol h1 h2 h3 h4 h5 h6 pre div table th td tr blockquote details summary".split(" ");
 const LINE_PARTS = [...LINE_NAMES, ".code-ln"].join();
 const LINE_TAGS = new RegExp(`</?(?:${LINE_NAMES.join("|")}|br)\\b[^>]*>|(?=<span class="code-ln)`, "g");
@@ -7815,6 +8176,7 @@ function searchedText(m) {
 
 function readableText(m) {
   if (m.role === "user") return m.content;
+  if (m.work?.by_mirk) return filesLineText(m.work.by_mirk);
   const tools = onlyToolsOf(m);
   if (tools !== null) return `Ran ${tools}`;
   const html = markdownCache.get(m.content) ?? formatMarkdownLite(m.content);
@@ -8055,6 +8417,9 @@ function renderMessages() {
   const rebuilt = patchMessageColumn(col, renderKey, html, pendingReplyHtml(), freshFrom - base);
   showPictures(col);
   showChatTokens();
+  showRestorable();
+  showPlans();
+  showPlanFirst();
   // Kept messages still have their listeners from the render that created them.
   const unbound = (selector) =>
     [...col.querySelectorAll(selector)].filter((el) => !el._bound && (el._bound = true));
@@ -8069,7 +8434,9 @@ function renderMessages() {
     lastMsg &&
     lastMsg.role !== "user"
   ) {
-    announce(`${lastMsg.model_name || "Assistant"} replied: ${String(lastMsg.content || "").slice(0, 200)}`);
+    const note = lastMsg.work?.by_mirk;
+    const did = lastMsg.planning?.is === "proposed" ? "made a plan" : "replied";
+    announce(note ? filesLineText(note) : `${lastMsg.model_name || "Assistant"} ${did}: ${String(lastMsg.content || "").slice(0, 200)}`);
   }
   renderMessages._prev = { key: announceKey, count: state.messages.length };
 
@@ -8329,6 +8696,7 @@ async function updateLivePreview() {
     arbiter_mode: state.arbiterMode,
     token_saver: state.tokenSaver,
     permission_mode: state.permissionMode || "auto_edit",
+    plan_first: plansFirst(),
     // The page has the list already; it only changes with the providers.
     include_models: computer ? !state.modelsThere.get(computer)?.fresh : state.activeModels.length === 0,
   };
@@ -8375,6 +8743,7 @@ async function updateLivePreview() {
     state.livePreviewDecomposition = rawVal ? data.decomposition || null : null;
     state.livePreviewTaskProfile = data.task_profile || null;
     state.livePreviewArbiterWillRun = Boolean(data.arbiter_will_run);
+    state.canPlan = data.can_plan !== false;
     if (!computer && Array.isArray(data.active_models)) {
       state.activeModels = data.active_models;
     }
@@ -8543,6 +8912,8 @@ function renderComposerPills() {
       button.classList.toggle("is-selected", button.dataset.perm === pm);
     });
   }
+  showPlanFirst();
+  showPlans();
 }
 
 /** What the tools may do without a question: the name of each level, and what it means. */
@@ -9045,6 +9416,7 @@ function isSessionWorking() {
 function syncWorkingChrome() {
   const busy = isSessionWorking();
   const busyOrGate = busy || state.sessionState === "WAITING_APPROVAL";
+  followCopy();
   if (!busyOrGate && isStopping()) endStopping(state.activeThreadId || "");
   // All chats share this box, so it follows the one that is shown.
   document.getElementById("chat-approvals").inert = isStopping();
@@ -9088,6 +9460,8 @@ function syncWorkingChrome() {
     syncWorkingChrome._mark = mark;
     paintAttention();
     paintChanges();
+    showPlans();
+    showPlanFirst();
   }
 }
 
@@ -9724,11 +10098,13 @@ function placeOpenWork(held) {
       loadWork(list);
     }
   }
+  placeVersions();
+  placeEdit();
   if (held?.isConnected && document.activeElement !== held) held.focus({ preventScroll: true });
 }
 
-/** What has the focus inside of an open list. */
-const heldInWork = () => (document.activeElement?.closest?.(".work-list") ? document.activeElement : null);
+/** What has the focus inside of an open list, or of a message that is edited. */
+const heldInWork = () => (document.activeElement?.closest?.(".work-list, .msg-edit, .versions") ? document.activeElement : null);
 
 /** The numbers of a running answer only grow: smaller ones were asked for before the last event. */
 function noteLiveWork(work) {
@@ -9807,20 +10183,36 @@ function pendingQueueHtml() {
   const asks = state.sessionState === "WAITING_APPROVAL" || approvalsOf(state.activeThreadId).length > 0;
   const tool = toolThatListens();
   const handed = state.pendingQueue.filter((q) => q.handed).length;
+  const next = nextToRun();
+  const held = isQueueHeld() ? state.pendingQueue.find((q) => q.held) : null;
+  const works = isSessionWorking();
+  const forPlan = planWaits() || (works && planGoesOn());
   return state.pendingQueue
     .map((q, i) => {
       const id = escapeHtml(q.queue_id || "");
       const button = (what, text, title) =>
         `<button type="button" class="msg-queued-btn" data-queue-${what}="${id}" title="${title}">${text}</button>`;
+      // The tool that plans cannot take work, and the other way round.
+      const isSameKind = Boolean(q.chat?.request?.plan_first) === planGoesOn();
       // Enter gave it to the tool already, unless one before it has to run on its own.
-      const canGoNow = tool && (!q.chat?.request?.now || i > handed);
-      const when = asks ? "Waits for your answer above" : i === handed ? "Runs after this answer" : "Runs after the one above";
+      const canGoNow = tool && works && isSameKind && (!q.chat?.request?.now || i > handed || q.held);
+      const when = asks
+        ? "Waits for your answer above"
+        : q.held
+          ? forPlan
+            ? "Waits for your answer to the plan"
+            : "Waits for you"
+          : q === next
+            ? "Runs after this answer"
+            : "Runs after the one above";
+      const isPlan = q.chat?.request?.plan_first ? " · Plan first" : "";
       const head = q.handed
         ? `<span><strong>With ${escapeHtml(tool || "the agent")}</strong> · Read after its present step</span>`
-        : `<span><strong>Queued #${i + 1 - handed}</strong> · ${when}</span>
+        : `<span><strong>Queued #${i + 1 - handed}</strong>${isPlan} · ${when}</span>
           <span class="msg-queued-actions">
             ${canGoNow ? button("send-now", "Send now", `${tool} reads it while it works`) : ""}
-            ${i === 0 ? button("run-now", "Stop and run", "Stop the running answer and run this message") : ""}
+            ${q === held ? button("release", "Run now", "Run this message now") : ""}
+            ${q === next && !handed ? button("run-now", "Stop and run", "Stop the running answer and run this message") : ""}
             ${button("edit", "Edit", "Take it out of the queue and back into the message box")}
             ${button("remove", "Remove", "Remove from queue")}
           </span>`;
@@ -9853,6 +10245,30 @@ async function sendWaitingNow(queueId) {
   renderTasksDrawer();
 }
 
+/** The chats whose held messages are on their way to run. */
+const releasing = new Set();
+
+/** "Run now": what waited for the person goes on. Nothing is stopped for it. */
+async function runHeld() {
+  const threadId = state.activeThreadId;
+  if (!threadId || releasing.has(threadId)) return;
+  releasing.add(threadId);
+  const told = toldOfTurn;
+  const body = JSON.stringify({ run_held: true });
+  const headers = { "Content-Type": "application/json" };
+  const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}/cancel`, { method: "POST", headers, body }).catch(() => null);
+  releasing.delete(threadId);
+  if (!res?.ok) {
+    showToast(res ? await responseErrorText(res, "The message did not run") : "Could not reach the Mirk service.", true);
+    if (threadId === state.activeThreadId) refreshActiveChat(state.activeSessionId);
+    return;
+  }
+  const data = await res.json();
+  if (threadId !== state.activeThreadId) return;
+  showChangedChat(data, told);
+  ensureSessionWatchdog();
+}
+
 /** Whether a message that waited is gone from its chat: neither in the queue, nor at work, nor said. The
     answer that says so can be lost, and with it the text. */
 async function isTakenOut(threadId, { queue_id: queueId, task_id: taskId }) {
@@ -9877,9 +10293,9 @@ async function editQueued(queueId) {
   inEdit.delete(queueId);
   if (!isOut) return;
   const { prompt } = waiting;
-  const { attached_skills, pictures } = waiting.chat?.request || {};
+  const { attached_skills, pictures, plan_first: planFirst } = waiting.chat?.request || {};
   const kept = (pictures || []).map((name) => ({ key: name, name, in: threadId }));
-  giveBack(threadId, { prompt, skills: attached_skills || [], pictures: kept }, { isBelow: true });
+  giveBack(threadId, { prompt, skills: attached_skills || [], pictures: kept, planFirst }, { isBelow: true });
   if (state.activeThreadId === threadId) document.getElementById("composer-input")?.focus();
 }
 
@@ -10066,7 +10482,10 @@ const withUnsent = (unsent) => (unsent.length ? { unsent } : {});
 /** What the message box held when it was last filled or kept. */
 let boxAsKept = "";
 const boxNow = () =>
-  JSON.stringify([document.getElementById("composer-input")?.value || "", [...state.attachedSkills]]);
+  JSON.stringify([document.getElementById("composer-input")?.value || "", [...state.attachedSkills], state.planFirst]);
+
+/** What was chosen for a message goes where its text goes. */
+const withPlanFirst = (planFirst) => (typeof planFirst === "boolean" ? { planFirst } : {});
 
 /** Another window changed the drafts. The box follows, unless something is being written in it here. */
 function followDrafts(before, after) {
@@ -10111,11 +10530,12 @@ function keepDraft(threadId = state.activeThreadId || "") {
   const prompt = document.getElementById("composer-input")?.value || "";
   const unsent = unsentOf(drafts.get(threadId)).filter((one) => prompt.includes(one.prompt));
   drafts.delete(threadId);
-  if (prompt.trim() || state.attachedSkills.size) {
+  if (prompt.trim() || state.attachedSkills.size || typeof state.planFirst === "boolean") {
     drafts.set(threadId, {
       prompt,
       skills: [...state.attachedSkills],
       skillMeta: [...state.attachedSkillMeta],
+      ...withPlanFirst(state.planFirst),
       ...withUnsent(unsent),
     });
   }
@@ -10136,10 +10556,12 @@ function fillComposer(draft) {
   Object.assign(fileMenu, { ...NO_NAME, done: -1, taken: null });
   state.attachedSkills = new Set(draft?.skills);
   state.attachedSkillMeta = new Map(draft?.skillMeta);
+  state.planFirst = draft?.planFirst;
   boxAsKept = boxNow();
+  showPlanFirst();
   drawBoxPictures();
   // This is no text that somebody writes for the chat that is about to open.
-  if (leaving) leaving.prompt = input?.value || "";
+  if (leaving) Object.assign(leaving, { prompt: input?.value || "", planFirst: state.planFirst });
   growComposer();
 }
 
@@ -10151,6 +10573,8 @@ function joinedDraft(first, second) {
     prompt: `${two}\n\n`.startsWith(`${one}\n\n`) ? two : [one, two].filter(Boolean).join("\n\n"),
     skills: [...new Set([...(first?.skills || []), ...(second?.skills || [])])],
     skillMeta: [...new Map([...(first?.skillMeta || []), ...(second?.skillMeta || [])])],
+    // Nobody finds work begun for what was to be planned.
+    ...withPlanFirst([first, second].some((one) => one?.planFirst && one.prompt?.trim()) || (first?.planFirst ?? second?.planFirst)),
     ...withUnsent([...unsentOf(first), ...unsentOf(second)]),
   };
 }
@@ -10177,6 +10601,8 @@ function textWithReturned(threadId, { at, prompt }, written = "") {
     there. */
 function giveBack(threadId, message, { mayHaveArrived = false, isBelow = false } = {}) {
   if (message.comments) return giveCommentsBack(threadId, message, mayHaveArrived);
+  // Its button is still there.
+  if (message.startsPlan) return;
   const isOpen = threadId === (state.activeThreadId || "");
   // What is written for the chat that is about to open does not become a part of this one.
   const next = isOpen && leaving?.from === threadId ? leaving : null;
@@ -10193,8 +10619,10 @@ function giveBack(threadId, message, { mayHaveArrived = false, isBelow = false }
   const pictures = message.pictures || [];
   if (mayHaveArrived) pictures.forEach((one) => (one.of = message.id));
   putBoxPictures(threadId, pictures);
-  const written = drafts.get(threadId);
+  let written = drafts.get(threadId);
   if (message.isFromButton && written?.prompt.trim()) return goOn();
+  // So it was shown, without a click on the switch.
+  if (isOpen && written?.prompt.trim() && plansFirst()) written = { ...written, planFirst: true };
   const { prompt, id, to, isHandOver } = message;
   const back = { ...message, unsent: mayHaveArrived ? [{ prompt, id, to, isHandOver }] : [] };
   const whole = isBelow ? joinedDraft(written, back) : joinedDraft(back, written);
@@ -10269,15 +10697,17 @@ async function moveDraftsOfCopies() {
   }
 }
 
-/** While another chat opens: the one that the person leaves, its text in the box, and the `opening`. */
+/** While another chat opens: the one that the person leaves, its text in the box and its switch for a plan,
+    and the `opening`. */
 let leaving = null;
 
 /** What is written while another chat opens belongs to that one. */
 function whileLeaving(opening) {
   const from = state.activeThreadId || "";
   // With a second click the person still leaves the same chat.
-  const prompt = leaving?.from === from ? leaving.prompt : document.getElementById("composer-input")?.value || "";
-  const left = { from, prompt };
+  const isAgain = leaving?.from === from;
+  const prompt = isAgain ? leaving.prompt : document.getElementById("composer-input")?.value || "";
+  const left = { from, prompt, planFirst: isAgain ? leaving.planFirst : state.planFirst };
   leaving = left;
   left.opening = opening.finally(() => {
     if (leaving === left) leaving = null;
@@ -10299,6 +10729,9 @@ function takeWrittenSince(from) {
 /** All chats share one message box, so another chat brings its own text. A new chat takes along what
     was written before there was any chat. */
 function changeDraft(from, to, isNew) {
+  const chosen = state.planFirst;
+  const isSwitched = leaving?.from === from && leaving.planFirst !== chosen;
+  if (isSwitched) state.planFirst = leaving.planFirst;
   const written = takeWrittenSince(from);
   keepDraft(from);
   // What was written without a chat goes to the next one that is new.
@@ -10309,6 +10742,11 @@ function changeDraft(from, to, isNew) {
     dropDraft("");
   }
   fillComposer(drafts.get(to));
+  if (isSwitched) {
+    state.planFirst = chosen;
+    keepDraft(to);
+    showPlanFirst();
+  }
   if (!written) return;
   const input = document.getElementById("composer-input");
   input.value += input.value && !/^\s|^$/.test(written) && !/\s$/.test(input.value) ? ` ${written}` : written;
@@ -10647,8 +11085,7 @@ function initPictures() {
 }
 
 /** For browsers that do not fit the box to its text by themselves. */
-function growComposer() {
-  const input = document.getElementById("composer-input");
+function growComposer(input = document.getElementById("composer-input")) {
   if (!input || CSS.supports?.("field-sizing", "content")) return;
   const scroller = document.getElementById("chat-scroller");
   const place = scroller.scrollTop;
@@ -10660,7 +11097,7 @@ function growComposer() {
 
 /* ---------- Files of the project, named with @ ---------- */
 /** `mention`: the name that the menu is open for. `files`: what was found for `query`. */
-const fileMenu = { mention: null, files: [], query: null, at: 0, note: "" };
+const fileMenu = { mention: null, files: [], query: null, at: 0, note: "", isPasting: false };
 /** These outlast the menu. `begun`: where the name begins that was typed last, and `behind` what stood behind the
     caret when that began, if somebody did not go back into a name. `done`: where a name begins whose menu the person
     closed, and `taken` the file that was taken last: it stays closed for both. */
@@ -10692,7 +11129,7 @@ function placeOfFiles() {
 /** Somebody typed in the message box. What Mirk writes there, or what is pasted, opens no menu. */
 function lookForMention(ev) {
   const input = document.getElementById("composer-input");
-  const isPasted = /^insertFrom(Paste|Drop)/.test(ev.inputType || "");
+  const isPasted = fileMenu.isPasting || /^insertFrom(Paste|Drop)/.test(ev.inputType || "");
   if (!ev.isTrusted || document.activeElement !== input || (isPasted && !fileMenu.mention)) {
     Object.assign(fileMenu, NO_NAME);
     return closeFileMenu();
@@ -11010,7 +11447,7 @@ const CHANGE_KINDS = { new: "new", deleted: "deleted", moved: "moved" };
 
 const plural = (n, word) => `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
 const isChangesSeen = () => changes.isOn && drawerIsOpen();
-const answersWithChanges = () => state.messages.filter((m) => m.role === "assistant" && m.work?.files > 0);
+const answersWithChanges = () => state.messages.filter((m) => m.role === "assistant" && m.work?.files > 0 && !m.work.by_mirk);
 
 const latestChange = () => answersWithChanges().at(-1)?.work.task || "";
 /** The task that "This answer" is about, and its message, if it is there already. */
@@ -11573,11 +12010,13 @@ function paintCommentBar() {
 }
 
 /** Sends all comments of the open chat as one message. They stay where they are until the service has them. */
-async function sendComments({ isLater = false } = {}) {
+async function sendComments({ isLater = false, beside } = {}) {
   const threadId = state.activeThreadId || "";
   const items = writtenComments(threadId);
   const { note } = commentsOf(threadId);
   if (!items.length || commentsGoing.has(threadId)) return;
+  const question = folderQuestions.get(threadId);
+  if (question?.isMaking && question.isComments) return sendWhenReady(question);
   const prompt = commentsMessage({ items, note });
   if (prompt.length > COMMENTS.message) {
     return showToast("These comments are too long for one message. Shorten or delete some.", true);
@@ -11585,7 +12024,7 @@ async function sendComments({ isLater = false } = {}) {
   commentsGoing.add(threadId);
   paintComments();
   try {
-    await sendPrompt({ prompt, isLater, comments: [...items.map(({ key, text }) => [key, text]), ["", note]] });
+    await sendPrompt({ prompt, isLater, beside, comments: [...items.map(({ key, text }) => [key, text]), ["", note]] });
   } finally {
     commentsGoing.delete(threadId);
     paintComments();
@@ -11674,12 +12113,15 @@ function changeListHtml() {
 /** Says so when "This answer" is not the newest one. */
 function changesWhenHtml() {
   const answer = changes.isWhole ? null : meantAnswer();
-  // A question for an approval and the note about a compacted chat are no answers.
-  const newest = state.messages.findLast((m) => m.role === "assistant" && !/^(gate|compact)-/.test(m.message_id));
-  if (!answer || answer === newest) return "";
-  if (answer.work.task !== latestChange()) {
-    return '<span>This is an earlier answer.</span><button type="button" class="quiet-btn" data-changes-latest>Go to the latest</button>';
-  }
+  const goOn = '<button type="button" class="quiet-btn" data-changes-latest>Go to the latest</button>';
+  if (answer?.work.by_mirk) return `<span>Mirk wrote these files.</span>${latestChange() ? goOn : ""}`;
+  // A question for an approval and the notes of Mirk are no answers.
+  const newest = state.messages.findLast((m) => m.role === "assistant" && !/^(gate|compact|error|restore)-/.test(m.message_id));
+  const isRestored = answer && state.messages.slice(state.messages.indexOf(answer)).some(({ work }) => work?.by_mirk && !work.by_mirk.is_undone && work.by_mirk.aim !== "undo");
+  const since = isRestored ? "<span>Files were restored after this answer.</span>" : "";
+  if (!answer || answer === newest) return since;
+  if (answer.work.task !== latestChange()) return `<span>This is an earlier answer.</span>${goOn}`;
+  if (since) return since;
   const why = newest?.work?.sight === "all" ? "Git shows no changes of the newest answer." : "Mirk does not know what the newest answer changed.";
   return `<span>${why} This is an earlier one.</span>`;
 }
@@ -11853,6 +12295,974 @@ function initChanges() {
   paintChanges();
 }
 
+/* ---------- Restore files ---------- */
+/** The dialog: `at` is what the service is asked for, { message }, { version } or { undo }. `also` are the files
+    that may hold other changes and go back all the same. `pick` gets the choice; then nothing is written here. */
+const restoring = { at: null, threadId: null, plan: null, also: new Set(), pick: null, notice: "", failed: "", isLoading: false, isWriting: false, isLong: false, ending: null, turn: 0 };
+const RESTORE_AGAIN_MS = 2500;
+const UNDO_DAYS = 30;
+
+const isRestoreOpen = () => document.getElementById("restore-backdrop").classList.contains("is-open");
+
+/** Why the files cannot go back to before the message `at`, or "". */
+function whyNotRestored(at, { messages, activeThread: thread, versions = [] } = state) {
+  const later = messages.slice(at + 1).filter((m) => m.role === "assistant");
+  const isAnswer = ({ message_id: id = "" }) => !/^(gate|compact|error|restore)-/.test(id);
+  if (thread && (thread.computer || threadOrigin(thread) !== "local")) return "Restore files works only in projects on this computer.";
+  if (messages[at]?.selection_reason === READ_DURING_ANSWER) return "The agent read this while it was answering. Restore files at the message before it.";
+  if (later.some(({ work }) => work?.files > 0)) return "";
+  if (isSessionWorking()) return "The agent is still working. Wait until it is done, or stop it.";
+  if (later.some((m) => m.work && isAnswer(m) && m.work.sight !== "all"))
+    return "Mirk could not see what was changed after this message. It needs Git in the project folder and has to see the end of the answer.";
+  if (later.some((m) => !m.work && isAnswer(m))) return "Mirk does not know what was changed after this message.";
+  // What was replaced since can have changed files too. Only the service knows that.
+  if (versions.some(({ set_aside_at: when }) => Date.parse(when) > Date.parse(messages[at]?.created_at))) return "";
+  return "Git shows no changed files after this message.";
+}
+
+/** Shows at each message of the person whether files can go back. That depends on what came after it, and
+    blocks that are far up are not drawn again for that. */
+function showRestorable() {
+  const { messages } = state;
+  const isOffered = state.versions?.length > 0 || messages.some(({ work }) => work && (work.files > 0 || work.sight === "none"));
+  const places = new Map(messages.map((m, at) => [m.message_id, at]));
+  document.querySelectorAll("[data-restore]").forEach((btn) => {
+    const at = places.get(btn.dataset.restore);
+    // A message that was just sent has no id yet.
+    btn.hidden = !isOffered || !btn.dataset.restore || at === undefined;
+    if (btn.hidden) return;
+    const why = whyNotRestored(at);
+    btn.setAttribute("aria-disabled", String(Boolean(why)));
+    btn.title = why || "Bring the files back to how they were before this message";
+  });
+}
+
+const filesAre = (n) => `${plural(n, "file")} ${n === 1 ? "is" : "are"}`;
+
+/** What Mirk did with files, in words. */
+function filesLineText({ aim, done, planned, is_broken: isBroken, title, message_id: messageId, left = [] }) {
+  const isUndo = aim === "undo";
+  if (aim === "bring" || aim === "join") {
+    const where = aim === "bring" ? "project" : "copy";
+    const many = done < planned ? `${done} of ${planned} files` : plural(done, "file");
+    if (isBroken) return `Mirk was closed while it wrote files into the ${where}. ${many} are there.`;
+    return `${many} ${aim === "bring" ? "added to the project" : "of the project taken into the copy"}${left.length ? `. Not ${left[0][0]}${left.length > 1 ? ` and ${plural(left.length - 1, "more file")}` : ""}` : ""}`;
+  }
+  // Once it was edited, the message is not in the chat any more.
+  const isHere = messageId && state.messages.some((m) => m.message_id === messageId);
+  const before = isHere ? `as before "${title}"` : "as they were before";
+  const how = isUndo ? (done === 1 && planned === 1 ? "back as it was" : "back as they were") : aim === "version" ? "as in this version of the chat" : before;
+  if (isBroken) return `Mirk was closed while it restored files. ${done} of ${planned} are ${how}.`;
+  const many = done < planned ? `${done} of ${planned} files are` : filesAre(done);
+  const [first] = left;
+  const more = left.length > 1 ? ` and ${plural(left.length - 1, "more file")}` : "";
+  return `${isUndo ? "Undone: " : ""}${many} ${how}${first ? `. Not ${first[0]}${more}` : ""}`;
+}
+
+function filesLineHtml({ work, created_at: at }) {
+  const note = work.by_mirk;
+  const isOld = Date.now() - Date.parse(at) > UNDO_DAYS * 86400000;
+  const canUndo = !note.is_undone && !isOld;
+  const isCutShort = canUndo && note.is_broken && note.aim === "message" && note.message_id;
+  const act = (what, value, words) => `<button type="button" class="work-files" ${what}="${escapeHtml(value)}">${words}</button>`;
+  return `
+      <div class="files-line">
+        <span>${escapeHtml(filesLineText(note))}</span>
+        ${act("data-changes-task", work.task, "See what changed")}
+        ${isCutShort ? act("data-restore-rest", note.message_id, "Restore the rest") : ""}
+        ${canUndo ? act("data-restore-undo", work.task, "Undo") : ""}
+        ${note.is_undone ? "<span>Undone</span>" : ""}
+      </div>`;
+}
+
+const restoreAddress = (threadId, at = {}) => `/api/v1/threads/${encodeURIComponent(threadId)}/restore?${new URLSearchParams(at)}`;
+
+/** Writes files. Returns { done }, or { failed, code, plan } with what the service says. */
+async function writeRestore(threadId, body) {
+  try {
+    const res = await api(restoreAddress(threadId), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, { patient: true });
+    const said = await res.clone().json().catch(() => ({}));
+    if (res.ok) return { done: said };
+    return { code: said.code || "failed", plan: said.plan, failed: await responseErrorText(res, "Could not restore the files") };
+  } catch (_) {
+    return { code: "lost", failed: "Mirk does not answer. Open the chat again to see whether the files were restored." };
+  }
+}
+
+function openRestore(at, { plan = null, notice = "", pick = null } = {}) {
+  Object.assign(restoring, { at, threadId: state.activeThreadId, plan: null, also: new Set(pick?.also), pick, notice, failed: "", isLoading: false, isWriting: false, isLong: false, ending: null });
+  openModal(document.getElementById("restore-backdrop"));
+  if (plan) showPlanOfRestore(plan);
+  else loadRestore();
+}
+
+function closeRestore() {
+  restoring.turn += 1;
+  clearTimeout(restoring.timer);
+  closeModal(document.getElementById("restore-backdrop"));
+}
+
+async function loadRestore() {
+  const turn = ++restoring.turn;
+  const { threadId, at } = restoring;
+  restoring.isLoading = true;
+  paintRestore();
+  let said;
+  try {
+    const res = await api(restoreAddress(threadId, at), {}, { patient: true });
+    said = res.ok ? { plan: await res.json() } : { failed: await responseErrorText(res, "Could not look at the files") };
+  } catch (_) {
+    said = { failed: "Could not reach the Mirk service." };
+  }
+  if (turn !== restoring.turn) return;
+  restoring.failed = said.failed || "";
+  const isFirst = !restoring.plan;
+  showPlanOfRestore(said.plan);
+  // The list itself is not read aloud when it comes.
+  const go = document.getElementById("restore-go");
+  if (isFirst && restoring.plan) announce(go.hidden || go.disabled ? document.getElementById("restore-body").textContent : go.textContent);
+}
+
+function showPlanOfRestore(plan) {
+  clearTimeout(restoring.timer);
+  Object.assign(restoring, { plan: plan || restoring.plan, isLoading: false });
+  const known = new Set(restoring.plan?.files.filter(({ doubt }) => doubt).map(({ path }) => path));
+  restoring.also = new Set([...restoring.also].filter((path) => known.has(path)));
+  const { ending } = restoring;
+  const isEnding = ending && restoring.plan?.running.some(({ id }) => id === ending.id);
+  if (!isEnding) restoring.ending = null;
+  else if (Date.now() > ending.until) {
+    restoring.ending = null;
+    showToast(`"${ending.title}" did not stop. Try again, or ask the agent to end it.`, true);
+  }
+  paintRestore();
+  // It goes on by itself when the other one is through.
+  if (restoring.plan?.blocked_by.length || restoring.ending) restoring.timer = setTimeout(loadRestore, RESTORE_AGAIN_MS);
+}
+
+const RESTORE_KINDS = { new: "comes back", delete: "deleted" };
+const RESTORE_ROWS = 100;
+
+/** Nobody is asked to agree to a file that cannot be seen: the button shows the rest. */
+function restoreRowsHtml(files, rowHtml, { isLong } = restoring) {
+  const hidden = isLong ? 0 : files.length - RESTORE_ROWS;
+  const rows = hidden > 0 ? files.slice(0, RESTORE_ROWS) : files;
+  return `<ul class="restore-files">${rows.map(rowHtml).join("")}</ul>${hidden > 0 ? `<button type="button" class="quiet-btn restore-more" data-restore-more>Show ${plural(hidden, "more file")}</button>` : ""}`;
+}
+
+function restoreNameHtml(path) {
+  const at = path.lastIndexOf("/") + 1;
+  return `<span class="restore-name" title="${escapeHtml(path)}">${at ? `<span>${escapeHtml(path.slice(0, at))}</span>` : ""}${escapeHtml(path.slice(at))}</span>`;
+}
+
+/** Who works in the folder, and what the person can do about it. */
+function restoreBlockerHtml({ thread_id: threadId, title, is_here: isHere, kind, id = "" }, isHoldingUp) {
+  const name = `<b>${escapeHtml(title)}</b>`;
+  const act = (what, words) => `<button type="button" class="quiet-btn" data-restore-act="${what}" data-thread="${escapeHtml(threadId)}" data-task="${escapeHtml(id)}">${words}</button>`;
+  const [words, button] = {
+    answer: isHere ? ["This chat is still working.", act("stop", "Stop it")] : [`${name} is working in this folder.`, act("open", "Open that chat")],
+    ending: [isHere ? "The stopped answer is still ending." : `${name} is still ending its work in this folder.`, ""],
+    agent: [`An agent is still working in the background: ${name}`, act("end", "Stop it")],
+    command: [`${name} is running in this folder. It may write files again.`, restoring.ending?.id === id ? "<span>Stopping…</span>" : act("end", "Stop it")],
+    outside: ["An agent is working in this chat outside Mirk. It may write files again.", ""],
+  }[kind] || [`${name} is working in this folder.`, ""];
+  return `<div class="restore-busy${isHoldingUp ? " is-holding" : ""}"><span>${words}</span>${button}</div>`;
+}
+
+function restoreBodyHtml() {
+  const { plan, also, notice, isLoading, failed } = restoring;
+  if (!plan) return isLoading ? '<p class="preview-empty">Looking at the files…</p>' : `<p class="preview-empty">${failed ? "Nothing was changed." : ""}</p>`;
+  const { title, files, left, notes, blocked_by: blockers, running } = plan;
+  const sure = files.filter(({ doubt }) => !doubt);
+  const unsure = files.filter(({ doubt }) => doubt);
+  const say = (text) => `<p class="preview-empty">${escapeHtml(text)}</p>`;
+  const kind = (what) => (RESTORE_KINDS[what] ? `<span class="restore-kind is-${what}">${RESTORE_KINDS[what]}</span>` : "");
+  const isUndo = Boolean(restoring.at.undo);
+  const allHtml =
+    unsure.length === 1
+      ? '<h3 class="preview-group">1 file may hold other changes. They would be undone as well.</h3>'
+      : `<label class="restore-all"><input type="checkbox" data-restore-all${unsure.every(({ path }) => also.has(path)) ? " checked" : ""}>
+      <span><b>Also restore ${unsure.length} files that may hold other changes</b><span>Those changes would be undone as well.</span></span></label>`;
+  // What is said below the empty list then is that there may be something.
+  const nothing = notes.length
+    ? "Mirk knows of no file that it can restore."
+    : `The files are already ${restoring.at.message ? "as they were before this message" : "like that"}.`;
+  return [
+    notice ? `<p class="restore-notice" role="status">${escapeHtml(notice)}</p>` : "",
+    blockers.map((one) => restoreBlockerHtml(one, true)).join(""),
+    `<p class="restore-when">${isUndo ? "As they were before Mirk wrote them" : restoring.at.version ? "As they were at the end of this version" : `As before your message <b>${escapeHtml(title)}</b>`}</p>`,
+    files.length || left.length ? "" : say(nothing),
+    sure.length ? restoreRowsHtml(sure, ({ path, what }) => `<li>${restoreNameHtml(path)}${kind(what)}</li>`) : "",
+    unsure.length
+      ? allHtml + restoreRowsHtml(unsure, ({ path, what, doubt }) => `<li><label><input type="checkbox" data-restore-also="${escapeHtml(path)}"${also.has(path) ? " checked" : ""}>${restoreNameHtml(path)}${kind(what)}<span class="restore-why">${escapeHtml(doubt)}</span></label></li>`)
+      : "",
+    left.length
+      ? `<h3 class="preview-group">${filesAre(left.length)} left as ${left.length === 1 ? "it is" : "they are"}</h3>${restoreRowsHtml(left, ({ path, words }) => `<li>${restoreNameHtml(path)}<span class="restore-why">${escapeHtml(words)}</span></li>`)}`
+      : "",
+    running.map((one) => restoreBlockerHtml(one, false)).join(""),
+    notes.map(say).join(""),
+  ].join("");
+}
+
+const filesToRestore = () => (restoring.plan?.files || []).filter(({ path, doubt }) => !doubt || restoring.also.has(path)).length;
+
+function paintRestore() {
+  const el = (id) => document.getElementById(id);
+  const { plan, at, isLoading, isWriting, failed } = restoring;
+  const count = filesToRestore();
+  const canWrite = Boolean(plan?.files.length);
+  const isUndo = Boolean(at?.undo);
+  el("restore-title").textContent = isUndo ? "Undo" : "Restore files";
+  const body = el("restore-body");
+  const html = restoreBodyHtml();
+  // Every few seconds the same again: then nobody loses the place or the focus.
+  if (body._html !== html) {
+    const { scrollTop } = body;
+    const focused = body.contains(document.activeElement) ? Object.entries(document.activeElement.dataset)[0] : null;
+    body.innerHTML = body._html = html;
+    const [name, value] = focused || [];
+    if (name) [...body.querySelectorAll("input, button")].find((one) => one.dataset[name] === value)?.focus({ preventScroll: true });
+    body.scrollTop = scrollTop;
+  }
+  body.setAttribute("aria-busy", String(isLoading || isWriting));
+  body.querySelectorAll("input, button").forEach((one) => (one.disabled = isWriting));
+  const all = body.querySelector("[data-restore-all]");
+  const unsure = (plan?.files || []).filter(({ doubt }) => doubt).length;
+  if (all) all.indeterminate = restoring.also.size > 0 && restoring.also.size < unsure;
+  // The same words again would be read aloud again.
+  const problem = el("restore-problem");
+  if (problem.textContent !== failed) problem.textContent = failed;
+  const isPick = Boolean(restoring.pick);
+  el("restore-safe").hidden = !canWrite || isPick;
+  const go = el("restore-go");
+  go.hidden = !canWrite;
+  go.disabled = isWriting || !count || Boolean(plan?.blocked_by.length);
+  const words = isUndo ? "Undo for" : isPick ? "Choose" : "Restore";
+  go.textContent = isWriting ? (isUndo ? "Undoing…" : "Restoring…") : count ? `${words} ${plural(count, "file")}` : isUndo ? "Undo" : "Restore files";
+  el("restore-cancel").textContent = canWrite ? "Cancel" : "Close";
+  el("restore-cancel").disabled = isWriting;
+}
+
+async function goRestore() {
+  const { threadId, at, plan, also, pick } = restoring;
+  if (restoring.isWriting || !plan) return;
+  clearTimeout(restoring.timer);
+  if (pick) {
+    closeRestore();
+    return takeChoice(pick, plan, also);
+  }
+  const turn = ++restoring.turn;
+  Object.assign(restoring, { isWriting: true, failed: "", notice: "" });
+  paintRestore();
+  const said = await writeRestore(threadId, { ...at, stamp: plan.stamp, also: [...also] });
+  const isSeen = turn === restoring.turn;
+  if (said.done) {
+    if (isSeen) closeRestore();
+    return tellRestored(threadId, said.done, Boolean(at.undo));
+  }
+  if (!isSeen) return showToast(refusalWithoutList(said, Boolean(at.undo)), true);
+  restoring.isWriting = false;
+  const isNews = said.code === "plan_changed" || said.code === "busy";
+  Object.assign(restoring, isNews ? { notice: said.code === "busy" ? "" : said.failed } : { failed: said.failed });
+  showPlanOfRestore(said.plan);
+  // The button was off while it wrote, and the focus fell out of the dialog.
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const go = document.getElementById("restore-go");
+  const isOff = go.hidden || go.disabled;
+  (isOff ? document.getElementById("restore-backdrop").querySelector(".restore-sheet") : go)?.focus();
+}
+
+/** What the service says with a list makes no sense where nobody sees that list. */
+function refusalWithoutList({ plan, failed }, isUndo) {
+  if (!plan) return failed;
+  const what = isUndo ? "undone" : "restored";
+  return `Nothing was ${what}: files changed in the meantime, or an agent works there. Open ${isUndo ? "Undo" : "Restore files"} again.`;
+}
+
+function tellRestored(threadId, { task, done = 0, not_done: left = [], undone }, isUndo) {
+  if (undone && threadId === state.activeThreadId) {
+    // That line can be far up, where the news of the chat do not reach.
+    state.messages = state.messages.map((m) => (m.message_id === undone && m.work?.by_mirk ? { ...m, work: { ...m.work, by_mirk: { ...m.work.by_mirk, is_undone: true } } } : m));
+    renderMessages();
+  }
+  if (!task) return showToast("The files were already like that.");
+  const more = left.length ? ` ${plural(left.length, "file")} could not be written.` : isUndo ? "" : " You can undo it at the end of the chat.";
+  showToast(`${plural(done, "file")} ${isUndo ? (done === 1 ? "is back as it was" : "are back as they were") : "restored"}.${more}`, left.length > 0);
+}
+
+/** One click, as long as nothing happened to the files since. */
+async function undoRestore(task, btn) {
+  const threadId = state.activeThreadId;
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Undoing…";
+  const said = await writeRestore(threadId, { undo: task, only_if_clean: true });
+  // The line in the chat changes only when it is undone.
+  Object.assign(btn, { disabled: false, textContent: "Undo" });
+  if (said.done) return tellRestored(threadId, said.done, true);
+  if (!said.plan || threadId !== state.activeThreadId) return showToast(refusalWithoutList(said, true), true);
+  openRestore({ undo: task }, { plan: said.plan, notice: said.code === "busy" ? "" : said.failed });
+}
+
+async function actOnRestoreBlocker({ restoreAct: act, thread, task }) {
+  if (act === "open") {
+    closeRestore();
+    return openThread(thread);
+  }
+  if (act === "stop") await cancelActiveTurn();
+  else {
+    const path = `/api/v1/threads/${encodeURIComponent(thread)}/background/${encodeURIComponent(task)}/stop`;
+    const title = restoring.plan?.running.find(({ id }) => id === task)?.title;
+    const res = await api(path, { method: "POST" }).catch(() => null);
+    if (!res?.ok) showToast(res ? await responseErrorText(res, "It could not be stopped") : "Could not reach the Mirk service.", true);
+    // It ends a moment later.
+    else if (title) restoring.ending = { id: task, title, until: Date.now() + BACKGROUND_STOP_MS };
+  }
+  if (isRestoreOpen() && !restoring.isWriting) loadRestore();
+}
+
+function initRestore() {
+  const el = (id) => document.getElementById(id);
+  document.addEventListener("click", (ev) => {
+    const on = (what) => ev.target.closest?.(what);
+    const at = on("[data-restore]");
+    const rest = on("[data-restore-rest]");
+    const undo = on("[data-restore-undo]");
+    if (at?.getAttribute("aria-disabled") === "true") showToast(at.title);
+    else if (at) openRestore({ message: at.dataset.restore });
+    else if (rest) openRestore({ message: rest.dataset.restoreRest });
+    else if (undo) undoRestore(undo.dataset.restoreUndo, undo);
+  });
+  el("restore-backdrop").addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) closeRestore();
+  });
+  el("restore-close").addEventListener("click", closeRestore);
+  el("restore-cancel").addEventListener("click", closeRestore);
+  el("restore-go").addEventListener("click", goRestore);
+  el("restore-body").addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-restore-more]")) {
+      restoring.isLong = true;
+      return paintRestore();
+    }
+    const btn = ev.target.closest("[data-restore-act]");
+    if (!btn) return;
+    btn.disabled = true;
+    actOnRestoreBlocker(btn.dataset);
+  });
+  el("restore-body").addEventListener("change", ({ target }) => {
+    const paths = target.dataset.restoreAlso ? [target.dataset.restoreAlso] : restoring.plan.files.filter(({ doubt }) => doubt).map(({ path }) => path);
+    paths.forEach((path) => restoring.also[target.checked ? "add" : "delete"](path));
+    paintRestore();
+  });
+}
+
+/* ---------- Files that go back together with messages ---------- */
+/* A message that is edited and an earlier version that is shown have this in common: `look` is what the service
+   says about them, `files` whether the files go back too (undefined until the person says so), `also` the files
+   that go back although they may hold other changes, and `problem` why nothing was done. */
+const NAMES_SHOWN = 3;
+
+/** "cart.js, login.js and 3 more files". */
+function namesOf(paths) {
+  const shown = paths.slice(0, paths.length > NAMES_SHOWN + 1 ? NAMES_SHOWN : paths.length);
+  const names = shown.map((path) => `<b title="${escapeHtml(path)}">${escapeHtml(path.split("/").at(-1))}</b>`);
+  const more = paths.length - shown.length;
+  if (more) return `${names.join(", ")} and ${plural(more, "more file")}`;
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
+}
+
+/** Whether the files can go back, whether they do as it is now, and the words for it. */
+function filesToo({ look, also, files, isLive }) {
+  const stay = "The files stay as they are now.";
+  const no = (words = "") => ({ can: false, isOn: false, words });
+  const { plan, no_plan: why } = look || {};
+  if (!look || (!plan && !why)) return no();
+  if (!plan) return no(`${stay} ${escapeHtml(why)}`);
+  const other = plan.blocked_by.find(({ is_here: isHere }) => !isHere);
+  const unsure = plan.files.filter(({ doubt, path }) => doubt && !also.has(path));
+  const back = plan.files.filter((file) => !unsure.includes(file)).map(({ path }) => path);
+  const told = (plan.notes || []).map((note) => ` ${escapeHtml(note)}`).join("");
+  if (!isLive && !plan.files.length) {
+    const [first] = plan.left;
+    if (first) return no(`${stay} ${namesOf([first.path])}: ${escapeHtml(first.words)}`);
+    // Not without a word when Mirk does not know all of it.
+    return no(told && `${stay}${told}`);
+  }
+  if (other) return no(`<b>${escapeHtml(other.title)}</b> is working in this folder, so the files cannot go back now.`);
+  // While an answer runs, nobody knows all files yet. The service looks again, and writes only if all is clear.
+  if (isLive) {
+    const isOn = files ?? true;
+    return { can: true, isOn, words: isOn ? "Mirk looks at them when the answer has stopped." : stay };
+  }
+  const isOn = files ?? (!unsure.length && !plan.left.length);
+  const doubts = unsure.length ? ` ${plural(unsure.length, "file")} may hold other changes${isOn ? ` and ${unsure.length === 1 ? "stays as it is" : "stay as they are"}` : ""}.` : "";
+  const left = plan.left.length ? ` ${plural(plan.left.length, "file")} cannot go back.` : "";
+  const names = back.length ? `${namesOf(back)}.` : "";
+  return { can: true, isOn, canChoose: Boolean(unsure.length || also.size), words: `${isOn ? names : stay}${doubts}${left}${isOn ? told : ""}` };
+}
+
+function filesTooHtml(one) {
+  const { can, isOn, canChoose, words } = filesToo(one);
+  if (!can) return words ? `<p>${words}</p>` : "";
+  return `
+      <div class="files-too">
+        <button type="button" role="switch" class="apple-switch${isOn ? " is-on" : ""}" aria-checked="${isOn}" aria-label="Also restore the files" data-files-too></button>
+        <div><strong>Also restore the files</strong><p>${words}</p></div>
+        ${canChoose ? '<button type="button" class="quiet-btn" data-files-choose>Choose files…</button>' : ""}
+      </div>`;
+}
+
+/** The others in the folder are through, so what was refused for them is not true any more. */
+function noteFreed(one, plan) {
+  // The chat's own answer is stopped for it, and holds up nothing.
+  const isFree = plan && !plan.blocked_by.some(({ is_here: isHere, kind }) => !isHere || kind !== "answer");
+  if (isFree && one.problem === one.heldOff) one.problem = "";
+}
+
+/** What the service is told about the files: `null` leaves them alone. */
+function filesTooBody(one) {
+  if (!filesToo(one).isOn) return null;
+  if (one.isLive) return {};
+  const { stamp, files } = one.look.plan;
+  // All of them may stay as they are, and the words beside the switch say so.
+  return files.some(({ doubt, path }) => !doubt || one.also.has(path)) ? { stamp, also: [...one.also] } : null;
+}
+
+const endsHtml = ({ ends = [] } = {}) => (ends.length ? `<p>This also ends what was left running here: ${ends.map(escapeHtml).join(", ")}.</p>` : "");
+
+/** The choice that was made in the dialog. */
+function takeChoice(one, plan, also) {
+  one.look = { ...one.look, plan };
+  Object.assign(one, { also: new Set(also), files: true });
+  one.paint();
+  one.el.querySelector("[data-go]")?.focus({ preventScroll: true });
+}
+
+/** Why the service did nothing. It can bring a newer list of the files, and then the person decides again. */
+async function takeRefusal(one, res, fallback) {
+  const said = (await res.clone().json().catch(() => null)) || {};
+  one.problem = await responseErrorText(res, fallback);
+  one.heldOff = said.code === "busy" ? one.problem : "";
+  if (!said.plan) return false;
+  one.look = { ...one.look, plan: said.plan, no_plan: null };
+  Object.assign(one, { files: true, isLive: false });
+  const known = new Set(said.plan.files.filter(({ doubt }) => doubt).map(({ path }) => path));
+  one.also = new Set([...one.also].filter((path) => known.has(path)));
+  return true;
+}
+
+/** Writes only what is different, so that nothing is read aloud twice and no focus is lost. */
+function writeHtml(el, html) {
+  if (!el || el._html === html) return;
+  const [name, value] = (el.contains(document.activeElement) && Object.entries(document.activeElement.dataset)[0]) || [];
+  el.innerHTML = el._html = html;
+  if (!name) return;
+  const alike = [...el.querySelectorAll("button")].filter((one) => name in one.dataset && !one.disabled);
+  (alike.find((one) => one.dataset[name] === value) || alike[0])?.focus({ preventScroll: true });
+}
+
+function writeText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+/* ---------- Edit a message and send it again ---------- */
+/** Chat id -> its message that is being edited. */
+const editing = new Map();
+/** Message id -> what was written in its box when Escape closed it. */
+const closedEdits = new Map();
+
+/** Chats that began elsewhere are not Mirk's to change. */
+const canEditMessage = (m) =>
+  Boolean(m.message_id) && !isRemoteChat(state.activeThread || {}) && !isRemoteCopy(state.activeThread) && m.planning?.is !== "started" && m.selection_reason !== READ_DURING_ANSWER;
+
+const editText = (edit) => edit.el.querySelector("[data-edit-text]");
+const isEdited = (edit) => editText(edit).value.trim() !== edit.was.trim() || edit.pictures.length !== edit.had;
+const isChatBusy = () => isSessionWorking() || state.sessionState === "WAITING_APPROVAL";
+
+function openEdit(id) {
+  const threadId = state.activeThreadId;
+  const message = state.messages.find((m) => m.message_id === id);
+  if (!message) return;
+  const open = editing.get(threadId);
+  if (open && open.id !== id && (isEdited(open) || open.isSending)) {
+    // It can stand in the part of a long chat that is not drawn.
+    messageElement(state.messages.findIndex((m) => m.message_id === open.id));
+    open.el.scrollIntoView({ block: "center" });
+    editText(open).focus({ preventScroll: true });
+    return showToast("Send or cancel this message first.", true);
+  }
+  if (open && open.id !== id) closeEdit(open);
+  const edit = open?.id === id ? open : newEdit(threadId, message);
+  const text = editText(edit);
+  // An answer that is being written does not push it out of sight.
+  chatEnd.isFollowed = false;
+  placeEdit();
+  text.focus({ preventScroll: true });
+  text.setSelectionRange?.(text.value.length, text.value.length);
+}
+
+function newEdit(threadId, { message_id: id, content, pictures, planning }) {
+  const el = document.createElement("div");
+  const askedForPlan = planning?.is === "asked";
+  const edit = { threadId, id, el, was: content || "", had: pictures?.length || 0, pictures: [...(pictures || [])], askedForPlan };
+  // Like the model and the access, the switch in the message box counts for this message too.
+  edit.isPlan = askedForPlan || (state.planFirst === true && isPlannedHere());
+  Object.assign(edit, { look: null, files: undefined, also: new Set(), problem: "", isLive: false, isLoading: false, isSending: false, sent: null, turn: 0 });
+  edit.paint = () => paintEdit(edit);
+  el.className = "msg-edit";
+  el.setAttribute("role", "group");
+  el.setAttribute("aria-label", "Edit your message");
+  el.innerHTML = `
+      <div class="pictures" data-edit-pictures></div>
+      <textarea class="composer-textarea" rows="1" aria-label="Your message" data-edit-text></textarea>
+      <div class="msg-edit-notes" data-edit-notes></div>
+      <div data-edit-folder></div>
+      <p class="msg-edit-problem" role="alert" data-edit-problem></p>
+      <div class="msg-edit-foot">
+        <button type="button" class="quiet-btn" data-edit-cancel>Cancel</button>
+        <button type="button" class="quiet-btn is-solid" data-go>Send</button>
+      </div>`;
+  const text = editText(edit);
+  text.value = closedEdits.get(id) ?? edit.was;
+  closedEdits.delete(id);
+  text.addEventListener("input", () => {
+    growComposer(text);
+    paintEdit(edit);
+  });
+  el.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      // Otherwise it would also close what is open elsewhere.
+      ev.stopPropagation();
+      if (edit.isSending) return;
+      if (isEdited(edit)) closedEdits.set(id, text.value);
+      closeEdit(edit, { isBack: true });
+    } else if (ev.key === "Enter" && !ev.shiftKey && ev.target === text) {
+      ev.preventDefault();
+      sendEdit(edit);
+    }
+  });
+  el.addEventListener("click", (ev) => {
+    const on = (what) => ev.target.closest?.(what);
+    if (on("[data-edit-cancel]")) return closeEdit(edit, { isBack: true });
+    if (on("[data-go]")) return sendEdit(edit);
+    if (on("[data-folder-act]")) return answerFolderQuestion(edit.question, on("[data-folder-act]").dataset);
+    if (actOnFilesToo(edit, on, { message: id })) return;
+    if (on("[data-edit-plan]")) {
+      Object.assign(edit, { isPlan: !edit.isPlan, problem: "" });
+      return paintEdit(edit);
+    }
+    const picture = on("[data-picture-remove]");
+    if (!picture) return;
+    // It is none of the message box.
+    ev.stopPropagation();
+    edit.pictures = edit.pictures.filter((name) => name !== picture.dataset.pictureRemove);
+    paintEdit(edit);
+    text.focus({ preventScroll: true });
+  });
+  editing.set(threadId, edit);
+  loadEdit(edit);
+  return edit;
+}
+
+/** The switch and the button for the files. Returns whether it was one of them. */
+function actOnFilesToo(one, on, at) {
+  if (on("[data-files-choose]")) openRestore(at, { plan: one.look.plan, pick: one });
+  else if (on("[data-files-too]")) {
+    one.files = !filesToo(one).isOn;
+    one.problem = "";
+    one.paint();
+  } else return false;
+  return true;
+}
+
+function closeEdit(edit, { isBack = false } = {}) {
+  clearTimeout(edit.timer);
+  edit.turn += 1;
+  if (editing.get(edit.threadId) === edit) editing.delete(edit.threadId);
+  edit.el.remove();
+  const place = messagePlace(edit.id);
+  place?.classList.remove("is-edited");
+  if (isBack) (place?.querySelector("[data-edit-message]") || document.getElementById("composer-input"))?.focus({ preventScroll: true });
+}
+
+const editAddress = ({ threadId, id }) => `/api/v1/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(id)}/correct`;
+
+/** What would come with it: the messages below, the files, and programs that still run. */
+async function loadEdit(edit) {
+  clearTimeout(edit.timer);
+  const turn = ++edit.turn;
+  Object.assign(edit, { isLoading: true, wasBusy: isChatBusy(), timer: 0 });
+  const res = await api(editAddress(edit), {}, { patient: true }).catch(() => null);
+  const look = res?.ok ? await res.json().catch(() => null) : null;
+  const why = look ? "" : await responseErrorText(res, "Mirk could not look at what comes after this message");
+  if (turn !== edit.turn || editing.get(edit.threadId) !== edit) return;
+  edit.isLoading = false;
+  if (!look) edit.problem = why;
+  else {
+    noteFreed(edit, look.plan);
+    Object.assign(edit, { look, isLive: look.is_working });
+    const known = new Set(look.plan?.files.filter(({ doubt }) => doubt).map(({ path }) => path));
+    edit.also = new Set([...edit.also].filter((path) => known.has(path)));
+  }
+  if (edit.threadId === state.activeThreadId) paintEdit(edit);
+}
+
+/** Whether it only asks for a plan. Without a plan anywhere near, nobody has to think about that. */
+function editPlanHtml({ askedForPlan, isPlan }) {
+  if (!askedForPlan && !isPlan && !plansFirst()) return "";
+  return `
+      <div class="files-too">
+        <button type="button" role="switch" class="apple-switch${isPlan ? " is-on" : ""}" aria-checked="${isPlan}" aria-label="Plan first" data-edit-plan></button>
+        <div><strong>Plan first</strong><p>${isPlan ? "This only makes a plan. The work begins when you start it." : "The work begins at once."}</p></div>
+      </div>`;
+}
+
+/** What happens to the rest of the chat. */
+function editNotesHtml(edit) {
+  const { look, isLive } = edit;
+  const plan = editPlanHtml(edit);
+  if (!look) return `${plan}<p>${edit.isLoading ? "Looking at what comes after it…" : "The files stay as they are now."}</p>`;
+  const n = look.replaces;
+  const below = n === 1 ? "the message below" : `the ${n} messages below`;
+  const rest = isLive
+    ? `The running answer is stopped. ${n ? `It and ${below} stay` : "What is there of it stays"} as an earlier version.`
+    : n
+      ? `${below[0].toUpperCase()}${below.slice(1)} ${n === 1 ? "is replaced. It stays" : "are replaced. They stay"} as an earlier version.`
+      : "";
+  return `${plan}${filesTooHtml(edit)}${rest && `<p>${rest}</p>`}${endsHtml(look)}`;
+}
+
+function paintEdit(edit) {
+  const { el, look, isSending } = edit;
+  const on = (what) => el.querySelector(what);
+  const text = editText(edit);
+  const isBusy = isChatBusy();
+  // Nothing is stopped without the button saying so.
+  if (isBusy && !isSending) edit.isLive = true;
+  // The answer has ended or begun since.
+  if (look && !edit.isLoading && !isSending && isBusy !== edit.wasBusy) loadEdit(edit);
+  const pictures = on("[data-edit-pictures]");
+  pictures.hidden = !edit.pictures.length;
+  writeHtml(pictures, edit.pictures.map((name, i) => pictureHtml(name, i, true)).join(""));
+  showPictures(pictures);
+  writeHtml(on("[data-edit-notes]"), editNotesHtml(edit));
+  writeText(on("[data-edit-problem]"), edit.problem);
+  writeHtml(on("[data-edit-folder]"), edit.question ? folderQuestionHtml(edit.question) : "");
+  const go = on("[data-go]");
+  writeText(go, isSending ? (edit.isLive ? "Stopping…" : "Sending…") : edit.isLive ? "Stop and send" : "Send");
+  go.disabled = !canSendEdit(edit);
+  text.readOnly = isSending;
+  el.setAttribute("aria-busy", String(isSending));
+  el.querySelectorAll("[data-edit-cancel], [data-edit-plan], [data-files-too], [data-files-choose], [data-picture-remove]").forEach((btn) => (btn.disabled = isSending));
+  // It goes on by itself when another chat is through, or when the stopped answer has ended.
+  const blockers = look?.plan?.blocked_by || [];
+  const isHeldUp = blockers.some(({ is_here: isHere }) => !isHere) || (!isBusy && (look?.is_working || blockers.length > 0));
+  if (isHeldUp && !edit.isLoading && !isSending)
+    edit.timer ||= setTimeout(() => {
+      edit.timer = 0;
+      if (edit.threadId === state.activeThreadId) loadEdit(edit);
+    }, RESTORE_AGAIN_MS);
+}
+
+/** Not before the person could see what happens to the files. */
+const canSendEdit = (edit) => !edit.isSending && !edit.question?.isMaking && !(edit.isLoading && !edit.look) && Boolean(editText(edit).value.trim() || edit.pictures.length);
+
+/** Where a message of the person is drawn. */
+function messagePlace(id) {
+  return [...document.querySelectorAll("#chat-scroller .msg-user-wrap")].find((place) => place.dataset.message === id);
+}
+
+/** Puts the open message to its place, which may have been drawn anew. */
+function placeEdit() {
+  const edit = editing.get(state.activeThreadId);
+  if (!edit) return;
+  if (!edit.isSending && !state.messages.some((m) => m.message_id === edit.id)) return takeEditBack(edit);
+  const place = messagePlace(edit.id);
+  if (place && edit.el.parentElement !== place) {
+    place.classList.add("is-edited");
+    place.prepend(edit.el);
+    growComposer(editText(edit));
+  }
+  paintEdit(edit);
+}
+
+/** The message is not in the chat any more, so its box has no place. */
+function takeEditBack(edit) {
+  const isOwn = edit.sent && messageArrived(edit.sent.id);
+  const prompt = editText(edit).value.trim();
+  const isLost = !isOwn && isEdited(edit) && prompt;
+  closeEdit(edit);
+  if (!isLost) return;
+  const pictures = edit.pictures.map((name) => ({ key: name, name, in: edit.threadId }));
+  giveBack(edit.threadId, { prompt, pictures, ...(edit.isPlan && { planFirst: true }) });
+  showToast("The message that you were editing was replaced. Your text is in the message box.", true);
+}
+
+/** `beside`: what the person wants while another chat works in the folder. */
+async function sendEdit(edit, beside = edit.question ? "wait" : "ask") {
+  const { threadId, id } = edit;
+  if (edit.question?.isMaking) return sendWhenReady(edit.question);
+  const text = editText(edit).value.trim();
+  if (!canSendEdit(edit)) return;
+  // An "ok" below a plan starts that one, which every model can do. The service knows the words.
+  const earlier = state.messages.slice(0, Math.max(0, state.messages.findIndex((m) => m.message_id === id)));
+  if (edit.isPlan && whyNoPlan() && !earlier.some((m) => m.plan_state)) {
+    edit.problem = `${whyNoPlan()}, or turn Plan first off.`;
+    return paintEdit(edit);
+  }
+  const prompt = text || (edit.pictures.length > 1 ? "Look at the pictures." : "Look at the picture.");
+  const body = {
+    prompt,
+    model_override: modelFor(threadId),
+    ...messageSettings(),
+    ...(edit.pictures.length && { pictures: edit.pictures }),
+    ...(edit.isPlan && { plan_first: true }),
+    stop: isChatBusy() || edit.isLive,
+    files: filesTooBody(edit),
+    beside,
+  };
+  // The same again is the same message: it can have arrived although no answer came.
+  const key = JSON.stringify(body);
+  if (edit.sent?.key !== key) edit.sent = { key, id: newRequestId() };
+  Object.assign(edit, { isSending: true, problem: "", question: null, turn: edit.turn + 1, isLoading: false });
+  paintEdit(edit);
+  const headers = { "Content-Type": "application/json" };
+  const res = await api(editAddress(edit), { method: "POST", headers, body: key }, { id: edit.sent.id, patient: true }).catch(() => null);
+  const data = res?.ok ? await res.json().catch(() => null) : null;
+  let isNewer = false;
+  if (res && !res.ok) {
+    edit.sent = null;
+    isNewer = await takeRefusal(edit, res, "The message was not sent");
+    const said = await res.clone().json().catch(() => null);
+    if (said?.code === "folder_busy") {
+      edit.question = folderQuestion(threadId, said, {
+        again: (how) => sendEdit(edit, how),
+        words: () => prompt,
+        isThere: () => editing.get(threadId) === edit,
+        inBox: () => [editText(edit).value.trim(), ...edit.pictures].join("\n"),
+        drop: () => ((edit.question = null), paintEdit(edit)),
+        focus: () => editText(edit).focus({ preventScroll: true }),
+        paint: () => threadId === state.activeThreadId && paintEdit(edit),
+      });
+      if (threadId === state.activeThreadId) edit.problem = "";
+    }
+  } else if (!data) edit.problem = "Could not reach the Mirk service. Try again.";
+  edit.isSending = false;
+  const isOpen = threadId === state.activeThreadId;
+  if (!data) {
+    if (!isOpen) return edit.question ? tellOfChat(threadId, NOT_SENT, true) : showToast(edit.problem, true);
+    // The answer can be stopped all the same.
+    edit.wasBusy = isNewer ? isChatBusy() : undefined;
+    paintEdit(edit);
+    editText(edit).focus({ preventScroll: true });
+    return refreshActiveChat(state.activeSessionId);
+  }
+  closeEdit(edit);
+  loadFoldersAndThreads(false);
+  // An answer was stopped for it, so nobody could say this before.
+  const unknown = data.files_back
+    ? "There may be more changed files: Mirk could not follow one of the answers completely."
+    : "No files were restored: Mirk does not know all that was changed after this message.";
+  if (data.files_unknown) tellOfChat(threadId, unknown, true);
+  if (!isOpen) return;
+  const at = state.messages.findIndex((m) => m.message_id === id);
+  const shown = { message_id: `user-${data.task_id}`, role: "user", content: prompt, ...(edit.pictures.length && { pictures: edit.pictures }), ...(edit.isPlan && { planning: { is: "asked" } }) };
+  state.messages = [...(at < 0 ? state.messages : state.messages.slice(0, at)), shown];
+  toldOfTurn += 1;
+  stageOnPromptSent(prompt, false);
+  noteTurnBegins();
+  updateSessionPill("EXECUTING");
+  chatEnd.isFollowed = true;
+  renderMessages();
+  document.getElementById("composer-input")?.focus({ preventScroll: true });
+  announce("Sent. What came after it stays as an earlier version.");
+  refreshActiveChat(state.activeSessionId);
+}
+
+/* ---------- Earlier versions of a chat ---------- */
+/** Message id -> the line above it that tells of what stood there before. */
+const versionLines = new Map();
+
+function placeVersions() {
+  const all = new Map();
+  for (const version of state.versions) all.set(version.at, [...(all.get(version.at) || []), version]);
+  for (const [at, line] of versionLines) {
+    if (all.has(at)) continue;
+    line.el.remove();
+    versionLines.delete(at);
+  }
+  for (const [at, versions] of all) {
+    const line = versionLines.get(at) || newVersionLine(at);
+    const shown = line.versions?.[line.nr]?.id;
+    const nr = versions.findIndex(({ id }) => id === shown);
+    // The newest one is what the person had a moment ago.
+    line.nr = nr < 0 || !line.isOpen ? newestOf(versions) : nr;
+    line.versions = versions;
+    if (nr < 0 && line.isOpen) closeVersions(line);
+    const place = messagePlace(at);
+    if (place && line.el.parentElement !== place) place.prepend(line.el);
+    paintVersions(line);
+  }
+}
+
+const newestOf = (versions) => versions.reduce((best, { set_aside_at: when }, i) => (when > versions[best].set_aside_at ? i : best), 0);
+
+function newVersionLine(at) {
+  const el = document.createElement("div");
+  const line = { at, el, threadId: state.activeThreadId, versions: [], nr: 0, isOpen: false, look: null, files: undefined, also: new Set(), problem: "", isLive: false, isBusy: false, isStale: false, wasStale: false, isLooking: false, timer: 0, turn: 0 };
+  line.paint = () => paintVersions(line);
+  el.className = "versions";
+  el.addEventListener("click", ({ target }) => {
+    const on = (what) => target.closest?.(what);
+    const step = on("[data-version-step]");
+    if (on("[data-version-show]")) {
+      if (line.isOpen) closeVersions(line);
+      else loadVersion(line);
+    } else if (step) {
+      line.nr += Number(step.dataset.versionStep);
+      loadVersion(line);
+    } else if (on("[data-version-again]")) loadVersion(line);
+    else if (on("[data-go]")) useVersion(line);
+    else actOnFilesToo(line, on, { version: line.versions[line.nr].id });
+  });
+  versionLines.set(at, line);
+  return line;
+}
+
+function resetVersions(line) {
+  clearTimeout(line.timer);
+  Object.assign(line, { isOpen: false, look: null, files: undefined, also: new Set(), problem: "", isStale: false, isLooking: false, timer: 0, turn: line.turn + 1 });
+}
+
+function closeVersions(line) {
+  resetVersions(line);
+  paintVersions(line);
+}
+
+const versionAddress = ({ threadId, versions, nr }) => `/api/v1/threads/${encodeURIComponent(threadId)}/versions/${encodeURIComponent(versions[nr].id)}`;
+
+async function loadVersion(line) {
+  // It is drawn once, so that the focus stays on the button for the next one.
+  resetVersions(line);
+  line.isOpen = true;
+  chatEnd.isFollowed = false;
+  await lookAtVersion(line);
+}
+
+/** What is in the version, and what would happen to the files. Again when an answer has ended, which can have
+    changed them. What the person reads and has chosen stays. */
+async function lookAtVersion(line) {
+  clearTimeout(line.timer);
+  const turn = ++line.turn;
+  Object.assign(line, { isLooking: true, wasStale: line.isStale, isStale: false, filesThen: filesOf(state.messages), timer: 0 });
+  paintVersions(line);
+  const { id } = line.versions[line.nr];
+  const get = (path) => api(path, {}, { patient: true }).catch(() => null);
+  const [res, files] = await Promise.all([get(versionAddress(line)), get(restoreAddress(line.threadId, { version: id }))]);
+  const version = res?.ok ? await res.json().catch(() => null) : null;
+  const plan = files?.ok ? await files.json().catch(() => null) : null;
+  const why = plan ? null : await responseErrorText(files, "Mirk could not look at the files");
+  if (turn !== line.turn) return;
+  noteFreed(line, plan);
+  const { messages = version?.messages, ends } = line.look || {};
+  line.look = { messages, ends: version?.ends || ends, plan, no_plan: why };
+  const known = new Set(plan?.files.filter(({ doubt }) => doubt).map(({ path }) => path));
+  line.also = new Set([...line.also].filter((path) => known.has(path)));
+  line.isLooking = false;
+  paintVersions(line);
+}
+
+/** An open version looks again after an answer, and until another chat is through with the files. */
+function followVersion(line) {
+  const isShown = () => line.isOpen && line.threadId === state.activeThreadId && versionLines.get(line.at) === line;
+  const canLook = () => isShown() && line.look?.messages && !line.isBusy && !line.isLooking && !isChatBusy();
+  if (!canLook()) return;
+  if (line.isStale) lookAtVersion(line);
+  else if (line.look.plan?.blocked_by.length)
+    line.timer ||= setTimeout(() => {
+      line.timer = 0;
+      if (canLook()) lookAtVersion(line);
+    }, RESTORE_AGAIN_MS);
+}
+
+const versionMessageHtml = (m) =>
+  m.role === "user"
+    ? `<div class="earlier-user">${userTextHtml(m.content || "")}</div>`
+    : `<div class="earlier-answer"><span>${escapeHtml(m.model_name || "Mirk")}</span>${m.work?.by_mirk ? escapeHtml(filesLineText(m.work.by_mirk)) : cachedMessageMarkdown(m.content || "")}</div>`;
+
+function versionsHtml(line) {
+  const { versions, nr, isOpen, look, problem, isBusy } = line;
+  const many = versions.length;
+  const { messages: count, set_aside_at: when } = versions[nr];
+  const words = many > 1 ? `${many} earlier versions` : `Earlier version · ${plural(count, "message")}`;
+  const toggle = `<button type="button" class="work-toggle" data-version-show aria-expanded="${isOpen}">${words}</button>`;
+  if (!isOpen) return toggle;
+  const step = (by, name, sign) => `<button type="button" class="msg-act" data-version-step="${by}" aria-label="${name}"${versions[nr + by] && !isBusy ? "" : " disabled"}>${sign}</button>`;
+  const steps = many > 1 ? `${step(-1, "The version before", "‹")}<span>${nr + 1} of ${many}</span>${step(1, "The next version", "›")}` : "";
+  const shown = !look
+    ? '<p class="preview-empty">Loading…</p>'
+    : look.messages
+      ? `<div class="earlier-messages" tabindex="0" role="group" aria-label="Messages of this version">${look.messages.map(versionMessageHtml).join("")}</div>`
+      : '<p class="preview-empty">This version could not be loaded. <button type="button" class="quiet-btn" data-version-again>Try again</button></p>';
+  const canUse = Boolean(look?.messages) && !isBusy;
+  const isOld = canUse && (line.isStale || (line.isLooking && line.wasStale));
+  const why = isChatBusy() ? "Wait for the answer, or stop it first." : isOld ? "Looking at the files…" : "";
+  return `${toggle}
+      <div class="earlier-version">
+        <div class="earlier-head">${steps}<span class="earlier-when">${escapeHtml(joined(formatResetTime(Date.parse(when) / 1000), plural(count, "message")))}</span></div>
+        ${shown}
+        ${look?.messages ? `<div class="msg-edit-notes">${filesTooHtml(line)}<p>The messages that are here now stay as an earlier version.</p>${endsHtml(look)}</div>` : ""}
+        <p class="msg-edit-problem" role="alert">${escapeHtml(problem)}</p>
+        <div class="msg-edit-foot">${why ? `<span>${why}</span>` : ""}<button type="button" class="quiet-btn is-solid" data-go${canUse && !why ? "" : " disabled"}>${isBusy ? "One moment…" : "Use this version"}</button></div>
+      </div>`;
+}
+
+function paintVersions(line) {
+  // The list of the files does not know what this answer does, nor what was restored since.
+  if (line.isOpen && (isChatBusy() || (line.look && line.filesThen !== filesOf(state.messages)))) line.isStale = true;
+  const list = () => line.el.querySelector(".earlier-messages");
+  const top = line.look?.messages && line.look.messages === line.drawn ? list()?.scrollTop : 0;
+  writeHtml(line.el, versionsHtml(line));
+  line.drawn = line.look?.messages;
+  if (top) list().scrollTop = top;
+  followVersion(line);
+}
+
+/** The chat goes on from that version. What is there now takes its place among the earlier ones. */
+async function useVersion(line) {
+  if (line.isBusy || isChatBusy()) return;
+  // Its button cannot keep the focus while it is off.
+  const hasFocus = line.el.contains(document.activeElement);
+  Object.assign(line, { isBusy: true, problem: "" });
+  paintVersions(line);
+  const headers = { "Content-Type": "application/json" };
+  const body = JSON.stringify({ files: filesTooBody(line) });
+  const res = await api(`${versionAddress(line)}/use`, { method: "POST", headers, body }, { patient: true }).catch(() => null);
+  line.isBusy = false;
+  if (res?.ok) {
+    closeVersions(line);
+    loadFoldersAndThreads(false);
+    if (line.threadId !== state.activeThreadId) return;
+    announce("This version is the chat now.");
+    if (hasFocus) document.getElementById("composer-input")?.focus({ preventScroll: true });
+  } else if (res) await takeRefusal(line, res, "This version cannot be used");
+  // It can have worked, and then the chat shows it.
+  else line.problem = "Could not reach the Mirk service.";
+  paintVersions(line);
+  if (line.threadId !== state.activeThreadId) return void (line.problem && showToast(line.problem, true));
+  if (hasFocus && line.problem) line.el.querySelector("[data-go]")?.focus({ preventScroll: true });
+  refreshActiveChat(state.activeSessionId);
+}
+
+function initEdit() {
+  document.addEventListener("click", (ev) => {
+    const btn = ev.target.closest?.("[data-edit-message]");
+    if (btn) openEdit(btn.dataset.editMessage);
+  });
+}
+
 /* ---------- Send Message ---------- */
 /** Whether the daemon has the message that was sent with this id: said, at work or in the queue. */
 function messageArrived(id, messages = state.messages, queue = state.pendingQueue, working = applyThreadPayload._task) {
@@ -11866,6 +13276,28 @@ const hasTask = (taskId, messages, queue, working) =>
 
 /** Mirk sends nothing to a session whose page is shown: the answer, or the message if Claude refuses
     it, would end up out of sight. */
+/** The chosen model. Another chat, on another computer, can be open by now. */
+function modelFor(threadId) {
+  const pinned = threadId === state.activeThreadId ? state.modelOverride : pinnedModel(computerOfChat(threadId));
+  return pinned === "auto" ? null : pinned;
+}
+
+/** What is chosen below the message box. */
+const messageSettings = () => ({
+  effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
+  arbiter_mode: state.arbiterMode,
+  token_saver: state.tokenSaver,
+  auto_finish: Boolean(state.autoFinish),
+  permission_mode: state.permissionMode || "auto_edit",
+});
+
+/** Nothing is known of the new turn yet. */
+function noteTurnBegins() {
+  state.turnBeganAt = Date.now();
+  setTimeout(scheduleLivePendingDom, 45500);
+  Object.assign(state, { liveStageSource: null, liveStagePhase: null, liveStageDetail: null, liveStageModel: null, liveStreamDraft: null });
+}
+
 function isWrittenOnItsPage() {
   if (sessionPage.shown) showToast("Write to this session on Claude's page.");
   return sessionPage.shown;
@@ -11878,6 +13310,12 @@ function isWrittenOnItsPage() {
 async function sendPrompt(opts = {}) {
   const input = document.getElementById("composer-input");
   const fromBox = !opts.prompt;
+  const question = folderQuestions.get(state.activeThreadId || "");
+  if (question?.isMaking) {
+    if (fromBox && question.isFromBox) return sendWhenReady(question);
+    return showToast("Mirk is making the copy. Send this when it is ready.", true);
+  }
+  const beside = opts.beside || (fromBox && question?.isFromBox ? "wait" : "ask");
   if (fromBox && picturesComing) {
     // A picture that was added a moment ago belongs to this message.
     const here = state.activeThreadId || "";
@@ -11897,6 +13335,11 @@ async function sendPrompt(opts = {}) {
   }
   if (isWrittenOnItsPage()) return;
   if (inBox.length && !canSeePictures()) return;
+  // Only the box has that switch. Others send work.
+  const chosen = state.planFirst;
+  const planFirst = takesPictures && plansFirst();
+  // An "ok" to the plan starts the work. The service knows the words, and refuses what would change the plan.
+  if (planFirst && whyNoPlan() && !planWaits()) return showToast(`${whyNoPlan()}, or turn Plan first off.`, true);
   writesWithoutChat();
 
   const alreadyBusy = isSessionWorking();
@@ -11905,7 +13348,7 @@ async function sendPrompt(opts = {}) {
   if (!key && state.inFlight.get("")) return;
   // It was written for the chat that is about to open. If that fails, it stays in the box.
   if (fromBox && leaving?.from === key && input.value !== leaving.prompt) {
-    const { prompt: before, opening } = leaving;
+    const { prompt: before, opening, planFirst: switchBefore } = leaving;
     const written = input.value.startsWith(before) ? input.value.slice(before.length).trim() : "";
     const opened = await opening;
     if (opened && opened === state.activeThreadId) {
@@ -11919,7 +13362,7 @@ async function sendPrompt(opts = {}) {
       if (leaving) leaving.prompt = input.value;
       keepDraft();
       growComposer();
-      giveBack(opened, { prompt: written });
+      giveBack(opened, { prompt: written, ...(chosen !== switchBefore && withPlanFirst(chosen)) });
       showToast("You opened another chat, so your message was not sent. It waits in the new chat.", true);
     } else if (!leaving) showToast("The chat did not open, so your message is still in the box.", true);
     return;
@@ -11930,17 +13373,10 @@ async function sendPrompt(opts = {}) {
     else state.inFlight.delete(id);
   };
   track(key, 1);
+  if (folderQuestions.delete(key)) paintFolderQuestion();
 
   stageOnPromptSent(prompt, alreadyBusy);
-  if (!alreadyBusy) {
-    state.turnBeganAt = Date.now();
-    state.liveStageSource = null;
-    setTimeout(scheduleLivePendingDom, 45500);
-    state.liveStagePhase = null;
-    state.liveStageDetail = null;
-    state.liveStageModel = null;
-    state.liveStreamDraft = null;
-  }
+  if (!alreadyBusy) noteTurnBegins();
   syncWorkingChrome();
   renderTasksDrawer();
   if (previewTimer) {
@@ -11958,14 +13394,18 @@ async function sendPrompt(opts = {}) {
     skills: fromBox ? Array.from(state.attachedSkills) : [],
     skillMeta: fromBox ? Array.from(state.attachedSkillMeta) : [],
     pictures: [],
-    isFromButton: !fromBox,
+    isFromButton: !fromBox && !opts.hasNoButton,
     comments: opts.comments,
+    startsPlan: opts.startsPlan,
+    ...(takesPictures && withPlanFirst(planFirst)),
     at: ++messagesSent,
   };
   const shownNow = () => ({
     role: "user",
     content: prompt,
     ...(unsent.pictures.length && { pictures: unsent.pictures.map(({ name, key }) => name || key) }),
+    ...(planFirst && { planning: { is: "asked" } }),
+    ...(opts.startsPlan && { planning: { is: "started", plan: opts.startsPlan } }),
   });
   let requestOk = false;
   /** The daemon said that nothing runs or waits in this chat any more. */
@@ -12004,8 +13444,11 @@ async function sendPrompt(opts = {}) {
       if (state.activeThreadId === targetThreadId) keepDraft();
       const text = drafts.get(targetThreadId)?.prompt.trim() || "";
       const more = text.startsWith(prompt) ? text.slice(prompt.length).trim() : text;
+      // The switch of this message goes with it. One that was set since is about the next.
+      const since = drafts.get(targetThreadId)?.planFirst;
+      const kept = withPlanFirst(takesPictures && since === chosen ? undefined : since);
       dropDraft(targetThreadId);
-      if (more) giveBack(targetThreadId, { prompt: more });
+      if (more || "planFirst" in kept) giveBack(targetThreadId, { prompt: more, ...kept });
       state.recommendedSkills = [];
       state.plannedLookups = [];
       renderBackgroundSkillSuggestions();
@@ -12044,15 +13487,10 @@ async function sendPrompt(opts = {}) {
         { id: unsent.id }
       );
     };
-    // Another chat, on another computer, can be open by now.
-    const pinned = targetThreadId === state.activeThreadId ? state.modelOverride : pinnedModel(computerOfChat(targetThreadId));
-    const model = pinned === "auto" ? null : pinned;
+    const model = modelFor(targetThreadId);
     const settings = {
-      effort_override: state.effortOverride === "auto" ? null : state.effortOverride,
-      arbiter_mode: state.arbiterMode,
-      token_saver: state.tokenSaver,
-      auto_finish: Boolean(opts.forceAutoFinish || state.autoFinish),
-      permission_mode: state.permissionMode || "auto_edit",
+      ...messageSettings(),
+      ...(opts.forceAutoFinish && { auto_finish: true }),
       attached_skills: unsent.skills.length > 0 ? unsent.skills : null,
     };
     // A model of this computer takes over a chat of an old cloud connection.
@@ -12061,7 +13499,18 @@ async function sendPrompt(opts = {}) {
     const handOver = () =>
       post("handoff", withPictures({ continuation_prompt: prompt, target_model_slug: model, ...settings }));
     const send = () =>
-      post("messages", withPictures({ prompt, model_override: model, now: !opts.isLater, ...settings }));
+      post(
+        "messages",
+        withPictures({
+          prompt,
+          model_override: model,
+          now: !opts.isLater,
+          beside,
+          ...settings,
+          ...(planFirst && { plan_first: true }),
+          ...(opts.startsPlan && { starts_plan: opts.startsPlan }),
+        })
+      );
     unsent.isHandOver ||= handedOver.has(targetThreadId) && !thread?.handoff_from;
     const ahead = lastSent.get(targetThreadId);
     lastSent.set(targetThreadId, new Promise((done) => (unsent.isAnswered = done)));
@@ -12129,7 +13578,10 @@ async function sendPrompt(opts = {}) {
       unsent.to = null;
       const isGone = answer?.code === "session_gone" || answer?.code === "cloud_chat_read_only";
       if (isGone && isRemoteCopy(thread)) noteSessionGone(targetThreadId);
-      await messageRefused(targetThreadId, unsent, reason, { recorded: turnOver });
+      const isQuestion = answer?.code === "folder_busy";
+      await messageRefused(targetThreadId, unsent, reason, { recorded: turnOver, isQuestion });
+      if (isQuestion) askAboutFolder(targetThreadId, answer, { ...opts, isFromBox: fromBox || Boolean(opts.hasNoButton), prompt });
+      if (answer?.code === "copy_missing" && targetThreadId === state.activeThreadId) lookAtCopy(targetThreadId);
     }
     loadFoldersAndThreads(false);
     // limits may have changed after a real SDK turn
@@ -12165,7 +13617,8 @@ async function sendPrompt(opts = {}) {
       if (!isSessionWorking()) {
         // The reply is in. If the closing WebSocket event was missed, settle the stage here.
         if (stageLive.turn && !stageLive.turn.endedAt) {
-          stageFinishTurn(requestOk ? "completed" : "failed", requestOk ? "Reply received" : "Request failed");
+          const isHeld = folderQuestions.has(targetThreadId);
+          stageFinishTurn(requestOk ? "completed" : "failed", requestOk ? "Reply received" : isHeld ? "Not sent yet" : "Request failed");
         }
         state.liveStagePhase = null;
         state.liveStageDetail = null;
@@ -12184,13 +13637,15 @@ async function sendPrompt(opts = {}) {
 
 /** Shows why a message failed and gives the text back, or returns true when the daemon has it after all.
     `recorded`: the turn failed, and the chat shows that. `mayHaveArrived`: no answer came. `isStopped`: the
-    person wanted it so. */
-async function messageRefused(threadId, unsent, reason, { recorded = false, mayHaveArrived = false, isStopped = false } = {}) {
+    person wanted it so. `isQuestion`: it is sent when the person has said how. */
+async function messageRefused(threadId, unsent, reason, { recorded = false, mayHaveArrived = false, isStopped = false, isQuestion = false } = {}) {
   const tell = () => showToast(reason.replace(/[*`]+/g, ""), !isStopped);
   const isOpen = state.activeThreadId === threadId;
-  if (!mayHaveArrived || !isOpen) tell();
+  // The button of such a message is still there, and the question keeps it.
+  const goesBack = !isQuestion || !unsent.isFromButton || unsent.comments;
+  if (!isQuestion && (!mayHaveArrived || !isOpen)) tell();
   if (!isOpen) {
-    if (!recorded) giveBack(threadId, unsent, { mayHaveArrived });
+    if (!recorded && goesBack) giveBack(threadId, unsent, { mayHaveArrived });
     return false;
   }
   state.liveStreamDraft = null;
@@ -12203,8 +13658,570 @@ async function messageRefused(threadId, unsent, reason, { recorded = false, mayH
   // Another chat can have been opened meanwhile.
   if (opened && opened === state.activeThreadId && messageArrived(unsent.id)) return true;
   if (mayHaveArrived) tell();
-  giveBack(opened || threadId, unsent, { mayHaveArrived });
+  if (goesBack) giveBack(opened || threadId, unsent, { mayHaveArrived });
   return false;
+}
+
+/* ---------- Two chats in one folder ---------- */
+/** Chat id -> what keeps its message back: other chats work in the same folder, and the person says what to do. */
+const folderQuestions = new Map();
+
+/** `again` sends the message as the person chose, `words` is its text, `paint` draws the question anew and `drop`
+    takes it away. `isThere`: the message still waits, and `inBox` is how it is in its box right now, if it has one.
+    `focus` goes to that box. */
+function folderQuestion(threadId, { chats = [], can_copy: canCopy, why_not: whyNot, ends = [], removed_files: removed = 0 }, more) {
+  const one = { threadId, chats, canCopy, whyNot: whyNot || "", ends, removed, isMaking: false, problem: "", sent: "", ...more };
+  one.isSeen = areAtWork(one);
+  announce(`${folderQuestionWords(one)} ${canCopy ? "Wait, use a copy, or send anyway?" : "Wait, or send anyway?"}`);
+  return one;
+}
+
+const areAtWork = ({ chats }) => chats.some(({ thread_id: id }) => workingThreads.has(id));
+
+function folderQuestionWords({ chats }) {
+  const waiting = chats.find((chat) => chat.waits_for_answer);
+  const name = (chat) => `"${tidyThreadTitle(chat?.title || "Another chat")}"`;
+  if (waiting) return `${name(waiting)} works in this folder and waits for your answer.`;
+  return chats.length > 1 ? `${chats.length} other chats are working in this folder.` : `${name(chats[0])} is working in this folder.`;
+}
+
+function folderQuestionHtml(one) {
+  const { chats, canCopy, whyNot, ends, removed, isMaking, problem } = one;
+  if (isMaking) return '<div class="background-row is-asking"><span class="background-words">Making a copy of the project… Your message is sent when it is ready.</span></div>';
+  const waiting = chats.find((chat) => chat.waits_for_answer);
+  const act = (what, words, title, more = "") => `<button type="button" class="quiet-btn${what === "wait" ? " is-solid" : ""}" data-folder-act="${what}" title="${title}"${more}>${words}</button>`;
+  const said = (words) => `<span>${escapeHtml(words)}</span>`;
+  const note = problem
+    ? `<span class="is-problem" role="alert">${escapeHtml(problem)}</span>`
+    : !canCopy
+      ? whyNot && said(whyNot)
+      : [
+          ends.length ? said(`With a copy, what this chat left running ends: ${ends.join(", ")}.`) : "",
+          removed ? said(`${oldCopyWords(removed)} To have it back instead, click the project name above the chat.`) : "",
+        ].join("");
+  return `<div class="background-row is-asking">
+      <span class="background-words">${escapeHtml(folderQuestionWords(one))}${note}</span>
+      ${waiting ? act("open", "Open that chat", "Your message stays here", ` data-thread="${escapeHtml(waiting.thread_id)}"`) : ""}
+      ${act("wait", "Wait", "Your message begins when the other chat has finished")}
+      ${canCopy ? act("copy", "Use a copy", "This chat works in its own copy of the project. You add its work to the project when you want.") : ""}
+      ${act("together", "Send anyway", "Both chats can change the same files")}</div>`;
+}
+
+const oldCopyWords = (files) => `The removed copy has ${plural(files, "file")} that ${files === 1 ? "is" : "are"} not in the project, and it cannot be put back once there is a new one.`;
+const NOT_SENT = "Your message was not sent, because another chat is working in its folder. Open this chat to go on.";
+
+/** Shows the question above the message box. */
+function paintFolderQuestion() {
+  const box = document.getElementById("folder-busy");
+  if (!box) return;
+  const one = folderQuestions.get(state.activeThreadId || "");
+  const wasHidden = box.hidden;
+  box.hidden = !one;
+  writeHtml(box, one ? folderQuestionHtml(one) : "");
+  if (one && wasHidden && chatEnd.isFollowed) scrollChatToEnd(document.getElementById("chat-scroller"));
+}
+
+function askAboutFolder(threadId, said, { isFromBox, prompt, comments, ...opts }) {
+  const box = () => document.getElementById("composer-input");
+  const drop = () => folderQuestions.delete(threadId) && paintFolderQuestion();
+  const inBox = () => {
+    const items = comments ? writtenComments(threadId) : [];
+    if (comments) return items.length ? commentsMessage({ items, note: commentsOf(threadId).note }) : "";
+    return isFromBox ? [box()?.value.trim(), ...(boxPictures.get(threadId) || []).map(({ key }) => key)].join("\n") : "";
+  };
+  const again = async (beside) => {
+    drop();
+    if (threadId !== state.activeThreadId) return;
+    if (comments) return sendComments({ isLater: opts.isLater, beside });
+    // What is in the box goes, also when it was changed since.
+    await sendPrompt(isFromBox ? { ...opts, beside } : { ...opts, prompt, beside });
+  };
+  const more = { again, drop, inBox, isFromBox, isComments: Boolean(comments), words: () => prompt, isThere: () => folderQuestions.has(threadId), focus: () => box()?.focus({ preventScroll: true }), paint: paintFolderQuestion };
+  folderQuestions.set(threadId, folderQuestion(threadId, said, more));
+  if (threadId === state.activeThreadId) return paintFolderQuestion();
+  tellOfChat(threadId, NOT_SENT, true);
+}
+
+/** Nothing is sent by itself, but when the folder is free there is nothing to ask. */
+function followFolderQuestions() {
+  const isOver = (one) => {
+    if (!one || one.isMaking) return false;
+    if (areAtWork(one)) one.isSeen = true;
+    return one.isSeen && !areAtWork(one);
+  };
+  for (const [threadId, one] of folderQuestions) {
+    if (!isOver(one)) continue;
+    folderQuestions.delete(threadId);
+    if (threadId === state.activeThreadId) announce("The folder is free now. Your message is not sent yet.");
+  }
+  paintFolderQuestion();
+  for (const edit of editing.values()) {
+    if (!isOver(edit.question)) continue;
+    edit.question = null;
+    edit.paint();
+  }
+}
+
+/** Enter while the copy is made: what is in the box now is what the person wants to send. */
+function sendWhenReady(one) {
+  one.sent = one.inBox();
+  announce("Your message is sent when the copy is ready.");
+}
+
+async function answerFolderQuestion(one, { folderAct: act, thread }) {
+  if (!one || one.isMaking) return;
+  if (act === "open") return openThread(thread);
+  if (act !== "copy") {
+    const sending = one.again(act);
+    // The buttons are gone, and with them the focus.
+    one.focus();
+    return sending;
+  }
+  Object.assign(one, { isMaking: true, problem: "", sent: one.inBox() });
+  one.paint();
+  // The button is gone, and with it the focus.
+  one.focus();
+  const said = await changeCopy(one.threadId, "", { words: one.words() }, "Making a copy of the project…");
+  one.isMaking = false;
+  const isOpen = one.threadId === state.activeThreadId;
+  if (!said.done) {
+    one.problem = said.failed;
+    if (said.code === "no_copy_here") one.canCopy = false;
+    if (one.isThere()) one.paint();
+    if (!isOpen || !one.isThere()) tellOfChat(one.threadId, said.failed, true);
+    return;
+  }
+  if (!one.isThere()) return tellOfChat(one.threadId, "The copy is ready.");
+  // Nobody sends what the person did not see, or is still writing.
+  if (isOpen && one.inBox() === one.sent) return one.again("ask");
+  one.drop();
+  if (isOpen) return showToast(one.isComments ? "The copy is ready. Send your comments again." : "The copy is ready. Press Enter to send your message.");
+  tellOfChat(one.threadId, one.isFromBox === false ? "The copy is ready. Press the button in this chat again." : "The copy is ready. Your message waits in this chat.");
+}
+
+/* ---------- A copy of the project for one chat ---------- */
+/** What was seen last of the copy of the open chat. */
+const copySeen = { threadId: null, key: "", copy: null };
+/** Chat id -> what Mirk does with its copy right now, in words. */
+const copyAtWork = new Map();
+
+/** Tells what happened in a chat. One that is not open is named. */
+function tellOfChat(threadId, words, isProblem = false) {
+  const thread = threadId === state.activeThreadId ? null : state.threads.find((t) => t.thread_id === threadId);
+  showToast(thread ? `"${stageClip(tidyThreadTitle(thread.title || "Another chat"), 60)}": ${words}` : words, isProblem);
+}
+
+/** Chats of other computers and of the cloud work where they are. */
+const canWorkInCopy = (thread) => Boolean(thread && !thread.computer && threadOrigin(thread) === "local");
+
+/** Returns { done }, or { failed, code, … } with what the service says. Without `body` it only looks. */
+async function askAboutCopy(threadId, what = "", body = null) {
+  const address = `/api/v1/threads/${encodeURIComponent(threadId)}/copy${what}`;
+  const post = body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  try {
+    const res = await api(address, post || {}, { patient: true });
+    const said = (await res.clone().json().catch(() => null)) || {};
+    if (res.ok) return { done: said };
+    return { ...said, code: said.code || "failed", failed: await responseErrorText(res, "That did not work") };
+  } catch (_) {
+    return { code: "lost", failed: "Could not reach the Mirk service." };
+  }
+}
+
+/** The button that was pressed is about to go, and with it the focus. */
+function focusBoxFromRow() {
+  if (document.getElementById("copy-row")?.contains(document.activeElement)) document.getElementById("composer-input")?.focus({ preventScroll: true });
+}
+
+/** Does something with the copy of a chat and shows that meanwhile. */
+async function changeCopy(threadId, what, body, doing) {
+  copyAtWork.set(threadId, doing);
+  focusBoxFromRow();
+  paintCopyRow();
+  announce(doing);
+  const said = await askAboutCopy(threadId, what, body);
+  copyAtWork.delete(threadId);
+  const { done } = said;
+  // It works in another folder now.
+  if (done?.thread_id === threadId) noteMoved(done);
+  else if (threadId === state.activeThreadId) lookAtCopy(threadId);
+  paintCopyRow();
+  return said;
+}
+
+function noteMoved(thread) {
+  const { thread_id: id, copy, working_dir: dir, resume_cmd: resume } = thread;
+  const isOpen = id === state.activeThreadId;
+  [...state.threads.filter((t) => t.thread_id === id), ...(isOpen ? [state.activeThread] : [])].forEach((t) => Object.assign(t, { copy, working_dir: dir, resume_cmd: resume }));
+  loadFoldersAndThreads(false);
+  // The question was about the folder that it has left. What is made right now answers it by itself.
+  [folderQuestions.get(id), editing.get(id)?.question].forEach((one) => one && !one.isMaking && one.drop());
+  if (!isOpen) return;
+  copySeen.copy = null;
+  followCopy();
+  syncCrumb();
+  syncTerminalForActiveThread();
+  previewsSoon();
+  noteChanges();
+  refreshActiveChat(state.activeSessionId);
+}
+
+const copyKey = ({ thread_id: id, copy }) => [id, copy.id, copy.files, copy.is_brought, isChatBusy()].join();
+
+/** Looks again when the list or the chat tells something new of it. */
+function followCopy() {
+  const thread = state.activeThread;
+  const key = thread?.copy ? copyKey(thread) : "";
+  if (key !== copySeen.key) {
+    if (copySeen.threadId !== thread?.thread_id) copySeen.copy = null;
+    Object.assign(copySeen, { threadId: thread?.thread_id || null, key });
+    if (key && !isChatBusy()) lookAtCopy(thread.thread_id);
+    syncCrumb();
+  }
+  paintCopyRow();
+}
+
+async function lookAtCopy(threadId) {
+  noteCopySeen(threadId, (await askAboutCopy(threadId)).done);
+}
+
+function noteCopySeen(threadId, done) {
+  const thread = state.activeThread;
+  if (!done?.copy || threadId !== state.activeThreadId || !thread?.copy || thread.copy.id !== done.copy.id) return;
+  copySeen.copy = done.copy;
+  thread.copy = { ...thread.copy, files: done.copy.files, is_brought: done.copy.is_brought };
+  copySeen.key = copyKey(thread);
+  paintCopyRow();
+}
+
+/** The last time that files of this chat came into the project, if they are still there. */
+function lastAdded() {
+  const note = [...state.messages].reverse().find(({ work }) => work?.by_mirk?.aim === "bring");
+  return note && !note.work.by_mirk.is_undone ? note.work.task : "";
+}
+
+/** Only when there is something to do. That the chat works in a copy is in the title bar. */
+function copyRowHtml() {
+  const thread = state.activeThread;
+  const { copy } = thread || {};
+  if (!copy) return "";
+  const row = (words, ...buttons) => `<div class="background-row is-asking"><span class="background-words">${words}</span>${buttons.join("")}</div>`;
+  const doing = copyAtWork.get(thread.thread_id);
+  if (doing) return folderQuestions.get(thread.thread_id)?.isMaking ? "" : row(doing);
+  const seen = copySeen.copy?.id === copy.id ? copySeen.copy : null;
+  const isBusy = isChatBusy();
+  const act = (what, words) => `<button type="button" class="quiet-btn" data-copy-act="${what}"${isBusy ? ' disabled title="Wait until this answer has ended"' : ""}>${words}</button>`;
+  if (seen?.is_missing)
+    return seen.can_come_back
+      ? row("The folder of this copy is gone. Mirk has its files from the last answer.", act("back", "Make it again"), act("remove", "Work in the project"))
+      : row("The folder of this copy is gone.", act("remove", "Work in the project"));
+  if (seen?.unknown) return row(`Mirk cannot compare this copy with its project now. ${escapeHtml(seen.unknown)}`, act("look", "Look again"));
+  const both = seen?.both_versions.length || 0;
+  if (both) return row(`${plural(both, "file")} still ${both === 1 ? "has" : "have"} both versions of some lines.`, act("join-rest", "Let the chat join them"));
+  if (copy.files > 0) return row(`Copy of ${escapeHtml(projectLabel(thread.folder))} · ${plural(copy.files, "file")} not in the project`, act("add", "Add to the project"));
+  const names = seen?.respelled?.length || 0;
+  if (names) return row(`${plural(names, "name")} got other capital letters in this copy. Mirk does not change that in the project.`, act("where", "Show"));
+  if (!copy.is_brought) return "";
+  return row("Everything that Git sees is in the project. This chat still works in its copy.", act("remove", "Remove the copy"), lastAdded() ? act("undo", "Undo") : "");
+}
+
+function paintCopyRow() {
+  const box = document.getElementById("copy-row");
+  if (!box) return;
+  const html = copyRowHtml();
+  const wasHidden = box.hidden;
+  box.hidden = !html;
+  writeHtml(box, html);
+  if (html && wasHidden && chatEnd.isFollowed) scrollChatToEnd(document.getElementById("chat-scroller"));
+}
+
+const joinRestWords = (files) => `These files still have both versions of some lines: ${files.join(", ")}. Join them so that both changes work, and remove the marks.`;
+
+async function actOnCopy(act, btn) {
+  const threadId = state.activeThreadId;
+  if (copyAtWork.has(threadId)) return;
+  if (act === "add") return openCopySheet("add");
+  if (act === "undo") return undoRestore(lastAdded(), btn);
+  if (act === "where") return openCopySheet("where");
+  if (act === "look") {
+    copyAtWork.set(threadId, "Comparing with the project…");
+    focusBoxFromRow();
+    paintCopyRow();
+    announce("Comparing with the project…");
+    await lookAtCopy(threadId);
+    copyAtWork.delete(threadId);
+    return paintCopyRow();
+  }
+  if (act === "join-rest") {
+    focusBoxFromRow();
+    return sendPrompt({ prompt: joinRestWords(copySeen.copy.both_versions) });
+  }
+  const said = await (act === "back" ? changeCopy(threadId, "/back", {}, "Making the copy again…") : changeCopy(threadId, "/remove", {}, "Removing the copy…"));
+  if (said.done) return tellOfChat(threadId, COPY_DONE[act]);
+  if (said.code === "would_lose" && threadId === state.activeThreadId && !isCopySheetOpen()) return openCopySheet("remove", { losing: said.losing });
+  tellOfChat(threadId, said.failed, true);
+}
+
+/** The dialog. `mode`: "where" the chat works, "add" its work to the project, "remove" its copy, or "delete" the chat
+    `name` with its copy; then `goOn` does that. */
+const copySheet = { mode: "", threadId: null, name: "", plan: null, losing: null, where: null, goOn: null, leave: null, doing: "", failed: "", notice: "", isLong: false, turn: 0 };
+const COPY_DONE = {
+  make: "This chat works in its own copy of the project now.",
+  back: "The copy is back, and this chat works in it.",
+  remove: "This chat works in the project again.",
+};
+
+const isCopySheetOpen = () => document.getElementById("copy-backdrop").classList.contains("is-open");
+
+function openCopySheet(mode, more = {}) {
+  Object.assign(copySheet, { mode, threadId: state.activeThreadId, name: "", plan: null, losing: null, where: null, goOn: null, leave: null, doing: "", failed: "", notice: "", isLong: false, turn: copySheet.turn + 1 }, more);
+  paintCopySheet();
+  openModal(document.getElementById("copy-backdrop"));
+  if (mode === "add" || mode === "where") loadCopySheet();
+  else sayCopySheet();
+}
+
+/** The focus is on a button: what the dialog says is not read by itself. */
+function sayCopySheet() {
+  announce(document.getElementById("copy-body").textContent);
+}
+
+function closeCopySheet() {
+  copySheet.turn += 1;
+  copySheet.leave?.();
+  copySheet.leave = null;
+  closeModal(document.getElementById("copy-backdrop"));
+}
+
+async function loadCopySheet() {
+  const { mode, threadId } = copySheet;
+  const turn = ++copySheet.turn;
+  const { done, code, failed = "" } = await askAboutCopy(threadId, mode === "add" ? "/plan" : "");
+  // The row tells what can be done about it.
+  if (code === "copy_missing") lookAtCopy(threadId);
+  if (mode === "where") noteCopySeen(threadId, done);
+  if (turn !== copySheet.turn) return;
+  Object.assign(copySheet, { failed, [mode === "add" ? "plan" : "where"]: done || null });
+  paintCopySheet();
+  const go = document.getElementById("copy-go");
+  if (done) go.hidden ? sayCopySheet() : announce(go.textContent);
+}
+
+const COPY_KINDS = { new: "new", deleted: "deleted" };
+const KEPT_IN_TRASH = "The folder of the copy stays in mirk-copies/.trash in your home folder for 30 days.";
+
+/** What the dialog shows: { title, html, go, other, safe }. Both buttons are [what they do, words]. */
+function copySheetView() {
+  const { mode, name, plan, losing, where, failed } = copySheet;
+  const project = `<b>${escapeHtml(projectLabel(state.activeThread?.folder) || "the project")}</b>`;
+  const say = (html) => `<p class="restore-when">${html}</p>`;
+  const rows = (files, more = () => "") =>
+    restoreRowsHtml(files, (file) => `<li>${restoreNameHtml(file.path ?? file)}${more(file)}</li>`, copySheet);
+  const why = (words) => `<span class="restore-why">${words}</span>`;
+  const group = (words) => `<h3 class="preview-group">${words}</h3>`;
+  const names = (files) => escapeHtml(files.length > 5 ? `${files.slice(0, 5).join(", ")} and ${files.length - 5} more` : files.join(", "));
+  const empty = (words) => `<p class="preview-empty">${words}</p>`;
+  const respelled = (all) => `Only capital letters changed in these names, which makes no other file here. Rename them in the project with git mv: ${names(all)}.`;
+
+  if (mode === "add") {
+    const title = "Add to the project";
+    if (!plan) return { title, html: empty(failed ? "Nothing was changed." : "Comparing with the project…") };
+    if (plan.both_versions.length)
+      return { title, html: say("These files still have both versions of some lines. The chat has to join them first.") + rows(plan.both_versions), go: ["join-rest", "Let the chat join them"] };
+    if (plan.conflicts.length)
+      return {
+        title: "Changed in both places",
+        html: say(`The same lines were changed in ${project} and in the copy. Nothing was written. Let the chat join them in its copy, then add the result.`) + rows(plan.conflicts, ({ is_whole: isWhole }) => (isWhole ? why("It cannot be joined line by line. The chat looks at the one in the project and makes its change again.") : "")),
+        go: ["join", "Let the chat join them"],
+      };
+    const notes = [
+      plan.kept.length ? `Your own changes in ${names(plan.kept)} are not in the copy any more. They stay in the project.` : "",
+      plan.left_out.length ? `Repositories inside the project and files with unreadable names are not added: ${names(plan.left_out)}.` : "",
+      plan.respelled?.length ? respelled(plan.respelled) : "",
+    ];
+    const html = (words) => words + notes.filter(Boolean).map(empty).join("");
+    if (!plan.files.length) return { title, html: html(empty("Everything that Git sees in the copy is in the project already.")) };
+    const kind = ({ kind: what, is_joined: isJoined, takes_out: takesOut }) =>
+      (COPY_KINDS[what] ? `<span class="restore-kind is-${what === "deleted" ? "delete" : what}">${COPY_KINDS[what]}</span>` : "") +
+      (isJoined ? why("Joined with your own changes in the project") : "") +
+      (takesOut ? why("Takes back changes of yours that were not committed when they came into the copy") : "");
+    return {
+      title,
+      html: html(say(`These files change in ${project}. ${plan.files.some((file) => file.takes_out) ? "Your other changes" : "Your own changes"} there stay, and nothing is committed.`) + rows(plan.files, kind)),
+      go: ["add", `Add ${plural(plan.files.length, "file")}`],
+      safe: "You can undo this for 30 days.",
+    };
+  }
+  if (mode === "remove" || mode === "delete") {
+    const isChat = mode === "delete";
+    const { files, only_here: onlyHere, respelled: spelled = [], ends, unknown, gone } = losing;
+    const isLoss = files.length + onlyHere.length + spelled.length > 0;
+    const intro = gone
+      ? `${escapeHtml(gone)} Once the chat is deleted, Mirk cannot bring them back.`
+      : unknown
+        ? `Mirk cannot compare this copy with its project, so it does not know what is only in there. ${isChat ? "Once the chat is deleted, Mirk cannot bring the copy back." : "The chat goes on in the project."}`
+        : isChat
+          ? "Once the chat is deleted, Mirk cannot bring these files back."
+          : `The chat goes on in the project${isLoss ? ", without these files" : ""}.`;
+    const html = [
+      files.length ? group(`${filesAre(files.length)} not in the project`) + rows(files) : "",
+      onlyHere.length ? group("Only in this copy, and not seen by Git") + rows(onlyHere) : "",
+      spelled.length ? group("Names with other capital letters") + rows(spelled) : "",
+      unknown ? empty(escapeHtml(unknown)) : "",
+      ends.length ? empty(`This ends: ${names(ends)}.`) : "",
+    ].join("");
+    return {
+      title: isChat ? `Delete “${name}” and its copy` : "Remove the copy",
+      html: say(intro) + html,
+      go: isChat ? ["delete", "Delete the chat"] : ["remove", "Remove the copy"],
+      safe: gone ? "" : isChat ? KEPT_IN_TRASH : `Mirk keeps the copy for ${isLoss || unknown ? "30 days" : "2 days"}. To have it back, click the project name above the chat.`,
+    };
+  }
+  const title = "Where this chat works";
+  if (!where) return { title, html: failed ? "" : empty("Looking at the project…") };
+  const { copy, can_copy: canCopy, why_not: whyNot, ends = [] } = where;
+  const isBusy = isChatBusy();
+  const later = isBusy ? "Wait until this answer has ended." : "";
+  if (copy?.is_missing) {
+    const back = copy.can_come_back ? ["back", "Make it again"] : null;
+    const leave = ["remove", "Work in the project"];
+    return {
+      title,
+      html: say(`In its own copy of ${project}, but the folder of this copy is gone.`) + (back ? empty("Mirk has its files from the last answer.") : ""),
+      go: isBusy ? null : back || leave,
+      other: isBusy || !back ? null : leave,
+      safe: later,
+    };
+  }
+  if (copy?.state === "ready") {
+    const left = copy.files > 0 && !copy.unknown;
+    const spelled = copy.respelled || [];
+    const how = copy.unknown
+      ? `Mirk cannot compare it with the project now. ${escapeHtml(copy.unknown)}`
+      : left
+        ? `${filesAre(copy.files)} not in the project.`
+        : spelled.length
+          ? "All files that Git sees are in the project."
+          : "Git sees nothing in it that is not in the project.";
+    return {
+      title,
+      html: say(`In its own copy of ${project}. ${how}`) + (spelled.length ? empty(respelled(spelled)) : "") + `<p class="restore-name">${escapeHtml(copy.work_dir)}</p>` + empty(`Branch ${escapeHtml(copy.branch)}`),
+      go: isBusy ? null : left ? ["show-add", "Add to the project"] : ["remove", "Remove the copy"],
+      other: left && !isBusy ? ["remove", "Remove the copy"] : null,
+      safe: later,
+    };
+  }
+  const canComeBack = copy?.state === "removed" && copy.can_come_back;
+  const until = canComeBack && copy.kept_until ? new Date(copy.kept_until).toLocaleDateString("en", { day: "numeric", month: "long" }) : "";
+  const back = until ? say(`It had a copy, which was removed${copy.files ? ` with ${plural(copy.files, "file")} that ${copy.files === 1 ? "is" : "are"} not in the project` : ""}. Mirk keeps it until ${until}.`) : "";
+  const offer = "In a copy, this chat and other chats do not change the same files. You add its work to the project when you want. Files that Git ignores, such as node_modules, are not in the copy, except .env files and what .worktreeinclude names.";
+  const make = canCopy && !isBusy ? ["make", until ? "Use a new copy" : "Use a copy"] : null;
+  const old = make && until && copy.files ? empty(oldCopyWords(copy.files)) : "";
+  const bring = until && !isBusy ? ["back", "Put the copy back"] : null;
+  const ending = ends.length && (make || bring) ? empty(`When it moves, this ends: ${names(ends)}.`) : "";
+  return { title, html: say(`In ${project} itself.`) + back + old + empty(escapeHtml(canCopy ? offer : whyNot || "")) + ending, go: bring || make, other: bring && make, safe: canCopy ? later : "" };
+}
+
+function paintCopySheet() {
+  const el = (id) => document.getElementById(id);
+  const { doing, failed, notice } = copySheet;
+  const { title, html, go = null, other = null, safe = "" } = copySheetView();
+  writeText(el("copy-title"), title);
+  const body = el("copy-body");
+  writeHtml(body, `${notice ? `<p class="restore-notice" role="status">${escapeHtml(notice)}</p>` : ""}${html}`);
+  body.setAttribute("aria-busy", String(Boolean(doing)));
+  writeText(el("copy-problem"), failed);
+  el("copy-safe").hidden = !safe;
+  writeText(el("copy-safe"), safe);
+  [["copy-go", go], ["copy-other", other]].forEach(([id, button]) => {
+    const btn = el(id);
+    btn.hidden = !button;
+    btn.disabled = Boolean(doing);
+    btn.dataset.act = button?.[0] || "";
+    writeText(btn, (id === "copy-go" && doing) || button?.[1] || "");
+  });
+  writeText(el("copy-cancel"), go && copySheet.mode !== "where" ? "Cancel" : "Close");
+  // It does not take back what has begun.
+  el("copy-cancel").disabled = Boolean(doing);
+}
+
+async function goInCopySheet(act) {
+  const { threadId, plan, mode, goOn, doing: isDoing } = copySheet;
+  if (!act || isDoing) return;
+  if (act === "show-add") return openCopySheetAgain("add");
+  if (act === "delete" || act === "join-rest") {
+    if (act === "delete") goOn();
+    closeCopySheet();
+    return act === "join-rest" && sendPrompt({ prompt: joinRestWords(plan.both_versions) });
+  }
+  const [what, body, doing] = {
+    add: ["/add", { stamp: plan?.stamp }, "Adding…"],
+    join: ["/join", { stamp: plan?.stamp }, "Getting both versions…"],
+    remove: ["/remove", { sure: mode === "remove" }, "Removing…"],
+    make: ["", { words: "" }, "Making a copy…"],
+    back: ["/back", {}, "Putting it back…"],
+  }[act];
+  const turn = ++copySheet.turn;
+  Object.assign(copySheet, { doing, failed: "", notice: "" });
+  paintCopySheet();
+  const said = await changeCopy(threadId, what, body, doing);
+  const isSeen = turn === copySheet.turn;
+  if (said.done) {
+    if (isSeen) closeCopySheet();
+    return tellCopyDone(threadId, act, said.done);
+  }
+  if (!isSeen) return tellOfChat(threadId, said.failed, true);
+  copySheet.doing = "";
+  if (said.code === "would_lose") Object.assign(copySheet, { mode: "remove", losing: said.losing });
+  else if (said.plan) Object.assign(copySheet, { plan: said.plan, notice: said.failed });
+  else copySheet.failed = said.failed;
+  paintCopySheet();
+  if (said.code === "would_lose") sayCopySheet();
+  // The button was off meanwhile, and the focus fell out of the dialog.
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const go = document.getElementById("copy-go");
+  (go.hidden ? document.getElementById("copy-cancel") : go).focus();
+}
+
+function openCopySheetAgain(mode) {
+  Object.assign(copySheet, { mode, plan: null, failed: "", notice: "" });
+  paintCopySheet();
+  loadCopySheet();
+}
+
+function tellCopyDone(threadId, act, { done = 0, not_done: left = [], message }) {
+  if (act === "join") {
+    // The copy has both versions now, so the button that did this does not come back.
+    if (threadId === state.activeThreadId) return sendPrompt({ prompt: message, hasNoButton: true });
+    giveBack(threadId, { prompt: message });
+    return tellOfChat(threadId, "Both versions are in the copy. The message about it waits in the box of this chat.");
+  }
+  if (act !== "add") return tellOfChat(threadId, COPY_DONE[act]);
+  const more = left.length ? `${plural(left.length, "file")} could not be written.` : "You can undo it at the end of the chat.";
+  tellOfChat(threadId, `${filesAre(done)} in the project now. ${more}`, left.length > 0);
+}
+
+function initCopies() {
+  const el = (id) => document.getElementById(id);
+  el("folder-busy").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-folder-act]");
+    if (btn) answerFolderQuestion(folderQuestions.get(state.activeThreadId), btn.dataset);
+  });
+  el("copy-row").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-copy-act]");
+    if (btn) actOnCopy(btn.dataset.copyAct, btn);
+  });
+  el("crumb-folder-text").addEventListener("click", () => canWorkInCopy(state.activeThread) && openCopySheet("where"));
+  el("copy-backdrop").addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) closeCopySheet();
+  });
+  el("copy-body").addEventListener("click", (ev) => {
+    if (!ev.target.closest("[data-restore-more]")) return;
+    copySheet.isLong = true;
+    paintCopySheet();
+  });
+  ["copy-close", "copy-cancel"].forEach((id) => el(id).addEventListener("click", closeCopySheet));
+  ["copy-go", "copy-other"].forEach((id) => el(id).addEventListener("click", (ev) => goInCopySheet(ev.currentTarget.dataset.act)));
 }
 
 /* ---------- Right drawer: tasks ---------- */
@@ -12245,7 +14262,7 @@ function renderPlan() {
   if (!has) return;
   const now = steps.find((step) => step.status === "in_progress");
   const over = done === steps.length;
-  document.getElementById("plan-title").textContent = over ? "All steps done" : working ? "Working on it" : "Paused";
+  document.getElementById("plan-title").textContent = over ? "All steps done" : working ? "Working on it" : planWaits() ? "Waits for Start" : "Paused";
   document.getElementById("plan-count").textContent = `${done} of ${steps.length}`;
   document.getElementById("plan-fill").style.width = `${(done / steps.length) * 100}%`;
   document.getElementById("plan-who").textContent = state.plan.model_name ? `Task list of ${state.plan.model_name}` : "";
@@ -12747,7 +14764,8 @@ function renderTasksDrawer() {
           )
           .join("");
       qBox.querySelector("[data-drawer-queue-run]")?.addEventListener("click", () => {
-        cancelActiveTurn({ clearQueue: false });
+        if (isQueueHeld()) runHeld();
+        else cancelActiveTurn({ clearQueue: false });
       });
       qBox.querySelector("[data-drawer-queue-clear]")?.addEventListener("click", (ev) => {
         if (armDestructive(ev.currentTarget, "Clear all")) cancelActiveTurn({ queueOnly: true });
@@ -13962,11 +15980,14 @@ const CHAT_AGAIN_MS = [500, 2000, 5000];
 const NEWS_COUNT = 60;
 
 /** The messages of the chat with the last ones as they are now. `null`: something else has changed as
-    well, so all of them have to be loaded. */
-function withLastMessages(messages, last, count) {
+    well, so all of them have to be loaded. `plans`: what became of each plan by now, also of an earlier one. */
+function withLastMessages(messages, last, count, plans = {}) {
   if (!last.length) return count ? null : [];
   const at = messages.findIndex((m) => m.message_id === last[0].message_id);
-  return at >= 0 && at + last.length === count ? [...messages.slice(0, at), ...last] : null;
+  if (at < 0 || at + last.length !== count) return null;
+  const isSame = (m) => !m.plan_state || !plans[m.message_id] || plans[m.message_id] === m.plan_state;
+  const earlier = messages.slice(0, at).map((m) => (isSame(m) ? m : { ...m, plan_state: plans[m.message_id] }));
+  return [...earlier, ...last];
 }
 
 /** Goes up with every event about the task list, the work outside or the work in the background. */
@@ -13985,7 +16006,7 @@ async function loadChatNews(sessionId) {
   if (!look) return;
   const data = await look.load(`?last=${NEWS_COUNT}`);
   if (!data) return;
-  const messages = withLastMessages(state.messages, data.messages || [], data.message_count);
+  const messages = withLastMessages(state.messages, data.messages || [], data.message_count, data.plan_states);
   if (messages) look.show({ ...data, messages });
   else await refreshActiveChat(sessionId);
 }
@@ -14243,10 +16264,10 @@ function resyncAfterLostEvents() {
   }, 400);
 }
 function ensureSessionWatchdog() {
-  const needsWatch =
+  const needsWatch = () =>
     ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
-    (Array.isArray(state.pendingQueue) && state.pendingQueue.length > 0);
-  if (!needsWatch) {
+    (Array.isArray(state.pendingQueue) && state.pendingQueue.length > 0 && !isQueueHeld());
+  if (!needsWatch()) {
     if (sessionWatchdogTimer) {
       clearInterval(sessionWatchdogTimer);
       sessionWatchdogTimer = null;
@@ -14256,10 +16277,7 @@ function ensureSessionWatchdog() {
   if (sessionWatchdogTimer) return;
   lastFullSessionRefreshAt = Date.now();
   sessionWatchdogTimer = setInterval(() => {
-    const stillActive =
-      ["PLANNING", "EXECUTING", "VERIFYING"].includes(state.sessionState) ||
-      (Array.isArray(state.pendingQueue) && state.pendingQueue.length > 0);
-    if (!stillActive || !state.activeSessionId) {
+    if (!needsWatch() || !state.activeSessionId) {
       clearInterval(sessionWatchdogTimer);
       sessionWatchdogTimer = null;
       return;
@@ -14991,6 +17009,369 @@ function formatMarkdownLite(str) {
   return out.join("");
 }
 
+/* ---------- The menu of the right button ----------
+   The browser's own menu offers to save, to print or to load the page again, which is nothing that one
+   does in Mirk. This one has what can be done with the thing under the pointer, and where that is
+   nothing, none opens. */
+const NO_TEXT = ["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"];
+const MOD_KEY = /Mac/.test(window.navigator?.platform || "") ? "⌘" : "Ctrl+";
+/** `items`: what stands there. `at`: the one that Enter takes. `armed`: the one that was asked about. */
+const appMenu = { el: null, items: [], at: -1, armed: -1, armedAt: 0, back: null, inField: false };
+const isMenuOpen = () => appMenu.items.length > 0;
+
+/** The same element after its list was drawn again. */
+function sameNow(el) {
+  if (!el || el.isConnected !== false) return el;
+  const mark = [...el.attributes].find((a) => a.name.startsWith("data-"));
+  return mark ? document.querySelector(`[${mark.name}="${CSS.escape(mark.value)}"]`) : null;
+}
+
+/** An entry that does the same as a button of the page. */
+const sameAs = (label, button, more) => button && { label, run: () => sameNow(button)?.click(), ...more };
+
+async function copyFromMenu(text) {
+  if (await copyTextToClipboard(text)) announce("Copied");
+  else showToast("Could not copy", true);
+}
+/** As the keys do it, so that links and tables stay what they are. */
+function copySelection(picked) {
+  if (String(window.getSelection()) === picked && document.execCommand("copy")) announce("Copied");
+  else copyFromMenu(picked);
+}
+const copies = (label, text, more) => text && { label, run: () => copyFromMenu(text), ...more };
+
+/** What can be done with a chat in the list. */
+function chatMenu(row) {
+  const open = row.querySelector(".thread-select-btn");
+  if (!open) return [];
+  const pin = row.querySelector("[data-pin-row]");
+  const archive = row.querySelector("[data-archive-thread]");
+  const remove = row.querySelector("[data-del-thread]");
+  const isFound = row.classList.contains("found-row");
+  const { threadId } = chatOfRow(row);
+  // A chat that was found by its messages has no buttons.
+  const found = isFound && foundInMessages.chats.find(({ thread }) => thread.thread_id === threadId)?.thread;
+  const isPinned = Boolean(state.threads.find((t) => t.thread_id === threadId)?.pinned_at);
+  const pins = (isOn) => (isOn ? "Unpin" : "Pin to the top");
+  const canName = !isFound && state.historyTab === "local" && state.threads.some((t) => t.thread_id === threadId);
+  return [
+    [
+      sameAs("Open", open),
+      sameAs(pins(pin?.classList.contains("is-pinned")), pin),
+      found && !found.archived && { label: pins(isPinned), run: () => pinChat({ threadId }, !isPinned) },
+      canName && { label: "Rename", keys: "F2", run: () => startRename(sameNow(open)?.closest(".thread-row")) },
+      sameAs(archive?.dataset.archived === "1" ? "Take back from the archive" : "Archive", archive),
+    ],
+    [
+      remove && {
+        label: remove.dataset.verb === "Remove" ? "Remove from Mirk" : "Delete",
+        sure: `Click again to ${String(remove.dataset.verb || "delete").toLowerCase()}`,
+        run: () => deleteChat(sameNow(remove) || remove),
+      },
+    ],
+  ];
+}
+
+/** `remove`: its button, when nothing of it is left in Mirk. `isRail`: the narrow list shows no chats. */
+function projectMenu(name, { remove, isRail } = {}) {
+  const project = state.folders.find((f) => f.folder_name === name);
+  const isFolded = state.collapsedFolders.has(name);
+  const fold = () => {
+    foldProject(name, !isFolded);
+    renderFolderTree();
+  };
+  return [
+    [
+      { label: "New chat", run: () => createNewThread(name) },
+      isRail ? { label: "Show all projects", run: () => applyLeftRailState(false) } : { label: isFolded ? "Show chats" : "Hide chats", run: fold },
+      copies("Copy path", project?.working_dir),
+    ],
+    [
+      remove && {
+        label: "Remove from the list",
+        sure: "Click again to remove",
+        run: () => removeProject(sameNow(remove) || remove),
+      },
+    ],
+  ];
+}
+
+/** The buttons of a message, which are small and stand at its end. */
+function messageMenu(message) {
+  const buttons = [...message.querySelectorAll(".msg-act")].filter(
+    (button) => !button.hidden && !button.disabled && button.getAttribute("aria-disabled") !== "true" && button.dataset.versionStep === undefined
+  );
+  const label = (button) => (button.dataset.msgCopy === undefined ? button.textContent.trim() : "Copy message");
+  return [buttons.map((button) => sameAs(label(button), button))];
+}
+
+/** The text field under the pointer, or null. */
+function textFieldOf(target) {
+  const field = target.closest("input, textarea, [contenteditable]");
+  return field && !NO_TEXT.includes(field.type) ? field : null;
+}
+
+function pickedIn(field) {
+  // Some kinds of fields do not tell where the selection is.
+  const { selectionStart: from, selectionEnd: to, value } = field;
+  return typeof from === "number" ? value.slice(from, to) : String(window.getSelection?.() || "");
+}
+
+/** Pastes as with the keys: what was typed can be taken back, and a picture goes into the message box. */
+async function pasteInto(field) {
+  let text = "";
+  let picture = null;
+  try {
+    if (field.id === "composer-input" && navigator.clipboard.read) {
+      const items = await navigator.clipboard.read();
+      const get = async (kind) => items.find((item) => item.types.includes(kind))?.getType(kind);
+      text = (await (await get("text/plain"))?.text()) || "";
+      const kind = text ? null : items.flatMap((item) => item.types).find((one) => one.startsWith("image/"));
+      if (kind) picture = new File([await get(kind)], "picture.png", { type: kind });
+    } else {
+      text = await navigator.clipboard.readText();
+    }
+  } catch (_) {
+    showToast(`Mirk may not read the clipboard here. Press ${MOD_KEY}V to paste.`, true);
+    return;
+  }
+  // It can have been drawn anew.
+  const now = sameNow(field);
+  if (!now) return showToast(`Press ${MOD_KEY}V to paste.`, true);
+  now.focus();
+  if (picture) {
+    const data = new DataTransfer();
+    data.items.add(picture);
+    takeFiles(data);
+  } else if (text) {
+    // For the field this is typed text.
+    fileMenu.isPasting = true;
+    try {
+      document.execCommand("insertText", false, text);
+    } finally {
+      fileMenu.isPasting = false;
+    }
+  } else {
+    showToast(`There is no text to paste. For a file, press ${MOD_KEY}V.`);
+  }
+}
+
+function fieldMenu(field) {
+  const picked = field.type === "password" ? "" : pickedIn(field);
+  const isFixed = Boolean(field.readOnly || field.disabled);
+  const cut = () => {
+    field.focus();
+    if (!document.execCommand("cut")) showToast(`Press ${MOD_KEY}X to cut.`, true);
+  };
+  const isEmpty = !(field.value ?? field.textContent);
+  return [
+    [
+      { label: "Cut", keys: `${MOD_KEY}X`, off: isFixed || !picked, run: cut },
+      { label: "Copy", keys: `${MOD_KEY}C`, off: !picked, run: () => copyFromMenu(picked) },
+      { label: "Paste", keys: `${MOD_KEY}V`, off: isFixed, run: () => pasteInto(field) },
+    ],
+    [
+      {
+        label: "Select all",
+        keys: `${MOD_KEY}A`,
+        off: isEmpty,
+        run: () => {
+          field.focus();
+          document.execCommand("selectAll");
+        },
+      },
+    ],
+  ];
+}
+
+/** Everything that can be done where `target` is, in groups. */
+function menuFor(target) {
+  const field = textFieldOf(target);
+  if (field) return fieldMenu(field);
+  const groups = [];
+  const selection = window.getSelection?.();
+  const picked = String(selection || "");
+  if (picked.trim() && selection.containsNode?.(target, true)) groups.push([{ label: "Copy", keys: `${MOD_KEY}C`, run: () => copySelection(picked) }]);
+  const link = target.closest("a[href]");
+  // It still knows its address when the place was drawn again.
+  if (link) groups.push([{ label: "Open link", run: () => link.click() }, copies("Copy link", link.href)]);
+  const row = target.closest(".thread-row");
+  if (row) return [...groups, ...chatMenu(row)];
+  const project = target.closest("[data-toggle-folder]");
+  if (project) return [...groups, ...projectMenu(project.dataset.toggleFolder, { remove: project.querySelector("[data-remove-folder]") })];
+  const inRail = target.closest("[data-rail-folder]");
+  if (inRail) return projectMenu(inRail.dataset.railFolder, { isRail: true });
+  if (target.closest(".folder-tree, .rail-folders-stack")) {
+    const isLocal = state.historyTab === "local";
+    return [
+      [
+        sameAs("New chat", document.getElementById("new-chat-top-btn")),
+        isLocal
+          ? sameAs("Open a project", document.getElementById("new-folder-btn"))
+          : { label: "Look for sessions again", run: () => loadRemoteSessions(0, { refresh: true }) },
+      ],
+    ];
+  }
+  const code = target.closest(".code-card");
+  if (code) {
+    const lines = [...code.querySelectorAll(".code-ln")].map((line) => line.textContent);
+    groups.push([copies("Copy code", lines.join("\n"))]);
+  }
+  const change = target.closest("[data-change]");
+  if (change) groups.push([copies("Copy path", change.dataset.change)]);
+  const message = target.closest(".msg-user-wrap, .msg-ai-wrap");
+  if (message) groups.push(...messageMenu(message));
+  return groups;
+}
+
+function menuHtml(groups) {
+  let nr = -1;
+  const item = ({ label, keys, off, sure }) => {
+    nr += 1;
+    return `<div id="app-menu-${nr}" class="app-menu-item${sure ? " is-danger" : ""}" role="menuitem" data-menu-item="${nr}"${
+      off ? ' aria-disabled="true"' : ""
+    }><span class="app-menu-label">${escapeHtml(label)}</span>${keys ? `<kbd aria-hidden="true">${escapeHtml(keys)}</kbd>` : ""}</div>`;
+  };
+  return groups.map((items) => items.map(item).join("")).join('<div class="app-menu-line" role="separator"></div>');
+}
+
+const menuItem = (nr) => appMenu.el.querySelector(`[data-menu-item="${nr}"]`);
+
+/** Which entry Enter takes. It looks the same whether the pointer or a key chose it. */
+function pointInMenu(nr, { isSpoken = false } = {}) {
+  if (nr === appMenu.at) return;
+  menuItem(appMenu.at)?.classList.remove("is-at");
+  appMenu.at = nr;
+  const item = menuItem(nr);
+  if (!item) return void appMenu.el.removeAttribute("aria-activedescendant");
+  item.classList.add("is-at");
+  item.scrollIntoView({ block: "nearest" });
+  appMenu.el.setAttribute("aria-activedescendant", item.id);
+  // The focus stays in the field, so nothing else would say it.
+  if (isSpoken && appMenu.inField) announce(appMenu.items[nr].label);
+}
+
+/** `at`: where the pointer is. `byKeys`: then the first entry is chosen, as somebody goes on with keys. */
+function openMenu(all, at, { byKeys = false, field = null } = {}) {
+  closeMenu({ giveBack: false });
+  const groups = all.map((items) => items.filter(Boolean)).filter((items) => items.length);
+  if (!groups.length) return;
+  if (!appMenu.el) {
+    appMenu.el = document.createElement("div");
+    appMenu.el.id = "app-menu";
+    appMenu.el.className = "app-menu";
+    appMenu.el.tabIndex = -1;
+    appMenu.el.setAttribute("role", "menu");
+    appMenu.el.setAttribute("aria-label", "What can be done here");
+    bindMenu(appMenu.el);
+    document.body.appendChild(appMenu.el);
+  }
+  const { el } = appMenu;
+  Object.assign(appMenu, { items: groups.flat(), at: -1, armed: -1, inField: Boolean(field), back: field ? null : document.activeElement });
+  el.innerHTML = menuHtml(groups);
+  el.classList.add("is-open");
+  const { width, height } = el.getBoundingClientRect();
+  const left = Math.min(at.x, window.innerWidth - width - 8);
+  // Above the pointer when there is no room under it.
+  const top = at.y + height > window.innerHeight - 8 ? at.y - height : at.y;
+  el.style.left = `${Math.max(8, left)}px`;
+  el.style.top = `${Math.min(Math.max(8, top), Math.max(8, window.innerHeight - height - 8))}px`;
+  if (!field) el.focus({ preventScroll: true });
+  if (byKeys) pointInMenu(appMenu.items.findIndex((item) => !item.off), { isSpoken: true });
+  syncSessionPage();
+}
+
+function closeMenu({ giveBack = true } = {}) {
+  if (!isMenuOpen()) return;
+  const { el, back } = appMenu;
+  const hadFocus = document.activeElement === el;
+  Object.assign(appMenu, { items: [], at: -1, armed: -1, back: null });
+  el.classList.remove("is-open");
+  el.innerHTML = "";
+  if (giveBack && hadFocus && back && back !== document.body) sameNow(back)?.focus({ preventScroll: true });
+  syncSessionPage();
+}
+
+function takeFromMenu(nr) {
+  const item = appMenu.items[nr];
+  if (!item || item.off) return;
+  // What cannot be taken back is asked about first. The second half of a double click is no answer.
+  if (item.sure && appMenu.armed !== nr) {
+    Object.assign(appMenu, { armed: nr, armedAt: performance.now() });
+    const el = menuItem(nr);
+    el.classList.add("is-armed");
+    el.querySelector(".app-menu-label").textContent = item.sure;
+    announce(item.sure);
+    return;
+  }
+  if (item.sure && performance.now() - appMenu.armedAt < DOUBLE_CLICK_MS) return;
+  closeMenu();
+  item.run();
+}
+
+/** While the menu is open, the keys belong to it. */
+function keyInMenu(ev) {
+  if (!isMenuOpen() || ["Shift", "Control", "Alt", "Meta"].includes(ev.key)) return;
+  // Somebody goes on writing with an input method, which nothing here can hold back.
+  if (ev.isComposing || ev.keyCode === 229) return void closeMenu();
+  // A shortcut of the page.
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return void closeMenu();
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  const { items, at } = appMenu;
+  const can = items.map((item, nr) => (item.off ? -1 : nr)).filter((nr) => nr >= 0);
+  const go = (nr) => nr !== undefined && pointInMenu(nr, { isSpoken: true });
+  // On Windows this key opens a menu when it is let go.
+  if (ev.key === "ContextMenu") window.addEventListener("keyup", (up) => up.key === "ContextMenu" && up.preventDefault(), { capture: true, once: true });
+  if (ev.key === "Escape" || ev.key === "Tab" || ev.key === "ContextMenu") closeMenu();
+  else if (ev.key === "ArrowDown") go(can.find((nr) => nr > at) ?? can[0]);
+  else if (ev.key === "ArrowUp") go(can.findLast((nr) => nr < at) ?? can.at(-1));
+  else if (ev.key === "Home") go(can[0]);
+  else if (ev.key === "End") go(can.at(-1));
+  else if (ev.key === "Enter" || ev.key === " ") {
+    if (!ev.repeat) takeFromMenu(at);
+  } else if (ev.key.length === 1) {
+    const fits = can.filter((nr) => items[nr].label.toLowerCase().startsWith(ev.key.toLowerCase()));
+    go(fits.find((nr) => nr > at) ?? fits[0]);
+  }
+}
+
+function bindMenu(el) {
+  const nrOf = (ev) => Number(ev.target.closest("[data-menu-item]")?.dataset.menuItem ?? -1);
+  // The focus and what is selected stay where they are.
+  el.addEventListener("mousedown", (ev) => ev.preventDefault());
+  el.addEventListener("pointermove", (ev) => pointInMenu(appMenu.items[nrOf(ev)]?.off ? -1 : nrOf(ev)));
+  el.addEventListener("pointerleave", () => pointInMenu(-1));
+  el.addEventListener("click", (ev) => {
+    // A click elsewhere closes the list in which the field can be.
+    ev.stopPropagation();
+    takeFromMenu(nrOf(ev));
+  });
+}
+
+function onRightClick(ev) {
+  const { target } = ev;
+  if (ev.defaultPrevented || !target?.closest) return;
+  // A finger that stays on a text selects it, and the phone shows its own menu for that.
+  if (ev.pointerType === "touch" && !target.closest(".thread-row, [data-toggle-folder], [data-rail-folder]")) return;
+  ev.preventDefault();
+  if (target.closest(".app-menu")) return;
+  const box = target.getBoundingClientRect();
+  const hasPlace = ev.clientX > 0 || ev.clientY > 0;
+  const at = hasPlace ? { x: ev.clientX, y: ev.clientY } : { x: box.left + 12, y: box.top + Math.min(box.height, 24) };
+  openMenu(menuFor(target), at, { byKeys: ev.button !== 2, field: textFieldOf(target) });
+}
+
+function initMenu() {
+  document.addEventListener("contextmenu", onRightClick);
+  const isOutside = (ev) => !appMenu.el?.contains(ev.target);
+  window.addEventListener("pointerdown", (ev) => isOutside(ev) && closeMenu({ giveBack: false }), true);
+  window.addEventListener("wheel", (ev) => isOutside(ev) && closeMenu(), { capture: true, passive: true });
+  window.addEventListener("resize", () => closeMenu());
+  window.addEventListener("blur", () => closeMenu());
+  window.addEventListener("keydown", keyInMenu, true);
+}
+
 async function copyTextToClipboard(text) {
   try {
     if (navigator.clipboard && window.isSecureContext !== false) {
@@ -15337,7 +17718,9 @@ function bindEvents() {
     state.activeFolder = folder;
     const newestIn = (threads) => chatFamilies(threads.filter((t) => t.folder === folder && isMainChat(t)))[0]?.main;
     const known = state.folders.find((f) => f.folder_name === folder);
-    if (!newestIn(state.threads) && known?.chat_count) await loadOlderOfFolder(folder);
+    // A pinned chat is there however old it is, and says nothing about the newer ones.
+    const fromTheTop = ["local", folderListKey(folder)].flatMap((key) => chatLists.get(key)?.threads || []);
+    if (!newestIn(fromTheTop) && known?.chat_count) await loadOlderOfFolder(folder);
     const newest = newestIn(state.threads);
     // It has chats that could not be loaded: that was said, and an empty one is no answer to it.
     if (newest) await showThread(newest.thread_id);
@@ -15356,6 +17739,10 @@ function bindEvents() {
   smallWindow.addEventListener("change", moveDrawer);
   initPreview();
   initChanges();
+  initRestore();
+  initEdit();
+  initCopies();
+  initMenu();
 
   window.addEventListener("keydown", (ev) => {
     if (trapModalTab(ev)) return;
@@ -15382,6 +17769,14 @@ function bindEvents() {
         closeConnectDialog();
         return;
       }
+      if (isRestoreOpen()) {
+        closeRestore();
+        return;
+      }
+      if (isCopySheetOpen()) {
+        closeCopySheet();
+        return;
+      }
       const skillModal = document.getElementById("skill-install-backdrop");
       if (skillModal?.classList.contains("is-open")) {
         closeModal(skillModal);
@@ -15402,6 +17797,13 @@ function bindEvents() {
             : "effort-pill-btn"
         );
         pill?.focus();
+        return;
+      }
+      const question = folderQuestions.get(state.activeThreadId);
+      if (question && !question.isMaking) {
+        folderQuestions.delete(state.activeThreadId);
+        paintFolderQuestion();
+        document.getElementById("composer-input")?.focus({ preventScroll: true });
         return;
       }
       if (ideRoot.classList.contains("nav-open")) {
@@ -15534,57 +17936,22 @@ function bindEvents() {
     const removeFolderBtn = ev.target.closest("[data-remove-folder]");
     if (removeFolderBtn) {
       ev.stopPropagation();
-      if (!armDestructive(removeFolderBtn, "Remove")) return;
-      const name = removeFolderBtn.getAttribute("data-remove-folder");
-      const givePlace = keepPlaceInList(removeFolderBtn);
-      const res = await api(`/api/v1/folders/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
-      if (!res?.ok && res?.status !== 404) {
-        showToast(await responseErrorText(res, "Could not remove the project"), true);
-        disarmDestructive(removeFolderBtn);
-        return;
-      }
-      showToast(`Removed “${folderLabel(name)}” from projects`);
-      state.folders = state.folders.filter((f) => f.folder_name !== name);
-      if (state.activeFolder === name) state.activeFolder = state.folders[0]?.folder_name || null;
-      await loadFoldersAndThreads(true);
-      givePlace();
+      if (armDestructive(removeFolderBtn, "Remove")) await removeProject(removeFolderBtn);
       return;
     }
 
     const delBtn = ev.target.closest("[data-del-thread]");
     if (delBtn) {
       ev.stopPropagation();
-      if (!armDestructive(delBtn, delBtn.dataset.verb)) return;
-      const id = delBtn.getAttribute("data-del-thread");
-      const title = state.threads.find((t) => t.thread_id === id)?.title || "chat";
-      const givePlace = keepPlaceInList(delBtn);
-      const res = await api(`/api/v1/threads/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
-        () => null
-      );
-      if (!res || (!res.ok && res.status !== 404)) {
-        showToast("Could not delete the chat", true);
-        disarmDestructive(delBtn);
-        return;
-      }
-      // Its copies and earlier parts went with it; its branches are chats of their own from now on.
-      const { deleted } = await res.json().catch(() => ({}));
-      (Array.isArray(deleted) ? deleted : [id]).forEach((gone) => {
-        // First the text: a chat that only closes hands it on.
-        dropDraft(gone);
-        setBoxPictures(gone, []);
-        dropComments(gone);
-        if (state.activeThreadId === gone) closeOpenChat();
-        stageLive.byChat.delete(gone);
-        openApprovals.delete(gone);
-        cardsPutAway.delete(gone);
-        gatedChats.delete(gone);
-        // Known here before the next look at the tools: its session must not come back as a row.
-        const session = toolSessions.byThread.get(gone);
-        if (session) session.deleted = true;
-        forgetRemoteCopy(gone);
-      });
-      showToast(`${delBtn.dataset.verb}d “${title}”`);
-      await loadFoldersAndThreads(true);
+      if (armDestructive(delBtn, delBtn.dataset.verb)) await deleteChat(delBtn);
+      return;
+    }
+
+    const pinBtn = ev.target.closest("[data-pin-row]");
+    if (pinBtn) {
+      ev.stopPropagation();
+      const givePlace = keepPlaceInList(pinBtn);
+      await pinChat(chatOfRow(pinBtn.closest(".thread-row")), !pinBtn.classList.contains("is-pinned"));
       givePlace();
       return;
     }
@@ -15822,7 +18189,7 @@ function bindEvents() {
     cancelActiveTurn({ clearQueue: false });
   });
   document.getElementById("chat-queue")?.addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("[data-queue-send-now], [data-queue-run-now], [data-queue-edit], [data-queue-remove]");
+    const btn = ev.target.closest("[data-queue-send-now], [data-queue-run-now], [data-queue-release], [data-queue-edit], [data-queue-remove]");
     if (!btn || btn.disabled) return;
     const edited = btn.getAttribute("data-queue-edit");
     const queueId = btn.getAttribute("data-queue-remove");
@@ -15831,6 +18198,7 @@ function bindEvents() {
     btn.disabled = true;
     if (edited) await editQueued(edited);
     else if (sentNow) await sendWaitingNow(sentNow);
+    else if (btn.getAttribute("data-queue-release")) await runHeld();
     else await cancelActiveTurn(queueId ? { queueId } : { clearQueue: false });
     disarmDestructive(btn);
     btn.disabled = false;
@@ -15940,6 +18308,12 @@ function bindEvents() {
     if (arbiterPop?.classList.contains("is-open")) {
       positionComposerPopover(arbiterPop, btn);
     }
+  });
+
+  document.getElementById("plan-first-pill-btn")?.addEventListener("click", switchPlanFirst);
+  document.getElementById("chat-scroller")?.addEventListener("click", (ev) => {
+    const row = ev.target.closest("[data-plan-start]")?.closest("[data-plan]");
+    if (row) startPlan(row.dataset.plan);
   });
 
   document.getElementById("permissions-pill-btn")?.addEventListener("click", (ev) => {
@@ -16277,7 +18651,6 @@ const noTerminalNote = (host) => `The terminal works on this computer only, and 
 function syncTerminalChrome() {
   const dock = document.getElementById("workspace-terminal-dock");
   const topBtn = document.getElementById("toggle-terminal-top-btn");
-  const pillBtn = document.getElementById("toggle-terminal-pill-btn");
   const dot = document.getElementById("terminal-pill-dot");
   const cwdEl = document.getElementById("terminal-cwd-badge");
   const prefixEl = document.getElementById("terminal-prompt-prefix");
@@ -16298,11 +18671,6 @@ function syncTerminalChrome() {
     topBtn.setAttribute("aria-disabled", computer ? "true" : "false");
     topBtn.title = computer ? noTerminalNote(computer) : "Toggle workspace terminal (Ctrl+`)";
   }
-  if (pillBtn) {
-    pillBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    pillBtn.hidden = Boolean(computer);
-  }
-
   const anyRunning = Boolean(termState.runningCmdId) || termState.entries.some((e) => e.running);
   const failedEntry = latestFailedTerminalEntry();
 
@@ -16695,7 +19063,6 @@ async function fixTerminalFailureWithAi(cmdId) {
 
 function bindTerminalDockEvents() {
   document.getElementById("toggle-terminal-top-btn")?.addEventListener("click", toggleTerminalDock);
-  document.getElementById("toggle-terminal-pill-btn")?.addEventListener("click", toggleTerminalDock);
   document.getElementById("terminal-close-btn")?.addEventListener("click", () => setTerminalDockOpen(false, false));
   document.getElementById("terminal-kill-btn")?.addEventListener("click", killActiveTerminalCommand);
   document.getElementById("terminal-clear-btn")?.addEventListener("click", clearActiveTerminal);

@@ -75,6 +75,9 @@ impl AgentKind {
 #[serde(rename_all = "snake_case")]
 pub enum Access {
     ReadOnly,
+    /// It only looks around and makes a plan. This belongs to one message and is no
+    /// [`mirk_core::PermissionMode`]: what the person chose counts again for the work.
+    Plan,
     Ask,
     AutoEdit,
     /// The tool checks by itself which commands need no question.
@@ -244,6 +247,16 @@ pub struct TurnOutcome {
     pub session_id: Option<String>,
     pub status: TurnStatus,
     pub usage: Option<MorseUsage>,
+    /// The plan, when this turn was there to make one and the tool has a signal of its own for it.
+    /// The reply is the same text then.
+    pub plan: Option<mirk_core::planning::Proposal>,
+}
+
+#[cfg(test)]
+impl TurnOutcome {
+    fn plan_text(&self) -> Option<&str> {
+        self.plan.as_ref().map(|plan| plan.plan.as_str())
+    }
 }
 
 /// The texts are complete sentences for the person.

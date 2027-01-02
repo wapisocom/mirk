@@ -853,6 +853,11 @@ fn run_native_frameless_window(
         })
         .with_devtools(cfg!(debug_assertions))
         .with_browser_accelerator_keys(cfg!(debug_assertions))
+        // The page has its own menu. That of WebView2 offers to save or to print the page. Without it
+        // there is none at all in a preview, where the keys do the same.
+        .with_default_context_menus(false)
+        // "Paste" in that menu. WebView2 would ask for it like for a page of the web.
+        .with_clipboard(true)
         .with_document_title_changed_handler(move |title| {
             let _ = title_proxy.send_event(DesktopCmd::PageTitle(title));
         })

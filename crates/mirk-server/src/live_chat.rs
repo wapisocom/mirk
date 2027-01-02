@@ -151,6 +151,9 @@ impl AppState {
             Some((kind, session.id, path, stamp))
         });
         let sessions: Vec<_> = sessions.collect();
+        if sessions.is_empty() {
+            return self.nobody_works_outside(&thread);
+        }
         // Another window may show the same chat. It tells all of them.
         let mut all: Vec<_> = sessions
             .iter()
@@ -268,6 +271,11 @@ impl AppState {
             thread_id: id.clone(),
             plan,
         });
+    }
+
+    /// The chat has no session any more in which somebody could work.
+    pub(crate) fn nobody_works_outside(&self, thread: &mirk_store::ChatThreadSummary) {
+        self.show_work(thread, AgentKind::Claude, Work::default());
     }
 
     fn show_work(&self, thread: &mirk_store::ChatThreadSummary, kind: AgentKind, work: Work) {

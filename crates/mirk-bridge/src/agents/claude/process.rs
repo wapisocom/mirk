@@ -25,6 +25,9 @@ pub(super) struct Process {
     lines: JsonLines<ChildStdout>,
     input: mpsc::UnboundedSender<Value>,
     requests: u64,
+    /// Whether it asks before everything that changes something, once it is in plan mode. One that was
+    /// started with full access never does, and neither does one with rules "for this chat".
+    pub(super) asks_for_all: bool,
     pub(super) watch: Watch,
 }
 
@@ -56,6 +59,7 @@ impl Process {
             watch: Watch::new(input.downgrade()),
             input,
             requests: 0,
+            asks_for_all: false,
         })
     }
 

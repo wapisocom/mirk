@@ -894,6 +894,9 @@ impl AppState {
         if is_marked || before != names {
             self.tell_remote_sessions_changed();
         }
+        if is_marked {
+            self.tell_chats_changed();
+        }
     }
 
     /// Asks the connected computers in the background which sessions they have. Those that want a
@@ -958,6 +961,7 @@ impl AppState {
         let mark = || {
             if info.remote && crate::agent_sessions::mark_remote(&self.store, &[mark_of(session)]) {
                 self.tell_remote_sessions_changed();
+                self.tell_chats_changed();
             }
             let mut names = session.names.iter();
             names.try_for_each(|name| self.remove_empty_copy(name))

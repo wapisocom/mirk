@@ -134,6 +134,7 @@ function withContents(box, document) {
         querySelectorAll: (selectors) => all.filter((other) => within(other) && fits(other, selectors)),
         querySelector: (selectors) => el.querySelectorAll(selectors)[0] || null,
         focus: () => (document.activeElement = el),
+        click: () => box.fire("click", el),
       });
       all.push(el);
       if (!closed && !["input", "br", "img"].includes(tag)) open.push(el);
@@ -718,7 +719,7 @@ test("a session that became remote without a new message brings the list up to d
   };
   assert.equal(await loads(), 0);
   total = 3;
-  assert.equal(await loads(), 2);
+  assert.equal(await loads(), 3);
   assert.equal(await loads(), 0);
 });
 
@@ -745,6 +746,21 @@ test("the tools are asked about their sessions in both tabs", async () => {
   await page.run("loadToolSessions()");
   assert.match(page.element("folder-tree-container").innerHTML, /data-run-id="s1"/);
   assert.equal(page.element("running-now").innerHTML, "", "never twice");
+});
+
+test("a running session whose chat is in the closed archive is shown above the list", async () => {
+  const page = openRemotePage();
+  const running = () => {
+    page.run("renderRunningNow()");
+    return page.element("running-now").innerHTML.includes('data-run-id="s1"');
+  };
+  page.run(`state.historyTab = "local"; toolSessions.list = ${JSON.stringify([remoteSession("s1", { thread_id: "part" })])}`);
+  page.run('state.threads = [{ thread_id: "part", part: "earlier", main_id: "main" }, { thread_id: "main" }]');
+  assert.equal(running(), false, "it is in the list");
+  page.run("state.threads[1].archived = true");
+  assert.equal(running(), true);
+  page.run("archive.open = true");
+  assert.equal(running(), false);
 });
 
 test("Remote holds no sign-in, only a way to the tools that need one", () => {
@@ -1234,7 +1250,7 @@ test("the open chat leaves its project when it is put away", async () => {
   const page = openLivePage((method, path, body) => {
     if (method === "PATCH") return ({ archived } = body) && {};
     if (path === "/api/v1/threads/alone?last=1") return { ...chat("alone", "IDLE"), thread: own() };
-    if (path.includes("origin=remote")) return { threads: [] };
+    if (path.includes("origin=remote") || path.includes("pinned=true")) return { threads: [] };
     if (path.startsWith("/api/v1/threads?")) return { threads: archived ? [local("b", "14")] : [own(), local("b", "14")], archived_total: Number(archived) };
   });
   page.run(`state.historyTab = "local"; state.activeThread = ${JSON.stringify(own())}; state.activeThreadId = "alone"`);
@@ -1761,7 +1777,7 @@ test("menus, dialogs, the stage and the narrow sidebar cover the page", async ()
   const { querySelectorAll } = page.document;
   const lies = (left) => () => {
     page.document.querySelectorAll = (selector) =>
-      selector === ".popover-menu.is-open"
+      selector === ".popover-menu.is-open, .app-menu.is-open"
         ? [Object.assign(fakeElement(), { getBoundingClientRect: () => box(left, 150) })]
         : querySelectorAll(selector);
   };
@@ -2928,7 +2944,6 @@ test("a chat of another computer offers nothing that needs the files of this one
   suggest();
   await settled();
   assert.equal(page.element("workspace-terminal-dock").hidden, true);
-  assert.equal(page.element("toggle-terminal-pill-btn").hidden, true);
   assert.match(page.element("toggle-terminal-top-btn").title, /works on this computer only/);
   page.run("toggleTerminalDock()");
   assert.equal(page.element("workspace-terminal-dock").hidden, true);
@@ -2938,7 +2953,6 @@ test("a chat of another computer offers nothing that needs the files of this one
   assert.ok(!page.requests.some(({ path }) => /\/terminal|\/skills\/installed/.test(path)));
   page.show("a");
   assert.equal(page.element("workspace-terminal-dock").hidden, false);
-  assert.equal(page.element("toggle-terminal-pill-btn").hidden, false);
 });
 
 /** The window of Mirk with the copy of session "A" open; the daemon says `opened` is its chat. */
@@ -7996,4 +8010,2183 @@ test("the markup of the tab Changes has everything that the page looks for", () 
   const ids = new Set(fs.readFileSync(SCRIPT, "utf8").match(/(?<=(?:getElementById|\bel)\(")(?:chg-|comments-note|drawer-tab-changes)[\w-]*(?=")/g));
   assert.ok(ids.size > 15);
   ids.forEach((id) => assert.match(html, new RegExp(`id="${id}"`), id));
+});
+
+/* ---------- Restore files ---------- */
+const filesNote = (more = {}) => ({ aim: "message", done: 7, deleted: 1, planned: 7, message_id: "user-t1", title: "Make <it> blue", ...more });
+const RESTORE = {
+  stamp: "s1", title: "Make <it> blue", notes: [], blocked_by: [], running: [],
+  files: [{ path: "src/a.rs", what: "back" }, { path: "b.css", what: "delete" }, { path: "notes.md", what: "back", doubt: "Changed after the answer" }],
+  left: [{ path: "logo.png", words: "Not a text file, or larger than 1 MB" }],
+};
+/** A chat with two messages whose answers changed files, and a service that answers `restore`. */
+async function openRestorePage(restore = () => null) {
+  const page = openPage((method, path, body) => {
+    if (path.includes("/restore")) return restore(method, path, body) || RESTORE;
+  });
+  const said = [["user", "user-t1"], ["assistant", "t1", changed({ task: "t1" })], ["user", "user-t2"], ["assistant", "t2", changed({ files: 0 })]];
+  const messages = said.map(([role, id, work]) => ({ message_id: id, role, content: id, created_at: new Date().toISOString(), ...(work && { work }) }));
+  page.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", "IDLE"), messages })})`);
+  page.run('toasts = []; showToast = (text) => toasts.push(text); openModal = (el) => el.classList.add("is-open"); closeModal = (el) => el.classList.delete("is-open");');
+  await settle();
+  return page;
+}
+const restoreBody = (page) => page.element("restore-body").innerHTML;
+
+test("files can go back where a later answer changed some, and elsewhere the page says why not", async () => {
+  const page = await openRestorePage();
+  const why = (at) => page.run(`whyNotRestored(${at})`);
+  assert.equal(why(0), "");
+  assert.equal(why(2), "Git shows no changed files after this message.");
+  page.run('state.messages[3].work.sight = "none"');
+  assert.match(why(2), /^Mirk could not see what was changed after this message\. It needs Git/);
+  page.run("delete state.messages[3].work");
+  assert.equal(why(2), "Mirk does not know what was changed after this message.");
+  page.run('state.messages[3].message_id = "restore-1"');
+  assert.match(why(2), /^Git shows no changed files/, "a note of Mirk is no answer");
+  page.run('isWorking = isSessionWorking; isSessionWorking = () => true');
+  assert.match(why(2), /^The agent is still working/);
+  assert.equal(why(0), "", "an earlier message opens the dialog, which waits");
+  page.run("isSessionWorking = isWorking");
+  page.run("state.messages[0].selection_reason = READ_DURING_ANSWER");
+  assert.match(why(0), /^The agent read this while it was answering/);
+  page.run('state.activeThread.computer = "box"');
+  assert.equal(why(0), "Restore files works only in projects on this computer.");
+});
+
+test("the dialog shows what goes back, what needs a word and what stays, and writes only what was agreed to", async () => {
+  const asked = [];
+  const page = await openRestorePage((method, path, body) => {
+    asked.push([method, path.replace(/.*\/restore/, ""), body]);
+    return method === "POST" && { task: "restore-1", done: 3, deleted: 1, not_done: [] };
+  });
+  page.run('openRestore({ message: "user-t1" })');
+  assert.match(restoreBody(page), /Looking at the files/);
+  assert.equal(page.element("restore-go").hidden, true);
+  await settle();
+  page.run("initRestore()");
+  const html = restoreBody(page);
+  assert.match(html, /As before your message <b>Make &lt;it&gt; blue<\/b>[^]*<span>src\/<\/span>a\.rs[^]*b\.css[^]*deleted[^]*1 file may hold other changes[^]*notes\.md[^]*Changed after the answer[^]*1 file is left as it is[^]*logo\.png[^]*Not a text file/);
+  assert.doesNotMatch(html, / checked/);
+  assert.equal(page.element("restore-go").textContent, "Restore 2 files");
+  await page.element("restore-body").fire("change", { dataset: { restoreAlso: "notes.md" }, checked: true });
+  assert.equal(page.element("restore-go").textContent, "Restore 3 files");
+  await page.run("goRestore()");
+  assert.deepEqual(asked.map(([method, query]) => `${method} ${query}`), ["GET ?message=user-t1", "POST ?"]);
+  assert.deepEqual(asked[1][2], { message: "user-t1", stamp: "s1", also: ["notes.md"] });
+  assert.equal(page.run("isRestoreOpen()"), false);
+  assert.equal(page.run("toasts.join()"), "3 files restored. You can undo it at the end of the chat.");
+});
+
+test("an empty list promises nothing that Mirk does not know", async () => {
+  let notes = [];
+  const page = await openRestorePage(() => ({ ...RESTORE, files: [], left: [], notes }));
+  const look = async () => {
+    page.run('openRestore({ message: "user-t1" })');
+    await settle();
+    return restoreBody(page);
+  };
+  assert.match(await look(), /The files are already as they were before this message\./);
+  notes = ["There may be more changed files."];
+  const html = await look();
+  assert.match(html, /Mirk knows of no file that it can restore\.[^]*There may be more changed files\./);
+  assert.doesNotMatch(html, /already/);
+});
+
+test("a list that is not true any more comes back as the new one, and nothing else closes the dialog", async () => {
+  let said = [409, { error: "Files changed in the meantime. This is the new list.", code: "plan_changed", plan: { ...RESTORE, stamp: "s2", files: RESTORE.files.slice(0, 1) } }];
+  const page = await openRestorePage((method) => method === "POST" && said);
+  page.run('openRestore({ message: "user-t1" })');
+  await settle();
+  page.run('restoring.also.add("notes.md")');
+  await page.run("goRestore()");
+  assert.match(restoreBody(page), /restore-notice[^>]*>Files changed in the meantime/);
+  assert.equal(page.element("restore-go").textContent, "Restore 1 file");
+  assert.equal(page.run("restoring.also.size"), 0, "what is not in the list is not agreed to");
+  said = [507, { error: "Is the disk full?", code: "not_saved" }];
+  await page.run("goRestore()");
+  assert.equal(page.element("restore-problem").textContent, "Is the disk full?");
+  assert.equal(page.run("isRestoreOpen()"), true);
+  assert.equal(page.element("restore-go").disabled, false);
+});
+
+test("who works in the folder is named, and nothing can be written until then", async () => {
+  const one = (more) => ({ thread_id: "b", title: "Fix <x>", is_here: false, kind: "answer", ...more });
+  let plan = { ...RESTORE, blocked_by: [one(), one({ is_here: true }), one({ kind: "agent", id: "g1" })], running: [one({ kind: "command", title: "npm run dev", id: "c1" })] };
+  const page = await openRestorePage(() => plan);
+  page.run('announce = () => {}; setTimeout = (what) => (again = what); openRestore({ message: "user-t1" })');
+  await settle();
+  const html = restoreBody(page);
+  assert.match(html, /<b>Fix &lt;x&gt;<\/b> is working in this folder\.[^]*data-restore-act="open"[^]*This chat is still working\.[^]*data-restore-act="stop"[^]*in the background: [^]*data-restore-act="end"[^]*data-task="g1"[^]*npm run dev<\/b> is running in this folder/);
+  assert.equal(page.element("restore-go").disabled, true);
+  plan = { ...RESTORE, running: plan.running };
+  await page.run("again()");
+  assert.equal(page.element("restore-go").disabled, false, "a command holds nothing up");
+});
+
+test("the line in the chat says what was done, and offers what can still be done", async () => {
+  const page = await openRestorePage();
+  const line = (more, at = new Date().toISOString()) =>
+    page.run(`messageHtml(${JSON.stringify({ role: "assistant", message_id: "restore-1", content: "For the agent", created_at: at, work: { ...changed({ task: "restore-1" }), by_mirk: filesNote(more) } })}, 0)`);
+  assert.match(line(), /7 files are as before &quot;Make &lt;it&gt; blue&quot;<\/span>[^]*data-changes-task="restore-1">See what changed[^]*data-restore-undo="restore-1">Undo/);
+  assert.match(line({ done: 1, planned: 3, left: [["a.txt", "in_use"], ["b.txt", "in_use"]] }), /1 of 3 files are as before [^]*\. Not a\.txt and 1 more file</);
+  assert.match(line({ done: 1, planned: 1 }), /1 file is as before/);
+  assert.match(line({ done: 2, is_broken: true }), /Mirk was closed while it restored files\. 2 of 7 are as before[^]*data-restore-rest="user-t1"[^]*data-restore-undo/);
+  assert.match(line({ is_undone: true }), /<span>Undone<\/span>/);
+  for (const html of [line({ is_undone: true }), line({}, "2026-11-01T10:00:00Z")]) assert.doesNotMatch(html, /data-restore-undo/);
+  // What an undo wrote over can come back too.
+  assert.match(line({ aim: "undo" }), /Undone: 7 files are back as they were<\/span>[^]*data-restore-undo="restore-1">Undo/);
+  assert.match(line({ aim: "undo", done: 1, planned: 1 }), /Undone: 1 file is back as it was</);
+  assert.doesNotMatch(line({ aim: "undo", is_broken: true }), /data-restore-rest/);
+});
+
+test("undo takes one click, and asks only when files were changed since", async () => {
+  let said = { task: "restore-2", done: 7, deleted: 0, not_done: [] };
+  const asked = [];
+  const page = await openRestorePage((method, _, body) => (asked.push(body), method === "POST" && said));
+  page.window.btn = { textContent: "Undo" };
+  await page.run('undoRestore("restore-1", btn)');
+  assert.deepEqual(asked, [{ undo: "restore-1", only_if_clean: true }]);
+  assert.equal(page.run("toasts.join()"), "7 files are back as they were.");
+  said = [409, { error: "Some files were changed since.", code: "not_clean", plan: RESTORE }];
+  await page.run('undoRestore("restore-1", btn)');
+  assert.equal(page.run("isRestoreOpen()"), true);
+  assert.match(restoreBody(page), /Some files were changed since\.[^]*As they were before Mirk wrote them/);
+  assert.equal(page.element("restore-title").textContent, "Undo");
+  assert.equal(page.element("restore-go").textContent, "Undo for 2 files");
+  assert.equal(page.window.btn.textContent, "Undo");
+});
+
+test("a line that is far up says too that it was undone, but only when nothing of it is left", async () => {
+  let undone;
+  const page = await openRestorePage((method) => method === "POST" && { task: "restore-2", done: 1, deleted: 0, not_done: [], undone });
+  page.run(`state.messages.push({ message_id: "restore-1", role: "assistant", content: "", work: { task: "restore-1", by_mirk: ${JSON.stringify(filesNote())} } })`);
+  page.window.btn = { textContent: "Undo" };
+  const isUndone = () => page.run("state.messages.at(-1).work.by_mirk.is_undone") === true;
+  await page.run('undoRestore("restore-1", btn)');
+  assert.equal(isUndone(), false);
+  undone = "restore-1";
+  await page.run('undoRestore("restore-1", btn)');
+  assert.equal(isUndone(), true);
+});
+
+test("the dialog belongs to its chat: it closes when another one opens", async () => {
+  const page = await openRestorePage();
+  page.run('openRestore({ message: "user-t1" })');
+  await settle();
+  page.run(`applyThreadPayload(${JSON.stringify(chat("a", "IDLE"))})`);
+  assert.equal(page.run("isRestoreOpen()"), true);
+  page.run(`applyThreadPayload(${JSON.stringify(chat("b", "EXECUTING"))})`);
+  assert.equal(page.run("isRestoreOpen()"), false);
+});
+
+test("nobody agrees to files that the dialog does not show", async () => {
+  const files = Array.from({ length: 130 }, (_, nr) => ({ path: `f${nr}.txt`, what: "delete", doubt: "It may be yours." }));
+  const page = await openRestorePage(() => ({ ...RESTORE, files }));
+  page.run('openRestore({ message: "user-t1" }); initRestore()');
+  await settle();
+  assert.doesNotMatch(restoreBody(page), /f129\.txt/);
+  assert.match(restoreBody(page), /data-restore-more>Show 30 more files</);
+  await page.element("restore-body").fire("click", { closest: (what) => what === "[data-restore-more]" && {} });
+  assert.match(restoreBody(page), /f129\.txt/);
+  await page.run("loadRestore()");
+  assert.match(restoreBody(page), /f129\.txt/, "a new look at the files does not hide them again");
+  page.run('openRestore({ message: "user-t1" })');
+  await settle();
+  assert.doesNotMatch(restoreBody(page), /f129\.txt/);
+});
+
+test("a command that was stopped in the dialog is asked for until it is gone", async () => {
+  const one = { thread_id: "b", title: "npm run dev", is_here: false, kind: "command", id: "c1" };
+  let plan = { ...RESTORE, running: [one] };
+  const page = await openRestorePage(() => plan);
+  page.run('announce = () => {}; setTimeout = (what) => what === loadRestore && (again = what); again = null; openRestore({ message: "user-t1" })');
+  await settle();
+  assert.equal(page.run("again"), null, "a command alone is no reason to look again");
+  await page.run('actOnRestoreBlocker({ restoreAct: "end", thread: "b", task: "c1" })');
+  await settle();
+  assert.match(restoreBody(page), /npm run dev[^]*Stopping…/);
+  assert.doesNotMatch(restoreBody(page), /data-restore-act="end"/);
+  page.run("restoring.ending.until = 0");
+  await page.run("again()");
+  assert.match(page.run("toasts.join()"), /"npm run dev" did not stop/);
+  assert.match(restoreBody(page), /data-restore-act="end"/);
+  plan = RESTORE;
+  await page.run("loadRestore()");
+  assert.doesNotMatch(restoreBody(page), /npm run dev/);
+});
+
+test("a refusal that nobody sees a list for says that nothing was done", async () => {
+  const said = [409, { error: "Files changed in the meantime. This is the new list.", code: "plan_changed", plan: RESTORE }];
+  const page = await openRestorePage((method) => method === "POST" && said);
+  page.run('openRestore({ message: "user-t1" })');
+  await settle();
+  const going = page.run("goRestore()");
+  page.run("closeRestore()");
+  await going;
+  assert.match(page.run("toasts.join()"), /^Nothing was restored: [^]*Open Restore files again\.$/);
+});
+
+test("a restore is no answer: the tab Changes stays at the answer and says what came after it", async () => {
+  const page = await openRestorePage();
+  page.run(`state.messages.push({ message_id: "restore-1", role: "assistant", content: "", work: { task: "restore-1", files: 2, sight: "none", by_mirk: ${JSON.stringify(filesNote())} } })`);
+  assert.equal(page.run("latestChange()"), "t1");
+  assert.match(page.run("changesWhenHtml()"), /Files were restored after this answer/);
+  page.run('changes.picked = "restore-1"');
+  assert.match(page.run("changesWhenHtml()"), /Mirk wrote these files[^]*Go to the latest/);
+});
+
+test("the markup of the dialog has everything that the page looks for", () => {
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const ids = new Set(fs.readFileSync(SCRIPT, "utf8").match(/(?<=(?:getElementById|\bel)\(")restore-[\w-]*(?=")/g));
+  assert.ok(ids.size > 7);
+  ids.forEach((id) => assert.match(html, new RegExp(`id="${id}"`), id));
+});
+
+/** A chat with these messages: "? text" asks for a plan, "! text" is one, "> text" starts it, "a: text" is an answer. */
+function planChat(said, { status = "COMPLETED", queue = [], states = {} } = {}) {
+  const marks = { "?": { is: "asked" }, "!": { is: "proposed" }, ">": { is: "started", plan: "m-1" } };
+  const messages = said.map((line, i) => {
+    const [kind, content] = [line[0], line.slice(2).trim()];
+    const role = kind === "!" || kind === "a" ? "assistant" : "user";
+    const message_id = role === "user" ? `user-${i}` : `m-${i}`;
+    const more = role === "assistant" && { model_name: "Fable 5", model_slug: "claude-fable", effort: "High" };
+    return { message_id, role, content, ...more, ...(marks[kind] && { planning: marks[kind] }), ...(kind === "!" && { plan_state: states[message_id] || "waiting" }) };
+  });
+  return { ...chat("a", status), messages, session: { state: status, pending_queue: queue } };
+}
+const PLAN_MODELS = [
+  { slug: "claude-fable", name: "Fable 5", provider_id: "claude_code" },
+  { slug: "gpt", name: "GPT", provider_id: "openai_codex" },
+  { slug: "llama", name: "Llama", provider_id: "ollama" },
+];
+function openPlans(said, options = {}, answer = () => undefined) {
+  const page = openComposer((method, path, body) => {
+    const other = answer(method, path, body);
+    if (other) return other;
+    if (path.endsWith("/route/preview")) return { active_models: PLAN_MODELS, can_plan: body.model_override !== "llama" };
+    if (isAbout(path, "messages")) return [202, { ...chat("a", "EXECUTING", "started") }];
+  });
+  page.run(`toasts = []; showToast = (text) => toasts.push(text); state.activeModels = ${JSON.stringify(PLAN_MODELS)};`);
+  page.open = (...of) => page.run(`applyThreadPayload(${JSON.stringify(planChat(...of))})`);
+  page.pill = page.element("plan-first-pill-btn");
+  const kept = new Map();
+  page.pill.setAttribute = (name, value) => kept.set(name, value);
+  page.pill.getAttribute = (name) => kept.get(name) ?? null;
+  page.open(said, options);
+  page.isOn = () => page.pill.getAttribute("aria-pressed") === "true";
+  page.html = (at) => page.run(`messageHtml(state.messages[${at}], ${at})`);
+  page.sent = () => page.requests.filter(({ path }) => isAbout(path, "messages")).map(({ body }) => body);
+  return page;
+}
+
+test("Plan first is for the next message, and stays on as long as the plan is talked about", async () => {
+  const page = openPlans(["u: Hello", "a: Hi"]);
+  assert.equal(page.isOn(), false);
+  assert.match(page.box.placeholder, /^Ask Mirk/);
+  await page.pill.fire("click");
+  await settle();
+  assert.equal(page.isOn(), true);
+  assert.equal(page.box.placeholder, "What should be planned?");
+  const previews = page.requests.filter(({ path }) => path.endsWith("/route/preview"));
+  assert.equal(previews.at(-1).body.plan_first, true);
+  await page.write("Add a login");
+  page.run("sendPrompt()");
+  await settle();
+  assert.equal(page.sent()[0].plan_first, true);
+  assert.equal(page.run("state.messages.at(-1).planning.is"), "asked");
+  assert.match(page.html(2), /msg-user-note">Plan first</);
+  assert.equal(page.isOn(), true);
+
+  const asks = openPlans(["? Add a login", "a: Postgres or SQLite?"]);
+  assert.equal(asks.isOn(), true, "a question of the model is answered with it");
+  assert.equal(asks.box.placeholder, "Answer here. It goes on with the plan.");
+  asks.open(["? Add a login", "! 1. A"]);
+  assert.equal(asks.box.placeholder, "What should change in the plan? Or press Start.");
+  asks.open(["? Add a login", "! 1. A", "> Start with the plan.", "a: Done"], { states: { "m-1": "started" } });
+  assert.equal(asks.isOn(), false);
+  assert.match(asks.box.placeholder, /^Ask Mirk/);
+});
+
+test("the choice belongs to the message in the box, in each chat", async () => {
+  const page = openPlans(["u: Hello", "a: Hi"]);
+  await page.pill.fire("click");
+  await page.write("Later");
+  page.show("b");
+  assert.equal(page.isOn(), false);
+  page.open(["u: Hello", "a: Hi"]);
+  assert.equal(page.isOn(), true);
+  assert.equal(page.box.value, "Later");
+  // What is turned off stays off, although a plan is talked about.
+  page.open(["? Add a login", "! 1. A"]);
+  await page.pill.fire("click");
+  page.show("b");
+  page.open(["? Add a login", "! 1. A"]);
+  assert.equal(page.isOn(), false);
+  await page.write("Something else");
+  page.run("sendPrompt()");
+  await settle();
+  assert.equal(page.sent()[0].plan_first, undefined);
+});
+
+test("a waiting message that only asks for a plan comes back as such", async () => {
+  const waiting = { queue_id: "q1", task_id: "t-1", prompt: "Docs", chat: { request: { plan_first: true } } };
+  const page = openPlans(["u: Hello", "a: Hi"], { status: "EXECUTING", queue: [waiting] }, (_, path) =>
+    isAbout(path, "cancel") ? { ...planChat(["u: Hello", "a: Hi"], { status: "EXECUTING" }), removed: true } : undefined
+  );
+  assert.match(page.run("pendingQueueHtml()"), /Queued #1<\/strong> · Plan first · Runs after this answer/);
+  await page.run('editQueued("q1")');
+  assert.equal(page.box.value, "Docs");
+  assert.equal(page.isOn(), true);
+});
+
+test("the switch goes along into the chat that opens", async () => {
+  const page = openPlans(["u: Hello", "a: Hi"]);
+  page.run("gone = new Promise((done) => (opens = done)); whileLeaving(gone)");
+  await page.pill.fire("click");
+  assert.equal(page.isOn(), true);
+  await page.write("Add a login");
+  page.show("b");
+  assert.deepEqual([page.isOn(), page.box.value], [true, "Add a login"]);
+  page.open(["u: Hello", "a: Hi"]);
+  assert.deepEqual([page.isOn(), page.box.value], [false, ""]);
+  page.show("b");
+  assert.equal(page.isOn(), true);
+});
+
+test("a wish for a plan is not lost when a message comes back", async () => {
+  const joined = (page, one, two) => page.run(`joinedDraft(${JSON.stringify(one)}, ${JSON.stringify(two)}).planFirst`);
+  const page = openPlans(["u: Hello", "a: Hi"]);
+  assert.equal(joined(page, { prompt: "Work", planFirst: false }, { prompt: "Login", planFirst: true }), true);
+  assert.equal(joined(page, { prompt: "Login", planFirst: true }, { prompt: "Work", planFirst: false }), true);
+  assert.equal(joined(page, { prompt: "Work", planFirst: false }, { prompt: "", planFirst: true }), false, "nothing is written there");
+  assert.equal(joined(page, { prompt: "Work" }, undefined), undefined);
+  // On without a click: the last message asked for a plan.
+  const asks = openPlans(["? Add a login", "a: Postgres or SQLite?"]);
+  await asks.write("Postgres");
+  asks.run('giveBack("a", { prompt: "Docs", planFirst: false })');
+  assert.deepEqual([asks.isOn(), asks.box.value], [true, "Docs\n\nPostgres"]);
+});
+
+test("/compact and Start leave the switch as the person meant it", async () => {
+  const page = openPlans(["u: Hello", "a: Hi"]);
+  await page.pill.fire("click");
+  await page.write("/compact");
+  await page.run("sendPrompt()");
+  assert.equal(page.isOn(), true);
+  assert.equal(page.sent()[0].plan_first, undefined);
+
+  const plan = openPlans(["? Add a login", "! 1. A"]);
+  plan.run("state.planFirst = true; keepDraft(); said = []; announce = (text) => said.push(text)");
+  plan.run('document.activeElement = { closest: (what) => what === "[data-plan]" && {} }; boxFocused = 0; document.getElementById("composer-input").focus = () => ++boxFocused; startPlan("m-1")');
+  await settle();
+  assert.equal(plan.sent()[0].starts_plan, "m-1");
+  assert.equal(plan.isOn(), false, "the next message is not about a plan");
+  assert.deepEqual([plan.run("said.join()"), plan.run("boxFocused")], ["The plan is started.", 1]);
+});
+
+test("what became of an earlier plan is told with the last messages", () => {
+  const page = openPlans(["? Add a login", "! 1. A", "u: Hi", "a: Hello"], { states: { "m-1": "left" } });
+  const now = (states) => page.run(`withLastMessages(state.messages, state.messages.slice(-1), 4, ${JSON.stringify(states)})`);
+  assert.equal(now({ "m-1": "started" })[1].plan_state, "started");
+  assert.equal(now({ "m-1": "left" })[1], page.run("state.messages[1]"), "it is not drawn again");
+  assert.equal(now(undefined)[1].plan_state, "left");
+});
+
+test("what the agent wrote beside its plan stands above the card", () => {
+  const page = openPlans(["? Why not SQLite?", "! 1. A"]);
+  assert.doesNotMatch(page.html(1), /ai-prose"[^]*class="proposal"/);
+  page.run('state.messages[1].planning.said = "**Two** writers."');
+  assert.match(page.html(1), /<div class="ai-prose">[^]*<strong>Two<\/strong> writers[^]*<section class="proposal"/);
+});
+
+test("a model that cannot plan is not asked for a plan", async () => {
+  const page = openPlans(["u: Hello", "a: Hi"]);
+  page.run('pinModel(openComputer(), "llama"); updateLivePreview()');
+  await settled();
+  assert.equal(page.pill.getAttribute("aria-disabled"), "true");
+  await page.pill.fire("click");
+  assert.equal(page.isOn(), false);
+  assert.match(page.run("toasts.at(-1)"), /^Llama cannot plan first\. Choose Auto or/);
+  // It was on when the model was chosen: nothing goes out as work.
+  page.run('state.planFirst = true; renderComposerPills()');
+  assert.equal(page.pill.getAttribute("aria-disabled"), "false");
+  await page.write("Add a login");
+  await page.run("sendPrompt()");
+  assert.equal(page.sent().length, 0);
+  assert.match(page.run("toasts.at(-1)"), /or turn Plan first off\.$/);
+  assert.equal(page.box.value, "Add a login");
+  await page.pill.fire("click");
+  assert.equal(page.isOn(), false);
+  // Nobody knows yet about another one.
+  page.run('pinModel(openComputer(), "gpt")');
+  assert.equal(page.run("whyNoPlan()"), "");
+  // With a plan an "ok" starts the work, and that it can do.
+  page.open(["? Add a login", "! 1. A"]);
+  page.run('pinModel(openComputer(), "llama"); state.canPlan = false');
+  await page.write("ok");
+  await page.run("sendPrompt()");
+  assert.equal(page.sent().at(-1).prompt, "ok");
+});
+
+test("the card of a plan has one button as long as the plan can be started", () => {
+  const page = openPlans(["? Add a login", "! 1. **A**"]);
+  const card = (state) => {
+    page.run(`state.messages[1].plan_state = "${state}"`);
+    return page.html(1);
+  };
+  assert.match(card("waiting"), /class="proposal"[^]*<strong>Plan<\/strong><\/div>[^]*<strong>A<\/strong>[^]*data-plan="m-1" hidden>[^]*data-plan-start>Start</);
+  assert.match(card("left"), /data-plan-start>Start</);
+  assert.match(card("unfinished"), /Not finished[^]*data-plan-start>Start again</);
+  assert.match(card("started"), /proposal is-over[^]*<span>Started</);
+  assert.match(card("changed"), /There is a newer plan below/);
+  for (const state of ["started", "changed"]) assert.doesNotMatch(card(state), /data-plan-start/);
+  assert.doesNotMatch(card("waiting"), /Files changed/);
+  page.run("state.messages[1].work = { files: 1, sight: 'all', steps: 1 }");
+  assert.match(card("waiting"), /Files changed while this plan was made/);
+  assert.doesNotMatch(card("started"), /Files changed while/);
+});
+
+test("the card says who starts with which access, and waits while something is at work", () => {
+  const page = openPlans(["? Add a login", "! 1. A"]);
+  const line = { textContent: "" };
+  const row = { dataset: { plan: "m-1" }, querySelector: () => line };
+  page.window.row = row;
+  page.run('document.querySelectorAll = (what) => (what === "[data-plan]" ? [row] : []); showPlans()');
+  assert.equal(row.hidden, false);
+  assert.equal(line.textContent, "Starts with Fable 5 · Auto-Edit. Or write below what should change.");
+  page.run('pinModel(openComputer(), "gpt"); state.permissionMode = "full_auto"; showPlans()');
+  assert.equal(line.textContent, "Starts with GPT · Full Auto. It gets this plan. Or write below what should change.");
+  page.run('state.messages[1].plan_state = "unfinished"; pinModel(openComputer(), "auto"); showPlans()');
+  assert.equal(line.textContent, "Starts with Fable 5 · Full Auto.");
+  for (const busy of ["EXECUTING", "WAITING_APPROVAL"]) {
+    page.run(`state.sessionState = "${busy}"; showPlans()`);
+    assert.equal(row.hidden, true, busy);
+  }
+});
+
+test("Start sends the plan and leaves the message box alone", async () => {
+  const page = openPlans(["? Add a login", "! 1. A"]);
+  await page.write("not ready yet");
+  page.run('startPlan("m-1")');
+  await settle();
+  const [body] = page.sent();
+  assert.equal(body.prompt, "Start with the plan.");
+  assert.equal(body.starts_plan, "m-1");
+  assert.equal(body.plan_first, undefined);
+  assert.equal(page.box.value, "not ready yet");
+  assert.match(page.html(2), /You started the plan\./);
+  assert.doesNotMatch(page.html(2), /msg-user-bubble/);
+  // Whoever wrote "ok" sees their own word.
+  page.open(["? Add a login", "! 1. A", "> ok"], { states: { "m-1": "started" } });
+  assert.match(page.html(2), /msg-user-bubble">ok<[^]*Started the plan</);
+});
+
+test("a start that was refused leaves nothing in the box", async () => {
+  const page = openPlans(["? Add a login", "! 1. A"], {}, (_, path) => {
+    if (isAbout(path, "messages")) return [409, { code: "plan_started", error: "This plan was started already." }];
+    if (path === "/api/v1/threads/a") return planChat(["? Add a login", "! 1. A"]);
+  });
+  await page.run('startPlan("m-1")');
+  await settle();
+  assert.match(page.run("toasts.join()"), /This plan was started already/);
+  assert.equal(page.box.value, "");
+  assert.equal(page.run("state.messages.length"), 2);
+});
+
+test("work that waits for the plan says so, and is run only when the person wants it", async () => {
+  const held = [{ queue_id: "q1", task_id: "t-1", prompt: "Docs", held: true }, { queue_id: "q2", task_id: "t-2", prompt: "Tests", held: true }];
+  const free = held.map((q) => ({ ...q, held: false }));
+  let answer;
+  const page = openPlans(["? Add a login", "! 1. A"], { queue: held }, (_, path) => (isAbout(path, "cancel") ? answer : undefined));
+  const queue = () => page.run("pendingQueueHtml()");
+  assert.match(queue(), /Queued #1<\/strong> · Waits for your answer to the plan[^]*data-queue-release="q1"[^>]*>Run now<[^]*Queued #2<\/strong> · Waits for your answer to the plan/);
+  assert.equal(queue().match(/data-queue-release/g).length, 1);
+  assert.doesNotMatch(queue(), /Stop and run|Send now/);
+  page.run("intervals = 0; setInterval = () => ++intervals; ensureSessionWatchdog()");
+  assert.equal(page.run("intervals"), 0, "nothing has to be asked for meanwhile");
+  // The second click is not a Stop for what the first one began.
+  const running = planChat(["? Add a login", "! 1. A"], { status: "EXECUTING", queue: free.slice(1), states: { "m-1": "left" } });
+  answer = new Promise((done) => (page.window.gives = () => done(running)));
+  page.run("said = []; announce = (text) => said.push(text); first = runHeld(); second = runHeld()");
+  page.window.gives();
+  await page.run("Promise.all([first, second])");
+  const asked = page.requests.filter(({ path }) => isAbout(path, "cancel")).map(({ body }) => body);
+  assert.deepEqual(asked, [{ run_held: true }]);
+  assert.equal(page.run("said.join()"), "", "nothing was stopped");
+  assert.match(queue(), /Queued #1<\/strong> · Runs after this answer[^]*data-queue-run-now="q2"[^>]*>Stop and run</);
+
+  page.open(["? Add a login", "a: Postgres or SQLite?"], { queue: held });
+  assert.match(queue(), /Queued #1<\/strong> · Waits for you<[^]*>Run now</);
+  // An ordinary question runs first. What is held is neither stopped for nor run by that.
+  page.open(["? Add a login", "! 1. A", "u: What is this?"], { status: "EXECUTING", queue: [held[0], free[1]], states: { "m-1": "left" } });
+  assert.match(queue(), /Queued #1<\/strong> · Waits for you<[^]*Queued #2<\/strong> · Runs after this answer/);
+  assert.doesNotMatch(queue(), /data-queue-release/);
+  assert.equal(queue().match(/data-queue-run-now="(q\d)"/)[1], "q2");
+  page.open(["u: Work", "a: Done"], { queue: free });
+  assert.match(queue(), /Runs after this answer/);
+});
+
+test("an answer that is at work only gets a waiting message of its kind", () => {
+  const message = (queue_id, request, held = false) => ({ queue_id, prompt: queue_id, held, chat: { request: { now: true, ...request } } });
+  const page = openPlans(["? Add a login"], { status: "EXECUTING", queue: [message("docs", {}, true), message("also", { plan_first: true })] });
+  page.run('toolThatListens = () => "Claude"');
+  const offers = () => page.run("pendingQueueHtml()").match(/data-queue-send-now="\w+"/g);
+  assert.deepEqual([...offers()], ['data-queue-send-now="also"']);
+  assert.match(page.run("pendingQueueHtml()"), /Waits for your answer to the plan/);
+  page.open(["u: Work"], { status: "EXECUTING", queue: [message("docs", {}, true), message("plan", { plan_first: true })] });
+  assert.deepEqual([...offers()], ['data-queue-send-now="docs"']);
+  page.open(["u: Work", "a: Done"], { queue: [message("docs", {}, true)] });
+  assert.equal(offers(), null, "nothing works that could read it");
+});
+
+test("a plan that Claude made by itself is read as a plan and has the same words", () => {
+  const page = openPage();
+  const card = (approval) => page.run(`approvalCard(${JSON.stringify({ provider_id: "claude_code", thread_id: "a", approval: { id: "q", ...approval } })})`).innerHTML;
+  const plan = card({ title: "Plan", detail: "1. **A**\n2. B" });
+  assert.match(plan, /approval-plan[^]*<strong>A<\/strong>[^]*data-decide="allow">Start<[^]*data-decide="deny">Not yet</);
+  const command = card({ title: "Run a command", detail: "git push" });
+  assert.match(command, /<pre class="approval-detail"[^]*>Allow<[^]*>Deny</);
+});
+
+/** The chat of openRestorePage with a place for its messages, and a service that answers `correct`. */
+async function openEditPage(correct = () => null, state = "IDLE") {
+  const looked = { prompt: "user-t1", pictures: [], plan_first: false, replaces: 3, is_working: false, ends: [], plan: null, no_plan: "Nothing was changed after this message." };
+  const page = openPage((method, path, body) => {
+    if (path.includes("/correct") || path.includes("/versions/")) {
+      const said = correct(method, path, body);
+      if (said instanceof Error) throw said;
+      if (said) return said;
+      return method === "GET" ? looked : { status: "started", task_id: "t9", thread_id: "a", session_id: "s-a" };
+    }
+    if (path.includes("/restore")) return correct(method, path, body) || RESTORE;
+  });
+  const { document } = page;
+  document.createElement = () => withContents(fakeElement(), document);
+  page.messages = [["user", "user-t1"], ["assistant", "t1"], ["user", "user-t2"], ["assistant", "t2"]].map(([role, id]) => ({ message_id: id, role, content: id }));
+  page.show = (more, state = "IDLE") => page.run(`applyThreadPayload(${JSON.stringify({ ...chat("a", state), messages: page.messages, versions: [], ...more })})`);
+  page.places = new Map();
+  page.window.placeOf = (id) => {
+    if (!page.places.has(id)) page.places.set(id, Object.assign(fakeElement(), { prepend(el) { el.parentElement = this; } }));
+    return page.places.get(id);
+  };
+  page.run("messagePlace = placeOf; toasts = []; showToast = (text) => toasts.push(text); announced = []; announce = (text) => announced.push(text)");
+  page.show({}, state);
+  await settle();
+  page.requests.length = 0;
+  page.in = (what) => page.run("editing.get('a')").el.querySelector(what);
+  page.click = (el, what) => el.fire("click", { closest: (selector) => (selector === what ? { dataset: { versionStep: "-1" } } : null) });
+  page.posts = () => page.requests.filter(({ body }) => body);
+  return page;
+}
+const agreedPlan = (more) => ({ ...RESTORE, files: [{ path: "src/cart.js", does: "back" }], left: [], blocked_by: [], stamp: "s1", ...more });
+const lookedWith = (more) => ({ prompt: "user-t1", pictures: [], plan_first: false, replaces: 3, is_working: false, ends: [], plan: null, no_plan: null, ...more });
+
+test("an edited message is sent again from its place, with the files, and the rest becomes an earlier version", async () => {
+  const look = lookedWith({ plan: agreedPlan(), ends: ["npm run dev"] });
+  const page = await openEditPage((method) => method === "GET" && look);
+  page.run('openEdit("user-t1")');
+  assert.equal(page.in("[data-edit-text]").value, "user-t1");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /Looking at what comes after it/);
+  await settle();
+  const notes = page.in("[data-edit-notes]").innerHTML;
+  assert.match(notes, /aria-checked="true" aria-label="Also restore the files"/);
+  assert.match(notes, /<b title="src\/cart\.js">cart\.js<\/b>\./);
+  assert.match(notes, /The 3 messages below are replaced\. They stay as an earlier version\./);
+  assert.match(notes, /This also ends what was left running here: npm run dev\./);
+  assert.equal(page.in("[data-go]").textContent, "Send");
+
+  page.in("[data-edit-text]").value = " Paint it blue ";
+  await page.click(page.run("editing.get('a')").el, "[data-go]");
+  await settle();
+  const [sent] = page.posts();
+  assert.equal(sent.path, "/api/v1/threads/a/messages/user-t1/correct");
+  const { prompt, stop, files, permission_mode: access, plan_first: plans } = sent.body;
+  assert.deepEqual([prompt, stop, files, access, plans], ["Paint it blue", false, { stamp: "s1", also: [] }, "auto_edit", undefined]);
+  assert.equal(page.run("editing.size"), 0);
+  assert.equal(page.run("announced.at(-1)"), "Sent. What came after it stays as an earlier version.");
+  const first = page.run("JSON.stringify(state.messages)");
+  assert.deepEqual(JSON.parse(first)[0], { message_id: "user-t9", role: "user", content: "Paint it blue" });
+});
+
+test("the files stay when the person wants it, and when Mirk is not sure or cannot", async () => {
+  let plan = agreedPlan();
+  let why = null;
+  const page = await openEditPage((method) => method === "GET" && lookedWith({ plan, no_plan: why, replaces: 1 }));
+  const open = async () => {
+    page.run('editing.get("a") && closeEdit(editing.get("a")); openEdit("user-t1")');
+    await settle();
+    return page.in("[data-edit-notes]").innerHTML;
+  };
+  await open();
+  await page.click(page.run("editing.get('a')").el, "[data-files-too]");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /aria-checked="false".*The files stay as they are now\./s);
+  await page.click(page.run("editing.get('a')").el, "[data-go]");
+  await settle();
+  assert.equal(page.posts()[0].body.files, null);
+
+  page.show({});
+  plan = agreedPlan({ files: [{ path: "a.js", does: "back" }, { path: "b.js", does: "back", doubt: "You changed it too." }] });
+  let notes = await open();
+  assert.match(notes, /aria-checked="false"/);
+  assert.match(notes, /The files stay as they are now\. 1 file may hold other changes\./);
+  assert.match(notes, /data-files-choose/);
+  assert.match(notes, /The message below is replaced\. It stays as an earlier version\./);
+
+  plan = agreedPlan({ blocked_by: [{ title: "Tests <b>", is_here: false }] });
+  notes = await open();
+  assert.match(notes, /<b>Tests &lt;b&gt;<\/b> is working in this folder, so the files cannot go back now\./);
+  assert.doesNotMatch(notes, /role="switch"/);
+
+  plan = agreedPlan({ files: [], notes: ["Mirk does not know all files of 2 answers."] });
+  notes = await open();
+  assert.match(notes, /<p>The files stay as they are now\. Mirk does not know all files of 2 answers\.<\/p>/);
+  plan = agreedPlan({ files: [] });
+  assert.doesNotMatch(await open(), /The files stay/, "nothing was changed");
+
+  [plan, why] = [null, "This project has no Git."];
+  notes = await open();
+  assert.match(notes, /The files stay as they are now\. This project has no Git\./);
+  assert.doesNotMatch(notes, /role="switch"/);
+});
+
+test("a stopped answer whose files nobody knows tells that none went back", async () => {
+  let [unknown, back] = [true, false];
+  const page = await openEditPage(
+    (method) => (method === "GET" ? lookedWith({ is_working: true, plan: agreedPlan() }) : { status: "started", task_id: "t9", thread_id: "a", session_id: "s-a", files_unknown: unknown, files_back: back }),
+    "EXECUTING"
+  );
+  const send = async () => {
+    page.show({}, "EXECUTING");
+    page.run('toasts.length = 0; openEdit("user-t1")');
+    await settle();
+    await page.click(page.run("editing.get('a')").el, "[data-go]");
+    await settle();
+    return page.run("toasts.join()");
+  };
+  assert.match(await send(), /^No files were restored: Mirk does not know all/);
+  assert.deepEqual(page.posts()[0].body.files, {});
+  back = true;
+  assert.match(await send(), /^There may be more changed files: /);
+  unknown = false;
+  assert.equal(await send(), "");
+});
+
+test("files are chosen in the dialog, which then writes nothing itself", async () => {
+  const plan = agreedPlan({ files: [{ path: "a.js", does: "back" }, { path: "b.js", does: "back", doubt: "You changed it too." }] });
+  const page = await openEditPage((method, path) => (path.includes("/restore") ? plan : method === "GET" && lookedWith({ plan })));
+  page.run('openModal = (el) => el.classList.add("is-open"); closeModal = (el) => el.classList.remove("is-open")');
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  await page.click(el, "[data-files-choose]");
+  assert.equal(page.run("restoring.pick === editing.get('a')"), true);
+  page.run('restoring.also.add("b.js"); goRestore()');
+  await settle();
+  assert.equal(page.posts().length, 0);
+  assert.match(page.in("[data-edit-notes]").innerHTML, /aria-checked="true".*a\.js<\/b> and <b title="b\.js">b\.js<\/b>\./s);
+  await page.click(el, "[data-go]");
+  await settle();
+  assert.deepEqual(page.posts()[0].body.files, { stamp: "s1", also: ["b.js"] });
+});
+
+test("an answer that runs is stopped for the edited message, and only when its button says so", async () => {
+  const page = await openEditPage((method) => method === "GET" && lookedWith({ is_working: true, plan: agreedPlan({ blocked_by: [{ title: "This", is_here: true }] }) }), "EXECUTING");
+  page.run('openEdit("user-t1")');
+  await settle();
+  assert.equal(page.in("[data-go]").textContent, "Stop and send");
+  const notes = page.in("[data-edit-notes]").innerHTML;
+  assert.match(notes, /Mirk looks at them when the answer has stopped\./);
+  assert.match(notes, /The running answer is stopped\. It and the 3 messages below stay as an earlier version\./);
+  await page.click(page.run("editing.get('a')").el, "[data-go]");
+  await settle();
+  const { stop, files } = page.posts()[0].body;
+  assert.deepEqual([stop, files], [true, {}]);
+});
+
+test("a refusal shows the newer list of files and keeps the text; the next click agrees to that list", async () => {
+  let refuses = true;
+  const newer = agreedPlan({ stamp: "s2", files: [{ path: "b.js", does: "back", doubt: "You changed it too." }, { path: "a.js", does: "back" }] });
+  const page = await openEditPage((method) => {
+    if (method === "GET") return lookedWith({ plan: agreedPlan() });
+    return refuses && [409, { error: "The files have changed since.", code: "plan_changed", plan: newer }];
+  });
+  page.run('openEdit("user-t1")');
+  await settle();
+  page.in("[data-edit-text]").value = "Paint it blue";
+  const { el } = page.run("editing.get('a')");
+  await page.click(el, "[data-go]");
+  await settle();
+  assert.equal(page.in("[data-edit-problem]").textContent, "The files have changed since.");
+  assert.equal(page.in("[data-edit-text]").value, "Paint it blue");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /a\.js<\/b>\. 1 file may hold other changes and stays as it is\./);
+  refuses = false;
+  await page.click(el, "[data-go]");
+  await settle();
+  const [first, second] = page.posts();
+  assert.deepEqual(second.body.files, { stamp: "s2", also: [] });
+  assert.notEqual(first.id, second.id);
+});
+
+test("the same edit again after a lost connection is the same request", async () => {
+  let isLost = true;
+  const page = await openEditPage((method) => (method === "GET" ? lookedWith({ no_plan: "None." }) : isLost && new TypeError("Failed to fetch")));
+  page.window.setTimeout = (callback, ms) => (ms < 5000 && queueMicrotask(callback), 0);
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  await page.click(el, "[data-go]");
+  await settle();
+  assert.equal(page.in("[data-edit-problem]").textContent, "Could not reach the Mirk service. Try again.");
+  isLost = false;
+  await page.click(el, "[data-go]");
+  await settle();
+  const ids = new Set(page.posts().map(({ id }) => id));
+  assert.equal(ids.size, 1);
+  assert.equal(page.run("editing.size"), 0);
+});
+
+test("Escape closes the edited message but not its text, and a changed one is not lost to another", async () => {
+  const page = await openEditPage();
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  const text = page.in("[data-edit-text]");
+  text.value = "Paint it blue";
+  page.run('openEdit("user-t2")');
+  assert.equal(page.run("editing.get('a').id"), "user-t1");
+  assert.equal(page.run("toasts.join()"), "Send or cancel this message first.");
+  const stopped = [];
+  await el.fire("keydown", text, { key: "Escape", stopPropagation: () => stopped.push("here") });
+  assert.deepEqual([page.run("editing.size"), stopped], [0, ["here"]]);
+  page.run('openEdit("user-t1")');
+  assert.equal(page.in("[data-edit-text]").value, "Paint it blue");
+  await page.click(page.run("editing.get('a')").el, "[data-edit-cancel]");
+  page.run('openEdit("user-t1")');
+  assert.equal(page.in("[data-edit-text]").value, "user-t1", "Cancel drops it");
+  await settle();
+  // Enter sends, but not in the middle of a word that is put together.
+  await page.run("editing.get('a')").el.fire("keydown", page.in("[data-edit-text]"), { key: "Enter", isComposing: true });
+  await page.run("editing.get('a')").el.fire("keydown", page.in("[data-edit-text]"), { key: "Enter", shiftKey: true });
+  assert.equal(page.posts().length, 0);
+  await page.run("editing.get('a')").el.fire("keydown", page.in("[data-edit-text]"), { key: "Enter" });
+  await settle();
+  assert.equal(page.posts().length, 1);
+});
+
+test("the text of an edited message that was replaced elsewhere goes to the message box", async () => {
+  const page = await openEditPage();
+  page.run('openEdit("user-t2")');
+  await settle();
+  page.in("[data-edit-text]").value = "Paint it blue";
+  page.run("Object.assign(editing.get('a'), { isPlan: true, pictures: ['p1.png'] })");
+  page.messages = page.messages.slice(0, 2);
+  page.show({});
+  assert.equal(page.run("editing.size"), 0);
+  assert.equal(page.element("composer-input").value, "Paint it blue");
+  assert.match(page.run("toasts[0]"), /^The message that you were editing was replaced\./);
+  assert.equal(page.run("boxPictures.get('a').map(({ name }) => name).join()"), "p1.png");
+  assert.equal(page.run("plansFirst()"), true);
+});
+
+test("an edited message waits for the look at the files, and says so when there was none", async () => {
+  let look;
+  const page = await openEditPage((method) => method === "GET" && new Promise((done) => (look = done)));
+  page.run('openEdit("user-t1")');
+  const { el } = page.run("editing.get('a')");
+  assert.equal(page.in("[data-go]").disabled, true);
+  await el.fire("keydown", page.in("[data-edit-text]"), { key: "Enter" });
+  assert.equal(page.posts().length, 0, "nobody has seen yet what happens to the files");
+  look(lookedWith({ plan: agreedPlan({ notes: ["There may be <more> files."] }) }));
+  await settle();
+  assert.equal(page.in("[data-go]").disabled, false);
+  assert.match(page.in("[data-edit-notes]").innerHTML, /cart\.js<\/b>\. There may be &lt;more&gt; files\./);
+  await el.fire("keydown", page.in("[data-edit-text]"), { key: "Enter" });
+  await settle();
+  assert.deepEqual(page.posts()[0].body.files, { stamp: "s1", also: [] });
+
+  const lost = await openEditPage((method) => method === "GET" && [500, { error: "No." }]);
+  lost.run('openEdit("user-t1")');
+  await settle();
+  assert.match(lost.in("[data-edit-notes]").innerHTML, /The files stay as they are now\./);
+  assert.equal(lost.in("[data-go]").disabled, false);
+});
+
+test("the button of an edited message says that it stops an answer that began since", async () => {
+  const page = await openEditPage((method) => method === "GET" && lookedWith({ plan: agreedPlan() }));
+  page.run('openEdit("user-t1")');
+  await settle();
+  assert.equal(page.in("[data-go]").textContent, "Send");
+  // The service does not know of the new message yet.
+  page.run('updateSessionPill("EXECUTING"); paintEdit(editing.get("a"))');
+  await settle();
+  assert.equal(page.in("[data-go]").textContent, "Stop and send");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /The running answer is stopped\./);
+  await page.click(page.run("editing.get('a')").el, "[data-go]");
+  await settle();
+  const { stop, files } = page.posts()[0].body;
+  assert.deepEqual([stop, files], [true, {}]);
+});
+
+test("a refused edit is told also when another chat is open by then", async () => {
+  let refuse;
+  const page = await openEditPage((method) => (method === "GET" ? lookedWith({ plan: agreedPlan() }) : new Promise((done) => (refuse = done))));
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  const sent = page.click(el, "[data-go]");
+  await settle();
+  page.run('state.activeThreadId = "b"');
+  refuse([409, { error: "The answer was stopped, but nothing was sent." }]);
+  await sent;
+  assert.equal(page.run("toasts.join()"), "The answer was stopped, but nothing was sent.");
+});
+
+test("the look at the files is repeated after a visit to another chat", async () => {
+  const other = { title: "Tests", is_here: false };
+  const page = await openEditPage((method) => method === "GET" && lookedWith({ plan: agreedPlan({ blocked_by: [other] }) }));
+  const timers = [];
+  page.window.setTimeout = (run, ms) => (ms === page.run("RESTORE_AGAIN_MS") ? timers.push(run) : 0);
+  page.run('openEdit("user-t1")');
+  await settle();
+  assert.equal(timers.length, 1);
+  page.run('state.activeThreadId = "b"');
+  timers[0]();
+  page.run('state.activeThreadId = "a"; placeEdit()');
+  assert.equal(timers.length, 2, "it asks again here");
+  const looks = () => page.requests.filter(({ path, body }) => !body && path.includes("/correct")).length;
+  const before = looks();
+  timers[1]();
+  await settle();
+  assert.equal(looks(), before + 1);
+});
+
+test("files that all stay do not hold up the message that says so", async () => {
+  const plan = agreedPlan({ files: [{ path: "a.js", does: "back", doubt: "It may be yours." }] });
+  const page = await openEditPage((method) => method === "GET" && lookedWith({ plan }));
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  await page.click(el, "[data-files-too]");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /aria-checked="true"[^]*1 file may hold other changes and stays as it is\./);
+  await page.click(el, "[data-go]");
+  await settle();
+  assert.equal(page.posts()[0].body.files, null);
+});
+
+test("an edited message only makes a plan when its own switch is on", async () => {
+  const page = await openEditPage((method) => method === "GET" && lookedWith());
+  page.run('openEdit("user-t1")');
+  await settle();
+  assert.doesNotMatch(page.in("[data-edit-notes]").innerHTML, /Plan first/);
+  page.run('closeEdit(editing.get("a")); state.planFirst = true; openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /aria-checked="true" aria-label="Plan first"[^]*This only makes a plan\./);
+  await page.click(el, "[data-edit-plan]");
+  assert.match(page.in("[data-edit-notes]").innerHTML, /aria-checked="false" aria-label="Plan first"[^]*The work begins at once\./);
+  await page.click(el, "[data-edit-plan]");
+  page.run("state.canPlan = false");
+  await page.click(el, "[data-go]");
+  assert.match(page.in("[data-edit-problem]").textContent, /or turn Plan first off\.$/);
+  assert.equal(page.posts().length, 0);
+  page.run("state.canPlan = true");
+  await page.click(el, "[data-go]");
+  await settle();
+  assert.equal(page.posts()[0].body.plan_first, true);
+});
+
+test("the focus stays on the same button when its surroundings are drawn anew", () => {
+  const { document, run, window } = openPage();
+  const button = (step, disabled = false) => Object.assign(fakeElement(), { dataset: { versionStep: step }, disabled, focus: () => focused.push(step) });
+  const focused = [];
+  const old = button("1");
+  document.activeElement = old;
+  let buttons = [button("-1"), button("1")];
+  window.box = { contains: (el) => el === old, querySelectorAll: () => buttons };
+  run('writeHtml(box, "<p>1</p>")');
+  buttons = [button("-1"), button("1", true)];
+  run('writeHtml(box, "<p>2</p>")');
+  assert.equal(focused.join(), "1,-1", "the next best when it is off now");
+});
+
+test("files can be restored when only a replaced message changed them", () => {
+  const { run } = openPage();
+  const why = (versions, at = 0) => run(`whyNotRestored(${at}, ${JSON.stringify({ messages: [
+    { role: "user", message_id: "user-1", created_at: "2027-01-01T10:00:00Z" },
+    { role: "assistant", message_id: "1", work: { files: 0, sight: "all" } },
+    { role: "user", message_id: "user-3", created_at: "2027-01-01T12:00:00Z" },
+    { role: "assistant", message_id: "3", work: { files: 0, sight: "all" } },
+  ], versions, activeThread: {} })})`);
+  assert.equal(why([]), "Git shows no changed files after this message.");
+  assert.equal(why([{ set_aside_at: "2027-01-01T11:00:00Z" }]), "");
+  assert.equal(why([{ set_aside_at: "2027-01-01T11:00:00Z" }], 2), "Git shows no changed files after this message.");
+});
+
+test("only an own message of a chat on this page can be edited", async () => {
+  const page = await openEditPage();
+  const can = (more) => page.run(`canEditMessage(${JSON.stringify({ message_id: "m", ...more })})`);
+  assert.equal(can({}), true);
+  assert.equal(can({ message_id: undefined }), false);
+  assert.equal(can({ planning: { is: "started" } }), false);
+  assert.equal(can({ planning: { is: "asked" } }), true);
+  page.run("state.activeThread.source_agent = 'claude_remote'");
+  assert.equal(can({}), false);
+});
+
+test("earlier versions are a line at the message, can be read, and can be used again", async () => {
+  const at = "user-t2";
+  const versions = [
+    { id: "v1", at, messages: 2, set_aside_at: "2027-01-01T10:00:00Z" },
+    { id: "v2", at, messages: 6, set_aside_at: "2027-01-01T11:00:00Z" },
+  ];
+  const earlier = [{ message_id: "e1", role: "user", content: "Paint <it> red" }, { message_id: "e2", role: "assistant", content: "It is red.", model_name: "Opus" }];
+  const page = await openEditPage((method, path) => {
+    if (path.includes("/restore")) return { ...agreedPlan(), stamp: path };
+    return method === "GET" ? { version: versions[0], messages: earlier, ends: [] } : { status: "used" };
+  });
+  page.show({ versions: [versions[0]] });
+  const line = page.run(`versionLines.get("${at}")`);
+  assert.equal(line.el.parentElement, page.places.get(at));
+  assert.match(line.el.innerHTML, /aria-expanded="false">Earlier version · 2 messages</);
+  page.show({ versions });
+  assert.match(line.el.innerHTML, />2 earlier versions</);
+  await page.click(line.el, "[data-version-show]");
+  await settle();
+  assert.match(line.el.innerHTML, /2 of 2/);
+  assert.match(line.el.innerHTML, /Paint &lt;it&gt; red/);
+  assert.match(line.el.innerHTML, /<span>Opus<\/span>/);
+  const drawn = [];
+  page.window.noteDrawn = (html) => drawn.push(html);
+  page.run("drawVersion = writeHtml; writeHtml = (el, html) => (noteDrawn(html), drawVersion(el, html))");
+  await page.click(line.el, "[data-version-step]");
+  await settle();
+  assert.ok(drawn.length && drawn.every((html) => html.includes('aria-expanded="true"')), "closed in between, the button would lose the focus");
+  assert.match(line.el.innerHTML, /1 of 2/);
+  await page.click(line.el, "[data-go]");
+  await settle();
+  const [used] = page.posts();
+  assert.equal(used.path, "/api/v1/threads/a/versions/v1/use");
+  assert.match(used.body.files.stamp, /restore\?version=v1$/);
+  assert.ok(page.run('announced.includes("This version is the chat now.")'));
+  page.show({ versions: [] });
+  assert.equal(page.run("versionLines.size"), 0);
+});
+
+test("an earlier version waits until the answer has ended", async () => {
+  const versions = [{ id: "v1", at: "user-t2", messages: 2, set_aside_at: "2027-01-01T10:00:00Z" }];
+  const page = await openEditPage((method, path) => path.includes("/versions/") && { version: versions[0], messages: [], ends: [] }, "EXECUTING");
+  page.show({ versions }, "EXECUTING");
+  const line = page.run('versionLines.get("user-t2")');
+  await page.click(line.el, "[data-version-show]");
+  await settle();
+  assert.match(line.el.innerHTML, /Wait for the answer, or stop it first\..*data-go disabled/s);
+  await page.click(line.el, "[data-go]");
+  assert.equal(page.posts().length, 0);
+  // The answer can have changed the files, so they are looked at once more before that.
+  page.requests.length = 0;
+  page.show({ versions });
+  assert.match(line.el.innerHTML, /Looking at the files….*data-go disabled/s);
+  await settle();
+  assert.match(line.el.innerHTML, /data-go>Use this version/);
+  assert.equal(page.requests.filter(({ path }) => path.includes("/restore?version=v1")).length, 1);
+  page.show({ versions });
+  await settle();
+  assert.equal(page.requests.filter(({ path }) => path.includes("/restore?version=v1")).length, 1, "only once");
+});
+
+test("an open version looks again after files were restored", async () => {
+  const versions = [{ id: "v1", at: "user-t2", messages: 2, set_aside_at: "2027-01-01T10:00:00Z" }];
+  const page = await openEditPage((method, path) => path.includes("/versions/") && { version: versions[0], messages: [], ends: [] });
+  page.show({ versions });
+  await page.click(page.run('versionLines.get("user-t2")').el, "[data-version-show]");
+  await settle();
+  const looked = () => page.requests.filter(({ path }) => path.includes("/restore?version=v1")).length;
+  assert.equal(looked(), 1);
+  page.messages.push({ message_id: "restore-1", role: "assistant", content: "", work: { files: 2, sight: "all" } });
+  for (const _ of [1, 2]) {
+    page.show({ versions });
+    await settle();
+  }
+  assert.equal(looked(), 2);
+});
+
+test("a refusal goes when the other chat is through", async () => {
+  const words = "Another chat is working in this folder.";
+  const versions = [{ id: "v1", at: "user-t2", messages: 2, set_aside_at: "2027-01-01T10:00:00Z" }];
+  const tests = { title: "Tests", is_here: false, kind: "answer" };
+  // The message is also corrected while its own answer runs, which then is in the list too.
+  for (const own of [[], [{ title: "This", is_here: true, kind: "answer" }]]) {
+    const isWorking = own.length > 0;
+    let plan = agreedPlan({ blocked_by: [...own, tests] });
+    const page = await openEditPage(
+      (method, path) => {
+        if (method === "POST") return [409, { error: words, code: "busy", plan }];
+        if (path.includes("/restore")) return plan;
+        return path.includes("/versions/") ? { version: versions[0], messages: [], ends: [] } : lookedWith({ plan, is_working: isWorking });
+      },
+      isWorking ? "EXECUTING" : "IDLE"
+    );
+    const timers = [];
+    page.window.setTimeout = (run, ms) => timers.push({ run, ms });
+    page.run('openEdit("user-t1")');
+    const all = [page.run('editing.get("a")')];
+    if (!isWorking) {
+      page.show({ versions });
+      all.push(page.run('versionLines.get("user-t2")'));
+      await page.click(all[1].el, "[data-version-show]");
+    }
+    await settle();
+    for (const { el } of all) await page.click(el, "[data-go]");
+    const look = async () => {
+      await settle();
+      timers.splice(0).forEach(({ run, ms }) => ms === 2500 && run());
+      await settle();
+      return all.map(({ problem }) => problem);
+    };
+    assert.deepEqual([...(await look())], all.map(() => words));
+    plan = agreedPlan({ blocked_by: own });
+    assert.deepEqual([...(await look())], all.map(() => ""));
+  }
+});
+
+test("why nothing was sent stays after the answer was stopped for it", async () => {
+  const why = "The files were not restored, so nothing was sent.";
+  const own = { title: "This", is_here: true, kind: "answer" };
+  let isWorking = true;
+  const page = await openEditPage((method) => {
+    if (method === "GET") return lookedWith({ is_working: isWorking, plan: agreedPlan({ blocked_by: isWorking ? [own] : [] }) });
+    isWorking = false;
+    return [409, { error: why, code: "failed" }];
+  }, "EXECUTING");
+  page.run('openEdit("user-t1")');
+  await settle();
+  const edit = page.run('editing.get("a")');
+  await page.click(edit.el, "[data-go]");
+  page.show({});
+  await settle();
+  assert.equal(edit.look.plan.blocked_by.length, 0, "it looked again");
+  assert.equal(edit.problem, why);
+});
+
+test("an open version looks again while another chat works with its files", async () => {
+  const versions = [{ id: "v1", at: "user-t2", messages: 2, set_aside_at: "2027-01-01T10:00:00Z" }];
+  const earlier = [{ message_id: "e1", role: "user", content: "Paint it red" }];
+  let blockers = [{ title: "Tests", is_here: false }];
+  const page = await openEditPage((method, path) => (path.includes("/restore") ? agreedPlan({ blocked_by: blockers }) : path.includes("/versions/") && { version: versions[0], messages: earlier, ends: [] }));
+  const timers = [];
+  page.window.setTimeout = (run, ms) => timers.push({ run, ms });
+  page.show({ versions });
+  const line = page.run('versionLines.get("user-t2")');
+  await page.click(line.el, "[data-version-show]");
+  await settle();
+  assert.match(line.el.innerHTML, /<b>Tests<\/b> is working in this folder/);
+  assert.match(line.el.innerHTML, /data-go>Use this version/, "the messages can go back without the files");
+  const { messages } = line.look;
+  blockers = [];
+  timers.filter(({ ms }) => ms === 2500).at(-1).run();
+  await settle();
+  assert.match(line.el.innerHTML, /role="switch"/);
+  assert.equal(line.look.messages, messages, "what the person reads stays where it is");
+  timers.length = 0;
+  page.show({ versions });
+  assert.ok(!timers.some(({ ms }) => ms === 2500));
+});
+
+/* ---------- Two chats in one folder, and copies of a project ---------- */
+const BUSY = { error: "Another chat is working in this folder.", code: "folder_busy", chats: [{ thread_id: "b", title: "Fix the <cart>", waits_for_answer: false }], can_copy: true, why_not: null };
+const copyOf = (more) => ({ id: "c1", state: "ready", is_missing: false, can_come_back: true, branch: "mirk/paint-c1", work_dir: "C:/u/mirk-copies/c1/shop", files: 0, is_brought: false, both_versions: [], kept_until: null, ...more });
+
+/** A chat of this computer whose service answers with `said`, by what was asked for last. */
+async function openCopyPage(answer, thread = {}) {
+  const page = openComposer((method, path, body) => {
+    const what = path.match(/\/threads\/a(\/copy[^?]*|\/messages|\/restore|(?=\?|$))/)?.[1];
+    const said = answer(method, what, body);
+    if (said) return said;
+    if (what === "/messages") return { status: "started", task_id: "t9", thread_id: "a", session_id: "s-a" };
+    if (what === "/copy" && method === "GET") return { copy: copyOf(), can_copy: false, why_not: null };
+    if (what === "" && method === "GET") return page.now;
+    // The list knows the same.
+    if (path.startsWith("/api/v1/threads?") && page.now) return { threads: [page.now.thread], total: 1 };
+  });
+  for (const id of ["folder-busy", "copy-row"]) withContents(page.element(id), page.document);
+  page.element("folder-busy").hidden = page.element("copy-row").hidden = true;
+  page.load = (more, state = "IDLE") => {
+    const at = chat("a", state);
+    page.now = { ...at, thread: { ...at.thread, folder: "shop", ...more } };
+    page.run(`applyThreadPayload(${JSON.stringify(page.now)})`);
+  };
+  page.load(thread);
+  page.run("toasts = []; showToast = (text) => toasts.push(text); announced = []; announce = (text) => announced.push(text); openModal = (el) => el.classList.add('is-open'); closeModal = (el) => el.classList.delete('is-open')");
+  await settle();
+  page.posts = (what) => page.requests.filter(({ path, body }) => body && path.includes(what));
+  page.press = (id, name, data) => page.element(id).fire("click", { closest: (selector) => (selector === `[data-${name}]` ? { dataset: data } : null) });
+  page.words = (id) => page.element(id).innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return page;
+}
+
+test("another chat in the folder is a question, and the message waits in the box", async () => {
+  let isBusy = true;
+  const page = await openCopyPage((method, what, body) => {
+    if (what === "/messages" && body.beside === "ask" && isBusy) return [409, BUSY];
+  });
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  assert.equal(page.box.value, "Paint it red");
+  assert.equal(page.run("toasts.join()"), "", "a question is no error");
+  assert.equal(page.element("folder-busy").hidden, false);
+  assert.match(page.words("folder-busy"), /^&quot;Fix the &lt;cart&gt;&quot; is working in this folder\. Wait Use a copy Send anyway$/);
+  assert.match(page.run("announced.at(-1)"), /Wait, use a copy, or send anyway\?$/);
+  assert.equal(page.run("state.messages.length"), 0);
+
+  // Enter is Wait, and takes what is in the box by then.
+  await page.write("Paint it green");
+  await page.run("sendPrompt()");
+  await settle();
+  const sent = page.posts("/messages").map(({ body }) => [body.prompt, body.beside].join());
+  assert.equal(sent.join(" | "), "Paint it red,ask | Paint it green,wait");
+  assert.equal(page.element("folder-busy").hidden, true);
+  assert.equal(page.box.value, "");
+});
+
+test("a copy is made from the question, and the message begins there", async () => {
+  const copied = { ...chat("a", "IDLE").thread, folder: "shop", working_dir: "C:/u/mirk-copies/c1/shop", copy: { id: "c1", files: 0, is_brought: false } };
+  let made;
+  let hasCopy = false;
+  const page = await openCopyPage((method, what, body) => {
+    if (what === "/messages" && !hasCopy) return [409, BUSY];
+    if (what === "/copy" && method === "POST") return new Promise((done) => (made = () => ((hasCopy = true), (page.now = { ...page.now, thread: copied }), done(copied))));
+  });
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  const making = page.press("folder-busy", "folder-act", { folderAct: "copy" });
+  await settle();
+  assert.equal(page.words("folder-busy"), "Making a copy of the project… Your message is sent when it is ready.");
+  await page.run("sendPrompt()");
+  assert.equal(page.posts("/messages").length, 1, "Enter waits for the copy");
+  made();
+  await making;
+  await settle();
+  assert.equal(page.posts("/copy")[0].body.words, "Paint it red");
+  assert.equal(page.posts("/messages").length, 2);
+  assert.equal(page.element("crumb-folder-text").textContent, "shop · copy");
+  assert.equal(page.element("folder-busy").hidden, true);
+});
+
+/** The question is open, and its copy is being made until `made` is called. */
+async function makingCopy({ ask = "sendPrompt()", busy = BUSY } = {}) {
+  let hasCopy = false;
+  const page = await openCopyPage((method, what) => {
+    if (what === "/messages" && !hasCopy) return [409, busy];
+    if (what === "/copy" && method === "POST") return new Promise((done) => (page.made = () => {
+      hasCopy = true;
+      const thread = { ...page.now.thread, thread_id: "a", session_id: "s-a", copy: { id: "c1", files: 0, is_brought: false } };
+      done(thread);
+    }));
+  });
+  await page.write("Paint it red");
+  await page.run(ask);
+  await settle();
+  page.box.focus = () => (page.hasFocus = true);
+  page.making = page.press("folder-busy", "folder-act", { folderAct: "copy" });
+  await settle();
+  page.ready = async () => (page.made(), await page.making, await settle());
+  return page;
+}
+
+test("what the person writes while the copy is made is not sent before Enter", async () => {
+  const page = await makingCopy();
+  assert.equal(page.hasFocus, true, "the button is gone");
+  await page.write("Paint it red, and then");
+  await page.ready();
+  assert.equal(page.posts("/messages").length, 1);
+  assert.equal(page.run("toasts.at(-1)"), "The copy is ready. Press Enter to send your message.");
+  assert.equal(page.element("folder-busy").hidden, true);
+  assert.equal(page.box.value, "Paint it red, and then");
+
+  const sure = await makingCopy();
+  await sure.write("Paint it green");
+  await sure.run("sendPrompt()");
+  assert.equal(sure.posts("/messages").length, 1);
+  await sure.ready();
+  assert.equal(sure.posts("/messages").at(-1).body.prompt, "Paint it green", "Enter counts when the copy is there");
+});
+
+test("a copy that is ready while another chat is open names its chat", async () => {
+  const page = await makingCopy();
+  page.run('state.activeThreadId = "b"');
+  await page.ready();
+  assert.equal(page.posts("/messages").length, 1);
+  assert.equal(page.run("toasts.at(-1)"), '"Chat a": The copy is ready. Your message waits in this chat.');
+  assert.equal(page.run("folderQuestions.size"), 0);
+
+  const pressed = await makingCopy({ ask: 'sendPrompt({ prompt: "Run the tests" })' });
+  pressed.run('state.activeThreadId = "b"');
+  await pressed.ready();
+  assert.equal(pressed.run("toasts.at(-1)"), '"Chat a": The copy is ready. Press the button in this chat again.');
+});
+
+test("comments that somebody still writes are not sent when the copy is ready", async () => {
+  const write = (text) => `keepComments("a", { items: [{ key: "k1", path: "a.js", side: "new", from: 3, to: 3, quote: ["x"], text: "${text}" }] })`;
+  const page = await makingCopy({ ask: `${write("Use a name")}; sendComments()` });
+  page.run(write("Use a name that"));
+  await page.ready();
+  assert.equal(page.posts("/messages").length, 1);
+  assert.equal(page.run("toasts.at(-1)"), "The copy is ready. Send your comments again.");
+  assert.equal(page.run('writtenComments("a").length'), 1);
+
+  const sure = await makingCopy({ ask: `${write("Use a name")}; sendComments()` });
+  sure.run(write("Use a name that says it"));
+  await sure.run("sendComments()");
+  assert.equal(sure.posts("/messages").length, 1);
+  await sure.ready();
+  assert.match(sure.posts("/messages").at(-1).body.prompt, /Use a name that says it$/);
+
+  // What is no part of the question does not take its place.
+  const other = await makingCopy();
+  await other.run('sendPrompt({ prompt: "Run the tests" })');
+  assert.equal(other.run("toasts.at(-1)"), "Mirk is making the copy. Send this when it is ready.");
+  const box = await makingCopy({ ask: 'sendPrompt({ prompt: "Run the tests" })' });
+  await box.run("sendPrompt()");
+  assert.equal(box.run("toasts.at(-1)"), "Mirk is making the copy. Send this when it is ready.");
+  assert.equal(box.box.value, "Paint it red");
+  await box.ready();
+  assert.equal(box.posts("/messages").at(-1).body.prompt, "Run the tests");
+});
+
+test("the keyboard stays in the message box after an answer to the question", async () => {
+  const page = await openCopyPage((method, what, body) => what === "/messages" && body.beside === "ask" && [409, BUSY]);
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  let focused = 0;
+  page.box.focus = () => (focused += 1);
+  await page.press("folder-busy", "folder-act", { folderAct: "wait" });
+  assert.equal(focused, 1);
+});
+
+test("a question for a chat that is not open any more names that chat", async () => {
+  let answer;
+  const page = await openCopyPage((method, what) => what === "/messages" && new Promise((done) => (answer = done)));
+  await page.write("Paint it red");
+  const sending = page.run("sendPrompt()");
+  await settle();
+  page.run('state.activeThreadId = "b"');
+  answer([409, BUSY]);
+  await sending;
+  assert.equal(page.run("toasts.at(-1)"), '"Chat a": Your message was not sent, because another chat is working in its folder. Open this chat to go on.');
+});
+
+test("the question says that an older copy cannot come back then", async () => {
+  const page = await openCopyPage((method, what) => what === "/messages" && [409, { ...BUSY, removed_files: 5 }]);
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  assert.match(page.words("folder-busy"), /The removed copy has 5 files that are not in the project, and it cannot be put back once there is a new one\./);
+});
+
+test("the question says what a copy would end", async () => {
+  const page = await openCopyPage((method, what) => what === "/messages" && [409, { ...BUSY, ends: ["npm run <dev>"] }]);
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  assert.match(page.element("folder-busy").innerHTML, /With a copy, what this chat left running ends: npm run &lt;dev&gt;\./);
+});
+
+test("a copy that cannot be made says why, and the other ways stay", async () => {
+  const page = await openCopyPage((method, what) => {
+    if (what === "/messages") return [409, BUSY];
+    if (what === "/copy" && method === "POST") return [409, { code: "no_copy_here", error: "The project has no commit yet." }];
+  });
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  await page.press("folder-busy", "folder-act", { folderAct: "copy" });
+  await settle();
+  assert.match(page.words("folder-busy"), /The project has no commit yet\. Wait Send anyway$/);
+  assert.equal(page.box.value, "Paint it red");
+});
+
+test("the question names a chat that waits for an answer, and goes when the folder is free", async () => {
+  const waits = { ...BUSY, can_copy: false, why_not: "The project has no commit yet.", chats: [{ ...BUSY.chats[0], waits_for_answer: true }] };
+  const page = await openCopyPage((method, what) => what === "/messages" && [409, waits]);
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  assert.match(page.words("folder-busy"), /works in this folder and waits for your answer\. The project has no commit yet\. Open that chat Wait Send anyway$/);
+  page.run('followFolderQuestions(); workingThreads = new Set(["b"]); followFolderQuestions()');
+  assert.equal(page.element("folder-busy").hidden, false);
+  page.run("workingThreads = new Set(); followFolderQuestions()");
+  assert.equal(page.element("folder-busy").hidden, true);
+  assert.equal(page.box.value, "Paint it red", "nothing is sent by itself");
+});
+
+test("a button that has to wait is not written into the box", async () => {
+  const page = await openCopyPage((method, what, body) => what === "/messages" && body.beside === "ask" && [409, BUSY]);
+  await page.run('sendPrompt({ prompt: "Run the tests", forceAutoFinish: true })');
+  await settle();
+  assert.equal(page.box.value, "");
+  await page.press("folder-busy", "folder-act", { folderAct: "together" });
+  await settle();
+  const { prompt, beside, auto_finish: goesOn } = page.posts("/messages").at(-1).body;
+  assert.deepEqual([prompt, beside, goesOn], ["Run the tests", "together", true]);
+});
+
+test("the row of a copy shows only what there is to do", async () => {
+  let seen = copyOf();
+  const page = await openCopyPage((method, what) => what === "/copy" && { copy: seen }, { copy: { id: "c1", files: 0, is_brought: false } });
+  const row = async (more) => {
+    seen = copyOf(more);
+    await page.run('lookAtCopy("a")');
+    await settle();
+    return page.element("copy-row").hidden ? "" : page.words("copy-row");
+  };
+  assert.equal(await row(), "");
+  assert.equal(await row({ files: 3 }), "Copy of shop · 3 files not in the project Add to the project");
+  assert.equal(await row({ is_brought: true }), "Everything that Git sees is in the project. This chat still works in its copy. Remove the copy");
+  assert.equal(await row({ files: 1, both_versions: ["a.js"] }), "1 file still has both versions of some lines. Let the chat join them");
+  assert.equal(await row({ is_missing: true }), "The folder of this copy is gone. Mirk has its files from the last answer. Make it again Work in the project");
+  assert.equal(await row({ is_missing: true, can_come_back: false }), "The folder of this copy is gone. Work in the project");
+  assert.equal(await row({ unknown: "The project is not <there>." }), "Mirk cannot compare this copy with its project now. The project is not &lt;there&gt;. Look again");
+  assert.equal(await row({ respelled: ["Button.tsx"] }), "1 name got other capital letters in this copy. Mirk does not change that in the project. Show");
+  await row({ files: 3 });
+  page.load({ copy: { id: "c1", files: 3, is_brought: false } }, "EXECUTING");
+  assert.match(page.element("copy-row").innerHTML, /data-copy-act="add" disabled title="Wait until this answer has ended"/);
+});
+
+test("the work comes into the project after a look at the list", async () => {
+  const files = [{ path: "src/cart.js", kind: "changed", is_joined: true }, { path: "new.js", kind: "new", is_joined: false }];
+  let plan = { stamp: "s1", files, conflicts: [], kept: ["notes.md"], both_versions: [], left_out: [] };
+  const page = await openCopyPage(
+    (method, what, body) => {
+      if (what === "/copy/plan") return plan;
+      if (what === "/copy/add" && body.stamp === "s1") return [409, { code: "plan_changed", error: "Files changed in the meantime. This is the new list.", plan: (plan = { ...plan, stamp: "s2" }) }];
+      if (what === "/copy/add") return { task: "restore-1", done: 2, deleted: 0, not_done: [] };
+    },
+    { copy: { id: "c1", files: 2, is_brought: false } }
+  );
+  await page.press("copy-row", "copy-act", { copyAct: "add" });
+  assert.match(page.words("copy-body"), /^Comparing with the project…$/);
+  await settle();
+  assert.match(page.words("copy-body"), /These files change in shop \. Your own changes there stay, and nothing is committed\. src\/ cart\.js Joined with your own changes in the project new\.js new Your own changes in notes\.md are not in the copy any more\. They stay in the project\.$/);
+  const go = page.element("copy-go");
+  assert.equal(go.textContent, "Add 2 files");
+  await go.fire("click", go);
+  await settle();
+  assert.match(page.words("copy-body"), /^Files changed in the meantime\. This is the new list\./);
+  await go.fire("click", go);
+  await settle();
+  assert.equal(page.element("copy-backdrop").classList.contains("is-open"), false);
+  assert.equal(page.run("toasts.at(-1)"), "2 files are in the project now. You can undo it at the end of the chat.");
+});
+
+test("lines that both sides changed are joined by the chat", async () => {
+  const plan = { stamp: "s1", files: [], conflicts: [{ path: "cart.js", is_whole: false }, { path: "logo.png", is_whole: true }], kept: [], both_versions: [], left_out: [] };
+  const page = await openCopyPage(
+    (method, what) => {
+      if (what === "/copy/plan") return plan;
+      if (what === "/copy/join") return { message: "Join cart.js." };
+    },
+    { copy: { id: "c1", files: 2, is_brought: false } }
+  );
+  await page.press("copy-row", "copy-act", { copyAct: "add" });
+  await settle();
+  assert.equal(page.element("copy-title").textContent, "Changed in both places");
+  assert.match(page.words("copy-body"), /cart\.js logo\.png It cannot be joined line by line\./);
+  const go = page.element("copy-go");
+  await go.fire("click", go);
+  await settle();
+  assert.equal(page.posts("/copy/join")[0].body.stamp, "s1");
+  assert.equal(page.posts("/messages")[0].body.prompt, "Join cart.js.");
+});
+
+test("the message about both versions is not lost when it cannot be sent at once", async () => {
+  const plan = { stamp: "s1", files: [], conflicts: [{ path: "cart.js", is_whole: false }], kept: [], both_versions: [], left_out: [] };
+  const page = await openCopyPage(
+    (method, what) => {
+      if (what === "/copy/plan") return plan;
+      if (what === "/copy/join") return { message: "Join cart.js." };
+      if (what === "/messages") return [409, BUSY];
+    },
+    { copy: { id: "c1", files: 2, is_brought: false } }
+  );
+  await page.press("copy-row", "copy-act", { copyAct: "add" });
+  await settle();
+  const go = page.element("copy-go");
+  await go.fire("click", go);
+  await settle();
+  assert.equal(page.element("folder-busy").hidden, false);
+  assert.equal(page.box.value, "Join cart.js.", "the button that did it does not come back");
+});
+
+test("a copy that cannot be compared says so before it goes", async () => {
+  const losing = { files: [], only_here: [], ends: [], unknown: "fatal: not a <git> repository" };
+  const page = await openCopyPage((method, what) => what === "/copy/remove" && [409, { code: "would_lose", error: "Mirk cannot compare this copy.", losing }], { copy: { id: "c1", files: 0, is_brought: true } });
+  page.run("spoken = 0; sayCopySheet = () => ++spoken");
+  await page.press("copy-row", "copy-act", { copyAct: "remove" });
+  await settle();
+  assert.equal(page.run("spoken"), 1, "the focus is on a button, so the words are read out");
+  assert.match(page.element("copy-body").innerHTML, /does not know what is only in there\. The chat goes on in the project\..*fatal: not a &lt;git&gt; repository/s);
+  assert.match(page.element("copy-safe").textContent, /for 30 days/);
+
+  // Nothing is lost, but something ends.
+  page.run('openCopySheet("remove", { losing: { files: [], only_here: [], ends: ["npm run dev"], unknown: null } })');
+  assert.equal(page.words("copy-body"), "The chat goes on in the project. This ends: npm run dev.");
+  assert.match(page.element("copy-safe").textContent, /for 2 days/);
+});
+
+test("the folder of a copy that is gone can be made again from the dialog", async () => {
+  let more = { is_missing: true };
+  const page = await openCopyPage((method, what) => what === "/copy" && method === "GET" && { copy: copyOf(more), can_copy: false, why_not: null }, { copy: { id: "c1", files: 3, is_brought: false } });
+  const open = async () => {
+    await page.element("crumb-folder-text").fire("click");
+    await settle();
+    return [page.words("copy-body"), ...["copy-go", "copy-other"].map((id) => !page.element(id).hidden && page.element(id).textContent)].join("|");
+  };
+  assert.equal(await open(), "In its own copy of shop , but the folder of this copy is gone. Mirk has its files from the last answer.|Make it again|Work in the project");
+  more = { is_missing: true, can_come_back: false };
+  assert.equal(await open(), "In its own copy of shop , but the folder of this copy is gone.|Work in the project|false");
+  more = { files: 3, unknown: "The project is not where it was." };
+  assert.match(await open(), /^In its own copy of shop \. Mirk cannot compare it with the project now\. The project is not where it was\. C:.*\|Remove the copy\|false$/);
+  more = { respelled: ["Button.tsx"] };
+  assert.match(await open(), /All files that Git sees are in the project\. Only capital letters .* with git mv: Button\.tsx\..*\|Remove the copy\|false$/);
+  // The row knows what the dialog saw.
+  page.run("closeCopySheet()");
+  assert.match(page.words("copy-row"), /^1 name got other capital letters/);
+  more = {};
+  assert.match(await open(), /Git sees nothing in it that is not in the project\./);
+  assert.equal(page.element("copy-row").hidden, true);
+});
+
+test("looking again at a copy tells that it is looked at", async () => {
+  let looked = null;
+  const more = { unknown: "The project is not there." };
+  const page = await openCopyPage((method, what) => what === "/copy" && (looked ? new Promise((done) => looked.push(done)) : { copy: copyOf(more) }), { copy: { id: "c1", files: 3, is_brought: false } });
+  await page.run('lookAtCopy("a")');
+  assert.match(page.words("copy-row"), /^Mirk cannot compare/);
+  looked = [];
+  page.press("copy-row", "copy-act", { copyAct: "look" });
+  await settle();
+  assert.equal(page.words("copy-row"), "Comparing with the project…");
+  assert.equal(page.run("announced.at(-1)"), "Comparing with the project…");
+  looked.forEach((done) => done({ copy: copyOf({ files: 3 }) }));
+  await settle();
+  assert.equal(page.words("copy-row"), "Copy of shop · 3 files not in the project Add to the project");
+});
+
+test("a chat that works in another folder is not asked about the old one any more", async () => {
+  const page = await openCopyPage((method, what) => what === "/messages" && [409, BUSY]);
+  await page.write("Paint it red");
+  await page.run("sendPrompt()");
+  await settle();
+  assert.equal(page.element("folder-busy").hidden, false);
+  // A copy is made from the dialog, and not from the question.
+  page.run(`dropped = 0; editing.set("a", { question: { drop: () => ++dropped } }); noteMoved({ ...state.activeThread, copy: { id: "c1", files: 0, is_brought: false } })`);
+  assert.equal(page.element("folder-busy").hidden, true);
+  assert.equal(page.run("folderQuestions.size + dropped"), 1);
+  assert.equal(page.box.value, "Paint it red");
+  page.run('editing.clear(); folderQuestions.set("b", { isMaking: true, drop: () => ++dropped }); noteMoved({ thread_id: "b" })');
+  assert.equal(page.run("dropped"), 1, "the message is sent when the copy is ready");
+});
+
+test("a plan does not begin in the project while its copy is made", async () => {
+  const page = await makingCopy();
+  page.run('state.planFirst = true; startPlan("m-1")');
+  await settle();
+  assert.equal(page.posts("/messages").length, 1);
+  assert.equal(page.run("state.planFirst"), true);
+  assert.notEqual(page.run("announced.at(-1)"), "The plan is started.");
+});
+
+test("only chats that work in a folder of this computer have copies and files to restore", async () => {
+  const page = await openCopyPage(() => null);
+  const can = (more) => page.run(`canWorkInCopy({ thread_id: "a", ...${JSON.stringify(more)} })`);
+  // A session that is also in the Remote tab runs here.
+  assert.deepEqual([{}, { remote: true }, { computer: "box" }, { origin: "cloud" }, { source_agent: "claude_remote" }].map(can), [true, true, false, false, false]);
+  const why = (more) => page.run(`whyNotRestored(0, { messages: [], activeThread: ${JSON.stringify(more)} })`);
+  assert.match(why({ origin: "cloud" }), /only in projects on this computer/);
+  assert.doesNotMatch(why({ remote: true }), /only in projects on this computer/);
+});
+
+test("a file that takes out lines of the person says so before it is added", async () => {
+  const files = [{ path: "cart.js", kind: "changed", is_joined: false, takes_out: true }, { path: "new.js", kind: "new", is_joined: false, takes_out: false }];
+  const plan = { stamp: "s1", files, conflicts: [], kept: [], both_versions: [], left_out: [] };
+  const page = await openCopyPage((method, what) => what === "/copy/plan" && plan, { copy: { id: "c1", files: 2, is_brought: false } });
+  await page.press("copy-row", "copy-act", { copyAct: "add" });
+  await settle();
+  assert.match(page.words("copy-body"), /Your other changes there stay, and nothing is committed\. cart\.js Takes back changes of yours that were not committed when they came into the copy new\.js new$/);
+});
+
+test("the question about a deleted chat takes the place of no other", async () => {
+  const losing = { files: ["cart.js"], only_here: [], ends: [] };
+  const page = await openCopyPage((method, what) => method === "DELETE" && what === "" && [409, { code: "would_lose", error: "Some files are only in this copy.", losing }], { copy: { id: "c1", files: 1, is_brought: false } });
+  const del = () => {
+    const button = withContents(fakeElement(), page.document);
+    button.getAttribute = () => "a";
+    page.window.gone = button;
+    page.run("keepPlaceInList = () => () => {}; deleteChat(gone)");
+    return settle();
+  };
+  page.run('state.threads[0].title = "Roses"');
+  await del();
+  assert.equal(page.element("copy-title").textContent, "Delete “Roses” and its copy");
+  page.run('closeCopySheet(); openCopySheet("remove", { losing: { files: ["other.js"], only_here: [], ends: [] } })');
+  await del();
+  assert.equal(page.element("copy-title").textContent, "Remove the copy");
+  assert.match(page.run("toasts.at(-1)"), /“Roses” was not deleted/);
+});
+
+test("a chat is not deleted with its copy before the person knows what goes", async () => {
+  const page = await openCopyPage(() => null);
+  const open = (losing) => {
+    page.run(`openCopySheet("delete", { losing: ${JSON.stringify({ files: [], only_here: [], ends: [], ...losing })} })`);
+    return [page.words("copy-body"), page.element("copy-safe").textContent].join("|");
+  };
+  assert.equal(open({ files: ["cart.js"] }), "Once the chat is deleted, Mirk cannot bring these files back. 1 file is not in the project cart.js|The folder of the copy stays in mirk-copies/.trash in your home folder for 30 days.");
+  assert.equal(open({ gone: "The folder is gone, but Mirk still has its files." }), "The folder is gone, but Mirk still has its files. Once the chat is deleted, Mirk cannot bring them back.|");
+  assert.match(open({ respelled: ["Button.tsx"] }), /Names with other capital letters Button\.tsx\|/);
+});
+
+test("while Mirk works on a copy, its dialog can be closed but not cancelled", async () => {
+  let removed;
+  const page = await openCopyPage((method, what) => what === "/copy/remove" && new Promise((done) => (removed = done)), { copy: { id: "c1", files: 3, is_brought: false } });
+  page.run('openCopySheet("remove", { losing: { files: ["cart.js"], only_here: [], ends: [] } })');
+  const going = page.element("copy-go").fire("click", page.element("copy-go"));
+  await settle();
+  assert.equal(page.element("copy-cancel").disabled, true);
+  removed([409, { code: "in_use", error: "Another program still uses the folder." }]);
+  await going;
+  await settle();
+  assert.equal(page.element("copy-cancel").disabled, false);
+  assert.equal(page.element("copy-problem").textContent, "Another program still uses the folder.");
+
+  // The question about another chat stays when the open one is loaded anew.
+  page.run('openCopySheet("delete", { threadId: "b", losing: { files: ["x.js"], only_here: [], ends: [] } })');
+  page.load({ copy: { id: "c1", files: 3, is_brought: false } });
+  assert.equal(page.run("isCopySheetOpen()"), true);
+});
+
+test("a chat whose files Mirk only moved has no news", async () => {
+  const page = await openCopyPage(() => null);
+  page.run('told = []; tellNews = (thread, text) => told.push(text); askAttention = () => told.push("!"); state.threads = [{ thread_id: "b", session_id: "s-b" }]; noteWorkingSessions(["s-b"]); noteWorkingSessions([], { session_id: "s-b", state: "IDLE" })');
+  assert.equal(page.run("told.length"), 0);
+  page.run('noteWorkingSessions(["s-b"]); noteWorkingSessions([], { session_id: "s-b", state: "COMPLETED" })');
+  assert.equal(page.run("told.join()"), "!,Finished");
+});
+
+test("a copy with work that is nowhere else goes only after a look at it", async () => {
+  const losing = { files: ["cart.js"], only_here: [".env.local"], ends: ["npm run dev"] };
+  const page = await openCopyPage(
+    (method, what, body) => {
+      if (what === "/copy/remove" && body.sure) return (page.now = { ...page.now, thread: { ...page.now.thread, copy: undefined } }).thread;
+      if (what === "/copy/remove") return [409, { code: "would_lose", error: "Some files are only in this copy.", losing }];
+    },
+    { copy: { id: "c1", files: 0, is_brought: true } }
+  );
+  await page.press("copy-row", "copy-act", { copyAct: "remove" });
+  await settle();
+  assert.match(page.words("copy-body"), /1 file is not in the project cart\.js Only in this copy, and not seen by Git \.env\.local This ends: npm run dev\.$/);
+  const go = page.element("copy-go");
+  await go.fire("click", go);
+  await settle();
+  assert.equal(page.run("toasts.at(-1)"), "This chat works in the project again.");
+  assert.equal(page.element("crumb-folder-text").textContent, "shop");
+  assert.equal(page.element("copy-row").hidden, true);
+});
+
+test("the project name shows where the chat works, and a removed copy can come back from there", async () => {
+  let where = { copy: null, can_copy: true, why_not: null };
+  const page = await openCopyPage((method, what) => what === "/copy" && method === "GET" && where);
+  const name = page.element("crumb-folder-text");
+  assert.equal(name.disabled, false);
+  const open = async () => {
+    await name.fire("click");
+    await settle();
+    const buttons = ["copy-go", "copy-other"].map((id) => page.element(id)).filter((btn) => !btn.hidden);
+    return [page.words("copy-body"), buttons.map((btn) => btn.textContent).join()];
+  };
+  const [words, buttons] = await open();
+  assert.match(words, /^In shop itself\. In a copy, this chat and other chats do not change the same files\./);
+  assert.equal(buttons, "Use a copy");
+  page.run("closeCopySheet()");
+  where = { copy: copyOf({ state: "removed", files: 2, kept_until: "2027-01-31T10:00:00Z" }), can_copy: true, why_not: null };
+  const [later, both] = await open();
+  assert.match(later, /It had a copy, which was removed with 2 files that are not in the project\. Mirk keeps it until January 31\. The removed copy has 2 files .* cannot be put back once there is a new one\./);
+  assert.equal(both, "Put the copy back,Use a new copy");
+  page.load({ computer: "box" });
+  assert.equal(name.disabled, true, "a project of another computer has no copies here");
+});
+
+test("a corrected message asks in its own box, before anything is stopped", async () => {
+  let asks = true;
+  const page = await openEditPage((method, path, body) => {
+    if (method === "POST" && path.includes("/correct") && asks && body.beside === "ask") return [409, BUSY];
+    return method === "GET" && lookedWith({ plan: null });
+  });
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  await page.click(el, "[data-go]");
+  await settle();
+  assert.match(page.in("[data-edit-folder]").innerHTML, /is working in this folder\./);
+  assert.equal(page.in("[data-edit-problem]").textContent, "");
+  el.fire("click", { closest: (selector) => (selector === "[data-folder-act]" ? { dataset: { folderAct: "wait" } } : null) });
+  await settle();
+  assert.equal(page.posts().map(({ body }) => body.beside).join(), "ask,wait");
+  assert.equal(page.run("editing.size"), 0);
+});
+
+test("a correction that is closed while its copy is made is not sent", async () => {
+  let made;
+  const page = await openEditPage((method, path) => {
+    if (method === "POST" && path.includes("/correct")) return [409, BUSY];
+    return method === "GET" && lookedWith({ plan: null });
+  });
+  page.run("askAboutCopy = (id, what, body) => (body ? new Promise((done) => (madeCopy = done)) : Promise.resolve({}))");
+  page.run('openEdit("user-t1")');
+  await settle();
+  const { el } = page.run("editing.get('a')");
+  await page.click(el, "[data-go]");
+  await settle();
+  const making = el.fire("click", { closest: (selector) => (selector === "[data-folder-act]" ? { dataset: { folderAct: "copy" } } : null) });
+  await settle();
+  assert.match(page.in("[data-edit-folder]").innerHTML, /Your message is sent when it is ready\./);
+  page.run("closeEdit(editing.get('a'))");
+  page.run('madeCopy({ done: { thread_id: "x" } })');
+  await making;
+  await settle();
+  assert.equal(page.posts().length, 1);
+  assert.equal(page.run("toasts.at(-1)"), "The copy is ready.");
+});
+
+test("the buttons of Restore files are connected, and Escape closes the dialogs", async () => {
+  const page = openComposer((method, path, body) => path.includes("/restore") && (body ? { task: "restore-2", done: 1, not_done: [], undone: "restore-1" } : RESTORE));
+  const heard = [];
+  page.document.addEventListener = (type, does) => type === "click" && heard.push(does);
+  const escape = () => page.window.fire("keydown", { key: "Escape", target: page.box, preventDefault() {} });
+  page.run("toasts = []; showToast = (text) => toasts.push(text); openModal = (el) => el.classList.add('is-open'); closeModal = (el) => el.classList.delete('is-open'); initRestore()");
+  const press = (what, dataset) => {
+    const btn = { dataset, title: "Why not", getAttribute: () => null, disabled: false };
+    heard.forEach((does) => does({ target: { closest: (selector) => (selector === `[${what}]` ? btn : null) } }));
+    return btn;
+  };
+  press("data-restore", { restore: "user-t1" });
+  await settle();
+  assert.equal(page.run("isRestoreOpen()"), true);
+  assert.equal(page.run("JSON.stringify(restoring.at)"), '{"message":"user-t1"}');
+  escape();
+  assert.equal(page.run("isRestoreOpen()"), false);
+  press("data-restore-rest", { restoreRest: "user-t2" });
+  await settle();
+  assert.equal(page.run("JSON.stringify(restoring.at)"), '{"message":"user-t2"}');
+  page.run("closeRestore()");
+
+  const undo = press("data-restore-undo", { restoreUndo: "restore-1" });
+  assert.equal(undo.disabled, true, "a second click does nothing");
+  await settle();
+  const { body } = page.requests.findLast(({ path, body }) => body && path.includes("/restore"));
+  assert.deepEqual(body, { undo: "restore-1", only_if_clean: true });
+  assert.equal(undo.disabled, false);
+
+  // Another button of the dialog looks again.
+  const before = page.requests.length;
+  press("data-restore", { restore: "user-t1" });
+  await settle();
+  page.element("restore-body").fire("click", { closest: (selector) => (selector === "[data-restore-act]" ? { dataset: { restoreAct: "stop", thread: "a", task: "" } } : null) });
+  await settle();
+  assert.ok(page.requests.slice(before).filter(({ path }) => path.includes("/restore")).length >= 2);
+  escape();
+
+  page.run('openCopySheet("where")');
+  assert.equal(page.run("isCopySheetOpen()"), true);
+  escape();
+  assert.equal(page.run("isCopySheetOpen()"), false);
+});
+
+/** The list with its pinned chats. `pins`: since when each one is pinned; the daemon keeps it. */
+function openPins(chats, pins, sessions = []) {
+  const all = () => chats.map((t) => ({ ...t, pinned_at: pins[t.thread_id] }));
+  const page = openLivePage((method, path, body) => {
+    if (path === "/api/v1/pins") {
+      body.threads.forEach((id) => (body.pinned ? (pins[id] ||= `2026-12-31T1${Object.keys(pins).length}:00:00Z`) : delete pins[id]));
+      return [204, undefined];
+    }
+    if (path === "/api/v1/folders") return { folders: [{ folder_name: "demo", working_dir: "C:\\work\\demo", chat_count: 3 }] };
+    if (path === LIST) return listed(sessions);
+    if (path.includes("pinned=true")) return { threads: all().filter((t) => t.pinned_at) };
+    if (path.includes("origin=remote")) return { threads: all().filter((t) => t.remote) };
+    if (path.includes("folder=")) return { threads: all(), total: chats.length };
+    // These two are too old for the first page of everything.
+    if (path.startsWith("/api/v1/threads?")) return { threads: chats.filter((t) => !t.thread_id.startsWith("old")), total: chats.length };
+  });
+  page.window.Response = class extends Response {
+    constructor(text, { status = 200 } = {}) {
+      super(status === 204 ? null : text, { status });
+    }
+  };
+  page.run('state.activeThread = null; state.activeThreadId = "main"; state.historyTab = "local"');
+  page.load = () => page.run("loadFoldersAndThreads(false)");
+  page.top = () => {
+    const group = page.list.querySelector('[data-remote-group="pinned"]');
+    return group ? group.querySelectorAll(".thread-select-btn").map((row) => row.dataset.openThread || row.dataset.remoteId) : [];
+  };
+  page.pinned = () => page.asked("/api/v1/pins").map(({ body }) => body);
+  return page;
+}
+
+test("a pinned chat stands at the top, whatever tool it is from and however old it is", async () => {
+  const chats = [
+    ...FAMILY,
+    local("old-codex", "01", { source_agent: "codex_cli", folder: "garden" }),
+    local("old-gemini", "02", { source_agent: "gemini_cli" }),
+  ];
+  const pins = { "old-codex": "2026-12-30T10:00:00Z", fork: "2026-12-29T10:00:00Z" };
+  const page = openPins(chats, pins);
+  await page.load();
+  assert.deepEqual(page.top(), ["main", "old-codex"], "in the order in which they were pinned");
+  const group = page.list.querySelector('[data-remote-group="pinned"]');
+  assert.match(page.list.innerHTML, /Pinned <span class="folder-count">2</);
+  assert.ok(page.list.innerHTML.indexOf("pinned-title") < page.list.innerHTML.indexOf("data-folder-group"));
+  assert.match(rowOf(page.list.innerHTML, "old-codex"), /garden/, "its project is not above it any more");
+  const inProject = () => page.list.querySelector('[data-folder-group="demo"]').querySelectorAll("[data-open-thread]").map((row) => row.dataset.openThread);
+  assert.deepEqual(inProject(), ["alone"], "each chat only once");
+  assert.ok(group.querySelector('[data-pin-row="main"]').classList.contains("is-pinned"));
+  assert.match(page.list.innerHTML, /data-pin-row="alone" aria-label="Pin chat: Chat alone" title="Pin chat"/);
+
+  await page.click('[data-pin-row="alone"]');
+  assert.deepEqual(page.pinned().at(-1), { threads: ["alone"], pinned: true });
+  assert.deepEqual(page.top(), ["main", "old-codex", "alone"], "a new one comes to the end, so the others keep their place");
+  assert.match(page.element("mirk-toast").textContent, /Pinned “Chat alone”/);
+  assert.deepEqual(inProject(), []);
+  assert.match(page.list.querySelector('[data-folder-group="demo"]') && page.list.innerHTML, /Its chats are pinned|older chat|Show \d+ chat/);
+
+  // The branch was pinned, and the chat stands there with everything under it.
+  await page.click('[data-pin-row="main"]');
+  assert.deepEqual(page.pinned().at(-1), { threads: ["main", "fork"], pinned: false });
+  assert.deepEqual(page.top(), ["old-codex", "alone"]);
+  assert.ok(inProject().includes("main"));
+});
+
+test("a project in the narrow rail opens its newest chat, also when an older one is pinned", async () => {
+  const page = openPins([local("old-1", "01"), local("old-2", "02"), local("old-3", "03")], { "old-1": "2026-12-30T10:00:00Z" });
+  await page.load();
+  page.run("globalThis.shown = []; showThread = async (id) => shown.push(id)");
+  const button = Object.assign(fakeElement(), { getAttribute: () => "demo" });
+  button.closest = (selector) => (selector === "[data-rail-folder]" ? button : null);
+  await page.element("rail-folders-stack").fire("click", button);
+  assert.equal(page.run("shown.join()"), "old-3");
+});
+
+test("a chat that is in no list any more without its pin is named, and the keyboard keeps its place", async () => {
+  const page = openPins([...FAMILY, local("old-gate", "01", { title: "Garden gate" })], {});
+  await page.load();
+  const pin = (isPinned) => page.run(`pinChat({ threadId: "old-gate" }, ${isPinned})`);
+  await pin(true);
+  assert.match(page.element("mirk-toast").textContent, /^Pinned “Garden gate”/);
+  await pin(false);
+  assert.match(page.element("mirk-toast").textContent, /^Unpinned “Garden gate”/);
+  await pin(true);
+  page.run("globalThis.gave = 0; keepPlaceInList = () => () => (gave += 1)");
+  await page.click('[data-pin-row="old-gate"]');
+  assert.deepEqual([page.top(), page.run("gave")], [[], 1]);
+});
+
+test("a search goes through the pinned chats too, and the archive has none", async () => {
+  const chats = [...FAMILY, local("old-rose", "01", { title: "Roses" }), local("away", "03", { archived: true })];
+  const page = openPins(chats, { "old-rose": "2026-12-30T10:00:00Z", alone: "2026-12-30T11:00:00Z" });
+  await page.load();
+  assert.deepEqual(page.top(), ["old-rose", "alone"]);
+  page.run('state.searchQuery = "roses"; renderFolderTree()');
+  assert.deepEqual(page.top(), ["old-rose"]);
+  page.run('state.searchQuery = ""; archive.open = true; renderFolderTree()');
+  assert.equal(page.list.querySelector('[data-pin-row="away"]'), null);
+});
+
+test("a remote session can be pinned before it is a chat of Mirk", async () => {
+  const sessions = [cloudSession("new"), cloudSession("busy", { state: "working" }), cloudSession("gone", { state: "archived" })];
+  const page = openPins([local("phone", "20", { remote: true })], { phone: "2026-12-30T10:00:00Z" }, sessions);
+  await page.load();
+  page.run('state.historyTab = "remote"');
+  await page.run("loadRemoteSessions()");
+  assert.deepEqual(page.top(), ["phone"]);
+  await page.click('[data-pin-row="busy"]');
+  assert.deepEqual(page.pinned(), [{ threads: [], pinned: true, session: "busy" }]);
+  assert.deepEqual(page.top(), ["phone", "busy"]);
+  const working = page.list.querySelector('[data-remote-group="working"]');
+  assert.ok(!working?.querySelector('[data-remote-id="busy"]'), "only once");
+  assert.equal(page.run('remoteRows().find((row) => row.remoteId === "gone").pinned'), undefined, "its tool has put it away");
+  await page.click('[data-pin-row="busy"]');
+  assert.deepEqual(page.pinned().at(-1), { threads: [], pinned: false, session: "busy" });
+  assert.deepEqual(page.top(), ["phone"]);
+});
+
+test("in Remote a pin is shown where the chat is, also when it is put away here", async () => {
+  const sessions = [
+    cloudSession("s-old", { thread_id: "old" }),
+    cloudSession("s-now", { thread_id: "now" }),
+    cloudSession("s-part", { thread_id: "nowhere", same_as: "whole" }),
+  ];
+  const chats = [
+    local("old", "19", { remote: true, main_id: "now", part: "earlier" }),
+    local("now", "20", { remote: true }),
+    local("away", "18", { remote: true, archived: true }),
+    local("whole", "17"),
+  ];
+  const page = openPins(chats, { old: "2026-12-30T10:00:00Z", now: "2026-12-30T10:00:00Z", away: "2026-12-30T11:00:00Z" }, sessions);
+  await page.load();
+  page.run('state.historyTab = "remote"');
+  await page.run("loadRemoteSessions()");
+  assert.deepEqual(page.top(), ["s-now", "away"]);
+  const pinned = (id) => page.run(`remoteRows().find((row) => row.threadId === "${id}").pinned`);
+  assert.equal(pinned("old"), undefined, "it is the same chat, which stands there once");
+
+  // No list has the chat of this one: a newer one holds everything of it, and has the pin.
+  assert.equal(pinned("nowhere"), false);
+  await page.click('[data-pin-row="nowhere"]');
+  assert.deepEqual(page.pinned().at(-1), { threads: ["whole"], pinned: true });
+  assert.equal(pinned("nowhere"), true);
+  await page.click('[data-pin-row="nowhere"]');
+  assert.deepEqual(page.pinned().at(-1), { threads: ["whole"], pinned: false });
+  assert.equal(pinned("nowhere"), false);
+});
+
+test("in Remote a pinned chat stands there once, and the tab counts it wherever it came from", async () => {
+  const sessions = [
+    cloudSession("s-1", { thread_id: "c-1", same_as: "whole" }),
+    cloudSession("s-2", { thread_id: "c-2", same_as: "whole" }),
+    cloudSession("s-3", { thread_id: "now" }),
+    cloudSession("s-4", { thread_id: "before", earlier: true }),
+  ];
+  const chats = [local("now", "20", { remote: true }), local("before", "10", { remote: true }), local("whole", "17")];
+  const page = openPins(chats, { whole: "2026-12-30T10:00:00Z" }, sessions);
+  await page.load();
+  page.run('state.historyTab = "remote"');
+  await page.run("loadRemoteSessions()");
+  assert.deepEqual(page.top(), ["s-1"]);
+  assert.match(page.list.innerHTML, /Pinned <span class="folder-count">1</);
+
+  const counted = () => page.run("historyTabCounts().remote");
+  const ofEarlier = page.run('remoteRows().filter((row) => row.group === "earlier").map((row) => row.threadId).join()');
+  assert.equal(ofEarlier, "before");
+  const before = counted();
+  await page.run('pinChat({ threadId: "before" }, true)');
+  assert.deepEqual([page.top().at(-1), counted()], ["s-4", before + 1]);
+});
+
+test("a search that only finds the project offers its chats", async () => {
+  const page = openPins([local("old-one", "01", { folder: "garden" })], {});
+  const { fetch } = page.window;
+  const folders = { folders: [{ folder_name: "garden", working_dir: "C:\\work\\garden", chat_count: 4 }] };
+  page.window.fetch = (path, options) => (path.endsWith("/folders") ? new Response(JSON.stringify(folders)) : fetch(path, options));
+  await page.load();
+  page.run('state.searchQuery = "garden"; renderFolderTree()');
+  assert.match(page.list.innerHTML, /Show 4 chats/);
+  assert.doesNotMatch(page.list.innerHTML, /Its chats are pinned/);
+});
+
+test("a chat that could not be pinned says so and stays where it is", async () => {
+  const page = openPins(FAMILY, {});
+  await page.load();
+  const { fetch } = page.window;
+  page.window.fetch = (path, options) => (path.endsWith("/pins") ? new Response('{"error":"Thread not found"}', { status: 404 }) : fetch(path, options));
+  await page.click('[data-pin-row="alone"]');
+  assert.match(page.element("mirk-toast").textContent, /Thread not found|Could not pin/);
+  assert.deepEqual(page.top(), []);
+});
+
+/** The menu of the right button. `open(target)` returns what stands there. */
+function withMenu(page) {
+  const box = withContents(fakeElement(), page.document);
+  let passedOn = 0;
+  box.focus = () => (page.document.activeElement = box);
+  page.document.createElement = () => box;
+  const labels = () => [...box.querySelectorAll(".app-menu-item")].map((_, nr) => page.run(`appMenu.items[${nr}].label`));
+  const items = () => (page.run("isMenuOpen()") ? labels() : null);
+  const open = async (target, more) => {
+    let isStopped = false;
+    const preventDefault = () => (isStopped = true);
+    await page.document.fire("contextmenu", target, { button: 2, pointerType: "mouse", clientX: 50, clientY: 60, ...more, preventDefault });
+    return { isStopped, items: items() };
+  };
+  const take = async (label) => {
+    let isStopped = false;
+    await box.fire("click", box.querySelector(`[data-menu-item="${labels().indexOf(label)}"]`), { stopPropagation: () => (isStopped = true) });
+    if (!isStopped) passedOn += 1;
+    assert.equal(passedOn, 0, "the page does not take it for a click elsewhere");
+  };
+  const key = (name, more) => page.run("keyInMenu")({ key: name, preventDefault() {}, stopImmediatePropagation() {}, ...more });
+  return { box, open, take, key, items };
+}
+
+test("the right button shows what Mirk can do with a chat, and nothing of the browser", async () => {
+  const page = openPins(FAMILY, {});
+  await page.load();
+  const menu = withMenu(page);
+  const row = () => page.list.querySelector('[data-open-thread="alone"]');
+  assert.deepEqual(await menu.open(row()), { isStopped: true, items: ["Open", "Pin to the top", "Rename", "Archive", "Delete"] });
+  assert.equal(menu.box.style.left, "50px");
+  await menu.take("Pin to the top");
+  assert.equal(menu.items(), null);
+  await settle();
+  assert.deepEqual(page.top(), ["alone"]);
+  assert.equal((await menu.open(row())).items[1], "Unpin");
+
+  // Deleting is asked about in the menu, and the second half of a double click is no answer.
+  await menu.take("Delete");
+  assert.match(menu.box.querySelector(".is-armed").innerHTML + menu.box.innerHTML, /Delete/);
+  assert.equal(menu.box.querySelector(".is-armed").querySelector(".app-menu-label").textContent, "Click again to delete");
+  await menu.take("Delete");
+  assert.ok(!page.requests.some(({ path }) => path === "/api/v1/threads/alone"));
+  page.window.passed += 600;
+  await menu.take("Delete");
+  await settle();
+  assert.ok(page.requests.some(({ path }) => path === "/api/v1/threads/alone"));
+
+  const project = page.list.querySelector('[data-toggle-folder="demo"]');
+  assert.deepEqual((await menu.open(project)).items, ["New chat", "Hide chats", "Copy path"]);
+  await menu.take("Hide chats");
+  assert.ok(page.list.querySelector('[data-folder-group="demo"]').classList.contains("is-collapsed"));
+});
+
+test("where nothing can be done the right button opens nothing", async () => {
+  const page = openPage();
+  page.run("initMenu()");
+  const menu = withMenu(page);
+  const nowhere = Object.assign(fakeElement(), { closest: () => null });
+  assert.deepEqual(await menu.open(nowhere), { isStopped: true, items: null });
+  // A finger selects text with the same gesture.
+  assert.deepEqual(await menu.open(nowhere, { pointerType: "touch" }), { isStopped: false, items: null });
+});
+
+test("in a text field the right button cuts, copies and pastes", async () => {
+  const page = openPage();
+  page.run("initMenu()");
+  const menu = withMenu(page);
+  const did = [];
+  page.document.execCommand = (...all) => did.push(all.filter((one) => one !== false).join(" "));
+  page.window.navigator = { clipboard: { readText: async () => "from elsewhere", writeText: async (text) => did.push(`wrote ${text}`) } };
+  const field = Object.assign(fakeElement(), { type: "text", value: "one two", selectionStart: 4, selectionEnd: 7, isConnected: true });
+  field.closest = (selector) => (selector.startsWith("input") ? field : null);
+  const off = () => page.run("appMenu.items.filter((item) => item.off).map((item) => item.label).join()");
+
+  assert.deepEqual((await menu.open(field)).items, ["Cut", "Copy", "Paste", "Select all"]);
+  assert.equal(off(), "");
+  assert.notEqual(page.document.activeElement, menu.box, "the field keeps the focus");
+  await menu.take("Cut");
+  await menu.open(field);
+  await menu.take("Copy");
+  await settle();
+  await menu.open(field);
+  await menu.take("Paste");
+  await settle();
+  assert.deepEqual(did, ["cut", "wrote two", "insertText from elsewhere"]);
+
+  field.selectionEnd = 4;
+  await menu.open(field);
+  assert.equal(off(), "Cut,Copy");
+  await menu.take("Cut");
+  assert.equal(did.length, 3, "what is off does nothing");
+  Object.assign(field, { type: "password", selectionEnd: 7 });
+  await menu.open(field);
+  assert.equal(off(), "Cut,Copy", "a password is not copied");
+  Object.assign(field, { type: "text", readOnly: true });
+  await menu.open(field);
+  assert.equal(off(), "Cut,Paste");
+
+  field.readOnly = false;
+  page.window.navigator.clipboard.readText = async () => {
+    throw new Error("NotAllowedError");
+  };
+  await menu.open(field);
+  await menu.take("Paste");
+  await settle();
+  assert.match(page.element("mirk-toast").textContent, /Press Ctrl\+V to paste/);
+  const box = Object.assign(fakeElement(), { type: "checkbox" });
+  box.closest = (selector) => (selector.startsWith("input") ? box : null);
+  assert.equal((await menu.open(box)).items, null);
+});
+
+test("what the menu pastes into the message box opens no list of files", async () => {
+  const page = openFilePage();
+  page.run("initMenu()");
+  const menu = withMenu(page);
+  const { box } = page;
+  Object.assign(box, { type: "textarea", isConnected: true });
+  box.closest = (selector) => (selector.startsWith("input") ? box : null);
+  let clipboard = "mail from @ann";
+  page.window.navigator = { clipboard: { readText: async () => clipboard } };
+  let arrives = null;
+  page.document.execCommand = (what, _, text) => (arrives = page.type(box.value + text));
+  const paste = async () => {
+    await menu.open(box);
+    await menu.take("Paste");
+    await settle();
+    await arrives;
+  };
+  await paste();
+  assert.deepEqual([box.value, page.menu.hidden], ["mail from @ann", true]);
+  await page.key("Enter");
+  assert.equal(page.sends(), 1);
+  // A part of a name that was begun goes on with it, as with the keys.
+  await page.type("see @");
+  clipboard = "app";
+  await paste();
+  assert.deepEqual([box.value, page.menu.hidden], ["see @app", false]);
+});
+
+test("a link of the menu opens, also when the place was drawn again", async () => {
+  const page = openPage();
+  page.run("initMenu()");
+  const menu = withMenu(page);
+  let opened = 0;
+  const link = Object.assign(fakeElement(), { href: "https://example.com/a", attributes: [], isConnected: true, click: () => (opened += 1) });
+  link.closest = (selector) => (selector === "a[href]" ? link : null);
+  assert.deepEqual((await menu.open(link)).items, ["Open link", "Copy link"]);
+  link.isConnected = false;
+  await menu.take("Open link");
+  assert.equal(opened, 1);
+});
+
+test("pasting finds the field that was drawn anew, and says when there is none", async () => {
+  const page = openPage();
+  page.run("initMenu()");
+  const menu = withMenu(page);
+  const did = [];
+  page.document.execCommand = (...all) => did.push(all.at(-1));
+  page.window.navigator = { clipboard: { readText: async () => "sk" } };
+  const keyField = () => {
+    const field = Object.assign(fakeElement(), { type: "text", value: "", isConnected: true, attributes: [{ name: "data-key", value: "morse" }] });
+    field.closest = (selector) => (selector.startsWith("input") ? field : null);
+    return field;
+  };
+  const [old, now] = [keyField(), keyField()];
+  const { querySelector } = page.document;
+  page.window.CSS = { escape: (text) => text };
+  let found = now;
+  page.document.querySelector = (selector) => (selector === '[data-key="morse"]' ? found : querySelector(selector));
+  let focused = null;
+  now.focus = () => (focused = now);
+  const paste = async () => {
+    old.isConnected = true;
+    await menu.open(old);
+    old.isConnected = false;
+    await menu.take("Paste");
+    await settle();
+  };
+  await paste();
+  assert.deepEqual([did, focused === now], [["sk"], true]);
+  found = null;
+  await paste();
+  assert.equal(did.length, 1);
+  assert.match(page.element("mirk-toast").textContent, /Press Ctrl\+V to paste/);
+});
+
+test("what is selected is copied as it looks, and Claude's page makes room for the menu", async () => {
+  const page = openPage();
+  page.run("initMenu(); synced = 0; syncSessionPage = () => (synced += 1)");
+  const menu = withMenu(page);
+  const did = [];
+  const wrote = [];
+  let canCopy = true;
+  page.document.execCommand = (what) => did.push(what) && canCopy;
+  page.window.navigator = { clipboard: { writeText: async (text) => wrote.push(text) } };
+  let picked = "bold words";
+  page.window.getSelection = () => ({ toString: () => picked, containsNode: () => true });
+  const text = Object.assign(fakeElement(), { closest: () => null });
+  assert.deepEqual((await menu.open(text)).items, ["Copy"]);
+  assert.equal(page.run("synced"), 1);
+  await menu.take("Copy");
+  await settle();
+  assert.equal(page.run("synced"), 2);
+  assert.deepEqual([did, wrote], [["copy"], []]);
+  canCopy = false;
+  await menu.open(text);
+  await menu.take("Copy");
+  await settle();
+  await menu.open(text);
+  picked = "";
+  await menu.take("Copy");
+  await settle();
+  assert.deepEqual(wrote, ["bold words", "bold words"], "the focus went into a field meanwhile");
+  assert.equal(did.length, 2);
+});
+
+test("the menu is used with the keys, which then belong to it alone", async () => {
+  const page = openPins(FAMILY, {});
+  await page.load();
+  const menu = withMenu(page);
+  const row = page.list.querySelector('[data-open-thread="alone"]');
+  const at = () => page.run("appMenu.items[appMenu.at]?.label");
+  row.focus();
+  await menu.open(row, { button: 0, clientX: 0, clientY: 0 });
+  assert.equal(at(), "Open", "whoever came with the keys goes on with them");
+  assert.equal(page.document.activeElement, menu.box);
+  menu.key("ArrowUp");
+  assert.equal(at(), "Delete");
+  menu.key("ArrowDown");
+  menu.key("ArrowDown");
+  assert.equal(at(), "Pin to the top");
+  menu.key("a");
+  assert.equal(at(), "Archive");
+  menu.key("End");
+  assert.equal(at(), "Delete");
+  menu.key("Shift");
+  menu.key("Escape");
+  assert.equal(menu.items(), null);
+  assert.equal(page.document.activeElement, row, "back where one was");
+  await menu.open(row, { button: 0 });
+  menu.key("p");
+  menu.key("Enter", { repeat: true });
+  assert.ok(menu.items(), "an Enter that is held down takes nothing");
+  menu.key("Enter");
+  await settle();
+  assert.deepEqual(page.top(), ["alone"]);
+  assert.equal(page.run("keyInMenu")({ key: "a" }), undefined, "closed, it takes no keys");
+
+  // On Windows the menu key opens a menu when it is let go, and this one has just been closed with it.
+  const ups = [];
+  page.window.addEventListener = (name, run) => name === "keyup" && ups.push(run);
+  const drawn = page.list.querySelector('[data-open-thread="alone"]');
+  await menu.open(drawn, { button: 0 });
+  assert.ok(menu.items());
+  menu.key("ContextMenu");
+  assert.equal(menu.items(), null);
+  let isHeldBack = false;
+  ups[0]({ key: "ContextMenu", preventDefault: () => (isHeldBack = true) });
+  assert.ok(isHeldBack);
+  // An input method writes on, so the Enter after it is not for the menu.
+  await menu.open(drawn, { button: 0 });
+  assert.ok(menu.items());
+  const never = () => assert.fail("the input method has this key");
+  menu.key("Process", { keyCode: 229, preventDefault: never });
+  assert.equal(menu.items(), null);
+});
+
+test("a message and code are copied with the right button", async () => {
+  const page = openPage();
+  page.run("initMenu()");
+  const menu = withMenu(page);
+  const wrote = [];
+  page.window.navigator = { clipboard: { writeText: async (text) => wrote.push(text) } };
+  const chatBox = withContents(fakeElement(), page.document);
+  page.run('state.threads = []');
+  chatBox.innerHTML = page.run('messageHtml({ role: "user", content: "Hello", message_id: "user-1" }, 0)');
+  const bubble = chatBox.querySelector(".msg-user-bubble");
+  const { items } = await menu.open(bubble);
+  assert.ok(items.includes("Copy message"), String(items));
+  chatBox.innerHTML = '<div class="msg-ai-wrap"><div class="code-card"><pre><span class="code-ln"></span><span class="code-ln"></span></pre></div><a href="https://x.test/">x</a></div>';
+  const [one, two] = chatBox.querySelectorAll(".code-ln");
+  Object.assign(one, { textContent: "a = 1" });
+  Object.assign(two, { textContent: "b = 2" });
+  assert.deepEqual((await menu.open(one)).items, ["Copy code"]);
+  await menu.take("Copy code");
+  await settle();
+  const link = chatBox.querySelector("a");
+  link.href = "https://x.test/";
+  assert.deepEqual((await menu.open(link)).items, ["Open link", "Copy link"]);
+  await menu.take("Copy link");
+  await settle();
+  assert.deepEqual(wrote, ["a = 1\nb = 2", "https://x.test/"]);
 });

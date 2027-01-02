@@ -3,11 +3,13 @@
 
 use super::agent_turns::locked;
 use super::*;
+use crate::folders::Hold;
 use crate::pictures::is_folder_name;
 use axum::response::Response;
 use mirk_bridge::providers::Seen;
 use mirk_bridge::saved_changes::{self, FileView, Listed, Turn};
-use mirk_core::file_changes::Sight;
+use mirk_core::file_changes::{SavedFile, Sight};
+use mirk_core::restore::Aim;
 use mirk_store::TurnChanges;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::time::SystemTime;
@@ -38,6 +40,8 @@ pub(crate) struct Keeper {
     task_id: String,
     folder: String,
     all: Arc<Mutex<Changes>>,
+    /// As long as a tool may still change files.
+    _hold: Hold,
 }
 
 #[derive(Default)]
@@ -74,8 +78,10 @@ impl Keeper {
         thread: &mirk_store::ChatThreadSummary,
         task_id: &str,
         folder: &std::path::Path,
+        hold: Hold,
     ) -> Self {
         Self {
+            _hold: hold,
             state: state.clone(),
             session_id: thread.session_id.clone(),
             thread_id: thread.thread_id.clone(),
@@ -165,21 +171,9 @@ impl Keeper {
 
     /// Writes the texts of the files. Returns the name of their archive.
     fn write(&self, diff: &RealGitDiff) -> Option<String> {
-        let folder = self.state.changes_of(&self.thread_id)?;
-        let mark = uuid::Uuid::new_v4().simple().to_string();
-        let path = folder.join(format!("{mark}.zip"));
-        let written = new_file(&folder, &path).and_then(|file| {
-            let mut file = std::io::BufWriter::new(file);
-            saved_changes::write(diff, &mut file)?;
-            std::io::Write::flush(&mut file)?;
-            Ok(())
-        });
-        if let Err(err) = written {
-            warn!("Could not keep the texts of changed files: {err:#}");
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-        Some(mark)
+        self.state.write_archive(&self.thread_id, false, |file| {
+            saved_changes::write(diff, file)
+        })
     }
 
     fn remove(&self, mark: Option<String>) {
@@ -223,6 +217,22 @@ fn is_mark(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// When the project comes into the copy of a chat, most of its files are as others left them. Only those
+/// that the chat had changed before are steps of its own work.
+fn leave_out_work_of_others(turns: &mut [TurnChanges], joined: &HashSet<String>) {
+    let mut own: HashSet<(String, String)> = HashSet::new();
+    for turn in turns {
+        let name = |file: &SavedFile| (turn.folder.clone(), file.path.clone());
+        if joined.contains(&turn.task_id) {
+            let before = saved_changes::count(&turn.files);
+            turn.files.retain(|file| own.contains(&name(file)));
+            turn.count -= (before - saved_changes::count(&turn.files)).min(turn.count);
+        } else {
+            own.extend(turn.files.iter().map(name));
+        }
+    }
+}
+
 impl AppState {
     /// Every database has a folder of its own, as for the pictures.
     fn all_changes(&self) -> Option<PathBuf> {
@@ -236,7 +246,38 @@ impl AppState {
         Some(all.join(thread_id))
     }
 
-    fn archive_of(&self, thread_id: &str, mark: &str) -> Option<PathBuf> {
+    /// Makes a new archive of the chat and returns its name. `is_durable`: nobody goes on before it is
+    /// on the disk.
+    pub(crate) fn write_archive(
+        &self,
+        thread_id: &str,
+        is_durable: bool,
+        write: impl FnOnce(&mut std::io::BufWriter<File>) -> anyhow::Result<()>,
+    ) -> Option<String> {
+        let folder = self.changes_of(thread_id)?;
+        let mark = uuid::Uuid::new_v4().simple().to_string();
+        let path = folder.join(format!("{mark}.zip"));
+        let written = new_file(&folder, &path).and_then(|file| {
+            let mut file = std::io::BufWriter::new(file);
+            write(&mut file)?;
+            let file = file.into_inner()?;
+            if is_durable {
+                file.sync_all()?;
+                // Its name too. Windows does not open folders for this.
+                #[cfg(unix)]
+                File::open(&folder)?.sync_all()?;
+            }
+            Ok(())
+        });
+        if let Err(err) = written {
+            warn!("Could not keep the texts of changed files: {err:#}");
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(mark)
+    }
+
+    pub(crate) fn archive_of(&self, thread_id: &str, mark: &str) -> Option<PathBuf> {
         let folder = self.changes_of(thread_id).filter(|_| is_mark(mark))?;
         Some(folder.join(format!("{mark}.zip")))
     }
@@ -280,19 +321,21 @@ impl AppState {
                 .collect();
             // Read after the files: a new one may get its row in between, but not lose it.
             let named = self.store.change_marks(&thread_id)?;
+            let overwritten = self.store.marks_of_file_writes(&thread_id)?;
             for (path, mark, written, size) in files {
                 let age = now.duration_since(written).unwrap_or_default();
                 if age > limits.age || (age > limits.unnamed && !named.contains(&mark)) {
                     remove(std::fs::remove_file(path));
                 } else {
-                    kept.push((written, size, path));
+                    // Without the archive of a restore its Undo is gone, so those go last.
+                    kept.push((overwritten.contains(&mark), written, size, path));
                 }
             }
             folders.push(chat.path());
         }
-        let mut all: u64 = kept.iter().map(|(_, size, _)| size).sum();
+        let mut all: u64 = kept.iter().map(|(_, _, size, _)| size).sum();
         kept.sort_unstable();
-        for (_, size, path) in kept {
+        for (_, _, size, path) in kept {
             if all <= limits.room {
                 break;
             }
@@ -316,6 +359,19 @@ impl AppState {
         };
         let running = if task.is_none() { running() } else { None };
         let mut turns = self.store.changes_in(thread_id, task)?;
+        if task.is_none() {
+            // The same files once more.
+            let brought = self.store.written_for(thread_id, Aim::Bring)?;
+            turns.retain(|turn| !brought.contains(&turn.task_id));
+            // In its copy the chat goes on with the files of the project.
+            for turn in &mut turns {
+                if let Some(place) = self.store.place_in_copy(&turn.folder)? {
+                    turn.folder = place.in_project.replace('\\', "/");
+                }
+            }
+            let joined = self.store.written_for(thread_id, Aim::Join)?;
+            leave_out_work_of_others(&mut turns, &joined);
+        }
         let folder = turns.last().map(|turn| turn.folder.clone());
         for turn in &mut turns {
             // The same name in another project is another file.
@@ -578,7 +634,8 @@ mod tests {
 
         fn keeper_of(state: &AppState, task: &str, folder: &str) -> Keeper {
             let thread = state.store.get_thread("t").unwrap().unwrap();
-            Keeper::new(state, &thread, task, std::path::Path::new(folder))
+            let hold = state.folders.files(task, "t").unwrap();
+            Keeper::new(state, &thread, task, std::path::Path::new(folder), hold)
         }
 
         fn archives(&self) -> Vec<PathBuf> {
@@ -705,9 +762,21 @@ mod tests {
             room: size * 2,
             ..LIMITS
         };
+        // What Mirk wrote over goes last, however old it is.
+        let entry = chat.state.store.changes_in("t", Some("k0")).unwrap();
+        let write = mirk_store::FileWrite {
+            thread_id: "t".to_string(),
+            task_id: "k0".to_string(),
+            state: mirk_store::WriteState::Done,
+            note: Default::default(),
+            undoes: None,
+            grounds: Vec::new(),
+        };
+        let store = &chat.state.store;
+        assert!(store.begin_file_write(&write, &entry[0]).unwrap());
         chat.state.tidy_changes_to(&limits).unwrap();
         let shown: Vec<_> = (0..4).map(|n| chat.is_shown(&format!("{n}.txt"))).collect();
-        assert_eq!(shown, [false, false, true, true]);
+        assert_eq!(shown, [true, false, false, true]);
     }
 
     #[tokio::test]
