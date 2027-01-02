@@ -664,6 +664,9 @@ fn unit_file(
     text += "Restart=on-failure\nRestartSec=5\n";
     // One build that needs too much memory must not end Mirk with all its chats.
     text += "OOMPolicy=continue\n";
+    // Otherwise every thread keeps memory of its own, which is a lot on a small server. Without
+    // quotes: it is no setting of the person.
+    text += "Environment=MALLOC_ARENA_MAX=2\n";
     // The usual 1024 would be used up by a few programs that only connect and say nothing.
     text += "LimitNOFILE=65536:524288\n";
     // Mirk gives the answers that are being written ten seconds to end.
@@ -832,6 +835,7 @@ mod tests {
             "WorkingDirectory=~",
             "OOMPolicy=continue",
             "LimitNOFILE=65536:524288",
+            "Environment=MALLOC_ARENA_MAX=2",
             "WantedBy=default.target",
         ] {
             assert!(lines(&own).contains(&line), "{line}\n{own}");

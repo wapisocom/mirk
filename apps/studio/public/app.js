@@ -7978,7 +7978,8 @@ const NEAR_TOP_PX = 1500;
     `messages` what the chat had the last time. */
 const chatPart = { chat: null, base: 0, from: 0, messages: [], blocks: [] };
 
-const isSameMessage = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const wordsOfMessage = (message) => JSON.stringify({ ...message, mark: undefined });
+const isSameMessage = (a, b) => a === b || wordsOfMessage(a) === wordsOfMessage(b);
 
 /** Keeps to what is drawn of the open chat. Returns whether it begins anew. */
 function fitChatPart() {
@@ -10337,6 +10338,8 @@ async function cancelActiveTurn(opts = {}) {
   }
   if (!threadId) return;
   const queued = state.pendingQueue.length;
+  const { messages: here } = state;
+  const have = marksOf(here);
   const told = toldOfTurn;
   // The page sends this message no more, and the service takes it no more.
   const message = queueEdit ? null : unanswered.get(threadId);
@@ -10361,6 +10364,7 @@ async function cancelActiveTurn(opts = {}) {
           clear_queue: !!opts.clearQueue,
           queue_only: !!opts.queueOnly,
           queue_id: opts.queueId || null,
+          ...(have && { have }),
           ...(message && { message_request: message.id }),
         }),
         signal: ends.signal,
@@ -10369,7 +10373,9 @@ async function cancelActiveTurn(opts = {}) {
     );
     if (!queueEdit) lostStop = null;
     if (res.ok) {
-      const data = await res.json();
+      const answer = await res.json();
+      // A change of the queue brings no messages. Others may have come since the click.
+      const data = withKnownMessages(answer, answer.messages ? here : state.messages);
       const { pending_queue: queue, active_task: task } = data.session || {};
       const wasRefused = Boolean(message) && !hasTask(`t-${message.id}`, data.messages || [], queue, task?.task_id);
       tellMessage(wasRefused ? "refused" : "arrived");
@@ -12579,7 +12585,7 @@ function refusalWithoutList({ plan, failed }, isUndo) {
 function tellRestored(threadId, { task, done = 0, not_done: left = [], undone }, isUndo) {
   if (undone && threadId === state.activeThreadId) {
     // That line can be far up, where the news of the chat do not reach.
-    state.messages = state.messages.map((m) => (m.message_id === undone && m.work?.by_mirk ? { ...m, work: { ...m.work, by_mirk: { ...m.work.by_mirk, is_undone: true } } } : m));
+    state.messages = state.messages.map((m) => (m.message_id === undone && m.work?.by_mirk ? { ...m, mark: undefined, work: { ...m.work, by_mirk: { ...m.work.by_mirk, is_undone: true } } } : m));
     renderMessages();
   }
   if (!task) return showToast("The files were already like that.");
@@ -13503,6 +13509,7 @@ async function sendPrompt(opts = {}) {
           model_override: model,
           now: !opts.isLater,
           beside,
+          ...(targetThreadId === state.activeThreadId && marksOf(state.messages) && { knows_chat: true }),
           ...settings,
           ...(planFirst && { plan_first: true }),
           ...(opts.startsPlan && { starts_plan: opts.startsPlan }),
@@ -13555,7 +13562,7 @@ async function sendPrompt(opts = {}) {
         if (isNew && data.status !== "queued") state.liveStreamDraft = null;
         // An answer that came late: the tool has read the message since, so it does not wait any more.
         const isRead = toldQueue !== toldOfQueue && messageArrived(unsent.id, state.messages, []);
-        if (isNew && !isRead) applyThreadPayload(withoutOldQueue(data, toldQueue, `t-${unsent.id}`));
+        if (isNew && !isRead) applyThreadPayload(withKnownMessages(withoutOldQueue(data, toldQueue, `t-${unsent.id}`), state.messages));
         else loadChatNews(state.activeSessionId);
         if (isCompacted) tellCompacted(data);
         if (data.status === "queued") {
@@ -16031,6 +16038,22 @@ let sessionRefreshShown = 0;
 const CHAT_AGAIN_MS = [500, 2000, 5000];
 /** How many messages a page asks for that has the others already. */
 const NEWS_COUNT = 60;
+/** Of how many messages the page says that it has them. Some servers between it and Mirk take an address of no
+    more than 8 KB. */
+const MOST_MARKS = 700;
+
+/** Says which of these messages are here, so that they do not have to come again. Whoever changes a message takes
+    its mark away. */
+const marksOf = (messages, last = MOST_MARKS) => messages.slice(-last).map((m) => m.mark || "").join("");
+
+/** An answer with all its messages: those that it only names are taken from `here`, and without any nothing has
+    changed. */
+function withKnownMessages(data, here) {
+  if (data.messages && !data.messages.some((m) => m.is_known)) return data;
+  const known = new Map(here.map((m) => [m.message_id, m]));
+  const messages = data.messages?.map((m) => (m.is_known ? known.get(m.message_id) : m));
+  return { ...data, messages: messages || here.filter((m) => m.message_id) };
+}
 
 /** The messages of the chat with the last ones as they are now. `null`: something else has changed as
     well, so all of them have to be loaded. `plans`: what became of each plan by now, also of an earlier one. */
@@ -16039,7 +16062,7 @@ function withLastMessages(messages, last, count, plans = {}) {
   const at = messages.findIndex((m) => m.message_id === last[0].message_id);
   if (at < 0 || at + last.length !== count) return null;
   const isSame = (m) => !m.plan_state || !plans[m.message_id] || plans[m.message_id] === m.plan_state;
-  const earlier = messages.slice(0, at).map((m) => (isSame(m) ? m : { ...m, plan_state: plans[m.message_id] }));
+  const earlier = messages.slice(0, at).map((m) => (isSame(m) ? m : { ...m, mark: undefined, plan_state: plans[m.message_id] }));
   return [...earlier, ...last];
 }
 
@@ -16057,7 +16080,7 @@ function withoutOldNews(data, told) {
 async function loadChatNews(sessionId) {
   const look = lookAtChat(sessionId);
   if (!look) return;
-  const data = await look.load(`?last=${NEWS_COUNT}`);
+  const data = await look.load(NEWS_COUNT);
   if (!data) return;
   const messages = withLastMessages(state.messages, data.messages || [], data.message_count, data.plan_states);
   if (messages) look.show({ ...data, messages });
@@ -16072,11 +16095,17 @@ function lookAtChat(sessionId, again = 0) {
   const refresh = ++sessionRefreshSeq;
   const navigation = openThreadSeq;
   const [work, turn, draft] = [toldOfWork, toldOfTurn, toldOfDraft];
-  const load = async (query = "") => {
-    const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}${query}`).catch(() => null);
+  const { messages: here } = state;
+  const last = isConnected() ? state.ws._text : null;
+  const heard = last?.session === sessionId && last.task && !last.isBehind ? last : null;
+  const load = async (last = 0) => {
+    const marks = marksOf(here, last || MOST_MARKS);
+    const query = [last && `last=${last}`, marks && `have=${marks}`, heard && `hears=${encodeURIComponent(heard.task)}`];
+    const asked = query.filter(Boolean).join("&");
+    const res = await api(`/api/v1/threads/${encodeURIComponent(threadId)}${asked && `?${asked}`}`).catch(() => null);
     if (navigation !== openThreadSeq || threadId !== state.activeThreadId) return null;
     if (res?.status === 404) return void (await leaveGoneChat());
-    const data = res?.ok ? await res.json().catch(() => null) : null;
+    let data = res?.ok ? await res.json().catch(() => null) : null;
     if (!data) {
       const isLast = () => refresh === sessionRefreshSeq;
       if (again < CHAT_AGAIN_MS.length) setTimeout(() => isLast() && refreshActiveChat(sessionId, again + 1), CHAT_AGAIN_MS[again]);
@@ -16084,6 +16113,8 @@ function lookAtChat(sessionId, again = 0) {
     }
     // One that was asked for later can fail, so an older one counts too, unless the chat went on since.
     if (refresh < sessionRefreshShown || (refresh !== sessionRefreshSeq && turn !== toldOfTurn)) return null;
+    if (data.messages) data = withKnownMessages(data, here);
+    if (data.draft?.is_heard) data.draft.text = heard.text;
     return withoutOldState(withoutOldDraft(withoutOldNews(data, work), draft), turn);
   };
   const show = (data) => {
@@ -16361,9 +16392,20 @@ let eventsMissed = false;
 /** Counts what was said about any chat. */
 let chatEventsHeard = 0;
 
+/** The text of a running answer. An event only brings what is new: `line` comes after the first `from` characters
+    of what this connection has said before. `null`: that is not here. `isBehind`: it speaks of another chat, so
+    this text has gone on without the page. */
+function wholeText(ws, { session_id: session, job_id: task, from = 0, line }) {
+  const before = ws._text?.session === session && ws._text.task === task ? ws._text.text : "";
+  if (from > before.length) return (ws._text = null);
+  const text = before.slice(0, from) + line;
+  ws._text = { session, task, text, isBehind: session !== ws._subscribedSessionId };
+  return text;
+}
+
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/client`);
+  const ws = new WebSocket(`${proto}//${location.host}/ws/client?parts=1`);
   ws._subscribedSessionId = null;
   state.ws = ws;
   let heard = 0;
@@ -16415,6 +16457,7 @@ function connectWebSocket() {
       if (msg.event === "error" && msg.code === "EVENTS_LAGGED") {
         // The daemon dropped events this page read too slowly, possibly the finished reply:
         // fetch the chat and terminal again instead of waiting for events that will not come.
+        ws._text = null;
         resyncAfterLostEvents();
         return;
       }
@@ -16491,12 +16534,15 @@ function connectWebSocket() {
         if (isSessionWorking()) scheduleLivePendingDom();
         stageOnActivity(msg);
       }
-      if (msg.session_id === state.activeSessionId && msg.event === "agent_stream_chunk") {
-        if (msg.stream === "assistant_draft" && typeof msg.line === "string") {
+      if (msg.event === "agent_stream_chunk" && msg.stream === "assistant_draft" && typeof msg.line === "string") {
+        const text = wholeText(ws, msg);
+        // A new connection begins anew.
+        if (text === null) return lose();
+        if (msg.session_id === state.activeSessionId) {
           toldOfDraft += 1;
-          state.liveStreamDraft = msg.line;
+          state.liveStreamDraft = text;
           if (isSessionWorking()) scheduleLivePendingDom();
-          stageOnDraft(msg.line);
+          stageOnDraft(text);
         }
       }
       if (msg.event === "terminal_event" && msg.thread_id === state.activeThreadId) {
@@ -16602,6 +16648,8 @@ function subscribeWebSocketSession(sessionId) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN && sessionId) {
     if (state.ws._subscribedSessionId === sessionId) return;
     state.ws._subscribedSessionId = sessionId;
+    // The service goes on from this text, so it stays.
+    if (state.ws._text) state.ws._text = { ...state.ws._text, isBehind: true };
     state.ws.send(
       JSON.stringify({
         op: "subscribe",
@@ -16973,9 +17021,12 @@ function renderThoughtDetailsInner(joined) {
   const steps = [];
   const reasoningLines = [];
   let totalRawSteps = 0;
+  let isAfterStep = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
+    // The steps stand between the thoughts. Where they are taken out, one empty line is enough.
+    if (isAfterStep && !trimmed && !reasoningLines[reasoningLines.length - 1]?.trim()) continue;
     if (trimmed.startsWith("• ")) {
       const badge = parseWorkspaceActionBadge(trimmed);
       if (badge) {
@@ -16987,9 +17038,11 @@ function renderThoughtDetailsInner(joined) {
         } else {
           steps.push({ ...badge, key, count: 1 });
         }
+        isAfterStep = true;
         continue;
       }
     }
+    isAfterStep = false;
     reasoningLines.push(line);
   }
 
@@ -19009,6 +19062,15 @@ function handleTerminalWsEvent(msg) {
     return;
   }
 
+  // While the service lists a command, only its beginning and its end say what it is. Whoever came later looks it
+  // up once, with all that it has written so far.
+  if (!entry && msg.cmd_id && msg.command == null) {
+    if (termState.lookedFor !== msg.cmd_id) {
+      termState.lookedFor = msg.cmd_id;
+      syncTerminalForActiveThread();
+    }
+    return;
+  }
   if (!entry && msg.cmd_id) {
     entry = {
       cmd_id: msg.cmd_id,

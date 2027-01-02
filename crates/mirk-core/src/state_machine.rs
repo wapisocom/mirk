@@ -319,7 +319,28 @@ pub struct SessionMachine {
     pub verification_overridden: bool,
 }
 
+/// So many of the last changes of a session are shown.
+const SHOWN_CHANGES: usize = 20;
+/// So many characters of the running message are shown.
+const SHOWN_PROMPT: usize = 2_000;
+
 impl SessionMachine {
+    /// To look at. A page asks for it every few seconds, so what can be long stays away: the saved part
+    /// of the answer, the whole message, and all that happened long ago.
+    pub fn for_page(mut self) -> Self {
+        let old = self.history.len().saturating_sub(SHOWN_CHANGES);
+        self.history.drain(..old);
+        if let Some(task) = &mut self.active_task {
+            task.unsaved_answer = None;
+            task.chat = None;
+            if let Some((end, _)) = task.prompt.char_indices().nth(SHOWN_PROMPT) {
+                task.prompt.truncate(end);
+                task.prompt.push('…');
+            }
+        }
+        self
+    }
+
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -884,6 +905,44 @@ impl SessionMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_shown_of_a_session_stays_small() {
+        let mut machine = SessionMachine::new("s");
+        let long = "çok uzun ".repeat(30_000);
+        let begin = |machine: &mut SessionMachine, id: &str| {
+            let chat = ChatTurn {
+                thread_id: "t".to_string(),
+                request: serde_json::json!({ "prompt": long }),
+                approval: ExecutionApproval::NotRequested,
+                claimed: false,
+                needs_resubmission: false,
+            };
+            let origin = ClientOrigin::DesktopStudio;
+            let begun = machine.submit_with_chat(id, &long, origin, false, Some(chat));
+            assert!(matches!(begun, Ok(DispatchOutcome::Transitioned { .. })));
+        };
+        for n in 0..50 {
+            begin(&mut machine, &format!("t{n}"));
+            let done = SessionEvent::TaskFailed {
+                reason: "It broke off.".to_string(),
+            };
+            machine.apply_event(done).unwrap();
+            machine.apply_event(SessionEvent::ResetToIdle).unwrap();
+        }
+        begin(&mut machine, "last");
+        let task = machine.active_task.as_mut().unwrap();
+        task.unsaved_answer = Some(long.clone().into());
+        let (state, seq) = (machine.state, machine.transition_seq);
+        let shown = machine.for_page();
+        assert_eq!((shown.state, shown.transition_seq), (state, seq));
+        let size = serde_json::to_string(&shown).unwrap().len();
+        assert!(size < 12_000, "{size}");
+        let task = shown.active_task.unwrap();
+        assert_eq!(task.task_id, "last");
+        assert!(task.prompt.starts_with("çok uzun") && task.prompt.ends_with('…'));
+        assert_eq!(task.prompt.chars().count(), SHOWN_PROMPT + 1);
+    }
 
     /// A chat message; one that begins with "plan" asks for a plan, and "start" starts one.
     fn send(machine: &mut SessionMachine, prompt: &str) -> bool {

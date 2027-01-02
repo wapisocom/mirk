@@ -1601,6 +1601,74 @@ async fn the_large_parts_come_packed_and_only_once() {
 }
 
 #[tokio::test]
+async fn a_long_chat_comes_packed_and_each_message_only_once() {
+    let (home, browser) = Home::opened().await;
+    let store = &home.state.store;
+    store.create_thread("long", "demo", "Long").unwrap();
+    let say = |text: &str| {
+        let message = serde_json::json!({
+            "message_id": format!("m-{}", text.len()),
+            "thread_id": "long",
+            "seq": 0,
+            "role": "user",
+            "content": text,
+            "needs_approval": false,
+            "created_at": "2027-01-02T10:00:00Z",
+        });
+        let message = serde_json::from_value(message).unwrap();
+        store.append_message(&message).unwrap();
+    };
+    let words = "These are many words. ".repeat(4_000);
+    say(&words);
+    say("Short");
+    let path = "/api/v1/threads/long";
+    let gzip = [("accept-encoding", "gzip, br"), PAGE[0], PAGE[1]];
+    let ask = |path: String| {
+        let browser = &browser;
+        async move {
+            let answer = browser.ask(Method::GET, &path, &gzip).await;
+            let is_packed = answer.headers().contains_key("content-encoding");
+            let bytes = answer.bytes().await.unwrap();
+            let mut text = Vec::new();
+            match is_packed {
+                true => {
+                    let mut gzip = flate2::read::GzDecoder::new(&bytes[..]);
+                    std::io::Read::read_to_end(&mut gzip, &mut text).unwrap();
+                }
+                false => text.extend_from_slice(&bytes),
+            }
+            let body: serde_json::Value = serde_json::from_slice(&text).unwrap();
+            (is_packed, bytes.len(), body)
+        }
+    };
+    let (is_packed, size, whole) = ask(path.to_string()).await;
+    assert!(is_packed && size * 20 < words.len(), "{size}");
+    assert_eq!(whole["messages"][0]["content"], words);
+    let plain = browser.ask(Method::GET, path, PAGE).await;
+    assert!(!plain.headers().contains_key("content-encoding"));
+    assert_eq!(plain.json::<serde_json::Value>().await.unwrap(), whole);
+
+    // The page says what it has.
+    let mark = |n: usize| whole["messages"][n]["mark"].as_str().unwrap().to_string();
+    let have = format!("{path}?last=60&have={}{}", mark(0), mark(1));
+    say("New");
+    let (is_packed, size, news) = ask(have.clone()).await;
+    assert!(!is_packed && size < 4_096, "{size}");
+    for n in 0..2 {
+        let name = &whole["messages"][n]["message_id"];
+        let known = serde_json::json!({ "message_id": name, "is_known": true });
+        assert_eq!(news["messages"][n], known);
+    }
+    assert_eq!(news["messages"][2]["content"], "New");
+    assert_eq!(news["message_count"], 3);
+    // Nonsense is no reason to leave something out.
+    for have in ["x", "%C3%A7%C3%A7%C3%A7%C3%A7%C3%A7%C3%A7", &mark(0)[1..]] {
+        let (_, _, body) = ask(format!("{path}?have={have}")).await;
+        assert_eq!(body["messages"][0]["content"], words, "{have}");
+    }
+}
+
+#[tokio::test]
 async fn whoever_comes_without_encryption_is_sent_to_the_right_address() {
     let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
     let at = tcp.local_addr().unwrap();

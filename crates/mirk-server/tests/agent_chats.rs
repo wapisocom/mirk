@@ -87,6 +87,40 @@ fn chat_starts(tool: &FakeAgent) -> Vec<Vec<String>> {
 
 // ---------------------------------------------------------------------------------------------
 
+/// The text of a running answer, put together as the page does it from what the connection for events
+/// says. Ends with `last`. Returns how many bytes of text came.
+async fn heard_as_page(app: &App, chat: &str, last: &str) -> usize {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let at = app.base.replace("http://", "ws://");
+    let at = at.replace("/api/v1", "/ws/client?parts=1");
+    let mut request = at.into_client_request().unwrap();
+    let token = format!("Bearer {}", app.state.auth_token());
+    let headers = request.headers_mut();
+    headers.insert("authorization", token.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let session = app.store.get_thread(chat).unwrap().unwrap().session_id;
+    let opens = json!({"op": "subscribe", "session_id": session, "origin": "desktop_studio"});
+    socket.send(Message::Text(opens.to_string())).await.unwrap();
+    let (mut text, mut bytes) = (Vec::new(), 0);
+    loop {
+        let Some(Ok(Message::Text(event))) = socket.next().await else {
+            panic!("it ended with {:?}", String::from_utf16_lossy(&text));
+        };
+        let event: Value = serde_json::from_str(&event).unwrap();
+        if event["event"] != "agent_stream_chunk" {
+            continue;
+        }
+        let line = event["line"].as_str().unwrap();
+        bytes += line.len();
+        text.truncate(event["from"].as_u64().unwrap_or(0) as usize);
+        text.extend(line.encode_utf16());
+        if String::from_utf16_lossy(&text) == last {
+            return bytes;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_chat_is_one_session_with_live_text() {
     let id = new_id();
@@ -102,8 +136,11 @@ async fn a_chat_is_one_session_with_live_text() {
     ]);
     let mut app = App::start(tool, codex(&[]), CLAUDE).await;
     let chat = app.chat().await;
-    let reply = app.ask(&chat, "Say how it looks").await;
-    assert_eq!(reply, "Let me look.\n\nAll good.");
+    let whole = "Let me look.\n\nAll good.";
+    let heard = heard_as_page(&app, &chat, whole);
+    let (reply, bytes) = tokio::join!(app.ask(&chat, "Say how it looks"), heard);
+    assert_eq!(reply, whole);
+    assert_eq!(bytes, whole.len(), "nothing came twice");
     let drafts = app.drafts();
     assert!(drafts.contains(&"Let me look.".to_string()), "{drafts:?}");
     assert_eq!(drafts.last(), Some(&reply));
@@ -1068,18 +1105,25 @@ async fn a_message_and_a_stop_that_arrive_twice_run_once() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         shown.extend(app.drafts());
     }
-    let next = json!({"prompt": "And then"});
+    let next = json!({"prompt": "And then", "knows_chat": true});
     for _ in 0..2 {
         let (_, body) = app.post_as(&names[1], &path, next.clone()).await;
         assert_eq!(body["status"], "queued", "{body}");
+        assert!(body["messages"].is_null(), "the page has them: {body}");
         let waiting = body["session"]["pending_queue"].as_array().unwrap();
         assert_eq!(waiting.len(), 1, "{body}");
     }
     // The second one would hit the message that begins with the first.
     let stop = format!("/threads/{chat}/cancel");
+    let detail = app.get(&format!("/threads/{chat}")).await;
+    let have = json!({"have": detail["messages"][0]["mark"]});
     for _ in 0..2 {
-        let (status, body) = app.post_as(&names[2], &stop, json!({})).await;
+        let (status, body) = app.post_as(&names[2], &stop, have.clone()).await;
         assert_eq!((status, &body["status"]), (200, &json!("cancelled")));
+        let known = json!({"message_id": detail["messages"][0]["message_id"], "is_known": true});
+        assert_eq!(body["messages"][0], known);
+        let stopped = body["messages"][1]["content"].as_str().unwrap();
+        assert!(stopped.starts_with("The first half."), "{body}");
     }
     until("the next answer", || {
         app.store.list_messages(&chat).unwrap().len() >= 4

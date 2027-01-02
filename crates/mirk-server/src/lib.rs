@@ -13,6 +13,7 @@ mod folders;
 mod history_import;
 mod known_providers;
 mod live_chat;
+mod live_text;
 mod local_folders;
 pub mod measure;
 mod message_search;
@@ -278,6 +279,7 @@ pub struct AppState {
     remote_sessions: Arc<remote_sessions::RemoteSessions>,
     /// What the running answers have shown so far.
     drafts: Arc<drafts::Drafts>,
+    live_texts: Arc<live_text::LiveTexts>,
     /// What the tools do for the running answers, step by step.
     steps: Arc<step_log::StepLogs>,
     session_sync: Arc<session_sync::SessionSync>,
@@ -404,6 +406,7 @@ impl AppState {
             agent_sessions: Arc::default(),
             remote_sessions: Arc::default(),
             drafts: Arc::default(),
+            live_texts: Arc::default(),
             steps: Arc::default(),
             session_sync: Arc::default(),
             live_chats: Arc::default(),
@@ -4389,6 +4392,53 @@ async fn change_thread_handler(
 struct ThreadQuery {
     /// Only so many of the last messages. For a page that has the others.
     last: Option<usize>,
+    /// The marks of the messages that the page has, one after the other.
+    have: Option<String>,
+    /// The page hears the text of this task as it is written.
+    hears: Option<String>,
+}
+
+const MARK_LENGTH: usize = 10;
+
+/// Stands for a message as it is now.
+fn mark_of(message: &ChatMessageRecord) -> String {
+    use std::hash::Hasher;
+    struct Feed(std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for Feed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut feed = Feed(Default::default());
+    // Writing into it cannot fail.
+    let _ = serde_json::to_writer(&mut feed, message);
+    let mut mark = format!("{:016x}", feed.0.finish());
+    mark.truncate(MARK_LENGTH);
+    mark
+}
+
+/// The messages for a page. Each has a mark, so that it does not have to come again.
+fn marked(messages: &[ChatMessageRecord]) -> Vec<serde_json::Value> {
+    without_known(messages, "")
+}
+
+/// Of those that the page has already (`have`), only the name.
+fn without_known(messages: &[ChatMessageRecord], have: &str) -> Vec<serde_json::Value> {
+    let have: HashSet<&[u8]> = have.as_bytes().chunks_exact(MARK_LENGTH).collect();
+    let for_page = |message: &ChatMessageRecord| {
+        let mark = mark_of(message);
+        if have.contains(mark.as_bytes()) {
+            return serde_json::json!({ "message_id": message.message_id, "is_known": true });
+        }
+        let mut value = serde_json::to_value(message).unwrap_or_default();
+        value["mark"] = mark.into();
+        value
+    };
+    messages.iter().map(for_page).collect()
 }
 
 async fn get_thread_detail_handler(
@@ -4454,7 +4504,7 @@ async fn get_thread_detail_handler(
         StatusCode::OK,
         Json(serde_json::json!({
             "thread": thread,
-            "messages": shown.messages,
+            "messages": without_known(&shown.messages, query.have.as_deref().unwrap_or_default()),
             "message_count": shown.all,
             "plan_states": shown.plans,
             "outside_work": state.live_chats.work_in(&thread_id),
@@ -4462,8 +4512,8 @@ async fn get_thread_detail_handler(
             "tasks": tasks,
             "versions": state.store.chat_versions(&thread_id).unwrap_or_default(),
             "plan": state.store.agent_plan(&thread_id).ok().flatten(),
-            "session": session,
-            "draft": draft.map(|draft| draft.live()),
+            "session": session.map(mirk_core::SessionMachine::for_page),
+            "draft": draft.map(|draft| draft.live(query.hears.as_deref())),
             "live_work": live_work,
         })),
     )
@@ -4682,6 +4732,9 @@ struct PostThreadMessageBody {
     /// When another chat works in the same folder. Without this it begins at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     beside: Option<project_copies::Beside>,
+    /// The page has the messages of the chat. While the message only waits, they do not come again.
+    #[serde(default, skip_serializing)]
+    knows_chat: bool,
 }
 
 /// Whether the person has to approve a message before it runs. "Ask First", chosen in the app, also
@@ -4751,6 +4804,9 @@ struct CancelThreadBody {
     /// The id of the message that is meant, when the page has no answer to it yet (see [`repeats`]).
     #[serde(default)]
     message_request: Option<String>,
+    /// The marks of the messages that the page has, see [`ThreadQuery`].
+    #[serde(default)]
+    have: Option<String>,
 }
 
 /// "Send now" on a waiting message: the working tool gets it before all others that wait. When it
@@ -4766,7 +4822,7 @@ async fn send_waiting_now_handler(
         Ok(Some(machine)) => {
             state.broadcast_session_snapshot(&machine);
             state.agent_turns.queue_changed.notify_waiters();
-            Json(serde_json::json!({ "status": "queue_updated", "session": machine }))
+            Json(serde_json::json!({ "status": "queue_updated", "session": machine.for_page() }))
                 .into_response()
         }
         Ok(None) => json_error(StatusCode::CONFLICT, "This message is no longer waiting."),
@@ -4818,7 +4874,11 @@ async fn cancel_thread_turn_handler(
         }
         state.broadcast_session_snapshot(&machine);
         let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
-        let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+        // What only waited is in no message, so a page that has them keeps them.
+        let messages = body.have.is_none().then(|| {
+            let messages = state.store.list_messages(&thread_id);
+            marked(&messages.unwrap_or_default())
+        });
         let tasks = state
             .store
             .list_thread_tasks(&thread_id)
@@ -4831,7 +4891,7 @@ async fn cancel_thread_turn_handler(
                 "thread": updated_thread,
                 "messages": messages,
                 "tasks": tasks,
-                "session": machine,
+                "session": machine.for_page(),
             })),
         )
             .into_response();
@@ -4876,9 +4936,9 @@ async fn cancel_thread_turn_handler(
         Json(serde_json::json!({
             "status": "cancelled",
             "thread": updated_thread,
-            "messages": messages,
+            "messages": without_known(&messages, body.have.as_deref().unwrap_or_default()),
             "tasks": tasks,
-            "session": machine,
+            "session": machine.for_page(),
         })),
     )
         .into_response()
@@ -4947,9 +5007,9 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
                 "saved_pct": 0,
                 "compacted_turns": 0,
                 "thread": thread,
-                "messages": all_msgs,
+                "messages": marked(&all_msgs),
                 "tasks": tasks,
-                "session": session,
+                "session": session.map(mirk_core::SessionMachine::for_page),
             })),
         )
             .into_response();
@@ -5001,9 +5061,9 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
                 "saved_pct": 0,
                 "compacted_turns": 0,
                 "thread": thread,
-                "messages": all_msgs,
+                "messages": marked(&all_msgs),
                 "tasks": tasks,
-                "session": session,
+                "session": session.map(mirk_core::SessionMachine::for_page),
             })),
         )
             .into_response();
@@ -5053,9 +5113,9 @@ fn compact_thread_conversation(state: AppState, thread_id: String) -> axum::resp
             "saved_pct": saved_pct,
             "compacted_turns": pairs.len(),
             "thread": updated_thread,
-            "messages": messages,
+            "messages": marked(&messages),
             "tasks": tasks,
-            "session": session,
+            "session": session.map(mirk_core::SessionMachine::for_page),
         })),
     )
         .into_response()
@@ -5176,7 +5236,10 @@ async fn submit_chat_message(
     } = dispatch
     {
         let updated_thread = state.store.get_thread(&thread_id).ok().flatten();
-        let messages = state.store.list_messages(&thread_id).unwrap_or_default();
+        let messages = (!body.knows_chat).then(|| {
+            let messages = state.store.list_messages(&thread_id);
+            marked(&messages.unwrap_or_default())
+        });
         let tasks = state
             .store
             .list_thread_tasks(&thread_id)
@@ -5190,7 +5253,7 @@ async fn submit_chat_message(
                 "thread": updated_thread,
                 "messages": messages,
                 "tasks": tasks,
-                "session": session,
+                "session": session.map(mirk_core::SessionMachine::for_page),
             })),
         )
             .into_response();
@@ -5216,9 +5279,9 @@ async fn submit_chat_message(
                 Json(serde_json::json!({
                     "status": "cancelled",
                     "thread": updated_thread,
-                    "messages": messages,
+                    "messages": marked(&messages),
                     "tasks": tasks,
-                    "session": session,
+                    "session": session.map(mirk_core::SessionMachine::for_page),
                 })),
             )
                 .into_response()
@@ -5275,6 +5338,7 @@ struct ChatTurnExecutionGuard {
 impl Drop for ChatTurnExecutionGuard {
     fn drop(&mut self) {
         self.state.steps.end(&self.session_id, Some(&self.task_id));
+        self.state.live_texts.end(&self.session_id, &self.task_id);
         let draft = self.state.drafts.remove(&self.session_id, &self.task_id);
         if let Some(draft) = &draft {
             let events = &self.state.events_tx;
@@ -6291,9 +6355,9 @@ async fn run_chat_message(
             Json(serde_json::json!({
                 "status": "waiting_approval",
                 "thread": updated_thread,
-                "messages": messages,
+                "messages": marked(&messages),
                 "tasks": tasks,
-                "session": session,
+                "session": session.map(mirk_core::SessionMachine::for_page),
                 "routing": routing,
                 "decomposition": decomposition,
             })),
@@ -6565,7 +6629,9 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                 draft_markdown,
                 detail,
             } => {
-                let whole = drafts.shows(&stream_sid, &stream_tid, draft_markdown);
+                let Some(whole) = drafts.shows(&stream_sid, &stream_tid, draft_markdown) else {
+                    return;
+                };
                 let _ = stream_tx.send(ServerWsEvent::AgentStageActivity {
                     session_id: stream_sid.clone(),
                     agent_source: stream_src.clone(),
@@ -6575,12 +6641,7 @@ on GitHub if your tools allow and follow what applies; never install anything wi
                     subagent_label: None,
                     progress_pct: 70,
                 });
-                let _ = stream_tx.send(ServerWsEvent::AgentStreamChunk {
-                    session_id: stream_sid.clone(),
-                    job_id: stream_tid.clone(),
-                    stream: mirk_core::protocol::StreamChannel::AssistantDraft,
-                    line: whole,
-                });
+                plan_state.tell_text(&stream_sid, &stream_tid, whole);
             }
             ref term_ev @ mirk_bridge::MorseLiveProgress::TerminalCommand { .. } => {
                 drafts.change(&stream_sid, &stream_tid, drafts::Draft::works);
@@ -7015,7 +7076,7 @@ Write in the exact same human language as the Overarching User Request.\n",
                             &step_spec.slug,
                             &step_spec.name,
                             &step_effort,
-                            &step_out.content,
+                            &steps_first(&step_out.content),
                             diff_path.as_deref(),
                             diff_lines.as_deref(),
                             failover_from.clone(),
@@ -8205,9 +8266,9 @@ Apply and verify all required workspace edits/commands, {how_to_report}, and pro
             "error": error_text,
             "capsule": completed_handoff,
             "thread": updated_thread,
-            "messages": messages,
+            "messages": marked(&messages),
             "tasks": tasks,
-            "session": session,
+            "session": session.map(mirk_core::SessionMachine::for_page),
             "routing": routing,
             "devsly_lookups": devsly_lookups,
             "stage_agent": {
@@ -8737,6 +8798,7 @@ async fn handoff_thread_handler(
         plan_first: false,
         starts_plan: None,
         beside: None,
+        knows_chat: false,
     };
     // A handoff is a chat turn. It uses the same FIFO, approval and provider execution
     // path, with a strict target and a compressed copy of the previous agent's context.
@@ -8897,17 +8959,34 @@ fn split_thought_and_prose(content: &str) -> (Vec<String>, String) {
     (thoughts, prose.trim().to_string())
 }
 
+/// The tool steps that Morse lists between its thoughts, such as "• read_file(a.rs)". A model can also
+/// think in a list, and what it only plans is no step.
+fn steps_of(thoughts: &[String]) -> Vec<&str> {
+    let is_step = |line: &&str| {
+        let step = line
+            .strip_prefix("• ")
+            .and_then(|step| step.split_once('('));
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        step.is_some_and(|(tool, _)| !tool.is_empty() && tool.chars().all(is_name))
+    };
+    let lines = thoughts.iter().flat_map(|block| block.lines());
+    lines.map(str::trim).filter(is_step).collect()
+}
+
+/// A finished answer for the notes that go to the next specialist, which only hold its beginning: first
+/// what was done, then the text. Without steps it stays as it is.
+fn steps_first(content: &str) -> std::borrow::Cow<'_, str> {
+    let (thoughts, prose) = split_thought_and_prose(content);
+    match steps_of(&thoughts) {
+        steps if steps.is_empty() => content.into(),
+        steps => format!("{}\n\n{prose}", steps.join("\n")).into(),
+    }
+}
+
 fn compact_pass_output_for_history(content: &str) -> String {
     let (thoughts, prose) = split_thought_and_prose(content);
-    let mut steps = Vec::new();
-    for block in &thoughts {
-        for line in block.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("• ") && steps.len() < 16 {
-                steps.push(trimmed.to_string());
-            }
-        }
-    }
+    let mut steps = steps_of(&thoughts);
+    steps.truncate(16);
     let clipped_prose: String = prose.chars().take(1_100).collect();
     if steps.is_empty() {
         clipped_prose
@@ -9237,11 +9316,11 @@ async fn compile_workflow_handler(
 
 async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.store.list_sessions() {
-        Ok(list) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "sessions": list })),
-        )
-            .into_response(),
+        Ok(list) => {
+            let list = list.into_iter().map(mirk_core::SessionMachine::for_page);
+            let list: Vec<_> = list.collect();
+            Json(serde_json::json!({ "sessions": list })).into_response()
+        }
         Err(err) => internal_error("Listing sessions", &err),
     }
 }
@@ -9255,7 +9334,7 @@ async fn get_session_handler(
     }
     match state.store.get_or_create_session(&session_id) {
         Ok(machine) => {
-            let mut body = serde_json::to_value(&machine).unwrap_or_default();
+            let mut body = serde_json::to_value(machine.for_page()).unwrap_or_default();
             // While a human decision is pending, hand out the single-use nonce that the
             // approval must echo (it is bound to this very `transition_seq`).
             if let Some(nonce) = state.issue_approval_nonce(&session_id) {
@@ -9338,6 +9417,7 @@ async fn post_command_handler(
             plan_first: false,
             starts_plan: None,
             beside: None,
+            knows_chat: false,
         };
         let id = repeats::id_of(&headers);
         return submit_chat_message(thread_id, state, message, false, id).await;
@@ -9443,9 +9523,17 @@ fn with_token_protocol(ws: WebSocketUpgrade, headers: &HeaderMap) -> WebSocketUp
     }
 }
 
+#[derive(Deserialize)]
+struct ClientWsQuery {
+    /// The page puts the text of an answer together from its parts, see [`live_text`].
+    #[serde(default)]
+    parts: u8,
+}
+
 async fn ws_client_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    Query(query): Query<ClientWsQuery>,
     far: Option<Extension<web::ViaDoor>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
@@ -9457,8 +9545,9 @@ async fn ws_client_upgrade(
     };
     let origin = origin_from_headers(&headers);
     let session = far.and_then(|far| far.0.ended);
+    let heard = live_text::Heard::by(query.parts == 1);
     with_token_protocol(ws, &headers)
-        .on_upgrade(move |socket| handle_client_ws(socket, state, origin, session, permit))
+        .on_upgrade(move |socket| handle_client_ws(socket, state, origin, session, heard, permit))
 }
 
 /// A phone that goes out of reach does not say so. It is asked so often whether it is still there.
@@ -9487,6 +9576,7 @@ async fn handle_client_ws(
     state: AppState,
     origin: ClientOrigin,
     mut session: Option<watch::Receiver<bool>>,
+    mut heard: live_text::Heard,
     _permit: auth::ConnectionPermit,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -9504,6 +9594,7 @@ async fn handle_client_ws(
 
     let send_origin = origin;
     let is_far = session.is_some();
+    let live_texts = Arc::clone(&state.live_texts);
     let send_task = tokio::spawn(async move {
         let mut ping = tokio::time::interval(FAR_PING);
         loop {
@@ -9542,6 +9633,14 @@ async fn handle_client_ws(
                         }
                         let filter_sid = sub_reader.lock().ok().and_then(|g| g.clone());
                         let matches_sub = match (&filter_sid, &bmsg) {
+                            // The text of an answer is for whoever has its chat open.
+                            (
+                                None,
+                                ServerWsEvent::AgentStreamChunk {
+                                    stream: mirk_core::protocol::StreamChannel::AssistantDraft,
+                                    ..
+                                },
+                            ) => false,
                             (None, _) => true,
                             // The page also marks chats that are not open but wait for the person.
                             (Some(sid), ServerWsEvent::AgentApproval { session_id, .. })
@@ -9575,15 +9674,22 @@ async fn handle_client_ws(
                         if !matches_sub {
                             continue;
                         }
-                        bmsg
+                        match live_texts.for_page(bmsg, &mut heard) {
+                            Some(news) => news,
+                            None => continue,
+                        }
                     }
                     // a slow client missed events: say so instead of silently losing them
-                    Err(broadcast::error::RecvError::Lagged(missed)) => ServerWsEvent::Error {
-                        code: "EVENTS_LAGGED".to_string(),
-                        message: format!(
-                            "{missed} events were dropped because this client reads too slowly; re-subscribe to resync"
-                        ),
-                    },
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        // The page forgets what it has heard too, and loads the text.
+                        heard.forget();
+                        ServerWsEvent::Error {
+                            code: "EVENTS_LAGGED".to_string(),
+                            message: format!(
+                                "{missed} events were dropped because this client reads too slowly; re-subscribe to resync"
+                            ),
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = shutdown_send.changed() => {
@@ -9929,6 +10035,7 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState, _permit: auth::Conn
                     job_id,
                     stream,
                     line,
+                    from: 0,
                 });
             }
             AgentWsMessage::JobCompleted {
@@ -10042,6 +10149,26 @@ mod security_tests {
             None,
             Some("cross-site")
         ));
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::{compact_pass_output_for_history, steps_first};
+
+    #[test]
+    fn only_what_morse_did_counts_as_a_step() {
+        let plan = "I plan:\n• Delete the loader\n• Look (again) at it";
+        let content = format!(
+            "<think>\n{plan}\n\n• read_file(a.rs)\n• run_command(cat <<E\nx\nE)\n</think>\n\nDone."
+        );
+        let steps = "• read_file(a.rs), • run_command(cat <<E";
+        let expected = format!("[Completed tool steps: {steps}]\nDone.");
+        assert_eq!(compact_pass_output_for_history(&content), expected);
+        let notes = "• read_file(a.rs)\n• run_command(cat <<E\n\nDone.";
+        assert_eq!(steps_first(&content), notes);
+        let other = "<think>\nOnly a thought.\n</think>\n\nDone.";
+        assert_eq!(steps_first(other), other);
     }
 }
 

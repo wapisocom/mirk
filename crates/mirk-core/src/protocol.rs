@@ -77,6 +77,10 @@ pub enum ServerWsEvent {
         job_id: String,
         stream: StreamChannel,
         line: String,
+        /// For the text of an answer: so much of what was told before stays in front of `line`,
+        /// counted as a browser does it (UTF-16).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        from: usize,
     },
     AgentStageActivity {
         session_id: String,
@@ -192,6 +196,10 @@ pub enum ServerWsEvent {
         message: String,
     },
     Pong,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

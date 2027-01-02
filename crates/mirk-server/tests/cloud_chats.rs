@@ -61,7 +61,8 @@ async fn codex_starts_and_continues_a_cloud_chat() {
         vec![said("Goes on.")],
         done(),
         started(&["exec", "--cloud"], &session),
-        vec![said("I look."), said("Done.")],
+        // Who looks later sees only the later text.
+        vec![said("I look."), json!({"wait_ms": 500}), said("Done.")],
         done(),
     ]);
     let mut app = App::start(claude(&[]), tool, CODEX).await;

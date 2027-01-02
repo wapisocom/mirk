@@ -10,8 +10,12 @@ use mirk_store::MirkStore;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, MutexGuard};
+use tokio::task::JoinSet;
+
+type Texts = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// Ending the programs of a turn can take long on a busy computer.
 pub const LIMIT: Duration = Duration::from_secs(120);
@@ -79,6 +83,8 @@ pub struct App {
     pub codex: FakeAgent,
     pub state: AppState,
     pub events: broadcast::Receiver<ServerWsEvent>,
+    drafts: Texts,
+    _listening: JoinSet<()>,
     pub root: PathBuf,
     server: tokio::task::JoinHandle<anyhow::Result<()>>,
     _others: FakeAgent,
@@ -130,6 +136,9 @@ impl App {
             .with_allowed_root(&root)
             .with_discovery(DiscoveryService::default(), Some(credentials), Some(home));
         let events = state.events_tx.subscribe();
+        let drafts = Texts::default();
+        let mut listening = JoinSet::new();
+        listening.spawn(note_drafts(state.clone(), Arc::clone(&drafts)));
         let mut headers = reqwest::header::HeaderMap::new();
         let token = format!("Bearer {}", state.auth_token());
         headers.insert(reqwest::header::AUTHORIZATION, token.parse().unwrap());
@@ -150,6 +159,8 @@ impl App {
             codex,
             state,
             events,
+            drafts,
+            _listening: listening,
             root,
             server,
             _others: others,
@@ -268,18 +279,7 @@ impl App {
 
     /// The live answers that a page was shown so far.
     pub fn drafts(&mut self) -> Vec<String> {
-        let mut drafts = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
-            if let ServerWsEvent::AgentStreamChunk {
-                stream: StreamChannel::AssistantDraft,
-                line,
-                ..
-            } = event
-            {
-                drafts.push(line);
-            }
-        }
-        drafts
+        std::mem::take(&mut self.drafts.lock().unwrap())
     }
 
     /// Closes Mirk as the desktop window does.
@@ -313,4 +313,19 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
     };
     let waited = tokio::time::timeout(LIMIT, waiting).await;
     waited.unwrap_or_else(|_| panic!("waited too long: {what}"));
+}
+
+/// An event only says that there is more text.
+async fn note_drafts(state: AppState, drafts: Texts) {
+    let mut events = state.events_tx.subscribe();
+    while let Ok(event) = events.recv().await {
+        if let ServerWsEvent::AgentStreamChunk {
+            session_id,
+            stream: StreamChannel::AssistantDraft,
+            ..
+        } = event
+        {
+            drafts.lock().unwrap().extend(state.live_text(&session_id));
+        }
+    }
 }

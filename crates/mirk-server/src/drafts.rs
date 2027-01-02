@@ -57,14 +57,15 @@ impl Drafts {
         self.all().get(session_id).cloned()
     }
 
-    /// Notes the text of the unfinished part. Returns the answer up to now.
-    pub(crate) fn shows(&self, session_id: &str, task_id: &str, text: String) -> String {
+    /// Notes the text of the unfinished part. Returns the answer up to now, or nothing when the task
+    /// is over.
+    pub(crate) fn shows(&self, session_id: &str, task_id: &str, text: String) -> Option<String> {
         let mut whole = None;
         self.change(session_id, task_id, |draft| {
-            draft.shows(&text);
             whole = Some(draft.whole(&text));
+            draft.shows(text);
         });
-        whole.unwrap_or(text)
+        whole
     }
 
     pub(crate) fn remove(&self, session_id: &str, task_id: &str) -> Option<Draft> {
@@ -75,7 +76,8 @@ impl Drafts {
 }
 
 impl AppState {
-    /// Changes the draft of a turn and keeps it on disk too: a crash must not take it away.
+    /// Changes the draft of a turn and keeps it on disk too: a crash must not take it away. The pages hear
+    /// of it, because a correction or the end of a pass has no text of its own that is told.
     pub(crate) fn keep_draft(
         &self,
         session_id: &str,
@@ -85,6 +87,7 @@ impl AppState {
         self.drafts.change(session_id, task_id, change);
         let draft = self.drafts.get(session_id);
         if let Some(draft) = draft.filter(|d| d.task_id == task_id) {
+            self.tell_changed_text(session_id, task_id, draft.shown());
             self.save_draft(session_id, draft);
         }
     }
@@ -145,9 +148,9 @@ impl Draft {
         self.worked = true;
     }
 
-    pub(crate) fn shows(&mut self, text: &str) {
-        self.worked |= !text.trim().is_empty();
-        self.text = text.to_string();
+    pub(crate) fn shows(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.worked |= !self.text.trim().is_empty();
     }
 
     /// A pass, a relay step or the answer is done. `whole`: the answer up to here.
@@ -166,10 +169,17 @@ impl Draft {
         parts.join("\n\n")
     }
 
-    /// For a page that opens the chat while the answer is being written.
-    pub(crate) fn live(&self) -> serde_json::Value {
-        let text = self.whole(&redact_sensitive_text(&self.text));
-        serde_json::json!({ "text": text, "model_name": self.model_name })
+    fn shown(&self) -> String {
+        self.whole(&redact_sensitive_text(&self.text))
+    }
+
+    /// For a page that opens the chat while the answer is being written. `hears`: the task whose text
+    /// it gets from the events.
+    pub(crate) fn live(&self, hears: Option<&str>) -> serde_json::Value {
+        if hears == Some(&self.task_id) {
+            return serde_json::json!({ "is_heard": true, "model_name": self.model_name });
+        }
+        serde_json::json!({ "text": self.shown(), "model_name": self.model_name })
     }
 
     /// What `slug` had written of the part that is not finished; empty when there is nothing.

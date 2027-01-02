@@ -682,7 +682,7 @@ pub(crate) async fn version_handler(
     let messages = state.store.messages_of_version(&thread_id, &version_id)?;
     Ok(Json(serde_json::json!({
         "version": version,
-        "messages": messages,
+        "messages": marked(&messages),
         "ends": state.left_running(&thread_id),
     })))
 }

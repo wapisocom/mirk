@@ -149,12 +149,7 @@ pub(crate) fn show_draft(
     text: &str,
 ) {
     show(state, thread, agent, "writing", "Writing the answer");
-    let _ = state.events_tx.send(ServerWsEvent::AgentStreamChunk {
-        session_id: thread.session_id.clone(),
-        job_id: task_id.into(),
-        stream: mirk_core::protocol::StreamChannel::AssistantDraft,
-        line: redact_sensitive_text(text),
-    });
+    state.tell_text(&thread.session_id, task_id, redact_sensitive_text(text));
 }
 
 /// The work happens elsewhere, so nothing here waits for an approval.
@@ -211,9 +206,9 @@ pub(crate) fn finish(
     Json(serde_json::json!({
         "status": "completed",
         "thread": state.store.get_thread(id).ok().flatten(),
-        "messages": state.store.list_messages(id).unwrap_or_default(),
+        "messages": marked(&state.store.list_messages(id).unwrap_or_default()),
         "tasks": state.store.list_thread_tasks(id).unwrap_or_default(),
-        "session": state.store.get_or_create_session(&thread.session_id).ok(),
+        "session": state.store.get_or_create_session(&thread.session_id).ok().map(mirk_core::SessionMachine::for_page),
     }))
     .into_response()
 }

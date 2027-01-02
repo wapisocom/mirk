@@ -3,15 +3,17 @@
 //! Without the password there is the page to sign in, and nothing else. Every check is made here: what
 //! gets past is handed on with a mark, and the local checks are not asked again.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::{ConnectInfo, Form, FromRequest, Request};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
 use tower_service::Service;
 use tracing::{info, warn};
@@ -276,17 +278,56 @@ async fn hand_on(
     mut request: Request,
     session: Option<Known>,
 ) -> Response {
+    let packs = request.headers().get(header::ACCEPT_ENCODING);
+    let packs = packs.is_some_and(|kinds| kinds.to_str().is_ok_and(|kinds| kinds.contains("gzip")));
+    let is_signed_in = session.is_some();
     let via = ViaDoor {
         origin: web.origin(),
-        is_signed_in: session.is_some(),
+        is_signed_in,
         ended: session.map(|session| session.ended),
     };
     request.extensions_mut().insert(via);
     request.extensions_mut().insert(ConnectInfo(peer));
     match app.clone().call(request).await {
+        Ok(response) if packs && is_signed_in => packed(response).await,
         Ok(response) => response,
         Err(never) => match never {},
     }
+}
+
+/// A smaller answer is not worth the work.
+const PACK_FROM: u64 = 4 * 1024;
+
+/// A long chat is megabytes of text, and a phone may be on a slow line.
+async fn packed(response: Response) -> Response {
+    let headers = response.headers();
+    let kind = headers.get(header::CONTENT_TYPE);
+    let is_json = kind.is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+    let size = HttpBody::size_hint(response.body()).exact();
+    if !is_json
+        || headers.contains_key(header::CONTENT_ENCODING)
+        || size.is_none_or(|size| size < PACK_FROM)
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(body) = to_bytes(body, usize::MAX).await else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "The answer broke off.");
+    };
+    let plain = body.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+        gzip.write_all(&plain)?;
+        gzip.finish()
+    });
+    let Ok(Ok(small)) = work.await else {
+        return Response::from_parts(parts, body.into());
+    };
+    let headers = &mut parts.headers;
+    headers.insert(header::CONTENT_LENGTH, small.len().into());
+    headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    Response::from_parts(parts, small.into())
 }
 
 pub(super) async fn answer(

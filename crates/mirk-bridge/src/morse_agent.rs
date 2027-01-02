@@ -2850,8 +2850,7 @@ fn is_write_tool_name(fn_name: &str) -> bool {
 
 fn finalize_answer_with_save_audit(
     answer: &str,
-    thoughts: &[String],
-    steps: &[String],
+    trail: &[String],
     tracker: &WorkspaceEditTracker,
     hit_round_limit: bool,
     usage: &MorseUsage,
@@ -2871,7 +2870,7 @@ fn finalize_answer_with_save_audit(
         answer.to_string()
     };
     MorseTurnOutcome {
-        content: attach_thought_header(&final_body, thoughts, steps),
+        content: attach_thought_header(&final_body, trail),
         verified_diff,
         ran_command: tracker.ran_command,
         tasks: tracker.tasks.clone(),
@@ -3060,8 +3059,8 @@ Rules:\n\
         None
     };
     let tools = morse_workspace_tools_schema();
-    let mut collected_thoughts: Vec<String> = Vec::new();
-    let mut executed_steps: Vec<String> = Vec::new();
+    // What it thought and did, in this order.
+    let mut trail: Vec<String> = Vec::new();
     let mut tracker = WorkspaceEditTracker {
         tasks: initial_tasks.to_vec(),
         read_only,
@@ -3083,8 +3082,7 @@ Rules:\n\
 
         let stream_ctx = MorseStreamUiContext {
             model_name: &model.name,
-            prior_thoughts: &collected_thoughts,
-            executed_steps: &executed_steps,
+            trail: &trail,
             on_progress,
         };
         let resp_val = send_morse_chat_with_fallback(
@@ -3118,13 +3116,13 @@ Rules:\n\
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            collected_thoughts.push(redact_sensitive_text(rc));
+            trail.push(redact_sensitive_text(rc));
         }
 
         let raw_content = extract_message_text(choice_msg);
         let (inline_thoughts, body_without_think) = split_think_blocks(&raw_content);
         for t in inline_thoughts {
-            collected_thoughts.push(redact_sensitive_text(&t));
+            trail.push(redact_sensitive_text(&t));
         }
 
         let native_tool_calls = choice_msg
@@ -3206,8 +3204,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                 usage.log("turn", &model.api_model_id);
                 return Ok(finalize_answer_with_save_audit(
                     &cleaned_content,
-                    &collected_thoughts,
-                    &executed_steps,
+                    &trail,
                     &tracker,
                     false,
                     &usage,
@@ -3220,8 +3217,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
             usage.log("turn", &model.api_model_id);
             return Ok(finalize_answer_with_save_audit(
                 &raw_content,
-                &collected_thoughts,
-                &executed_steps,
+                &trail,
                 &tracker,
                 false,
                 &usage,
@@ -3285,7 +3281,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                     .get("ok")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
+                trail.push(describe_tool_step(fn_name, &parsed_args, ok));
 
                 messages.push(json!({
                     "role": "tool",
@@ -3328,7 +3324,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
                     .get("ok")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
+                trail.push(describe_tool_step(fn_name, &parsed_args, ok));
                 summary_blocks.push(format!(
                     "[Tool `{fn_name}` result]\n{}",
                     tool_result_text(&tool_result)
@@ -3377,8 +3373,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
     for with_tools in [allow_tools, false] {
         let final_ctx = MorseStreamUiContext {
             model_name: &model.name,
-            prior_thoughts: &collected_thoughts,
-            executed_steps: &executed_steps,
+            trail: &trail,
             on_progress,
         };
         let final_val = send_morse_chat_with_fallback(
@@ -3404,11 +3399,11 @@ If genuinely no file modification is needed, clearly state that no files were mo
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            collected_thoughts.push(redact_sensitive_text(rc));
+            trail.push(redact_sensitive_text(rc));
         }
         let (more_thoughts, final_no_think) = split_think_blocks(&extract_message_text(final_msg));
         for t in more_thoughts {
-            collected_thoughts.push(redact_sensitive_text(&t));
+            trail.push(redact_sensitive_text(&t));
         }
         let (text, inline_calls) = extract_inline_tool_calls(&final_no_think, 999);
         clean_final = text;
@@ -3445,7 +3440,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
             )
             .await;
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            executed_steps.push(describe_tool_step(fn_name, &parsed_args, ok));
+            trail.push(describe_tool_step(fn_name, &parsed_args, ok));
         }
     }
     let final_text = if clean_final.is_empty() && !tracker.verified_changed_files().is_empty() {
@@ -3458,8 +3453,7 @@ If genuinely no file modification is needed, clearly state that no files were mo
     };
     Ok(finalize_answer_with_save_audit(
         &final_text,
-        &collected_thoughts,
-        &executed_steps,
+        &trail,
         &tracker,
         hit_round_limit,
         &usage,
@@ -3539,18 +3533,22 @@ fn describe_tool_step(fn_name: &str, args: &Value, succeeded: bool) -> String {
     format!("• {fn_name}({target})")
 }
 
-fn attach_thought_header(answer: &str, thoughts: &[String], steps: &[String]) -> String {
-    if thoughts.is_empty() && steps.is_empty() {
+/// The trail comes in the order in which it happened, so that a running answer only grows at its end: a
+/// page that has the beginning needs only the rest.
+fn attach_thought_header(answer: &str, trail: &[String]) -> String {
+    if trail.is_empty() {
         return answer.to_string();
     }
-    let mut parts: Vec<String> = Vec::new();
-    if !steps.is_empty() {
-        parts.push(steps.join("\n"));
+    let is_step = |part: &String| part.starts_with("• ");
+    let mut combined = String::new();
+    for (at, part) in trail.iter().enumerate() {
+        if at > 0 {
+            let is_list = is_step(part) && is_step(&trail[at - 1]);
+            combined.push_str(if is_list { "\n" } else { "\n\n" });
+        }
+        combined.push_str(part);
     }
-    if !thoughts.is_empty() {
-        parts.push(thoughts.join("\n\n"));
-    }
-    let combined = parts.join("\n\n").replace("</think>", "");
+    let combined = combined.replace("</think>", "");
     format!(
         "<think>\n{}\n</think>\n\n{}",
         combined.trim(),
@@ -3989,8 +3987,8 @@ fn flatten_tool_messages(messages: &[Value]) -> Vec<Value> {
 
 struct MorseStreamUiContext<'a> {
     model_name: &'a str,
-    prior_thoughts: &'a [String],
-    executed_steps: &'a [String],
+    /// Of the rounds before this one.
+    trail: &'a [String],
     on_progress: Option<MorseProgressCallback<'a>>,
 }
 
@@ -4017,23 +4015,23 @@ fn emit_live_stream_draft(ctx: &MorseStreamUiContext<'_>, acc_reasoning: &str, a
     };
     let (inline_thinks, body_no_think) = split_think_blocks(acc_content);
     let visible = strip_live_dsml_preview(&body_no_think);
-    let mut live_thoughts: Vec<String> = ctx.prior_thoughts.to_vec();
+    let mut trail: Vec<String> = ctx.trail.to_vec();
     if !acc_reasoning.trim().is_empty() {
-        live_thoughts.push(redact_sensitive_text(acc_reasoning.trim()));
+        trail.push(redact_sensitive_text(acc_reasoning.trim()));
     }
     for t in inline_thinks {
         if !t.trim().is_empty() {
-            live_thoughts.push(redact_sensitive_text(t.trim()));
+            trail.push(redact_sensitive_text(t.trim()));
         }
     }
     let detail = if !visible.is_empty() {
         format!("{} writing…", ctx.model_name)
-    } else if !live_thoughts.is_empty() {
+    } else if trail.iter().any(|part| !part.starts_with("• ")) {
         format!("{} thinking…", ctx.model_name)
     } else {
         format!("Working with {}…", ctx.model_name)
     };
-    let draft = attach_thought_header(&visible, &live_thoughts, ctx.executed_steps);
+    let draft = attach_thought_header(&visible, &trail);
     if !draft.trim().is_empty() {
         cb(MorseLiveProgress::Draft {
             draft_markdown: redact_sensitive_text(&draft),
@@ -4075,6 +4073,7 @@ async fn read_morse_completion_response(
         .checked_sub(Duration::from_millis(200))
         .unwrap_or_else(Instant::now);
     let mut got_any_chunk = false;
+    let before = stream_ctx.map_or(0, |ctx| ctx.trail.iter().map(String::len).sum::<usize>());
 
     loop {
         let wait_limit = if got_any_chunk {
@@ -4172,7 +4171,9 @@ async fn read_morse_completion_response(
         }
 
         if let Some(ctx) = stream_ctx {
-            if last_emit.elapsed() >= Duration::from_millis(120) {
+            // Every draft carries the whole text, so a long one is shown less often than a short one.
+            let length = before + acc_reasoning.len() + acc_content.len();
+            if last_emit.elapsed() >= Duration::from_millis(120 + length as u64 / 500) {
                 emit_live_stream_draft(ctx, &acc_reasoning, &acc_content);
                 last_emit = Instant::now();
             }
@@ -4809,6 +4810,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_running_answer_grows_only_at_its_end() {
+        let trail = [
+            "I read it first.",
+            "• read_file(a.rs)",
+            "• read_file(b.rs)",
+            "Now I know.",
+            "• edit_file(a.rs)",
+        ]
+        .map(String::from);
+        let whole = attach_thought_header("Done.", &trail);
+        let thoughts = "I read it first.\n\n• read_file(a.rs)\n• read_file(b.rs)\n\nNow I know.\n\n• edit_file(a.rs)";
+        assert_eq!(whole, format!("<think>\n{thoughts}\n</think>\n\nDone."));
+        for rounds in 1..trail.len() {
+            let before = attach_thought_header("", &trail[..rounds]);
+            let before = before.trim_end().trim_end_matches("</think>").trim_end();
+            assert!(whole.starts_with(before), "{before}");
+        }
+        assert_eq!(attach_thought_header("Done.", &[]), "Done.");
+    }
+
     #[tokio::test]
     async fn after_a_command_morse_may_have_changed_more() {
         let dir = std::env::temp_dir().join(format!("mirk-more-{}", uuid::Uuid::new_v4()));
@@ -4817,14 +4839,7 @@ mod tests {
         let write = json!({ "path": "a.txt", "content": "hello\n" });
         execute_workspace_tool(&dir, "write_file", &write, &mut tracker, None).await;
         let end = |tracker: &WorkspaceEditTracker| {
-            finalize_answer_with_save_audit(
-                "Done.",
-                &[],
-                &[],
-                tracker,
-                false,
-                &MorseUsage::default(),
-            )
+            finalize_answer_with_save_audit("Done.", &[], tracker, false, &MorseUsage::default())
         };
         let done = end(&tracker);
         assert_eq!(

@@ -6351,6 +6351,167 @@ test("the text of an answer grows also without a connection for events", async (
   assert.equal(page.run("state.liveStreamDraft"), "Once upon a time");
 });
 
+test("of a long answer only the new words come, and the page puts them together", async () => {
+  const marked = (n, mark = `mark-000-${n}`) => ({ message_id: `m${n}`, role: n % 2 ? "assistant" : "user", content: `Message ${n}`, mark });
+  const turn = (messages, more) => ({ ...chat("a", "EXECUTING"), messages, message_count: messages.length, session: { state: "EXECUTING", transition_seq: 1, pending_queue: [], active_task: { task_id: "t1" } }, ...more });
+  let answer = null;
+  const page = openConnected((_, path) => path.startsWith("/api/v1/threads/a") && !path.slice(17).startsWith("/") && answer);
+  page.run(`scheduleLivePendingDom = () => {}; applyThreadPayload(${JSON.stringify(turn([marked(0), marked(1)]))})`);
+  page.socket().open();
+  const hear = (line, from, more) => page.socket().hear({ event: "agent_stream_chunk", session_id: "s-a", job_id: "t1", stream: "assistant_draft", line, from, ...more });
+  const shown = () => page.run("state.liveStreamDraft");
+  hear("I look 🙂 at");
+  hear(" the files", 12);
+  assert.equal(shown(), "I look 🙂 at the files");
+  hear("into them", 10);
+  assert.equal(shown(), "I look 🙂 into them");
+
+  // A look at the chat says what is here. The answer leaves that out.
+  const asked = () => page.requests.map(({ path }) => path).filter((path) => path.startsWith("/api/v1/threads/a") && !path.slice(17).startsWith("/"));
+  page.requests.length = 0;
+  answer = turn([{ message_id: "m0", is_known: true }, { ...marked(1, "mark-other"), content: "Changed" }, marked(2)], { draft: { is_heard: true, model_name: "Claude" } });
+  await page.run('loadChatNews("s-a")');
+  assert.deepEqual(asked(), ["/api/v1/threads/a?last=60&have=mark-000-0mark-000-1&hears=t1"]);
+  assert.equal(contents(page), "Message 0,Changed,Message 2");
+  assert.equal(shown(), "I look 🙂 into them");
+  page.requests.length = 0;
+  await page.run('refreshActiveChat("s-a")');
+  assert.deepEqual(asked(), ["/api/v1/threads/a?have=mark-000-0mark-othermark-000-2&hears=t1"]);
+
+  // The next answer, and one in another chat, do not go on with these words.
+  hear("New", 0, { job_id: "t2" });
+  assert.equal(shown(), "New");
+  hear("Elsewhere", 0, { session_id: "s-b" });
+  assert.equal(shown(), "New");
+
+  // Events were lost: the whole text is loaded, and the service begins anew too.
+  hear("One", 0);
+  page.socket().hear({ event: "error", code: "EVENTS_LAGGED", message: "" });
+  answer = turn([marked(0)], { draft: { text: "One, two, three" } });
+  page.requests.length = 0;
+  await page.pass(1000);
+  assert.ok(asked().length && asked().every((path) => !path.includes("hears")), asked().join());
+  assert.equal(shown(), "One, two, three");
+  hear("One, two, three, four", 0);
+  assert.equal(shown(), "One, two, three, four");
+
+  // What cannot be put together is not shown. A new connection begins anew.
+  const before = page.sockets.length;
+  hear(" and five", 999);
+  assert.equal(shown(), "One, two, three, four");
+  await page.pass(100);
+  assert.equal(page.sockets.length, before + 1);
+});
+
+test("after a look at another chat the running answer does not go back to what was heard before", async () => {
+  const turn = (id, state, draft) => ({
+    ...chat(id, state),
+    messages: [],
+    message_count: 0,
+    session: { state, transition_seq: 1, pending_queue: [], active_task: state === "EXECUTING" ? { task_id: "t1" } : null },
+    ...(draft && { draft }),
+  });
+  let text = "One";
+  const isChat = (path, id) => path.startsWith(`/api/v1/threads/${id}`) && !path.slice(17).startsWith("/");
+  const page = openConnected((_, path) => {
+    if (isChat(path, "b")) return turn("b", "IDLE");
+    if (!isChat(path, "a")) return null;
+    return turn("a", "EXECUTING", path.includes("hears=t1") ? { is_heard: true } : { text });
+  });
+  page.run(`scheduleLivePendingDom = () => {}; applyThreadPayload(${JSON.stringify(turn("a", "EXECUTING"))})`);
+  page.socket().open();
+  const hear = (line, from) => page.socket().hear({ event: "agent_stream_chunk", session_id: "s-a", job_id: "t1", stream: "assistant_draft", line, from });
+  const shown = () => page.run("state.liveStreamDraft");
+  hear("One");
+  await page.run('loadChatNews("s-a")');
+  assert.ok(page.requests.at(-1).path.endsWith("hears=t1"), page.requests.at(-1).path);
+
+  await page.run('openThread("b")');
+  // It was on its way when the page went to the other chat.
+  hear(" and two", 3);
+  text = "One and two and three";
+  await page.run('openThread("a")');
+  assert.equal(shown(), text);
+  for (const look of ["loadChatNews", "refreshActiveChat"]) {
+    page.requests.length = 0;
+    await page.run(`${look}("s-a")`);
+    assert.ok(!page.requests.some(({ path }) => path.includes("hears")), "it says that it has heard all");
+    assert.equal(shown(), text);
+  }
+  // The service goes on from what it has told this connection.
+  const sockets = page.sockets.length;
+  hear(" and three and four", 11);
+  assert.equal(shown(), "One and two and three and four");
+  page.requests.length = 0;
+  await page.run('loadChatNews("s-a")');
+  assert.ok(page.requests.at(-1).path.endsWith("hears=t1"));
+  assert.equal(shown(), "One and two and three and four");
+  assert.equal(page.sockets.length, sockets);
+});
+
+test("a message that waits and a Stop do not bring the whole chat again", async () => {
+  const marked = (n) => ({ message_id: `m${n}`, role: n % 2 ? "assistant" : "user", content: `Message ${n}`, mark: `mark-000-${n}` });
+  const turn = (state, more) => ({ ...chat("a", state), session: { state, transition_seq: 2, pending_queue: [], active_task: null }, ...more });
+  const waiting = { queue_id: "q1", prompt: "And this", seq: 1 };
+  const bodies = [];
+  const page = openPage((_, path, body) => {
+    if (!path.endsWith("/messages") && !path.endsWith("/cancel")) return null;
+    bodies.push({ path, ...body });
+    if (path.endsWith("/messages")) return turn("EXECUTING", { status: "queued", messages: null, session: { state: "EXECUTING", transition_seq: 2, pending_queue: [waiting] } });
+    if (body.queue_id) return turn("EXECUTING", { status: "queue_updated", removed: true, messages: null });
+    return turn("IDLE", { status: "cancelled", messages: [{ message_id: "m0", is_known: true }, { message_id: "m1", is_known: true }, { ...marked(2), content: "Stopped" }] });
+  });
+  page.run(`applyThreadPayload(${JSON.stringify(turn("EXECUTING", { messages: [marked(0), marked(1)] }))})`);
+  await page.run('sendPrompt({ prompt: "And this" })');
+  assert.equal(bodies.at(-1).knows_chat, true, JSON.stringify(bodies));
+  assert.equal(contents(page), "Message 0,Message 1");
+  assert.equal(page.run("state.pendingQueue.length"), 1);
+
+  const removing = page.run('cancelActiveTurn({ queueId: "q1" })');
+  // Something else arrives before the answer.
+  page.run(`state.messages = [...state.messages, ${JSON.stringify(marked(5))}]`);
+  await removing;
+  assert.equal(bodies.at(-1).have, "mark-000-0mark-000-1");
+  assert.equal(contents(page), "Message 0,Message 1,Message 5");
+  assert.equal(page.run("state.pendingQueue.length"), 0);
+
+  await page.run("cancelActiveTurn()");
+  assert.equal(bodies.at(-1).have, "mark-000-0mark-000-1mark-000-5");
+  assert.equal(contents(page), "Message 0,Message 1,Stopped");
+});
+
+test("the steps between the thoughts make one list, and no gaps", () => {
+  const page = openPage();
+  const said = "I read it first.\n\n\u2022 read_file(src/a.rs)\n\u2022 read_file(src/b.rs)\n\nNow I know.\n\n\u2022 edit_file(src/a.rs)";
+  const html = page.run(`JSON.stringify(renderThoughtDetailsInner(${JSON.stringify(said)}))`).replaceAll("\\n", "\n");
+  assert.equal(html.match(/thought-step-row/g).length, 3);
+  assert.ok(html.includes("I read it first.\n\nNow I know."), html);
+});
+
+test("a command that is unknown here is looked up once", async () => {
+  let entries = [];
+  const page = openPage((_, path) => isAbout(path, "terminal") && { entries, running_cmd_id: null });
+  const hear = (cmd_id, more) => page.run(`handleTerminalWsEvent(${JSON.stringify({ thread_id: "a", cmd_id, phase: "stdout", chunk: "two\n", ...more })})`);
+  const shown = () => page.run("termState.entries.map((e) => `${e.command}: ${e.output}`).join()");
+  await new Promise((done) => setTimeout(done, 20));
+  page.requests.length = 0;
+  entries = [{ cmd_id: "c1", command: "make", output: "one\n", running: true }];
+  hear("c1");
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(shown(), "make: one\n");
+  hear("c1");
+  assert.equal(shown(), "make: one\ntwo\n");
+  entries = [];
+  for (let n = 0; n < 5; n++) hear("c2");
+  await new Promise((done) => setTimeout(done, 20));
+  for (let n = 0; n < 5; n++) hear("c2");
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(page.asked("/api/v1/threads/a/terminal").length, 2);
+  // After Clear the service has no list to look at, so it says what runs.
+  hear("c2", { command: "serve" });
+  assert.equal(shown(), "serve: two\n");
+});
+
 test("a command for the terminal is not lost, and not given back when it runs", async () => {
   let snapshot = { entries: [] };
   let started = () => {};

@@ -90,6 +90,16 @@ impl StreamMeta {
             duration_ms,
         }
     }
+
+    /// A piece of the output. The command can be a whole script, and this is said eight times a second. So
+    /// it comes along only when nobody can look it up any more: after Clear, or when many others ran since.
+    fn output(&self, text: String, is_listed: bool) -> ServerWsEvent {
+        let mut event = self.event("stdout", Some(text), None, None);
+        if let ServerWsEvent::TerminalEvent { command, .. } = &mut event {
+            command.take_if(|_| is_listed);
+        }
+        event
+    }
 }
 
 /// Joins what was still waiting to be sent with the last piece of a command's output.
@@ -331,6 +341,10 @@ impl ThreadTerminalState {
         self.entries.push_back(entry);
     }
 
+    fn lists(&self, cmd_id: &str) -> bool {
+        self.entries.iter().any(|e| e.cmd_id == cmd_id)
+    }
+
     fn append_output_chunk(&mut self, cmd_id: &str, chunk: &str) {
         if let Some(entry) = self.entries.iter_mut().rev().find(|e| e.cmd_id == cmd_id) {
             entry.output.push_str(chunk);
@@ -543,17 +557,18 @@ impl WorkspaceTerminalHub {
         piece: &str,
         events_tx: &broadcast::Sender<ServerWsEvent>,
     ) {
-        let queued = {
+        let (queued, is_listed) = {
             let mut map = self.lock_map();
             let Some(st) = map.get_mut(&meta.thread_id) else {
                 return;
             };
             st.append_output_chunk(&meta.cmd_id, piece);
-            st.queue_stream(&meta.cmd_id, piece)
+            let queued = st.queue_stream(&meta.cmd_id, piece);
+            (queued, st.lists(&meta.cmd_id))
         };
         match queued {
             Queued::Send(text) => {
-                let _ = events_tx.send(meta.event("stdout", Some(text), None, None));
+                let _ = events_tx.send(meta.output(text, is_listed));
             }
             Queued::Wait {
                 schedule_flush: true,
@@ -565,12 +580,12 @@ impl WorkspaceTerminalHub {
                     let tx = events_tx.clone();
                     rt.spawn(async move {
                         tokio::time::sleep(STREAM_FLUSH_EVERY).await;
-                        let text = hub
-                            .lock_map()
-                            .get_mut(&meta.thread_id)
-                            .and_then(|st| st.take_stream(&meta.cmd_id));
-                        if let Some(text) = text {
-                            let _ = tx.send(meta.event("stdout", Some(text), None, None));
+                        let last = hub.lock_map().get_mut(&meta.thread_id).and_then(|st| {
+                            let text = st.take_stream(&meta.cmd_id)?;
+                            Some((text, st.lists(&meta.cmd_id)))
+                        });
+                        if let Some((text, is_listed)) = last {
+                            let _ = tx.send(meta.output(text, is_listed));
                         }
                     });
                 }
@@ -1234,6 +1249,37 @@ mod tests {
         assert!(text.ends_with("tried wallet 1999\ndone\n"));
         let history = hub.snapshot("t", &root).entries;
         assert!(history[0].output.ends_with("tried wallet 1999\ndone\n"));
+    }
+
+    #[tokio::test]
+    async fn the_command_comes_with_its_output_only_when_it_is_not_in_the_list() {
+        let hub = WorkspaceTerminalHub::new();
+        let (tx, mut rx) = broadcast::channel(64);
+        let root = std::env::temp_dir();
+        let says = |text: &str| {
+            hub.record_ai_progress("t", "s", &root, &ai_line("c", "stdout", Some(text)), &tx);
+        };
+        hub.record_ai_progress("t", "s", &root, &ai_line("c", "started", None), &tx);
+        says("one\n");
+        says("two\n");
+        tokio::time::sleep(STREAM_FLUSH_EVERY * 3).await;
+        hub.clear("t", "s", &root, &tx);
+        says("three\n");
+        says("four\n");
+        tokio::time::sleep(STREAM_FLUSH_EVERY * 3).await;
+        let mut said = Vec::new();
+        while let Ok(ServerWsEvent::TerminalEvent { phase, command, .. }) = rx.try_recv() {
+            said.push((phase, command.is_some()));
+        }
+        let before = said.iter().position(|(phase, _)| phase == "cleared");
+        let (before, after) = said.split_at(before.unwrap());
+        let of_output = |said: &[(String, bool)]| -> Vec<bool> {
+            let output = said.iter().filter(|(phase, _)| phase == "stdout");
+            output.map(|(_, has_command)| *has_command).collect()
+        };
+        let (before, after) = (of_output(before), of_output(after));
+        assert!(!before.is_empty() && before.iter().all(|has| !has));
+        assert!(!after.is_empty() && after.iter().all(|has| *has));
     }
 
     #[tokio::test]
