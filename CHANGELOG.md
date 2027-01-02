@@ -6,6 +6,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.11.1] - 2027-01-02
+
+### Added
+- **Mirk on a Linux server.** `mirk service install`, or the installer with `--service`, runs Mirk in the background and
+  starts it with the server (Linux with systemd). `mirk service status`, `restart` and `remove` belong to it. Without a
+  screen, Mirk prints the ssh command that opens it on the computer you sit at.
+- A prebuilt program for Linux on arm64.
+- On Linux, chats can work in `/srv`, `/var/www` and `/opt`, where the projects of a server usually are. For a folder
+  elsewhere, Mirk shows the command that allows it.
+
+### Changed
+- The Linux programs start on older systems: they need glibc 2.28 (Ubuntu 20.04, Debian 10, RHEL 8 or later). The one
+  of 0.11.0 needed glibc 2.39 (Ubuntu 24.04, Debian 13).
+- The installer tries the new program before it replaces the old one. If it does not start, the installer says why and
+  builds from source. For root it installs to `/usr/local/bin`. It also says when another `mirk` is found first.
+- `mirk daemon` says so when Mirk already runs, also as a service at another address, and `mirk` no longer starts a text browser on a
+  Linux without a screen.
+
 ## [0.11.0] - 2027-01-02
 
 ### Added
@@ -469,7 +487,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ## [0.2.0]
 - Native frameless desktop window, company SDK connections, real sessions.
 
-[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/wapisocom/mirk/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/wapisocom/mirk/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/wapisocom/mirk/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/wapisocom/mirk/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/wapisocom/mirk/compare/v0.9.1...v0.9.2
