@@ -3683,6 +3683,53 @@ test("Enter that accepts a word of a Chinese, Japanese or Korean keyboard sends 
   assert.equal(sent(), 1);
 });
 
+test("on a phone Enter begins a new line, and only a finger opens the keyboard", async () => {
+  const page = openComposer();
+  const sent = () => page.requests.filter(({ path }) => isAbout(path, "messages")).length;
+  const enter = (more) => {
+    let isTaken = false;
+    page.box.fire("keydown", page.box, { key: "Enter", ...more, preventDefault: () => (isTaken = true) });
+    return isTaken;
+  };
+  page.window.narrow = true;
+  await page.write("one");
+  assert.equal(enter(), false);
+  assert.equal(sent(), 0);
+  // With a keyboard of its own it has this.
+  assert.equal(enter({ ctrlKey: true }), true);
+  await settle();
+  assert.equal(sent(), 1);
+
+  let times = 0;
+  const box = { focus: () => (times += 1) };
+  page.run("focusOnlyByFinger")(box);
+  box.focus();
+  page.window.narrow = false;
+  box.focus({ preventScroll: true });
+  assert.equal(times, 1);
+});
+
+test("the keyboard of an iPhone does not hide the message box", () => {
+  const page = openPage();
+  const root = page.document.documentElement;
+  const seen = { height: 800, offsetTop: 0, scale: 1, addEventListener: (type, listener) => (seen[type] = listener) };
+  page.window.visualViewport = seen;
+  const set = new Map();
+  root.style.setProperty = (name, value) => set.set(name, value);
+  page.run("keepAboveKeyboard()");
+  const isOpen = (more) => {
+    Object.assign(seen, more);
+    seen.resize();
+    return root.classList.contains("has-keyboard");
+  };
+  assert.equal(isOpen({ height: 460 }), false, "no phone");
+  page.window.narrow = true;
+  assert.equal(isOpen({ offsetTop: 120 }), true);
+  assert.deepEqual([set.get("--seen-height"), set.get("--seen-top")], ["460px", "120px"]);
+  assert.equal(isOpen({ height: 740, offsetTop: 0 }), false, "only the bar of the browser");
+  assert.equal(isOpen({ height: 400, scale: 2 }), false, "two fingers made the page larger");
+});
+
 test("a pasted picture or a dropped file is never lost without a word", async () => {
   const page = openComposer();
   const picture = { name: "image.png", type: "image/png" };
@@ -10131,6 +10178,42 @@ test("the right button shows what Mirk can do with a chat, and nothing of the br
   assert.deepEqual((await menu.open(project)).items, ["New chat", "Hide chats", "Copy path"]);
   await menu.take("Hide chats");
   assert.ok(page.list.querySelector('[data-folder-group="demo"]').classList.contains("is-collapsed"));
+});
+
+test("a finger that stays on a chat opens its menu, and not the chat as well", async () => {
+  const page = openPins(FAMILY, {});
+  await page.load();
+  const menu = withMenu(page);
+  const row = page.list.querySelector('[data-open-thread="alone"]');
+  const timers = [];
+  page.window.setTimeout = (callback, ms) => (ms === 550 ? timers.push(callback) : 0);
+  page.window.clearTimeout = (nr) => nr && (timers[nr - 1] = null);
+  const isOver = () => timers.every((timer) => !timer);
+  const touch = (type, more) => page.window.fire(type, { target: row, pointerType: "touch", isPrimary: true, clientX: 50, clientY: 60, ...more });
+  let stopped = 0;
+  const click = () => page.window.fire("click", { target: row, preventDefault() {}, stopPropagation: () => (stopped += 1) });
+
+  touch("pointerdown");
+  touch("pointerup");
+  assert.ok(isOver(), "a short touch is a click");
+  click();
+  touch("pointerdown");
+  touch("pointermove", { clientY: 90 });
+  assert.ok(isOver(), "the list is moved");
+  touch("pointerdown", { pointerType: "mouse" });
+  assert.ok(isOver(), "a mouse has a right button");
+  touch("pointerdown");
+  touch("contextmenu");
+  assert.ok(isOver(), "this phone tells about it itself");
+  assert.deepEqual([stopped, menu.items()], [0, null]);
+
+  touch("pointerdown");
+  timers.at(-1)();
+  assert.deepEqual(menu.items(), ["Open", "Pin to the top", "Rename", "Archive", "Delete"]);
+  touch("pointerup");
+  click();
+  click();
+  assert.equal(stopped, 1);
 });
 
 test("where nothing can be done the right button opens nothing", async () => {

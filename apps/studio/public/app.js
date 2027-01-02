@@ -1499,6 +1499,37 @@ function applyLeftRailState(collapsed) {
 /* A narrow window has no room for the sidebar: it comes over the chat and goes again. */
 const narrowWindow = window.matchMedia("(max-width: 760px)");
 
+/* A phone, held this way or that: its keyboard takes half of the page. */
+const phone = window.matchMedia("(pointer: coarse) and (max-width: 760px), (pointer: coarse) and (max-height: 500px)");
+
+/** A phone has no Shift+Enter: there this key begins a new line, and only the button sends. */
+function isSendKey(ev) {
+  return ev.key === "Enter" && !ev.shiftKey && (!phone.matches || ev.ctrlKey || ev.metaKey);
+}
+
+/** An iPhone lays its keyboard over the page, and then moves the page under it as it likes. */
+function keepAboveKeyboard() {
+  const seen = window.visualViewport;
+  if (!seen) return;
+  const root = document.documentElement;
+  const fit = () => {
+    // Two fingers that make the page larger also make the part smaller that can be seen.
+    const isOpen = phone.matches && seen.scale < 1.05 && window.innerHeight - seen.height > 120;
+    root.classList.toggle("has-keyboard", isOpen);
+    root.style.setProperty("--seen-height", `${seen.height}px`);
+    root.style.setProperty("--seen-top", `${seen.offsetTop}px`);
+  };
+  seen.addEventListener("resize", fit);
+  seen.addEventListener("scroll", fit);
+}
+
+/** A finger on the message box opens the keyboard. Nothing else does, or every opened chat would be
+    half hidden. */
+function focusOnlyByFinger(box) {
+  const focus = box.focus.bind(box);
+  box.focus = (how) => phone.matches || focus(how);
+}
+
 function sidebarIsOpen() {
   const root = document.getElementById("ide-root");
   return narrowWindow.matches ? root.classList.contains("nav-open") : !root.classList.contains("left-collapsed");
@@ -6348,7 +6379,7 @@ function syncCloudComposer() {
     tag = document.createElement("span");
     tag.id = "cloud-chat-tag";
     tag.className = "cloud-chat-tag";
-    box.querySelector(".composer-pills-left")?.prepend(tag);
+    box.querySelector(".pill-row")?.prepend(tag);
   }
   const page = state.messages.length ? claudePageOf(session) : "";
   const tagHtml = `${providerBrand(agent.brand).svg}<span>${escapeHtml(cloudLabel(agent))}</span>${
@@ -12804,7 +12835,7 @@ function newEdit(threadId, { message_id: id, content, pictures, planning }) {
       if (edit.isSending) return;
       if (isEdited(edit)) closedEdits.set(id, text.value);
       closeEdit(edit, { isBack: true });
-    } else if (ev.key === "Enter" && !ev.shiftKey && ev.target === text) {
+    } else if (isSendKey(ev) && ev.target === text) {
       ev.preventDefault();
       sendEdit(edit);
     }
@@ -17384,7 +17415,41 @@ function onRightClick(ev) {
   openMenu(menuFor(target), at, { byKeys: ev.button !== 2, field: textFieldOf(target) });
 }
 
+const LONG_PRESS_MS = 550;
+
+/** A finger that stays on a row opens its menu. Other phones tell about it themselves and a little
+    earlier, an iPhone never does. */
+function initLongPress() {
+  let waiting = 0;
+  let from = null;
+  let isDone = false;
+  const stop = () => clearTimeout(waiting);
+  window.addEventListener("pointerdown", (ev) => {
+    stop();
+    isDone = false;
+    const row = ev.pointerType === "touch" && ev.isPrimary && ev.target.closest?.(".thread-row, [data-toggle-folder]");
+    if (!row) return;
+    from = { x: ev.clientX, y: ev.clientY };
+    waiting = setTimeout(() => {
+      isDone = true;
+      openMenu(menuFor(ev.target), from);
+    }, LONG_PRESS_MS);
+  });
+  window.addEventListener("pointermove", (ev) => {
+    if (from && Math.hypot(ev.clientX - from.x, ev.clientY - from.y) > 10) stop();
+  });
+  for (const type of ["pointerup", "pointercancel", "contextmenu"]) window.addEventListener(type, stop, true);
+  // The same finger does not open the chat as well.
+  window.addEventListener("click", (ev) => {
+    if (!isDone) return;
+    isDone = false;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }, true);
+}
+
 function initMenu() {
+  initLongPress();
   document.addEventListener("contextmenu", onRightClick);
   const isOutside = (ev) => !appMenu.el?.contains(ev.target);
   window.addEventListener("pointerdown", (ev) => isOutside(ev) && closeMenu({ giveBack: false }), true);
@@ -17675,7 +17740,9 @@ function positionComposerPopover(popEl, triggerBtn) {
   const parentHeight = parent.offsetHeight || 28;
   const popWidth = popEl.offsetWidth || 240;
   const maxLeft = Math.max(0, parentWidth - popWidth);
-  const targetLeft = Math.max(0, Math.min(triggerBtn.offsetLeft, maxLeft));
+  // On a phone the row of the buttons can be moved.
+  const moved = triggerBtn.closest(".pill-row")?.scrollLeft || 0;
+  const targetLeft = Math.max(0, Math.min(triggerBtn.offsetLeft - moved, maxLeft));
   const targetBottom = Math.max(33, parentHeight - triggerBtn.offsetTop + 7);
   popEl.style.left = `${targetLeft}px`;
   popEl.style.bottom = `${targetBottom}px`;
@@ -18196,11 +18263,13 @@ function bindEvents() {
     ev.preventDefault();
     takeFiles(ev.dataTransfer);
   });
+  if (composer) focusOnlyByFinger(composer);
+  keepAboveKeyboard();
   composer?.addEventListener("keydown", (ev) => {
     // This Enter accepts the word that a Japanese, Chinese or Korean keyboard suggests.
     if (ev.isComposing || ev.keyCode === 229) return;
     if (keyInFileMenu(ev)) return;
-    if (ev.key === "Enter" && !ev.shiftKey) {
+    if (isSendKey(ev)) {
       ev.preventDefault();
       sendPrompt({ isLater: ev.altKey });
     }

@@ -22,7 +22,18 @@ WHO=mirktry
 ADDRESS=http://127.0.0.1:7420
 
 step() { printf '\n==> %s\n' "$*"; }
-fail() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
+fail() { printf '\nFAILED: %s\n' "$*" >&2; [ -z "${PAGE:-}" ] || explain >&2 || true; exit 1; }
+# What one has to know when the page in the browser does not do what it should.
+explain() {
+  printf '\n--- said last\n%s\n' "${said:-}" | sed 's/Password: .*/Password: (left out)/'
+  printf '\n--- ports\n'; sudo ss -ltnp
+  printf '\n--- the last look at the certificate\n'; head -n 30 "$RUNNER_TEMP/tls"
+  for port in 443 8443; do
+    printf '\n--- port %s now\n' "$port"; openssl s_client -connect "127.0.0.1:$port" </dev/null 2>&1 | head -n 30
+  done
+  printf '\n--- Mirk\n'; sudo journalctl -u mirk --no-pager | tail -n 40
+  printf '\n--- Pebble\n'; docker logs pebble 2>&1 | tail -n 40
+}
 # has <text> <in what was said>
 has() { case "$2" in *"$1"*) ;; *) printf '%s\n' "$2"; fail "not said: $1" ;; esac; }
 # Tries for half a minute.
@@ -221,7 +232,10 @@ signs_in() {
   KEY="$(curl -sk -c "$JAR" -H "Origin: $PAGE" --data-urlencode name=mirk --data-urlencode "password=$1" "$PAGE/sign-in" | sed -n 's/.*data-key="\([^"]*\)".*/\1/p')"
   [ -n "$KEY" ] && may_use_it
 }
-issuer() { openssl s_client -connect "${PAGE#https://}$1" </dev/null 2>/dev/null | openssl x509 -noout -issuer -fingerprint; }
+issuer() {
+  openssl s_client -connect "${PAGE#https://}$1" </dev/null >"$RUNNER_TEMP/tls" 2>&1 || true
+  openssl x509 -noout -issuer -fingerprint <"$RUNNER_TEMP/tls"
+}
 
 # With the real Let's Encrypt, and nobody there to agree to its terms.
 said="$(sudo env "PATH=$SET/bin:$PATH" MIRK_AUTO_INSTALL=0 bash "$SET/install.sh" --web 2>&1 </dev/null || true)"
@@ -234,7 +248,8 @@ said="$(typed n "sudo mirk web on 127.0.0.1 --directory $DIRECTORY" || true)"
 has "Whoever has the password controls this whole server." "$said"
 has "Nothing was changed" "$said"
 said="$(typed y "sudo mirk web on 127.0.0.1 --directory $DIRECTORY" || true)"
-case "$said" in *"Mirk is open."*) ;; *) docker logs pebble | tail -40; sudo journalctl -u mirk --no-pager | tail -40; fail "$said" ;; esac
+has "Mirk is open." "$said"
+grep -q "^ *$PAGE\$" <<< "$said" || fail "the page is not on the usual port"
 password="$(password_in "$said")"
 [ -n "$password" ] || fail "it shows no password"
 has Pebble "$(issuer :443)"
@@ -264,6 +279,16 @@ signs_in "$password" || fail "the new password does not work: $said"
 has "The page is closed" "$(sudo mirk web off 2>&1)"
 is_open && fail "the page is still open"
 answers || fail "Mirk itself has ended too"
+
+step "It is open whenever it says so"
+for round in $(seq 1 12); do
+  sudo rm /root/.mirk/web/certificate-127.0.0.1.pem
+  said="$(sudo mirk web on 127.0.0.1 --agree --directory "$DIRECTORY" 2>&1)" || fail "round $round: $said"
+  grep -q "^ *$PAGE\$" <<< "$said" || fail "round $round: the page is not on the usual port"
+  has Pebble "$(issuer :443)"
+  is_open || fail "round $round: no page"
+  has "The page is closed" "$(sudo mirk web off 2>&1)"
+done
 
 step "Next to other web servers, which keep their ports"
 sudo python3 -m http.server 443 --bind 0.0.0.0 --directory /opt >/dev/null 2>&1 &

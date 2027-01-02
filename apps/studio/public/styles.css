@@ -83,6 +83,8 @@
 }
 
 :root {
+  /* How high the title bar is. */
+  --bar: 38px;
   --ease-apple: cubic-bezier(0.16, 1, 0.3, 1);
   /* System / local UI fonts only: no third-party network requests. */
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", system-ui, "Helvetica Neue", Arial, sans-serif;
@@ -244,6 +246,8 @@ body.is-desktop-app .win-resize-layer {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  /* Without what the browser of a phone lays over the bottom of the page. */
+  height: 100dvh;
   width: 100vw;
   overflow: hidden;
   /* Showing an element deep inside must not move the whole page. */
@@ -251,7 +255,7 @@ body.is-desktop-app .win-resize-layer {
 }
 
 .app-titlebar {
-  height: 38px;
+  height: var(--bar);
   background-color: var(--bg-sidebar);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
@@ -1930,6 +1934,11 @@ body.is-desktop-app .app-titlebar {
   position: relative;
 }
 
+/* A row of its own only on a phone. */
+.pill-row {
+  display: contents;
+}
+
 .selector-pill {
   appearance: none;
   border: 1px solid var(--border-subtle);
@@ -2570,7 +2579,7 @@ body.is-desktop-app .app-titlebar {
 .mirk-toast {
   position: fixed;
   left: 50%;
-  top: 48px;
+  top: calc(var(--bar) + 10px);
   transform: translate(-50%, -8px);
   max-width: min(560px, calc(100vw - 32px));
   padding: 9px 14px;
@@ -7623,7 +7632,7 @@ html.theme-switching *::after {
 }
 
 /* A cloud chat's composer: the agent's name instead of the local model controls. */
-.composer-box.is-cloud .composer-pills-left > .selector-pill:not(.is-offer) {
+.composer-box.is-cloud .pill-row > .selector-pill:not(.is-offer) {
   display: none;
 }
 
@@ -8990,7 +8999,7 @@ label.approval-option:hover {
 @media (max-width: 760px) {
   .sidebar-left {
     position: fixed;
-    top: 38px;
+    top: var(--bar);
     bottom: 0;
     left: 0;
     z-index: 70;
@@ -9008,7 +9017,7 @@ label.approval-option:hover {
   .ide-shell.nav-open .nav-scrim {
     display: block;
     position: fixed;
-    inset: 38px 0 0;
+    inset: var(--bar) 0 0;
     z-index: 69;
     background-color: rgba(0, 0, 0, 0.4);
   }
@@ -10104,7 +10113,7 @@ label.approval-option:hover {
   .ide-shell.drawer-over:not(.stage-takeover) .drawer-right {
     visibility: visible;
     position: fixed;
-    top: 38px;
+    top: var(--bar);
     right: 0;
     bottom: 0;
     z-index: 40;
@@ -10562,6 +10571,10 @@ button.diff-more:hover {
   .app-menu-item {
     min-height: 40px;
   }
+  /* A phone has none of these keys. */
+  .app-menu-item kbd {
+    display: none;
+  }
 }
 
 /* ---------- Pinned chats ---------- */
@@ -10612,4 +10625,188 @@ button.diff-more:hover {
 
 .can-pin:has(.is-confirming) .thread-select-btn {
   padding-right: 64px;
+}
+
+/* ---------- On a phone ---------- */
+/* An iPhone zooms into every field with smaller letters, and stays there. Each of them has a size of
+   its own, so this has to win. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+@media (max-width: 560px) {
+  .chat-scroller {
+    padding-inline: 14px;
+  }
+  .composer-zone {
+    padding: 0 10px 10px;
+  }
+  /* The choices do not fit beside the buttons. */
+  .composer-toolbar {
+    flex-wrap: wrap;
+  }
+  .composer-pills-left {
+    flex-basis: 100%;
+  }
+  .company-sdk-sub {
+    white-space: normal;
+  }
+}
+
+/* A finger shows nothing by staying above it: what came with the mouse is in the menu of the row. */
+@media (hover: none) {
+  .thread-row .thread-del-btn:not(.is-confirming) {
+    display: none;
+  }
+  .thread-row:not(:has(.is-confirming)) .thread-select-btn {
+    padding-right: 8px !important;
+  }
+  .thread-row:not(:has(.is-confirming)) .thread-time {
+    display: inline !important;
+    visibility: visible !important;
+  }
+  .folder-add-btn:not(.folder-remove-btn) {
+    opacity: 1;
+  }
+  .thread-row,
+  .folder-header {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+@media (pointer: coarse) and (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  :root {
+    --bar: 46px;
+  }
+  .titlebar-brand {
+    display: none;
+  }
+  /* Both are for the computer that Mirk runs on, and the name of the chat needs the room. */
+  #open-in-claude-btn,
+  #cli-resume-pill,
+  /* The list of chats tells both of these, and Changes has the button for the copy. */
+  .titlebar-crumb-pill > :is(.crumb-folder, .crumb-sep, .origin-source-pill) {
+    display: none !important;
+  }
+  .titlebar-left,
+  .titlebar-right {
+    gap: 2px;
+  }
+  .titlebar-crumb-pill {
+    height: 30px;
+  }
+  .tb-icon-btn,
+  .hist-icon-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+  }
+  .tb-stage-btn {
+    height: 32px;
+    border-radius: 9px;
+  }
+
+  /* One row that a finger moves, as in the apps of a phone. */
+  .pill-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .pill-row::-webkit-scrollbar {
+    display: none;
+  }
+  .pill-row > * {
+    flex-shrink: 0;
+  }
+  .composer-pills-left .selector-pill {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .composer-actions-right {
+    gap: 2px;
+  }
+  .composer-actions-right > .stop-circle-btn,
+  .composer-actions-right > .send-circle-btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .sidebar-search-kbd {
+    display: none;
+  }
+  .sidebar-search-field .sidebar-search {
+    height: 38px;
+    padding-right: 30px;
+  }
+  .seg-btn {
+    min-height: 34px;
+    font-size: 13px;
+  }
+  .thread-select-btn {
+    padding-block: 11px;
+  }
+  .thread-row,
+  .folder-header {
+    font-size: 14.5px;
+  }
+  .thread-time,
+  .folder-count {
+    font-size: 12px;
+  }
+  .folder-add-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .popover-item {
+    min-height: 40px;
+    font-size: 14px;
+  }
+}
+
+@media (pointer: coarse) and (max-width: 760px) {
+  .sidebar-left {
+    width: min(340px, 88vw);
+  }
+}
+
+@media (pointer: coarse) and (max-width: 560px) {
+  /* To the edges of the box, so it is seen that there is more. */
+  .pill-row {
+    flex: 0 0 calc(100% + 28px);
+    margin-inline: -14px;
+    padding-inline: 14px;
+  }
+  .composer-actions-right {
+    flex: 1 0 100%;
+    margin: 0 -6px;
+  }
+  /* What sends or stops stands at the end of the row. */
+  #voice-mic-btn {
+    margin-right: auto;
+  }
+}
+
+@media (pointer: coarse) and (max-width: 359px) {
+  #theme-switch-btn {
+    display: none;
+  }
+}
+
+/* The keyboard of an iPhone lies over the page instead of making it smaller: then Mirk takes the part
+   that can be seen, see keepAboveKeyboard(). */
+.has-keyboard .ide-shell {
+  height: var(--seen-height);
+  transform: translateY(var(--seen-top));
 }
